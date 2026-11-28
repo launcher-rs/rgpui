@@ -33,7 +33,7 @@
 
 use std::{ops::Range, rc::Rc};
 
-use crate::input_ui::{Input, InputState};
+use crate::input_ui::{EditorInput, Input, InputState};
 use crate::{
     ActiveTheme as _, AnyElement, App, AppContext as _, Axis, Bounds, Context, Div, DragMoveEvent,
     ElementExt as _, Empty, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Hsla,
@@ -1233,6 +1233,29 @@ impl<D: SheetDelegate> SheetGridState<D> {
         if self.editing == Some(cell)
             && let Some(input) = self.editing_input.clone()
         {
+            // 编辑态与静态态共用同一份 EditorMetrics（由应用在 begin_edit
+            // 时写入 InputState）。用 EditorInput 渲染可保证字号/行高/内边距
+            // 与静态格一致，点击进编辑不再跳动。未写度量的调用方回退到原
+            // Input，保持向后兼容。
+            let metrics = input.read(cx).editor_metrics;
+            let editor = if let Some(metrics) = metrics {
+                EditorInput::new(&input, metrics)
+                    .h_full()
+                    .w_full()
+                    .into_any_element()
+            } else {
+                Input::new(&input)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .h_full()
+                    .w_full()
+                    // 静态单元格文字垂直居中且没有内边距；输入框默认
+                    // 带 input_py（Medium 为 8px），进入编辑会把文字
+                    // 整体压低。单元格内编辑清掉纵向内边距。
+                    .py(px(0.0))
+                    .px(px(2.0))
+                    .into_any_element()
+            };
             return div()
                 .id(format!("sheet-cell:{}:{}", cell.row, cell.col))
                 .relative()
@@ -1242,18 +1265,7 @@ impl<D: SheetDelegate> SheetGridState<D> {
                 .bg(cx.theme().background)
                 .border_2()
                 .border_color(cx.theme().table_active_border)
-                .child(
-                    Input::new(&input)
-                        .bordered(false)
-                        .focus_bordered(false)
-                        .h_full()
-                        .w_full()
-                        // 静态单元格文字垂直居中且没有内边距；输入框默认
-                        // 带 input_py（Medium 为 8px），进入编辑会把文字
-                        // 整体压低。单元格内编辑清掉纵向内边距。
-                        .py(px(0.0))
-                        .px(px(2.0)),
-                )
+                .child(editor)
                 .into_any_element();
         }
         let theme = cx.theme();
