@@ -866,6 +866,11 @@ impl InputState {
         cx.notify();
     }
 
+    /// 读取当前行高覆盖值，便于外部诊断编辑态与静态排版是否一致。
+    pub fn line_height_override(&self) -> Option<crate::Pixels> {
+        self.line_height_override
+    }
+
     /// 覆盖光标宽度（`None` 用平台默认值）。
     ///
     /// 外部排版器按真实文档字号排版时，默认的 2px 光标在高分屏缩放下会显得偏粗，

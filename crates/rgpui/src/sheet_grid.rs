@@ -685,6 +685,21 @@ impl<D: SheetDelegate> SheetGridState<D> {
     }
 
     /// 单元格鼠标移动：拖拽扩展选区 / 填充柄。
+    /// 右键按下：若点击的格子不在当前选区内，则把选区切换到该格，
+    /// 保证随后弹出的右键菜单作用于用户实际点击的位置。
+    /// 若右键落在已选区域内则保留多选区，便于对整块区域批量操作。
+    fn on_cell_right_mouse_down(
+        &mut self,
+        cell: CellRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus(window, cx);
+        if !self.selection.contains(cell) {
+            self.set_selection(CellRange::single(cell), cx);
+        }
+    }
+
     fn on_cell_mouse_move(&mut self, cell: CellRef, cx: &mut Context<Self>) {
         if self.filling {
             if self.fill_target != Some(cell) {
@@ -1013,7 +1028,11 @@ impl<D: SheetDelegate> SheetGridState<D> {
         let theme = cx.theme();
         let border = theme.border;
         let label = self.delegate.column_label(col, cx);
-        div()
+        // 整列（或全表）选中时列头跟着高亮，与 Excel 一致；否则行/列头恒为表头色，
+        // 选中整列时只有数据区淡填充，视觉上像被"切断"。
+        let col_selected = self.selection.cols().contains(&col)
+            && self.selection.rows().len() >= self.rows.saturating_sub(1);
+        let mut header = div()
             .id(format!("sheet-col-head:{col}"))
             // 无障碍语义：列头。
             .role(accesskit::Role::ColumnHeader)
@@ -1027,7 +1046,13 @@ impl<D: SheetDelegate> SheetGridState<D> {
             .border_r_1()
             .border_b_1()
             .border_color(border)
-            .text_sm()
+            .text_sm();
+        if col_selected {
+            header = header
+                .bg(theme.table_active)
+                .text_color(theme.table_active_border);
+        }
+        header
             .child(label)
             .child(self.render_col_resize_handle(col, cx))
             .on_mouse_down(
@@ -1052,7 +1077,10 @@ impl<D: SheetDelegate> SheetGridState<D> {
         let head_bg = theme.table_head;
         let head_fg = theme.table_head_foreground;
         let row_label = self.delegate.row_label(row, cx);
-        div()
+        // 整行（或全表）选中时行头跟着高亮，让选中带贯穿表头。
+        let row_selected = self.selection.rows().contains(&row)
+            && self.selection.cols().len() >= self.cols.saturating_sub(1);
+        let mut header = div()
             .id(("sheet-row-head", row))
             // 无障碍语义：行头。
             .role(accesskit::Role::RowHeader)
@@ -1067,9 +1095,15 @@ impl<D: SheetDelegate> SheetGridState<D> {
             .border_r_1()
             .border_b_1()
             .border_color(border)
-            .bg(head_bg)
-            .text_color(head_fg)
-            .text_sm()
+            .text_sm();
+        if row_selected {
+            header = header
+                .bg(theme.table_active)
+                .text_color(theme.table_active_border);
+        } else {
+            header = header.bg(head_bg).text_color(head_fg);
+        }
+        header
             .child(row_label)
             .child(self.render_row_resize_handle(row, cx))
             .on_mouse_down(
@@ -1126,13 +1160,28 @@ impl<D: SheetDelegate> SheetGridState<D> {
             .bg(head_bg)
             .text_color(head_fg)
             .child(
+                // 左上角交叉方块：点击全选工作表（Excel/WPS 惯例）。
                 div()
+                    .id("sheet-grid-corner")
                     .w(ROW_HEADER_WIDTH)
                     .h_full()
                     .flex_shrink_0()
                     .border_r_1()
                     .border_b_1()
-                    .border_color(border),
+                    .border_color(border)
+                    .cursor_pointer()
+                    .hover(|this| this.bg(cx.theme().table_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|state, _event, window, cx| {
+                            state.focus(window, cx);
+                            state.select_all(cx);
+                            cx.emit(SheetGridEvent::HeaderClicked {
+                                row: None,
+                                col: None,
+                            });
+                        }),
+                    ),
             )
             .when(frozen_cols > 0, |this| {
                 this.child(
@@ -1339,6 +1388,12 @@ impl<D: SheetDelegate> SheetGridState<D> {
                         state.on_cell_mouse_down(event, cell, window, cx);
                     }),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |state, _event, window, cx| {
+                        state.on_cell_right_mouse_down(cell, window, cx);
+                    }),
+                )
                 .into_any_element();
         }
 
@@ -1394,6 +1449,12 @@ impl<D: SheetDelegate> SheetGridState<D> {
                 MouseButton::Left,
                 cx.listener(move |state, event, window, cx| {
                     state.on_cell_mouse_down(event, cell, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |state, _event, window, cx| {
+                    state.on_cell_right_mouse_down(cell, window, cx);
                 }),
             )
             .on_mouse_move(cx.listener(move |state, _event, _window, cx| {
