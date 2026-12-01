@@ -1,0 +1,13 @@
+[book]
+title = "rgpui Book"
+authors = ["rgpui contributors"]
+description = "rgpui GPU 加速跨平台 UI 框架学习指南"
+language = "zh-CN"
+multilingual = false
+src = "."
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/launcher-rs/rgpui"
+edit-url-template = "https://github.com/launcher-rs/rgpui/edit/main/docs/rgpui-book/{path}"

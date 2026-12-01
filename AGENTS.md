@@ -151,6 +151,10 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libglib2.0-dev
 
 ### 组件库索引
 
+**写 UI 前先查 `docs/rgpui-book/10-component-picker.md`**（按"你想做的事"分组的组件速查，人和 AI 共用）。表里已有的控件必须用现成组件，禁止用 `div` / `Button` 手搓同类行为：开关用 `Switch`（不是两个 `Button`）、页签用 `TabBar` / `ToggleGroup`、提示用 `Tooltip`、弹窗用 `Dialog`、卡片用 `Card`、滚动用 `Scrollable`、长列表用 `VirtualList`、左导航用 `Sidebar`（文件菜单用 `Backstage`，可停靠面板用 `TaskPane`）。该速查章节由 `.github/workflows/docs.yml` 发布到 GitHub Pages，与其余 `rgpui-book` 章节一起构建。
+
+下表按子系统列出关键类型（API 细节以速查章节和 docs.rs 为准）：
+
 | 子系统 | 模块 | 关键类型 |
 |--------|------|----------|
 | 滚动 | `elements/scroll/` | `Scrollable`、`Scrollbar`、`ScrollHandle` |

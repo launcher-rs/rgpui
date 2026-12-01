@@ -13,6 +13,7 @@
 7. [窗口管理](./07-window-management.md) - 窗口创建、视图与焦点管理
 8. [组件库](./08-components.md) - 内置 UI 组件库使用指南
 9. [元素检查器](./09-inspector.md) - 检查器启用、默认面板与自定义 recipe
+10. [组件速查：按意图找组件](./10-component-picker.md) - 按"你想做的事"查组件，避免手搓现成控件
 
 ## 关于 rgpui
 

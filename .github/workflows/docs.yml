@@ -1,0 +1,99 @@
+name: Docs
+
+# 双版本文档站：
+#   main -> https://launcher-rs.github.io/rgpui/        （稳定版）
+#   dev  -> https://launcher-rs.github.io/rgpui/dev/    （预览版）
+# 每次 push 到 main 或 dev 都会重新构建两个版本并整体发布，
+# 因此两个地址始终同时可用；也支持在 Actions 页手动触发。
+on:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 文档发布不做并发取消：后到的构建直接排队，避免 Pages 发布到一半被中断。
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      # 两个分支都拉下来：无论从哪个分支触发，都能一次构建出完整站点。
+      - name: Checkout main (stable)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: src-main
+          fetch-depth: 1
+
+      - name: Checkout dev (preview)
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          path: src-dev
+          fetch-depth: 1
+
+      - name: Install mdBook
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSL https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-x86_64-unknown-linux-gnu.tar.gz \
+            | tar -xz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build both versions
+        run: |
+          set -e
+          mkdir -p site
+
+          if [ -f src-main/docs/rgpui-book/book.toml ]; then
+            mdbook build src-main/docs/rgpui-book
+            cp -r src-main/docs/rgpui-book/book/. site/
+          else
+            # 过渡期：main 尚未带文档配置时，根目录跳转到 dev 版。
+            cat > site/index.html <<'EOF'
+            <!doctype html><meta charset="utf-8">
+            <meta http-equiv="refresh" content="0; url=dev/">
+            <a href="dev/">稳定版文档尚未发布，前往 dev 预览版 →</a>
+            EOF
+          fi
+
+          if [ -f src-dev/docs/rgpui-book/book.toml ]; then
+            mdbook build src-dev/docs/rgpui-book
+            mkdir -p site/dev
+            cp -r src-dev/docs/rgpui-book/book/. site/dev/
+          fi
+
+      - name: Add version banners
+        run: |
+          # 稳定版页面顶部加 dev 入口。
+          for f in site/*.html; do
+            [ -f "$f" ] || continue
+            sed -i 's|<body>|<body><div style="background:#eef2ff;padding:6px 14px;font:13px sans-serif"><a href="dev/">dev 预览版 →</a></div>|' "$f"
+          done
+          # dev 页面顶部加回稳定版入口。
+          for f in site/dev/*.html; do
+            [ -f "$f" ] || continue
+            sed -i 's|<body>|<body><div style="background:#fff7ed;padding:6px 14px;font:13px sans-serif"><a href="../">← 稳定版</a> · dev 预览版</div>|' "$f"
+          done
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
