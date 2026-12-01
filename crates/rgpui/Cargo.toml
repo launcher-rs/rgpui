@@ -319,7 +319,7 @@ unicode-segmentation = { workspace = true }
 # UAX #14 断行（LineSegmenter，与 zed 同款；compiled_data 把规则表编进二进制）
 icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 qrcode = { workspace = true, optional = true }
-wry = { version = "0.57.3", optional = true }
+wry = { version = "0.58.2", optional = true }
 tree-sitter = { version = "0.27.2", optional = true }
 tree-sitter-highlight = { version = "0.27.2", optional = true }
 tree-sitter-rust = { version = "0.24.2", optional = true }

@@ -152,6 +152,15 @@ pub enum InputEvent {
     Focus,
     /// 失去焦点。
     Blur,
+    /// 选区从无到有或从有到无。
+    ///
+    /// 用于"选中文字即浮出迷你工具栏"这类交互：文本内容不变，只是选区
+    /// 建立或折叠时也通知订阅方。拖动过程不逐帧发送，只在跨越空/非空
+    /// 边界时发一次，避免高频刷新。
+    SelectionChanged {
+        /// 变化后是否存在非空选区。
+        has_selection: bool,
+    },
 }
 
 pub(crate) const CONTEXT: &str = "Input";
@@ -2586,6 +2595,7 @@ impl InputState {
     /// 确保使用 self.next_boundary 或 self.previous_boundary 获得正确的偏移量。
     pub(crate) fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         let offset = offset.clamp(0, self.core.text.len());
+        let was_empty = self.core.selected_range.is_empty();
         if self.core.selection_reversed {
             self.core.selected_range.start = offset
         } else {
@@ -2614,7 +2624,13 @@ impl InputState {
         self.refresh_bracket_match(cx);
         #[cfg(feature = "editor")]
         self.refresh_current_line(cx);
-        cx.notify()
+        cx.notify();
+        // 只在跨越"无选区/有选区"边界时通知，拖动过程不逐帧发送。
+        if self.emit_events && was_empty != self.core.selected_range.is_empty() {
+            cx.emit(InputEvent::SelectionChanged {
+                has_selection: !self.core.selected_range.is_empty(),
+            });
+        }
     }
 
     /// 取消当前选择的文本。

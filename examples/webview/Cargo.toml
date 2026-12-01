@@ -20,7 +20,7 @@ test = false
 [dependencies]
 rgpui.workspace = true
 rgpui-platform.workspace = true
-wry = { version = "0.57.3", optional = true }
+wry = { version = "0.58.2", optional = true }
 
 [lints]
 workspace = true

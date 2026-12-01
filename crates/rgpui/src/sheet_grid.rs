@@ -39,9 +39,9 @@ use crate::{
     ElementExt as _, Empty, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
     ParentElement as _, Pixels, Point, Render, RenderOnce, ScrollStrategy, ScrollableMask,
-    Scrollbar, SharedString, Size, Stateful, StatefulInteractiveElement as _, Styled as _,
-    VirtualListScrollHandle, Window, div, h_flex, h_virtual_list, prelude::FluentBuilder, px, size,
-    v_flex, v_virtual_list,
+    Scrollbar, ScrollbarHandle as _, SharedString, Size, Stateful, StatefulInteractiveElement as _,
+    Styled as _, VirtualListScrollHandle, Window, div, h_flex, h_virtual_list, point,
+    prelude::FluentBuilder, px, size, v_flex, v_virtual_list,
 };
 
 /// 行头列宽（像素）。
@@ -430,6 +430,43 @@ impl<D: SheetDelegate> SheetGridState<D> {
     /// 当前选区。
     pub fn selection(&self) -> CellRange {
         self.selection
+    }
+
+    /// 当前选区活动单元格的窗口矩形，供"选中即弹出迷你工具栏"定位。
+    ///
+    /// 坐标系：网格 bounds 原点 + 行/列头 + 冻结区 + 前导行高列宽之和，
+    /// 再减去可滚动区的滚动偏移。冻结行列固定，不参与滚动偏移。
+    /// 网格尚未完成首帧布局（bounds 为空）时返回 `None`。
+    pub fn selection_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        if self.bounds.size.width <= px(0.0) || self.bounds.size.height <= px(0.0) {
+            return None;
+        }
+        let cell = self.selection.cursor;
+        let offset = self.vertical_scroll.offset();
+        let h_offset = self.horizontal_scroll.offset();
+
+        let mut x = self.bounds.origin.x + ROW_HEADER_WIDTH;
+        for col in 0..cell.col {
+            let w = self.effective_column_width(col, cx);
+            // 冻结列不滚动；可滚动列从 frozen_cols 开始才减偏移。
+            if col >= self.frozen_cols {
+                x += w - h_offset.x;
+            } else {
+                x += w;
+            }
+        }
+        let mut y = self.bounds.origin.y + COL_HEADER_HEIGHT;
+        for row in 0..cell.row {
+            let h = self.effective_row_height(row, cx);
+            if row >= self.frozen_rows {
+                y += h - offset.y;
+            } else {
+                y += h;
+            }
+        }
+        let w = self.effective_column_width(cell.col, cx);
+        let h = self.effective_row_height(cell.row, cx);
+        Some(Bounds::new(point(x, y), size(w, h)))
     }
 
     /// 活动单元格（选区活动端）。

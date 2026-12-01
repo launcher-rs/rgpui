@@ -9,3 +9,5 @@ examples/rgpui_story/test_shots2/
 .rgpui-crash
 .qoder/
 .workbuddy/
+
+.workbuddy-ai/

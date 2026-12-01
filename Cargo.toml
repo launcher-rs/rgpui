@@ -418,7 +418,7 @@ console_error_panic_hook = "0.1.7"
 # WASM Future桥接
 wasm-bindgen-futures = "0.4.80"
 # Windows原生菜单栏
-muda = "0.21.2"
+muda = "0.22.0"
 # Windows数值类型
 windows-numerics = "0.3"
 # Windows注册表操作
