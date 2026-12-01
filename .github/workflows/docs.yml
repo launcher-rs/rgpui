@@ -56,11 +56,11 @@ jobs:
             cp -r src-main/docs/rgpui-book/book/. site/
           else
             # 过渡期：main 尚未带文档配置时，根目录跳转到 dev 版。
-            cat > site/index.html <<'EOF'
-            <!doctype html><meta charset="utf-8">
-            <meta http-equiv="refresh" content="0; url=dev/">
-            <a href="dev/">稳定版文档尚未发布，前往 dev 预览版 →</a>
-            EOF
+            printf '%s\n' \
+              '<!doctype html><meta charset="utf-8">' \
+              '<meta http-equiv="refresh" content="0; url=dev/">' \
+              '<a href="dev/">稳定版文档尚未发布，前往 dev 预览版 →</a>' \
+              > site/index.html
           fi
 
           if [ -f src-dev/docs/rgpui-book/book.toml ]; then
