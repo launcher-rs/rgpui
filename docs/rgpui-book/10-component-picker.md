@@ -4,6 +4,11 @@
 
 > 这一章同时给人和 AI 用。AI 编程助手应先读本章再写代码；人翻目录或看截图时，也能靠"这个长什么样"快速想起组件名。
 
+配套的可交互原型在 `docs/rgpui-docs/`：每个组件页都有样式页签，点击后预览和代码同步切换；
+代码块右上角有复制按钮，可直接复制当前用法。本地用 `cargo +stable run` 或 `trunk serve` 启动。
+
+![交互组件文档：点击样式页签后预览与代码同步切换](images/docs-component-variants.png)
+
 ## 选择类
 
 | 你想做的事 | 用这个 | 不要这样写 |
@@ -14,6 +19,8 @@
 | 分段切换（日 / 周 / 月） | `ToggleGroup` | 一排 `Button` 自己管 index |
 | 保持按下态的单个按钮 | `Toggle` | `Button` + 手动改样式 |
 | 从下拉列表里选一个 | `Select` / `ComboboxState` | 自己画浮层 + 列表 |
+| 输入验证码 / OTP | `OtpInput` | 多个 `Input` 手动拼接 |
+| 输入标签并回显 | `TagInput` | `Input` + 自己画 chips |
 
 ```rust
 use rgpui::{Switch, prelude::*};
@@ -32,8 +39,11 @@ Switch::new("live")
 | 左侧应用导航（图标 + 标签 + 选中态） | `Sidebar` / `SidebarItem` / `SidebarSection` | 文件菜单用 `Backstage`；可停靠面板用 `TaskPane` |
 | 顶部标签页 | `TabBar` / `Tabs` | 只有两三个静态页签时也可以用 `ToggleGroup` |
 | 面包屑层级 | `Breadcrumb` | — |
-| 步骤条 / 时间线 | `Steps` / `Timeline` | — |
+| 步骤条 | `Steps` | — |
+| 时间线 | `Timeline` | — |
+| 文件树 / 目录树 | `Tree` / `TreeState` / `TreeItem` | 自己递归 `div` 维护展开态 |
 | 分页 | `Pagination` | — |
+| 顶部/侧边菜单组 | `NavigationMenu` / `SegmentedNav` | 一排裸 `Button` |
 | 全屏应用菜单（文件 / 打开 / 选项） | `Backstage` | 不是普通左侧导航 |
 | 可停靠、可自动隐藏的工具面板 | `TaskPane` | — |
 
@@ -46,7 +56,10 @@ Switch::new("live")
 | 轻量通知 / 吐司 | `Notification` / `Toast` | — |
 | 右键菜单 | `ContextMenu` | — |
 | 下拉菜单 | `DropdownMenu` | — |
+| 锚定浮层 / 弹出面板 | `Popover` | 自己算绝对定位 |
+| 侧滑抽屉 / 底部抽屉 | `Drawer` / `BottomSheet` | 自己写遮罩 + 动画 |
 | 状态徽标 / 计数 | `Badge` | — |
+| 头像与在线状态 | `Avatar` / `AvatarStatus` | 自己拼圆形 `div` |
 
 ## 布局与容器
 
@@ -57,8 +70,12 @@ Switch::new("live")
 | 顶部标题栏 | `TitleBar` | — |
 | 可滚动区域 | `Scrollable` / `VirtualScroll` | 自己算高度裁剪 |
 | 长列表只渲染可见行 | `VirtualList` / `uniform_list` | 把一万行全建出来 |
-| 可拖拽分栏 | `SplitPane` / `DockArea` | 自己算分割比例 |
+| 可拖拽分栏 | `SplitPane` / `DockArea` / `ResizablePanelGroup` | 自己算分割比例 |
+| 卡片网格 | `grid()` / `grid_cols(n)` | 手写固定列宽 |
 | 折叠面板 | `Accordion` / `Collapsible` | — |
+| 空状态 | `EmptyState` | 一坨居中的文字和图标 |
+| 分组框 | `GroupBox` / `DescriptionList` | `div` + 手写标题边框 |
+| 快捷键提示 | `Kbd` | 普通文字模拟按键 |
 
 ## 输入与数据
 
@@ -66,11 +83,27 @@ Switch::new("live")
 |---|---|
 | 单行 / 多行输入 | `Input` / `TextArea` |
 | 数字输入 | `NumberInput` |
-| 掩码输入（日期 / 电话） | `MaskedInput` |
+| 密码输入（带显隐切换） | `Input` + `InputContentType::Password` |
+| 掩码输入（日期 / 电话） | `MaskedInput` / `DatePicker` |
 | 表格 | `DataTable` / `Table` |
 | 搜索面板 | `SearchPanelState` |
+| 表单标签与字段布局 | `Form` / `Field` |
+| 拖拽排序的列表 | `SortableList` / `SortableListState` |
+| 数字滚动 / 打字机 / 倒计时 | `AnimatedCounter` / `TypeWriter` / `Countdown` |
 | 聊天消息流 | `ChatView` / `Bubble` / `MessageScroller` |
+| 二维码 | `QRCode` |
+| 图表 | `Charts`（`charts` feature） |
 
 ## 更完整的清单
 
-上面只列了最容易"手搓替代"的组件。全部组件见 [组件库](08-components.md) 一章，以及源码 `crates/rgpui/src/components/mod.rs` 的导出列表。API 细节以 [docs.rs](https://docs.rs/rgpui) 为准。
+上面只列了最容易"手搓替代"的组件。全部组件见 [组件库](08-components.md) 一章，以及源码 `crates/rgpui/src/components/mod.rs` 的导出列表。API 细节以 [docs.rs](https://docs.rs/rgpui) 为准。主题、快捷键、通知、配置、复制、命令面板和手势这类跨组件功能，见 [常用功能](11-common-features.md)。
+
+注意有些组件使用前必须先在 `main` 里调用 `rgpui::theme::init` / `input_ui::init` /
+`menu::init` / `list::init` / `table::init` / `components::init`；漏掉时通常表现为按键无反应
+或组件不渲染，见 [快速入门](01-getting-started.md) 的「注册模块」一节。
+更细的概念在交互文档「文档 → 框架指南」，具体主题在「技能索引」tab，
+摘要对应 `skills/rgpui/` 的 54 篇参考。
+
+如果想看组件长什么样，打开线上[交互组件文档](docs/)，或运行 `docs/rgpui-docs/` 交互原型：
+按「我想做 X」进入对应页面，点样式页签即可同时看到预览和代码。当前方案是 mdBook + WASM
+画廊共存：mdBook 保留文本检索和 AI 索引，WASM 画廊负责视觉识别和交互演示。

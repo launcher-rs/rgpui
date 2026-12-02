@@ -171,6 +171,9 @@ pub mod profiler;
 ))]
 pub mod queue;
 
+/// 显式状态机原语：`Attempt` 栅栏令牌
+pub mod machine;
+
 mod rgpui_util;
 
 /// 场景系统 - 元素树渲染后的场景描述，用于绘制指令生成

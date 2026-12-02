@@ -18,10 +18,12 @@ pub(crate) fn css_color(color: Hsla) -> String {
 
 /// 生成指向 SVG 字符串的 base64 data URI（用于 `<img src>`）。
 pub(crate) fn svg_data_uri(svg: &str) -> String {
-    format!(
-        "data:image/svg+xml;base64,{}",
-        base64_encode(svg.as_bytes())
-    )
+    bytes_data_uri("image/svg+xml", svg.as_bytes())
+}
+
+/// 生成任意字节的 base64 data URI（嵌入资源在 DOM 模式下没有可访问的 URL）。
+pub(crate) fn bytes_data_uri(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64_encode(bytes))
 }
 
 /// RFC 4648 base64 编码（无外部依赖，SVG 内容为纯 ASCII，无需 UTF-8 处理）。

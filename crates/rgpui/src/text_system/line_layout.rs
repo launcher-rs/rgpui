@@ -128,11 +128,14 @@ impl LineLayout {
         None
     }
 
+    /// `break_indices` 由 [`LineLayoutCache`] 按文本内容缓存：UAX #14 断点只依赖
+    /// 文本，不依赖宽度、字号或 shaping 结果，resize 时无需重算。
     fn compute_wrap_boundaries(
         &self,
         text: &str,
         wrap_width: Pixels,
         max_lines: Option<usize>,
+        break_indices: &FxHashSet<usize>,
     ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
         let mut first_non_whitespace_ix = None;
@@ -146,8 +149,6 @@ impl LineLayout {
         // 候选断点 = UAX #14 断点（分段器口径）∩ shaping 未拆开的字素内部
         // 排除项。shaping 可能跨断点机会合字（连字、组合标记），所以只保留
         // 「字形起点恰为断点」的位置（对齐上游 f0210f1621）。
-        let break_indices: FxHashSet<usize> =
-            crate::line_break::uax14_break_indices(text).collect();
         let mut glyphs = self
             .runs
             .iter()
@@ -390,9 +391,43 @@ impl WrappedLineLayout {
     }
 }
 
+/// 断点集只依赖文本内容（与宽度、字号、shaping 都无关），所以不随逐帧
+/// 布局缓存轮换，按文本长期缓存。FIFO 上限避免编辑器逐字输入时无界增长。
+const MAX_CACHED_BREAK_SETS: usize = 512;
+
+#[derive(Default)]
+struct BreakSetCache {
+    entries: FxHashMap<SharedString, Arc<FxHashSet<usize>>>,
+    insertion_order: Vec<SharedString>,
+    next_evict: usize,
+}
+
+impl BreakSetCache {
+    fn get_or_insert(&mut self, text: &SharedString) -> Arc<FxHashSet<usize>> {
+        if let Some(breaks) = self.entries.get(text) {
+            return breaks.clone();
+        }
+
+        let breaks = Arc::new(
+            crate::line_break::uax14_break_indices(text.as_str()).collect::<FxHashSet<usize>>(),
+        );
+        if self.insertion_order.len() < MAX_CACHED_BREAK_SETS {
+            self.insertion_order.push(text.clone());
+        } else {
+            let oldest = self.insertion_order[self.next_evict].clone();
+            self.entries.remove(&oldest);
+            self.insertion_order[self.next_evict] = text.clone();
+            self.next_evict = (self.next_evict + 1) % MAX_CACHED_BREAK_SETS;
+        }
+        self.entries.insert(text.clone(), breaks.clone());
+        breaks
+    }
+}
+
 pub(crate) struct LineLayoutCache {
     previous_frame: Mutex<FrameCache>,
     current_frame: RwLock<FrameCache>,
+    break_sets: Mutex<BreakSetCache>,
     platform_text_system: Arc<dyn PlatformTextSystem>,
 }
 
@@ -434,8 +469,15 @@ impl LineLayoutCache {
         Self {
             previous_frame: Mutex::default(),
             current_frame: RwLock::default(),
+            break_sets: Mutex::default(),
             platform_text_system,
         }
+    }
+
+    /// 取文本的 UAX #14 断点集。断点与宽度无关，resize 时命中缓存即可跳过
+    /// 整趟分段器扫描和哈希集构建（长行上这是断行路径一半以上的耗时）。
+    fn break_indices(&self, text: &SharedString) -> Arc<FxHashSet<usize>> {
+        self.break_sets.lock().get_or_insert(text)
     }
 
     pub fn layout_index(&self) -> LineLayoutIndex {
@@ -575,8 +617,18 @@ impl LineLayoutCache {
             drop(current_frame);
             let text = SharedString::from(text);
             let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
-            let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-                unwrapped_layout.compute_wrap_boundaries(text.as_ref(), wrap_width, max_lines)
+            // 整行放得下时不可能产生断点（`next_x <= self.width`），
+            // 连断点集查找都省掉：窗口里绝大多数行都属于这一情况。
+            let wrap_boundaries = if let Some(wrap_width) = wrap_width
+                && unwrapped_layout.width > wrap_width
+            {
+                let break_indices = self.break_indices(&text);
+                unwrapped_layout.compute_wrap_boundaries(
+                    text.as_str(),
+                    wrap_width,
+                    max_lines,
+                    &break_indices,
+                )
             } else {
                 SmallVec::new()
             };
@@ -1132,5 +1184,103 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+    // ---- 断行 / shaping 缓存分离的守卫 ----
+    //
+    // `layout_wrapped_line` 的缓存键包含 `wrap_width`，所以 resize 必然 miss；
+    // 但 shaping 结果由内层 `layout_line` 按 (text, font_size, runs) 单独缓存。
+    // 这些测试锁住「宽度变化只重跑断行、不重新 shaping」这一前提，
+    // 避免以后有人把 wrap_width 挪进 shaping 键（或反之）时静默劣化。
+
+    fn wrap_runs(text: &str) -> [FontRun; 1] {
+        [FontRun {
+            font_size: px(16.),
+            len: text.len(),
+            font_id: FontId(1),
+        }]
+    }
+
+    #[test]
+    fn resize_rewraps_without_reshaping() {
+        let cache = LineLayoutCache::new(Arc::new(crate::NoopTextSystem::new()));
+        let text = "the quick brown fox jumps over the lazy dog";
+        let runs = wrap_runs(text);
+
+        let wide = cache.layout_wrapped_line(text, px(16.), &runs, Some(px(400.)), None);
+        assert!(
+            !wide.wrap_boundaries.is_empty(),
+            "400px 放不下 43 个 9.6px 字形，应当有断行"
+        );
+
+        // 模拟帧边界：上一帧的缓存被换到 previous_frame。
+        cache.finish_frame();
+
+        let narrow = cache.layout_wrapped_line(text, px(16.), &runs, Some(px(160.)), None);
+        assert!(
+            narrow.wrap_boundaries.len() > wide.wrap_boundaries.len(),
+            "宽度收窄应产生更多断行：wide={} narrow={}",
+            wide.wrap_boundaries.len(),
+            narrow.wrap_boundaries.len()
+        );
+        assert!(
+            Arc::ptr_eq(&wide.unwrapped_layout, &narrow.unwrapped_layout),
+            "宽度变化不应重新 shaping：应复用同一份 LineLayout"
+        );
+    }
+
+    #[test]
+    fn same_width_reuses_wrapped_layout() {
+        let cache = LineLayoutCache::new(Arc::new(crate::NoopTextSystem::new()));
+        let text = "the quick brown fox jumps over the lazy dog";
+        let runs = wrap_runs(text);
+
+        let first = cache.layout_wrapped_line(text, px(16.), &runs, Some(px(200.)), None);
+        cache.finish_frame();
+        let second = cache.layout_wrapped_line(text, px(16.), &runs, Some(px(200.)), None);
+
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "同宽度同文本应整份命中 WrappedLineLayout"
+        );
+    }
+
+    #[test]
+    fn fitting_line_has_no_wrap_boundaries() {
+        let cache = LineLayoutCache::new(Arc::new(crate::NoopTextSystem::new()));
+        let text = "hello";
+        let runs = wrap_runs(text);
+
+        // 5 个字形 × 9.6px ≈ 48px，给 500px 应当完全不换行。
+        let layout = cache.layout_wrapped_line(text, px(16.), &runs, Some(px(500.)), None);
+        assert!(layout.wrap_boundaries.is_empty());
+        assert_eq!(layout.width(), layout.unwrapped_layout.width);
+
+        // max_lines 也不应凭空造出断点。
+        cache.finish_frame();
+        let clamped = cache.layout_wrapped_line(text, px(16.), &runs, Some(px(500.)), Some(1));
+        assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    /// 缓存断点集必须和现算现用的结果逐点一致，否则 resize 后断行会悄悄变化。
+    #[test]
+    fn cached_break_indices_produce_identical_boundaries() {
+        let cache = LineLayoutCache::new(Arc::new(crate::NoopTextSystem::new()));
+        let text = SharedString::from("the quick brown fox jumps over the lazy dog");
+        let runs = wrap_runs(text.as_str());
+
+        // 用同一次 shaping，分别喂「现算断点集」与「缓存断点集」。
+        let unwrapped = cache.layout_line::<&SharedString>(&text, px(16.), &runs, None);
+        let fresh: FxHashSet<usize> =
+            crate::line_break::uax14_break_indices(text.as_str()).collect();
+        let expected = unwrapped.compute_wrap_boundaries(text.as_str(), px(160.), None, &fresh);
+
+        let actual = cache.layout_wrapped_line(text.as_str(), px(16.), &runs, Some(px(160.)), None);
+        assert_eq!(actual.wrap_boundaries.as_slice(), expected.as_slice());
+
+        // 断点集按文本内容缓存：同一文本应命中同一个 Arc。
+        let first = cache.break_indices(&text);
+        let second = cache.break_indices(&SharedString::from(text.as_str()));
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

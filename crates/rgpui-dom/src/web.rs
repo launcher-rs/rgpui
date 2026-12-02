@@ -15,7 +15,7 @@
 use crate::{DomBackend, DomPatch, css, reconcile};
 use rgpui::{DomNode, DomNodeKey, DomNodeKind, DomTree};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -506,13 +506,34 @@ impl WebDomBackend {
             }
         }
 
-        // 把 Rust 侧程序化滚动（如 `ScrollHandle::scroll_to`）推回 DOM：
-        // 设置可滚动容器的 `scrollLeft/scrollTop`。仅在不一致时写入，避免每帧触发
-        // 多余的 `scroll` 事件与回写循环。浏览器原生滚动时此处值与 DOM 一致，故为空操作。
+        // 把 Rust 侧的**主动**滚动推回 DOM（`scroll_to_item` / `scroll_to_bottom` /
+        // 键盘跟随光标等）。
+        //
+        // 关键：只有 `dom_scroll_request` 存在时才写 `scrollTop`。浏览器原生滚动是
+        // 异步的（`scroll` 事件要等到下一次合成才派发），如果每帧都按 `handle.offset()`
+        // 回写，就会用上一帧的旧值覆盖浏览器刚滚到的位置——表现为滚动被拉回、
+        // 滚到底部自动回弹。原生滚动路径只更新 `offset`，不产生请求。
+        //
+        // 例外：本帧新建的元素 `scrollTop` 必然是 0，需要一次性写入当前偏移。
+        let mut created: HashSet<DomNodeKey> = HashSet::new();
+        for patch in &patches {
+            if let DomPatch::CreateNode { key, .. } = patch {
+                created.insert(key.clone());
+            }
+        }
         for (key, node) in &self.last_tree.nodes {
             if let Some(handle) = &node.scroll_handle {
                 if let Some(el) = self.elements.get(key) {
-                    let offset = handle.offset();
+                    // 无论节点是否新建，都先消费当前请求。新节点按 handle 的最新
+                    // 偏移初始化；若把请求留到下一帧，期间发生的原生滚动会被这条
+                    // 旧请求覆盖。
+                    let requested = handle.take_dom_scroll_request();
+                    let want = if created.contains(key) {
+                        Some(handle.offset())
+                    } else {
+                        requested
+                    };
+                    let Some(offset) = want else { continue };
                     let want_top = -(f32::from(offset.y)) as i32;
                     let want_left = -(f32::from(offset.x)) as i32;
                     if el.scroll_top() != want_top {

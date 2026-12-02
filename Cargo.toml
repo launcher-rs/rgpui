@@ -12,6 +12,7 @@ members = [
     "crates/rgpui-markdown",
     "crates/rgpui-platform",
     "crates/rgpui-term",
+    "crates/rgpui-tooling",
     "crates/rgpui-web",
     "crates/rgpui-wgpu",
     "crates/rgpui-windows",

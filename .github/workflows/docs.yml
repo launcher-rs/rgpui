@@ -3,6 +3,9 @@ name: Docs
 # 双版本文档站：
 #   main -> https://launcher-rs.github.io/rgpui/        （稳定版）
 #   dev  -> https://launcher-rs.github.io/rgpui/dev/    （预览版）
+# 同时构建 WASM 交互组件画廊：
+#   稳定版 -> https://launcher-rs.github.io/rgpui/docs/
+#   dev    -> https://launcher-rs.github.io/rgpui/dev/docs/
 # 每次 push 到 main 或 dev 都会重新构建两个版本并整体发布，
 # 因此两个地址始终同时可用；也支持在 Actions 页手动触发。
 on:
@@ -46,6 +49,11 @@ jobs:
             | tar -xz -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Install Rust nightly and Trunk
+        run: |
+          rustup toolchain install nightly --profile minimal --target wasm32-unknown-unknown
+          cargo install trunk --locked
+
       - name: Build both versions
         run: |
           set -e
@@ -69,6 +77,39 @@ jobs:
             cp -r src-dev/docs/rgpui-book/book/. site/dev/
           fi
 
+      # WASM 画廊与 mdBook 共存：文字主站仍在根路径，画廊放 /docs/。
+      # main 暂时没有 docs crate 时，稳定版画廊用 dev 构建兜底。
+      - name: Build WASM component galleries
+        run: |
+          set -e
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-wasm"
+
+          build_gallery() {
+            src="$1"
+            out="$2"
+            url="$3"
+            if [ ! -f "$src/docs/rgpui-docs/Cargo.toml" ]; then
+              return 1
+            fi
+            (
+              cd "$src/docs/rgpui-docs"
+              trunk build --release --dist "$out" --public-url "$url"
+            )
+          }
+
+          if build_gallery src-main "$GITHUB_WORKSPACE/wasm-main" /rgpui/docs/; then
+            mkdir -p site/docs
+            cp -r "$GITHUB_WORKSPACE/wasm-main/." site/docs/
+          elif build_gallery src-dev "$GITHUB_WORKSPACE/wasm-stable-fallback" /rgpui/docs/; then
+            mkdir -p site/docs
+            cp -r "$GITHUB_WORKSPACE/wasm-stable-fallback/." site/docs/
+          fi
+
+          if build_gallery src-dev "$GITHUB_WORKSPACE/wasm-dev" /rgpui/dev/docs/; then
+            mkdir -p site/dev/docs
+            cp -r "$GITHUB_WORKSPACE/wasm-dev/." site/dev/docs/
+          fi
+
       - name: Add version banners
         run: |
           # 稳定版页面顶部加 dev 入口。
@@ -80,6 +121,15 @@ jobs:
           for f in site/dev/*.html; do
             [ -f "$f" ] || continue
             sed -i 's|<body>|<body><div style="background:#fff7ed;padding:6px 14px;font:13px sans-serif"><a href="../">← 稳定版</a> · dev 预览版</div>|' "$f"
+          done
+          # WASM 画廊入口加回文字文档入口。
+          for f in site/docs/index.html; do
+            [ -f "$f" ] || continue
+            sed -i 's|<body>|<body><div style="background:#eef2ff;padding:6px 14px;font:13px sans-serif"><a href="../">← 文字文档</a> · 交互组件画廊</div>|' "$f"
+          done
+          for f in site/dev/docs/index.html; do
+            [ -f "$f" ] || continue
+            sed -i 's|<body>|<body><div style="background:#fff7ed;padding:6px 14px;font:13px sans-serif"><a href="../../">← 文字文档</a> · dev 交互组件画廊</div>|' "$f"
           done
 
       - uses: actions/configure-pages@v5

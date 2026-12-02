@@ -30,6 +30,41 @@ use super::{Stateful, StatefulInteractiveElement};
 /// 显示加载状态前的延迟。
 pub const LOADING_DELAY: Duration = Duration::from_millis(200);
 
+#[cfg(feature = "dom-backend")]
+fn dom_mime_for_path(path: &str) -> &'static str {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(feature = "dom-backend")]
+fn dom_source_uri(source: &ImageSource, cx: &App) -> Option<String> {
+    match source {
+        ImageSource::Resource(Resource::Uri(uri)) => Some(uri.to_string()),
+        ImageSource::Resource(Resource::Path(path)) => Some(path.to_string_lossy().into_owned()),
+        ImageSource::Resource(Resource::Embedded(path)) => {
+            let bytes = cx.asset_source().load(path.as_ref()).ok().flatten()?;
+            Some(crate::components::dom_svg::bytes_data_uri(
+                dom_mime_for_path(path.as_ref()),
+                &bytes,
+            ))
+        }
+        // Render/Image/Custom 只保存解码后的像素，没有可供浏览器加载的原始 URL。
+        _ => None,
+    }
+}
+
 /// `img()` 元素使用的资源加载器的类型别名。
 ///
 /// 注意：这仅适用于资源，如 URL 或文件路径。
@@ -291,6 +326,41 @@ impl Element for Img {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         self.interactivity.source_location()
+    }
+
+    /// Web DOM 后端：把图片登记为 `<img>`，让浏览器负责绘制。
+    ///
+    /// 嵌入资源在 canvas 模式下由 AssetSource 解码，浏览器无法直接按同一路径加载，
+    /// 因此这里把资源字节编码成 data URI。
+    #[cfg(feature = "dom-backend")]
+    fn dom(
+        &self,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<crate::DomNode> {
+        let src = dom_source_uri(&self.source, cx)?;
+        if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
+            return None;
+        }
+        let object_fit = match self.style.object_fit {
+            ObjectFit::Fill => crate::DomObjectFit::Fill,
+            ObjectFit::Contain => crate::DomObjectFit::Contain,
+            ObjectFit::Cover => crate::DomObjectFit::Cover,
+            ObjectFit::ScaleDown => crate::DomObjectFit::ScaleDown,
+            ObjectFit::None => crate::DomObjectFit::None,
+        };
+        let mut style = crate::DomStyle::from_bounds(bounds);
+        style.object_fit = Some(object_fit);
+        Some(crate::DomNode {
+            kind: crate::DomNodeKind::Element {
+                tag: "img",
+                attrs: vec![("src".into(), src), ("draggable".into(), "false".into())],
+                children: Vec::new(),
+            },
+            style,
+            scroll_handle: None,
+        })
     }
 
     fn request_layout(

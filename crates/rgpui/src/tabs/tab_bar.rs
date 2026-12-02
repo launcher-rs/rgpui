@@ -456,13 +456,16 @@ impl RenderOnce for TabBar {
             .read(cx)
             .clone();
         let is_focused = focus_handle.is_focused(window);
+        // 与 `:focus-visible` 一致：鼠标点击页签后虽然容器会获得焦点，
+        // 但不应出现包围整条 TabBar 的焦点环；只有键盘导航时才显示。
+        let show_focus_ring = is_focused && window.last_input_was_keyboard();
         let disabled_flags: Vec<bool> = self.children.iter().map(|tab| tab.disabled).collect();
         let key_on_change = on_change.clone();
 
         self.base
             .role(Role::TabList)
             .track_focus(&focus_handle.tab_stop(true))
-            .focus_ring(is_focused, px(2.), window, cx)
+            .focus_ring(show_focus_ring, px(2.), window, cx)
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let Some(on_change) = &key_on_change else {
                     return;

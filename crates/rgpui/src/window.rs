@@ -1252,6 +1252,12 @@ pub struct Window {
     captured_hitbox: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
+    /// 工具链按元素 id 记录的当帧边界（`rgpui-tooling` 的 `click_key` 用）。
+    /// 与 inspector 的树记录分开：后者依赖 retained 帧的 hitbox 映射，无头场景
+    /// 里曾拿到宽度 0 的旧布局；这里在 prepaint 当场取 hitbox bounds，关闭时为 `None`。
+    #[cfg(any(test, feature = "test-support"))]
+    tooling_element_bounds: Option<FxHashMap<String, Bounds<Pixels>>>,
+
     /// 检查器树记录栈（I2）：prepaint 嵌套压栈，paint 结束弹栈；关闭时保持空。
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector_tree_stack: Vec<crate::InspectorElementId>,
@@ -2227,6 +2233,8 @@ impl Window {
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
+            #[cfg(any(test, feature = "test-support"))]
+            tooling_element_bounds: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_tree_stack: Vec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2392,10 +2400,11 @@ impl Window {
             .find_map(|k| self.rendered_frame.dom_scroll_handles.get(k).cloned());
         let Some(handle) = handle else { return };
         let new_offset = Point::new(px(-left as f32), px(-top as f32));
-        // 仅在滚动位置真正变化时刷新，避免原生滚动回写引发的重绘循环。
         if handle.offset() != new_offset {
             handle.set_offset(new_offset);
-            self.refresh();
+            // DOM 模式下滚动是浏览器自己画的：这里再 `refresh()` 只会触发一次
+            // 全量 prepaint + DOM 对账，滚动越滚越卡，却不会改变已经画好的结果。
+            // 需要响应滚动的业务视图应在自己的滚动监听里 `cx.notify()`。
         }
     }
 
@@ -7493,14 +7502,49 @@ impl Window {
         _cx: &App,
     ) {
         self.invalidator.debug_assert_paint_or_prepaint();
-        if self.inspector.is_none() {
+        #[cfg(any(test, feature = "test-support"))]
+        let recording_bounds = self.tooling_element_bounds.is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let recording_bounds = false;
+        if self.inspector.is_none() && !recording_bounds {
             return;
         }
         if let Some(inspector_id) = inspector_id {
-            self.next_frame
-                .inspector_hitboxes
-                .insert(hitbox_id, inspector_id.clone());
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(recording) = self.tooling_element_bounds.as_mut() {
+                if let Some(bounds) = self
+                    .next_frame
+                    .hitboxes
+                    .iter()
+                    .rev()
+                    .find(|hitbox| hitbox.id == hitbox_id)
+                    .map(|hitbox| hitbox.bounds)
+                {
+                    recording.insert(inspector_id.short_label(), bounds);
+                }
+            }
+            if self.inspector.is_some() {
+                self.next_frame
+                    .inspector_hitboxes
+                    .insert(hitbox_id, inspector_id.clone());
+            }
         }
+    }
+
+    /// 开始按元素 id 记录当帧边界（工具链 `click_key` 用）。
+    ///
+    /// 只记录带 `ElementId` 的元素；每帧 prepaint 当场取 hitbox bounds，
+    /// 不依赖 inspector 的树映射。关闭时零开销。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_element_bounds_recording(&mut self) {
+        self.tooling_element_bounds = Some(FxHashMap::default());
+        self.refresh();
+    }
+
+    /// 结束并取出按元素 id 记录的边界。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_element_bounds(&mut self) -> Option<FxHashMap<String, Bounds<Pixels>>> {
+        self.tooling_element_bounds.take()
     }
 
     /// 已渲染帧中指定检查器元素的边界（I1 双向映射的包含消歧用）。

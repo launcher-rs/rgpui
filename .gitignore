@@ -12,3 +12,9 @@ examples/rgpui_story/test_shots2/
 
 .workbuddy-ai/
 docs/rgpui-book/book/
+docs/rgpui-docs/target/
+docs/rgpui-docs/dist/
+docs/rgpui-docs/dist-root/
+docs/rgpui-docs/dist-sub/
+docs/rgpui-docs/dist-local/
+docs/rgpui-docs/dist-local-next/

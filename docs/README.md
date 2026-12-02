@@ -1,6 +1,7 @@
 # 文档索引
 
 - **现行文档**：`TODO.md`（任务状态板：已完成 / 进行中 / 未开始，含落地位置与回归测试）、
+  `rgpui-docs/`（独立文档 crate：用 rgpui 自身渲染的可交互组件文档原型，支持桌面与 WASM；`cargo +stable run` / `trunk serve`）、
   `rgpui-book/`（10 章教程，含 `10-component-picker.md` 组件速查；由 `.github/workflows/docs.yml` 发布到 GitHub Pages）、`web-dom-backend-usage.md`（Web DOM 后端用法指南）、
   `retained-mode.md`（保留模式：实验分支的行为变化、实测收益与应用层契约）、
   `utf8-slice-safety.md`（UTF-8 切片安全：中文 panic 事故与规范）、

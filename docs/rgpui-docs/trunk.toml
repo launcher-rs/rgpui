@@ -1,0 +1,8 @@
+[build]
+# 本地预览用根路径；部署到 GitHub Pages 子路径时改成 /rgpui/docs/ 之类。
+public_url = "/"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8081
+open = true

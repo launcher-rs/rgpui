@@ -110,6 +110,70 @@ impl Element for Svg {
         self.interactivity.source_location()
     }
 
+    /// Web DOM 后端：把 SVG 转成 `<img>` data URI。
+    ///
+    /// 图标 SVG 普遍使用 `stroke="currentColor"`，而 `<img>` 内的 SVG 不会继承
+    /// 页面文字颜色；这里先把 `currentColor` 替换成实际颜色再编码。
+    #[cfg(feature = "dom-backend")]
+    fn dom(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<crate::DomNode> {
+        if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
+            return None;
+        }
+        let style = self.interactivity.compute_style(None, None, window, cx);
+        let color = style.text.color.unwrap_or_else(crate::black);
+
+        let bytes = if let Some(data) = self.data.as_deref() {
+            Some(data.to_vec())
+        } else if let Some(path) = self.path.as_ref() {
+            cx.asset_source()
+                .load(path.as_ref())
+                .ok()
+                .flatten()
+                .map(|bytes| bytes.into_owned())
+        } else if let Some(path) = self.external_path.as_ref() {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                std::fs::read(path.as_ref()).ok()
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = path;
+                None
+            }
+        } else {
+            None
+        }?;
+
+        let mut svg = String::from_utf8(bytes).ok()?;
+        let color = crate::components::dom_svg::css_color(color);
+        svg = svg.replace("currentColor", &color);
+
+        let mut dom_style = crate::DomStyle::from_bounds(bounds);
+        dom_style.opacity = style.opacity;
+        // 图标框不一定是正方形，用 contain 保证不拉伸变形。
+        dom_style.object_fit = Some(crate::DomObjectFit::Contain);
+        Some(crate::DomNode {
+            kind: crate::DomNodeKind::Element {
+                tag: "img",
+                attrs: vec![
+                    (
+                        "src".into(),
+                        crate::components::dom_svg::bytes_data_uri("image/svg+xml", svg.as_bytes()),
+                    ),
+                    ("draggable".into(), "false".into()),
+                ],
+                children: Vec::new(),
+            },
+            style: dom_style,
+            scroll_handle: None,
+        })
+    }
+
     fn request_layout(
         &mut self,
         global_id: Option<&GlobalElementId>,
