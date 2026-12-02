@@ -112,15 +112,15 @@ jobs:
 
       - name: Add version banners
         run: |
-          # 稳定版页面顶部加 dev 入口。
+          # 稳定版页面顶部加 dev 与交互画廊入口。
           for f in site/*.html; do
             [ -f "$f" ] || continue
-            sed -i 's|<body>|<body><div style="background:#eef2ff;padding:6px 14px;font:13px sans-serif"><a href="dev/">dev 预览版 →</a></div>|' "$f"
+            sed -i 's|<body>|<body><div style="background:#eef2ff;padding:6px 14px;font:13px sans-serif"><a href="dev/">dev 预览版 →</a> · <a href="docs/">交互组件画廊 →</a></div>|' "$f"
           done
-          # dev 页面顶部加回稳定版入口。
+          # dev 页面顶部加回稳定版与交互画廊入口。
           for f in site/dev/*.html; do
             [ -f "$f" ] || continue
-            sed -i 's|<body>|<body><div style="background:#fff7ed;padding:6px 14px;font:13px sans-serif"><a href="../">← 稳定版</a> · dev 预览版</div>|' "$f"
+            sed -i 's|<body>|<body><div style="background:#fff7ed;padding:6px 14px;font:13px sans-serif"><a href="../">← 稳定版</a> · dev 预览版 · <a href="docs/">交互组件画廊 →</a></div>|' "$f"
           done
           # WASM 画廊入口加回文字文档入口。
           for f in site/docs/index.html; do

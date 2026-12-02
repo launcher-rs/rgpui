@@ -13,6 +13,18 @@ use rgpui::{
 };
 use rgpui_wgpu::WgpuHeadlessRenderer;
 
+/// 无 GPU adapter 的 runner 跳过像素 smoke test；渲染器初始化的其他错误仍然失败。
+fn headless_renderer(size: Size<DevicePixels>) -> Option<WgpuHeadlessRenderer> {
+    match WgpuHeadlessRenderer::new(size) {
+        Ok(renderer) => Some(renderer),
+        Err(error) if error.to_string().contains("No GPU adapters found") => {
+            eprintln!("跳过：当前环境没有 GPU adapter，无法运行无头渲染 smoke test");
+            None
+        }
+        Err(error) => panic!("无头渲染器创建失败: {error}"),
+    }
+}
+
 /// 全屏（16x16）边界。
 fn full_bounds() -> Bounds<ScaledPixels> {
     Bounds {
@@ -44,7 +56,9 @@ fn headless_render_opaque_and_blended_quads() {
         width: DevicePixels(16),
         height: DevicePixels(16),
     };
-    let mut renderer = WgpuHeadlessRenderer::new(size).expect("无头渲染器创建失败");
+    let Some(mut renderer) = headless_renderer(size) else {
+        return;
+    };
 
     let red = hsla(0.0, 1.0, 0.5, 1.0);
     let blue = hsla(0.66, 1.0, 0.5, 0.5);
@@ -98,7 +112,9 @@ fn headless_shadow_halo_overlaps_earlier_opaque_quad_in_paint_order() {
         width: DevicePixels(80),
         height: DevicePixels(64),
     };
-    let mut renderer = WgpuHeadlessRenderer::new(size).expect("无头渲染器创建失败");
+    let Some(mut renderer) = headless_renderer(size) else {
+        return;
+    };
     let full = Bounds {
         origin: Point {
             x: ScaledPixels(0.0),
@@ -167,7 +183,9 @@ fn headless_drop_shadow_does_not_darken_its_shape_interior() {
         width: DevicePixels(80),
         height: DevicePixels(64),
     };
-    let mut renderer = WgpuHeadlessRenderer::new(size).expect("无头渲染器创建失败");
+    let Some(mut renderer) = headless_renderer(size) else {
+        return;
+    };
     let full = Bounds {
         origin: Point {
             x: ScaledPixels(0.0),
@@ -234,7 +252,9 @@ fn headless_multiple_drop_shadows_share_element_clip() {
         width: DevicePixels(80),
         height: DevicePixels(64),
     };
-    let mut renderer = WgpuHeadlessRenderer::new(size).expect("无头渲染器创建失败");
+    let Some(mut renderer) = headless_renderer(size) else {
+        return;
+    };
     let full = Bounds {
         origin: Point {
             x: ScaledPixels(0.0),
@@ -326,7 +346,9 @@ fn headless_opaque_quad_occludes_earlier_underline() {
         width: DevicePixels(16),
         height: DevicePixels(16),
     };
-    let mut renderer = WgpuHeadlessRenderer::new(size).expect("无头渲染器创建失败");
+    let Some(mut renderer) = headless_renderer(size) else {
+        return;
+    };
 
     let bounds = full_bounds();
     let mut scene = Scene::default();

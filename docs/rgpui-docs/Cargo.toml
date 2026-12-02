@@ -15,7 +15,6 @@ path = "src/main.rs"
 rgpui = { path = "../../crates/rgpui", default-features = false, features = ["dom-backend", "charts", "qr-code", "diff"] }
 rgpui-platform = { path = "../../crates/rgpui-platform" }
 serde = { version = "1", features = ["derive"] }
-web-time = "1.1.0"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 web-sys = { version = "0.3", features = ["Window", "Location", "UrlSearchParams"] }

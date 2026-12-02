@@ -4409,6 +4409,7 @@ impl ScrollHandle {
                 }
 
                 // 定位改动了偏移：DOM 模式下要把结果推回浏览器。
+                #[cfg(feature = "dom-backend")]
                 let landed = *scroll_offset;
                 drop(scroll_offset);
                 #[cfg(feature = "dom-backend")]

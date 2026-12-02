@@ -4311,7 +4311,6 @@ dependencies = [
  "rgpui-platform",
  "serde",
  "web-sys",
- "web-time",
 ]
 
 [[package]]
