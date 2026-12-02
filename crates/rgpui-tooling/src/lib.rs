@@ -37,6 +37,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -48,6 +49,15 @@ pub use rgpui_wgpu::WgpuHeadlessRenderer;
 const FRAME_STEP: Duration = Duration::from_micros(16_667);
 /// `--at` 的上限，防止手误写出几小时的长循环。
 const MAX_SCENE_SECONDS: f64 = 60.0;
+/// 限制 DPR 2 下的无头纹理大小，避免 CLI 尺寸导致大额显存/内存分配。
+const MAX_WINDOW_DIMENSION: u32 = 4096;
+const MAX_WINDOW_PIXELS: u64 = 4_194_304;
+/// 限制脚本解析和执行的总工作量。
+const MAX_SCRIPT_BYTES: u64 = 1_048_576;
+const MAX_SCRIPT_EVENTS: usize = 1_000;
+const MAX_SCRIPT_TEXT_CHARS: usize = 16_384;
+const MAX_DRAG_STEPS: usize = 120;
+const MAX_TOTAL_VIRTUAL_FRAMES: u32 = 3_600;
 /// 无头测试窗口的 DPR；与 `TestWindow::render_to_image` 保持一致。
 const HEADLESS_DPR: f32 = 2.0;
 
@@ -223,13 +233,25 @@ impl RunOptions {
                 other => bail!("未知参数 '{other}'，用 --help 查看用法"),
             }
         }
-        if options.width == 0 || options.height == 0 {
-            bail!("窗口尺寸必须大于 0");
-        }
+        options.validate_size()?;
         if options.at_seconds > MAX_SCENE_SECONDS {
             bail!("--at 上限为 {MAX_SCENE_SECONDS} 秒");
         }
         Ok(options)
+    }
+
+    fn validate_size(&self) -> Result<()> {
+        if self.width == 0 || self.height == 0 {
+            bail!("窗口尺寸必须大于 0");
+        }
+        if self.width > MAX_WINDOW_DIMENSION || self.height > MAX_WINDOW_DIMENSION {
+            bail!("窗口宽高不能超过 {MAX_WINDOW_DIMENSION} 像素");
+        }
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        if pixels > MAX_WINDOW_PIXELS {
+            bail!("窗口总像素不能超过 {MAX_WINDOW_PIXELS}");
+        }
+        Ok(())
     }
 }
 
@@ -317,10 +339,39 @@ fn default_drag_duration() -> f64 {
 
 /// 读取 JSON 输入脚本。
 pub fn load_script(path: &Path) -> Result<Vec<ScriptEvent>> {
-    let raw = fs::read_to_string(path)
+    let file = fs::File::open(path)
         .map_err(|error| anyhow!("读取脚本 '{}' 失败: {error}", path.display()))?;
-    serde_json::from_str(&raw)
-        .map_err(|error| anyhow!("解析脚本 '{}' 失败: {error}", path.display()))
+    let mut raw = String::new();
+    file.take(MAX_SCRIPT_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|error| anyhow!("读取脚本 '{}' 失败: {error}", path.display()))?;
+    if raw.len() as u64 > MAX_SCRIPT_BYTES {
+        bail!("脚本 '{}' 超过 {MAX_SCRIPT_BYTES} 字节", path.display());
+    }
+    let events: Vec<ScriptEvent> = serde_json::from_str(&raw)
+        .map_err(|error| anyhow!("解析脚本 '{}' 失败: {error}", path.display()))?;
+    validate_script(&events)?;
+    Ok(events)
+}
+
+fn validate_script(events: &[ScriptEvent]) -> Result<()> {
+    if events.len() > MAX_SCRIPT_EVENTS {
+        bail!("脚本事件数不能超过 {MAX_SCRIPT_EVENTS}");
+    }
+    for event in events {
+        match event {
+            ScriptEvent::Drag { steps, .. } | ScriptEvent::DragKey { steps, .. }
+                if *steps > MAX_DRAG_STEPS =>
+            {
+                bail!("拖拽 steps 不能超过 {MAX_DRAG_STEPS}");
+            }
+            ScriptEvent::Text { text } if text.chars().count() > MAX_SCRIPT_TEXT_CHARS => {
+                bail!("单个 text 事件不能超过 {MAX_SCRIPT_TEXT_CHARS} 个字符");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// 时间锚点：虚拟时钟下的一次可观测事件，写成 JSONL 后 agent 可以逐帧对齐截图。
@@ -369,8 +420,12 @@ impl TraceRecorder {
         });
     }
 
-    fn advance(&mut self) {
-        self.frame = self.frame.saturating_add(1);
+    fn advance(&mut self) -> Result<()> {
+        if self.frame >= MAX_TOTAL_VIRTUAL_FRAMES {
+            bail!("虚拟帧数不能超过 {MAX_TOTAL_VIRTUAL_FRAMES}");
+        }
+        self.frame += 1;
+        Ok(())
     }
 }
 
@@ -498,11 +553,11 @@ fn finish_input_step(
     handle: AnyWindowHandle,
     trace: &mut TraceRecorder,
 ) -> Result<()> {
+    trace.advance()?;
     cx.run_until_parked();
     cx.update_window(handle, |_, window, app| {
         let _ = window.draw(app);
     })?;
-    trace.advance();
     Ok(())
 }
 
@@ -517,10 +572,13 @@ fn advance_virtual_seconds(
     }
     let total_micros = (seconds * 1_000_000.0).round() as u64;
     let steps = total_micros.div_ceil(FRAME_STEP.as_micros() as u64);
+    if steps > u64::from(MAX_TOTAL_VIRTUAL_FRAMES.saturating_sub(trace.frame())) {
+        bail!("虚拟帧数不能超过 {MAX_TOTAL_VIRTUAL_FRAMES}");
+    }
     for _ in 0..steps {
+        trace.advance()?;
         cx.advance_clock(FRAME_STEP);
         cx.run_until_parked();
-        trace.advance();
         trace.push("script", "tick", serde_json::json!({}));
     }
     Ok(())
@@ -542,6 +600,9 @@ fn dispatch_drag(
 ) -> Result<()> {
     if steps == 0 {
         bail!("拖拽的 steps 必须大于 0");
+    }
+    if steps > MAX_DRAG_STEPS {
+        bail!("拖拽 steps 不能超过 {MAX_DRAG_STEPS}");
     }
     if !dur.is_finite() || dur < 0.0 || dur > MAX_SCENE_SECONDS {
         bail!("拖拽的 dur 必须是 0 到 {MAX_SCENE_SECONDS} 秒之间的有限数，收到 '{dur}'");
@@ -648,6 +709,7 @@ pub fn apply_script(
     bounds_by_key: &HashMap<String, [f32; 4]>,
     trace: &mut TraceRecorder,
 ) -> Result<()> {
+    validate_script(events)?;
     for event in events {
         let Value::Object(mut detail) = serde_json::to_value(event)? else {
             bail!("输入事件应序列化为 JSON 对象");
@@ -924,6 +986,13 @@ pub fn diff_image(expected: &RgbaImage, actual: &RgbaImage, tolerance: u8) -> Rg
 /// 渲染走的是 `WgpuHeadlessRenderer`，与真实窗口共用 `Scene` 编码和 shader；
 /// 文本走平台真实 text system，避免假字体导致布局偏移。
 pub fn run(registry: &SceneRegistry, options: &RunOptions) -> Result<(RunOutput, RgbaImage)> {
+    options.validate_size()?;
+    if !options.at_seconds.is_finite()
+        || options.at_seconds < 0.0
+        || options.at_seconds > MAX_SCENE_SECONDS
+    {
+        bail!("--at 必须是 0 到 {MAX_SCENE_SECONDS} 秒之间的有限数");
+    }
     let scene = match registry.get(&options.scene) {
         Some(scene) => scene,
         None if options.scene.is_empty() && registry.len() == 1 => registry
@@ -973,10 +1042,13 @@ pub fn run(registry: &SceneRegistry, options: &RunOptions) -> Result<(RunOutput,
 
     let total_micros = (options.at_seconds * 1_000_000.0).round() as u64;
     let steps = total_micros.div_ceil(FRAME_STEP.as_micros() as u64);
+    if steps > u64::from(MAX_TOTAL_VIRTUAL_FRAMES) {
+        bail!("虚拟帧数不能超过 {MAX_TOTAL_VIRTUAL_FRAMES}");
+    }
     for _ in 0..steps {
+        trace.advance()?;
         cx.advance_clock(FRAME_STEP);
         cx.run_until_parked();
-        trace.advance();
         trace.push(scene.name, "tick", serde_json::json!({}));
     }
 
@@ -1186,9 +1258,9 @@ mod tests {
     fn trace_uses_virtual_clock_not_wall_time() {
         let mut trace = TraceRecorder::default();
         trace.push("hello", "scene", serde_json::json!({ "width": 800 }));
-        trace.advance();
+        trace.advance().expect("帧数未超限");
         trace.push("hello", "tick", serde_json::json!({}));
-        trace.advance();
+        trace.advance().expect("帧数未超限");
         trace.push("hello", "input", serde_json::json!({ "type": "click" }));
 
         let entries = trace.entries();
@@ -1206,9 +1278,9 @@ mod tests {
         // 同样的记录顺序必须得到同样的 JSONL。
         let mut again = TraceRecorder::default();
         again.push("hello", "scene", serde_json::json!({ "width": 800 }));
-        again.advance();
+        again.advance().expect("帧数未超限");
         again.push("hello", "tick", serde_json::json!({}));
-        again.advance();
+        again.advance().expect("帧数未超限");
         again.push("hello", "input", serde_json::json!({ "type": "click" }));
         let serialize = |entries: &[TraceEntry]| {
             entries
