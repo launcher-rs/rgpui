@@ -6,3 +6,7 @@ public_url = "/"
 addresses = ["127.0.0.1"]
 port = 8081
 open = true
+
+[tools]
+# 固定 Binaryen 版本，确保 release 构建能复现 wasm-opt 的体积优化。
+wasm_opt = "version_131"

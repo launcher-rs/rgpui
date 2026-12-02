@@ -94,7 +94,7 @@ jobs:
             fi
             (
               cd "$src/docs/rgpui-docs"
-              trunk build --release --dist "$out" --public-url "$url"
+              trunk build --release --cargo-profile wasm --dist "$out" --public-url "$url"
             )
           }
 

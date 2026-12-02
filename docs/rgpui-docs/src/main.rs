@@ -123,8 +123,8 @@ struct DocsApp {
     nav_scroll: ScrollHandle,
     /// 当前页面（分类索引, 页面索引）。
     active: (usize, usize),
-    /// 所有页面视图，按 registry 顺序扁平存放，保证状态跨帧存活。
-    views: Vec<AnyView>,
+    /// 页面视图首次打开时创建，之后保留，避免启动时初始化所有页面。
+    views: Vec<Option<AnyView>>,
 }
 
 /// 验证入口：桌面用 RGPUI_DOCS_PAGE=<页面标题>，浏览器用 ?page=<页面标题>，
@@ -193,14 +193,10 @@ fn debug_initial_page(sections: &[Section]) -> (usize, usize) {
 }
 
 impl DocsApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new() -> Self {
         let sections = registry();
-        let mut views = Vec::new();
-        for section in &sections {
-            for page in &section.pages {
-                views.push((page.build)(window, cx));
-            }
-        }
+        let page_count = sections.iter().map(|section| section.pages.len()).sum();
+        let views = std::iter::repeat_with(|| None).take(page_count).collect();
         let active = debug_initial_page(&sections);
         let active_tab = TOP_TABS
             .iter()
@@ -215,17 +211,21 @@ impl DocsApp {
         }
     }
 
-    fn active_view(&self) -> Option<AnyView> {
+    fn active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyView> {
         let (section_ix, page_ix) = self.active;
-        let mut flat = 0;
-        for (ix, section) in self.sections.iter().enumerate() {
-            if ix < section_ix {
-                flat += section.pages.len();
-            } else if ix == section_ix {
-                return self.views.get(flat + page_ix).cloned();
-            }
+        let flat = self
+            .sections
+            .iter()
+            .take(section_ix)
+            .map(|section| section.pages.len())
+            .sum::<usize>()
+            + page_ix;
+        let build = self.sections.get(section_ix)?.pages.get(page_ix)?.build;
+        let view = self.views.get_mut(flat)?;
+        if view.is_none() {
+            *view = Some(build(window, cx));
         }
-        None
+        view.clone()
     }
 
     fn active_title(&self) -> &'static str {
@@ -239,7 +239,7 @@ impl DocsApp {
 
 impl Render for DocsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = self.active_view();
+        let content = self.active_view(window, cx);
         let active = self.active;
         let active_title = self.active_title();
         let dialog_layer = rgpui::Root::render_dialog_layer(window, cx);
@@ -374,6 +374,33 @@ fn root_overlay_layer(
 fn header(_window: &mut Window, cx: &mut Context<DocsApp>) -> impl IntoElement {
     let border = cx.theme().border;
     let is_dark = cx.theme().is_dark();
+    let actions = h_flex().items_center().gap(px(8.0));
+    #[cfg(target_family = "wasm")]
+    let actions = actions.child(
+        Button::new("docs-markdown-book")
+            .ghost()
+            .small()
+            .label("Markdown 文档")
+            .on_click(cx.listener(|_, _, _, _| {
+                if let Some(window) = web_sys::window() {
+                    let _ = window.location().set_href("/rgpui/dev/book/");
+                }
+            })),
+    );
+    let actions = actions.child(
+        Button::new("docs-theme-toggle")
+            .ghost()
+            .small()
+            .label(if is_dark { "浅色" } else { "深色" })
+            .on_click(cx.listener(|_, _, window, cx| {
+                let next = if cx.theme().is_dark() {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
+                Theme::change(next, Some(window), cx);
+            })),
+    );
 
     h_flex()
         .id("rgpui-docs-header")
@@ -399,20 +426,7 @@ fn header(_window: &mut Window, cx: &mut Context<DocsApp>) -> impl IntoElement {
                         .child("WASM 原型"),
                 ),
         )
-        .child(
-            Button::new("docs-theme-toggle")
-                .ghost()
-                .small()
-                .label(if is_dark { "浅色" } else { "深色" })
-                .on_click(cx.listener(|_, _, window, cx| {
-                    let next = if cx.theme().is_dark() {
-                        ThemeMode::Light
-                    } else {
-                        ThemeMode::Dark
-                    };
-                    Theme::change(next, Some(window), cx);
-                })),
-        )
+        .child(actions)
 }
 
 /// 顶层横向 tab：文档 / 基础组件 / 扩展组件 / 常用功能。
@@ -638,7 +652,7 @@ fn main() {
             ..Default::default()
         };
 
-        let _ = cx.open_window(options, |window, cx| cx.new(|cx| DocsApp::new(window, cx)));
+        let _ = cx.open_window(options, |_window, cx| cx.new(|_| DocsApp::new()));
     };
 
     #[cfg(target_family = "wasm")]
