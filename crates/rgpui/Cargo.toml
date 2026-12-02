@@ -17,7 +17,7 @@ workspace = true
 [features]
 # 默认特性集合：macOS 字体回退栈 font-kit、Linux 的 Wayland/X11 平台后端、
 # Windows 应用清单嵌入。
-default = ["font-kit", "wayland", "x11", "windows-manifest"]
+default = ["font-kit", "wayland", "x11", "windows-manifest", "svg-raster-images"]
 # 测试支持：启用泄漏检测、proptest 属性测试、假 HTTP 客户端（FakeHttpClient）
 # 与 visual_test（macOS 截图对比测试），并启用 Wayland/X11 依赖。
 test-support = [
@@ -71,6 +71,8 @@ effects = []
 qr-code = ["dep:qrcode"]
 # 文本差异查看器（引入 similar 依赖）。默认关闭。
 diff = ["dep:similar"]
+# SVG 内嵌栅格图解码（GIF / JPEG / WebP）。默认开启；不需要 SVG <image> 的应用可关闭。
+svg-raster-images = ["resvg/raster-images"]
 # AVIF 图片解码：默认关闭以减体积（image 的 avif 特性会引入 rav1e 整套 AV1
 # 编码器链，对只做解码的 UI 框架是纯负担）。需要时显式开启。
 image-avif = ["image/avif"]
@@ -260,7 +262,6 @@ resvg = { version = "0.50.0", default-features = false, features = [
     "text",
     "system-fonts",
     "memmap-fonts",
-    "raster-images"
 ] }
 usvg = { version = "0.50.0", default-features = false }
 ttf-parser = "0.25.1"

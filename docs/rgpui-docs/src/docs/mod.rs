@@ -90,6 +90,10 @@ pub fn registry() -> Vec<Section> {
                     build: |_, cx| cx.new(|_| pages::NavigationPage::new()).into(),
                 },
                 Page {
+                    title: "常用界面布局",
+                    build: |_, cx| cx.new(|_| pages::LayoutPatternsPage::new()).into(),
+                },
+                Page {
                     title: "对话框 Dialog",
                     build: |_, cx| cx.new(|_| pages::DialogPage::new()).into(),
                 },

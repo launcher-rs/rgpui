@@ -13,7 +13,8 @@ path = "src/main.rs"
 [dependencies]
 # 文档站只依赖核心 + 平台入口；关闭默认特性，避免把桌面端专用依赖带进 wasm。
 rgpui = { path = "../../crates/rgpui", default-features = false, features = ["dom-backend", "charts", "qr-code", "diff"] }
-rgpui-platform = { path = "../../crates/rgpui-platform" }
+# This app registers its own compact font subset; omit the platform's full bundled fonts.
+rgpui-platform = { path = "../../crates/rgpui-platform", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]

@@ -4,8 +4,8 @@
 //! 点击上方样式页签时，下面的预览和代码一起切换。
 
 use rgpui::components::{
-    Clipboard, Pagination, Select as UiSelect, Sidebar, SidebarItem, StatusBar, StatusBarItem,
-    StepItem, Steps,
+    Clipboard, Pagination, Select as UiSelect, Sidebar, SidebarItem, SidebarSection, StatusBar,
+    StatusBarItem, StepItem, Steps,
 };
 use rgpui::input_ui::{Input, InputContentType, InputState, NumberInput, TextArea};
 use rgpui::menu::Popover;
@@ -14,7 +14,7 @@ use rgpui::tabs::{Accordion, Tab, TabBar, TabVariant, Tabs, TabsItem};
 use rgpui::{
     ActiveTheme, Alert, AlertVariant, AnyElement, Avatar, AvatarStatus, Badge, Breadcrumb,
     BreadcrumbItem, Button, ButtonVariants, Card, Checkbox, Context, Dialog, Disableable, Entity,
-    Icon, IconName, IntoElement, Kbd, ListState, ParentElement, Radio, RadioGroup, Render,
+    Icon, IconName, IntoElement, Kbd, ListState, ParentElement, Pixels, Radio, RadioGroup, Render,
     Separator, SharedString, Sizable, Skeleton, Slider, SliderState, Spinner, Styled, Switch, Tag,
     Theme, Window, div, h_flex, px, v_flex,
 };
@@ -889,6 +889,8 @@ impl Render for TabsPage {
 pub struct NavigationPage {
     variant: usize,
     sidebar_selected: SharedString,
+    sidebar_collapsed: bool,
+    sidebar_projects_collapsed: bool,
     step: usize,
     page: usize,
 }
@@ -900,6 +902,8 @@ impl NavigationPage {
         Self {
             variant: 0,
             sidebar_selected: "overview".into(),
+            sidebar_collapsed: false,
+            sidebar_projects_collapsed: false,
             step: 1,
             page: 2,
         }
@@ -916,32 +920,86 @@ impl Render for NavigationPage {
             self.variant,
         );
         let sidebar_entity = cx.entity();
+        let sidebar_collapse_entity = cx.entity();
+        let sidebar_section_entity = cx.entity();
         let page_entity = cx.entity();
         let step_entity = cx.entity();
 
         let demo = match self.variant {
             0 => div()
-                .h(px(220.0))
-                .w(px(240.0))
+                .h(px(280.0))
+                .w_full()
+                .flex()
                 .border_1()
                 .border_color(theme.border)
                 .rounded(px(8.0))
                 .overflow_hidden()
                 .child(
                     Sidebar::new()
-                        .items(vec![
-                            SidebarItem::new("overview", "概览"),
-                            SidebarItem::new("components", "组件"),
-                            SidebarItem::new("examples", "示例").with_badge("3"),
-                            SidebarItem::new("settings", "设置"),
-                        ])
+                        .collapsible(true)
+                        .collapsed(self.sidebar_collapsed)
+                        .item(
+                            SidebarItem::new("overview", "概览")
+                                .with_icon(IconName::LayoutDashboard),
+                        )
+                        .item(
+                            SidebarItem::new("sessions", "会话")
+                                .with_icon(IconName::Network)
+                                .with_badge("4"),
+                        )
+                        .section(
+                            SidebarSection::new(
+                                "工作区",
+                                vec![
+                                    SidebarItem::new("files", "文件").with_icon(IconName::Folder),
+                                    SidebarItem::new("components", "组件")
+                                        .with_icon(IconName::LayoutDashboard),
+                                ],
+                            )
+                            .collapsed(self.sidebar_projects_collapsed),
+                        )
+                        .item(SidebarItem::new("settings", "设置").with_icon(IconName::Settings))
                         .selected(self.sidebar_selected.clone())
                         .on_change(move |id, _, cx| {
                             sidebar_entity.update(cx, |this, cx| {
                                 this.sidebar_selected = id;
                                 cx.notify();
                             });
+                        })
+                        .on_toggle_collapsed(move |collapsed, _, cx| {
+                            sidebar_collapse_entity.update(cx, |this, cx| {
+                                this.sidebar_collapsed = collapsed;
+                                cx.notify();
+                            });
+                        })
+                        .on_toggle_section(move |title, collapsed, _, cx| {
+                            if title.as_ref() == "工作区" {
+                                sidebar_section_entity.update(cx, |this, cx| {
+                                    this.sidebar_projects_collapsed = collapsed;
+                                    cx.notify();
+                                });
+                            }
                         }),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(10.0))
+                        .p(px(16.0))
+                        .bg(theme.background)
+                        .child(
+                            div()
+                                .text_lg()
+                                .text_color(theme.foreground)
+                                .child(format!("当前页面：{}", self.sidebar_selected)),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("可切换条目、折叠工作区分组，或将侧栏收起为图标栏。"),
+                        ),
                 )
                 .into_any_element(),
             1 => Breadcrumb::new(vec![
@@ -1015,6 +1073,120 @@ impl Render for NavigationPage {
             selector,
             NAVIGATION_CODES[self.variant],
             demo,
+        )
+    }
+}
+
+pub struct LayoutPatternsPage {
+    variant: usize,
+}
+
+impl_variant_state!(LayoutPatternsPage);
+
+impl LayoutPatternsPage {
+    pub fn new() -> Self {
+        Self { variant: 0 }
+    }
+}
+
+fn layout_panel(theme: &Theme, title: &'static str, width: Option<Pixels>) -> AnyElement {
+    let panel = v_flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .gap(px(8.0))
+        .p(px(10.0))
+        .bg(theme.muted)
+        .border_1()
+        .border_color(theme.border)
+        .rounded(px(6.0))
+        .child(div().text_xs().text_color(theme.foreground).child(title))
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(54.0))
+                .rounded(px(4.0))
+                .bg(theme.background),
+        );
+    match width {
+        Some(width) => panel.w(width).flex_none().into_any_element(),
+        None => panel.into_any_element(),
+    }
+}
+
+impl Render for LayoutPatternsPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let selector = variant_selector::<Self>(
+            cx,
+            "docs-layout-patterns",
+            &["双侧栏终端", "IDE 三栏", "主从详情", "应用工作台"],
+            self.variant,
+        );
+        let chrome = |label: &'static str, width| {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h_full()
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.foreground)
+                .when_some(width, |this, width| this.w(width).flex_none())
+                .child(label)
+        };
+
+        let preview = match self.variant {
+            0 => h_flex()
+                .h(px(250.0))
+                .w_full()
+                .gap(px(4.0))
+                .child(chrome("图标栏", Some(px(42.0))))
+                .child(layout_panel(&theme, "会话列表", Some(px(150.0))))
+                .child(layout_panel(&theme, "主工作区", None))
+                .child(layout_panel(&theme, "属性面板", Some(px(130.0))))
+                .into_any_element(),
+            1 => h_flex()
+                .h(px(250.0))
+                .w_full()
+                .gap(px(4.0))
+                .child(layout_panel(&theme, "项目导航", Some(px(150.0))))
+                .child(layout_panel(&theme, "文件树", Some(px(170.0))))
+                .child(layout_panel(&theme, "编辑器 / 主视图", None))
+                .child(layout_panel(&theme, "检查器", Some(px(150.0))))
+                .into_any_element(),
+            2 => h_flex()
+                .h(px(250.0))
+                .w_full()
+                .gap(px(4.0))
+                .child(layout_panel(&theme, "项目 / 会话列表", Some(px(220.0))))
+                .child(layout_panel(&theme, "选中项详情", None))
+                .into_any_element(),
+            _ => v_flex()
+                .h(px(250.0))
+                .w_full()
+                .gap(px(4.0))
+                .child(chrome("顶部工具栏 / 全局导航", None))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .gap(px(4.0))
+                        .child(layout_panel(&theme, "主导航", Some(px(150.0))))
+                        .child(layout_panel(&theme, "工作区 / 卡片网格", None)),
+                )
+                .child(chrome("状态栏", None))
+                .into_any_element(),
+        };
+
+        variant_doc_page(
+            &theme,
+            "常用界面布局",
+            "按应用类型选择骨架：终端常用双侧栏，IDE 常用三栏，数据管理常用主从详情，业务应用常用导航加工作台。面板可由 Sidebar、TaskPane、SplitPane 等组件组合。",
+            selector,
+            LAYOUT_CODES[self.variant],
+            preview,
         )
     }
 }
@@ -1416,8 +1588,19 @@ const TABS_CODES: &[&str] = &[
 
 const NAVIGATION_CODES: &[&str] = &[
     r#"Sidebar::new()
-    .items(vec![SidebarItem::new("overview", "概览")])
-    .selected("overview");"#,
+    .collapsible(true)
+    .collapsed(collapsed)
+    .item(SidebarItem::new("overview", "概览")
+        .with_icon(IconName::LayoutDashboard))
+    .section(SidebarSection::new("工作区", vec![
+        SidebarItem::new("files", "文件").with_icon(IconName::Folder),
+        SidebarItem::new("components", "组件")
+            .with_icon(IconName::LayoutDashboard),
+    ]).collapsed(projects_collapsed))
+    .selected(selected_id)
+    .on_change(|id, _, cx| { /* 更新选中项 */ })
+    .on_toggle_collapsed(|collapsed, _, cx| { /* 保存折叠状态 */ })
+    .on_toggle_section(|title, collapsed, _, cx| { /* 保存分组状态 */ });"#,
     r#"Breadcrumb::new(vec![
     BreadcrumbItem::new("文档"),
     BreadcrumbItem::new("导航组件"),
@@ -1433,6 +1616,32 @@ const NAVIGATION_CODES: &[&str] = &[
     r#"Pagination::new(current, total).on_change(|page, window, cx| {
     // 更新当前页并 window.refresh()
 });"#,
+];
+
+const LAYOUT_CODES: &[&str] = &[
+    r#"// 终端 / 会话管理器：图标导航 + 会话列表 + 工作区 + 属性面板
+h_flex()
+    .child(Sidebar::new().items(nav_items))
+    .child(session_list)
+    .child(main_terminal.flex_1())
+    .child(TaskPane::new(&properties).title("属性"));"#,
+    r#"// IDE：项目导航 + 文件树 + 编辑区 + 检查器
+h_flex()
+    .child(Sidebar::new().items(project_nav))
+    .child(file_tree)
+    .child(editor.flex_1())
+    .child(TaskPane::new(&inspector).title("检查器"));"#,
+    r#"// 主从详情：左侧选择对象，右侧显示详情
+h_flex()
+    .child(master_list.w(px(240.0)))
+    .child(detail_view.flex_1());"#,
+    r#"// 应用工作台：顶部工具栏 + 左导航 + 主工作区 + 状态栏
+v_flex()
+    .child(top_toolbar)
+    .child(h_flex()
+        .child(Sidebar::new().items(app_nav))
+        .child(workspace.flex_1()))
+    .child(status_bar);"#,
 ];
 
 const DIALOG_CODES: &[&str] = &[
