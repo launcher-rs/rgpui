@@ -4307,6 +4307,7 @@ dependencies = [
  "rgpui",
  "rgpui-platform",
  "serde",
+ "ttf-parser",
  "web-sys",
 ]
 

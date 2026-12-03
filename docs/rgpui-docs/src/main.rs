@@ -22,7 +22,7 @@ use rgpui::prelude::FluentBuilder as _;
 use rgpui::tabs::{Tab, TabBar, TabVariant};
 use rgpui::{
     ActiveTheme, AnyView, App, AppContext as _, Breadcrumb, BreadcrumbItem, Button, ButtonVariants,
-    Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, Sizable,
+    Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, Sizable,
     StatefulInteractiveElement, Styled, Theme, ThemeMode, TitlebarOptions, Window, WindowOptions,
     div, h_flex, px, size, v_flex,
 };
@@ -125,6 +125,9 @@ struct DocsApp {
     active: (usize, usize),
     /// 页面视图首次打开时创建，之后保留，避免启动时初始化所有页面。
     views: Vec<Option<AnyView>>,
+    /// 图片查看器视图实体：必须在 new() 里创建一次并跨帧复用。
+    /// 若在 render() 里每次新建，切换图片时 notify 会触发整页重绘并重置到第 1 张。
+    image_viewer: Entity<rgpui::components::ImageViewer>,
 }
 
 /// 验证入口：桌面用 RGPUI_DOCS_PAGE=<页面标题>，浏览器用 ?page=<页面标题>，
@@ -193,7 +196,9 @@ fn debug_initial_page(sections: &[Section]) -> (usize, usize) {
 }
 
 impl DocsApp {
-    fn new() -> Self {
+    fn new(cx: &mut Context<Self>) -> Self {
+        use rgpui::components::{ImageItem, ImageViewer, ImageViewerState};
+
         let sections = registry();
         let page_count = sections.iter().map(|section| section.pages.len()).sum();
         let views = std::iter::repeat_with(|| None).take(page_count).collect();
@@ -202,12 +207,33 @@ impl DocsApp {
             .iter()
             .position(|tab| tab.sections.contains(&sections[active.0].title))
             .unwrap_or(0);
+
+        // 图片查看器的实体只创建一次；切换图片只改状态并 notify，视图实体复用。
+        let image_viewer_state = cx.new(|_cx| {
+            ImageViewerState::new(vec![
+                ImageItem::new("images/demo-1.svg")
+                    .alt("渐变演示")
+                    .caption("第 1 张 / 共 3 张 · 1200×800 渐变图"),
+                ImageItem::new("images/demo-2.svg")
+                    .alt("竖版演示")
+                    .caption("第 2 张 / 共 3 张 · 900×1200 竖版图"),
+                ImageItem::new("images/demo-3.svg")
+                    .alt("网格演示")
+                    .caption("第 3 张 / 共 3 张 · 1000×700 网格图"),
+            ])
+        });
+        let image_viewer = cx.new(|cx| {
+            let viewer = ImageViewer::new(image_viewer_state.clone(), cx);
+            viewer.on_close(|_, cx| overlays::set(cx, overlays::Which::ImageViewer, false))
+        });
+
         Self {
             sections,
             active_tab,
             nav_scroll: ScrollHandle::new(),
             active,
             views,
+            image_viewer,
         }
     }
 
@@ -248,7 +274,13 @@ impl Render for DocsApp {
             let state = flags.read(cx);
             (state.sheet, state.image_viewer)
         };
-        let overlay_layer = root_overlay_layer(show_sheet, show_image_viewer, window, cx);
+        let overlay_layer = root_overlay_layer(
+        show_sheet,
+        show_image_viewer,
+        &self.image_viewer,
+        window,
+        cx,
+    );
         #[cfg(target_family = "wasm")]
         let render_mode = if canvas_requested() {
             "WASM canvas 模式"
@@ -298,10 +330,11 @@ impl Render for DocsApp {
 fn root_overlay_layer(
     show_sheet: bool,
     show_image_viewer: bool,
+    image_viewer: &Entity<rgpui::components::ImageViewer>,
     window: &mut Window,
     cx: &mut Context<DocsApp>,
 ) -> rgpui::AnyElement {
-    use rgpui::components::{BottomSheet, BottomSheetSize, ImageViewer, ImageViewerState};
+    use rgpui::components::{BottomSheet, BottomSheetSize};
     use rgpui::{Anchor, anchored, deferred, div};
 
     let theme = cx.theme().clone();
@@ -334,24 +367,6 @@ fn root_overlay_layer(
     }
 
     if show_image_viewer {
-        let state = cx.new(|_cx| {
-            use rgpui::components::ImageItem;
-            ImageViewerState::new(vec![
-                ImageItem::new("images/demo-1.svg")
-                    .alt("渐变演示")
-                    .caption("第 1 张 / 共 3 张 · 1200×800 渐变图"),
-                ImageItem::new("images/demo-2.svg")
-                    .alt("竖版演示")
-                    .caption("第 2 张 / 共 3 张 · 900×1200 竖版图"),
-                ImageItem::new("images/demo-3.svg")
-                    .alt("网格演示")
-                    .caption("第 3 张 / 共 3 张 · 1000×700 网格图"),
-            ])
-        });
-        let viewer = cx.new(|cx| {
-            let viewer = ImageViewer::new(state, cx);
-            viewer.on_close(|_, cx| overlays::set(cx, overlays::Which::ImageViewer, false))
-        });
         layer = layer.child(
             deferred(
                 anchored().anchor(Anchor::TopLeft).snap_to_window().child(
@@ -359,7 +374,7 @@ fn root_overlay_layer(
                         .id("docs-imageviewer-overlay")
                         .w(viewport.width)
                         .h(viewport.height)
-                        .child(viewer),
+                        .child(image_viewer.clone()),
                 ),
             )
             .with_priority(2),
@@ -652,7 +667,7 @@ fn main() {
             ..Default::default()
         };
 
-        let _ = cx.open_window(options, |_window, cx| cx.new(|_| DocsApp::new()));
+        let _ = cx.open_window(options, |_window, cx| cx.new(DocsApp::new));
     };
 
     #[cfg(target_family = "wasm")]

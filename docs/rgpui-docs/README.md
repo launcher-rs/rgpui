@@ -32,10 +32,23 @@ cd docs/rgpui-docs
 cargo run
 ```
 
+## 中文字体子集
+
+`assets/fonts/NotoSansSC-Regular-subset.ttf` 是 canvas 文本测量与 DOM 覆盖层共用的字体子集。
+它必须覆盖应用和依赖库源码中出现的所有汉字：缺字时浏览器会回退到系统字体，
+同一个标题里会出现字形不一致，canvas 测出的按钮宽度也会小于浏览器实际绘制宽度，
+导致文字被裁切。新增页面文案后重新生成并提交：
+
+```bash
+uv run --with fonttools python tools/gen_font_subset.py
+# 或：pip install fonttools && python tools/gen_font_subset.py
+cargo test --test font_coverage   # 守卫：检查子集是否漏字
+```
+
 ## 当前取舍
 
-- **不开启 DOM 覆盖层**：`rgpui` 的 DOM 后端 v1 会隐藏 canvas，且只支持 `div`/文本；
-  组件画廊需要 canvas 渲染 Button、Input、Sidebar 等组件，所以这里保持 canvas 渲染。
+- **默认开启 DOM 覆盖层**：正文由浏览器绘制，可直接拖选复制；组件仍由 canvas 渲染。
+  用 `?canvas=1` 可关闭 DOM 层、对比问题是否只出现在 DOM 后端。
 - **单线程 Web 平台**：GitHub Pages 无法设置 COOP/COEP，浏览器端使用
   `single_threaded_web()`，不依赖 SharedArrayBuffer。
 - **需要 WebGPU**：浏览器需支持 WebGPU；不支持时页面会停在加载状态。

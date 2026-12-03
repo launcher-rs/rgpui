@@ -20,6 +20,9 @@ serde = { version = "1", features = ["derive"] }
 [target.'cfg(target_family = "wasm")'.dependencies]
 web-sys = { version = "0.3", features = ["Window", "Location", "UrlSearchParams"] }
 
+[dev-dependencies]
+ttf-parser = "0.25.1"
+
 # 文档 crate 是独立 workspace，不会继承仓库根目录的 release 瘦身配置。
 [profile.wasm]
 inherits = "release"
