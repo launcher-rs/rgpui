@@ -23,9 +23,12 @@ android {
         versionCode = 1
         versionName = "1.4.0"
 
-        // 只打 arm64-v8a（真机）；模拟器调试时临时加回 x86_64。
+        // 默认只打 arm64-v8a（真机）；本地模拟器调试用 -Pemulator 临时加 x86_64。
         ndk {
             abiFilters += listOf("arm64-v8a")
+            if (project.hasProperty("emulator")) {
+                abiFilters += "x86_64"
+            }
         }
     }
 

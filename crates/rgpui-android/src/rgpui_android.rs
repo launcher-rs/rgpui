@@ -8,11 +8,13 @@
 
 pub mod dispatcher;
 pub mod display;
+pub mod document_picker;
 pub mod fling_guard;
 pub mod gestures;
 #[cfg(target_os = "android")]
 pub mod ime;
 pub mod keyboard;
+pub mod permissions;
 pub mod platform;
 pub mod platform_view;
 pub mod window;
@@ -109,7 +111,11 @@ pub static TEXT_INPUT_DIRTY: AtomicBool = AtomicBool::new(false);
 pub(crate) fn mark_text_input_dirty() {
     TEXT_INPUT_DIRTY.store(true, Ordering::Release);
     #[cfg(target_os = "android")]
-    frame_source::wake();
+    {
+        // 文本/选区可能已变，Java 的输入法查询缓存需要下一轮刷新。
+        crate::ime::mark_snapshot_dirty();
+        frame_source::wake();
+    }
 }
 
 thread_local! {

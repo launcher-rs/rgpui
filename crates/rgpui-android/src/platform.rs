@@ -6,9 +6,9 @@
 
 use rgpui::{
     Action, AnyWindowHandle, BackgroundExecutor, BatteryStatus, ClipboardItem, CursorStyle,
-    ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Task,
-    ThermalState, WindowAppearance, WindowParams,
+    ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, PermissionStatus,
+    PermissionType, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTextSystem, PlatformWindow, Task, ThermalState, WindowAppearance, WindowParams,
 };
 use rgpui_wgpu::CosmicTextSystem;
 use std::cell::RefCell;
@@ -719,14 +719,47 @@ impl Platform for AndroidPlatform {
         Task::ready(Ok(()))
     }
 
+    fn check_permission(&self, kind: PermissionType) -> PermissionStatus {
+        use super::permissions::{AndroidPermission as P, check_permission};
+        // 核心的三种桌面权限在 Android 没有一一对应：最接近的是屏幕录制
+        // （ captures 屏幕内容）→ 媒体文件读取；辅助功能/输入监控无系统开关。
+        let android_permission = match kind {
+            PermissionType::ScreenCapture => P::Videos,
+            PermissionType::Accessibility | PermissionType::InputMonitoring => {
+                return PermissionStatus::Unavailable;
+            }
+        };
+        match check_permission(android_permission) {
+            Ok(status) if status.is_granted() => PermissionStatus::Granted,
+            Ok(_) => PermissionStatus::Denied,
+            Err(error) => {
+                log::warn!("查询 Android 权限失败：{error}");
+                PermissionStatus::Unavailable
+            }
+        }
+    }
+
+    fn request_permission(&self, kind: PermissionType) {
+        use super::permissions::{AndroidPermission as P, request_permission};
+        let android_permission = match kind {
+            PermissionType::ScreenCapture => P::Videos,
+            PermissionType::Accessibility | PermissionType::InputMonitoring => {
+                log::info!("{kind:?} 在 Android 无对应系统权限，跳过请求");
+                return;
+            }
+        };
+        if let Err(error) = request_permission(android_permission) {
+            log::warn!("请求 Android 权限失败：{error}");
+        }
+    }
+
     fn prompt_for_paths(
         &self,
-        _options: PathPromptOptions,
+        options: PathPromptOptions,
     ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
-        // 要自定义 Activity（`ACTION_OPEN_DOCUMENT`），M3 再接；M2 空选择。
-        let (tx, rx) = futures::channel::oneshot::channel();
-        let _ = tx.send(Ok(None));
-        rx
+        // SAF 文件选择：Java 侧 Activity 把 content:// 文档导入缓存目录后
+        // 返回真实路径；工作线程等待，原生事件线程不阻塞。
+        super::document_picker::prompt(options)
     }
 
     fn prompt_for_new_path(

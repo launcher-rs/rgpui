@@ -14,7 +14,7 @@
 use parking_lot::Mutex;
 use rgpui::ImeEvent;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// 待消化的 IME 操作队列（Java UI 线程生产，主循环消费）。
 static IME_OPS: Mutex<VecDeque<ImeEvent>> = Mutex::new(VecDeque::new());
@@ -62,15 +62,89 @@ pub fn input_type_int() -> i32 {
     }
 }
 
+/// 输入状态可能已变化，下一轮主循环需要重推快照给 Java。
+static SNAPSHOT_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// 标记快照过期（文本/选区操作或软键盘文本回调触发）。
+pub(crate) fn mark_snapshot_dirty() {
+    SNAPSHOT_DIRTY.store(true, Ordering::Release);
+}
+
+/// 取走快照脏标记（主循环消费）。
+pub(crate) fn take_snapshot_dirty() -> bool {
+    SNAPSHOT_DIRTY.swap(false, Ordering::AcqRel)
+}
+
 /// 入队一个 IME 操作并叫醒主循环（Java UI 线程调，无锁等待）。
 pub(crate) fn push_ime_op(event: ImeEvent) {
     IME_OPS.lock().push_back(event);
+    mark_snapshot_dirty();
     super::mark_text_input_dirty();
 }
 
 /// 取出全部待消化操作（主循环调）。
 pub(crate) fn take_ime_ops() -> Vec<ImeEvent> {
     IME_OPS.lock().drain(..).collect()
+}
+
+/// 当前输入法快照（原生事件线程写完、同线程读走推给 Java）。
+static IME_SNAPSHOT: std::sync::Mutex<Option<rgpui::ImeSnapshot>> = std::sync::Mutex::new(None);
+
+/// 向核心请求一次输入状态快照（原生事件线程调，经 `handle_ime` 同步落到槽里）。
+///
+/// 与 Java UI 线程无等待关系：native 侧投递 `Snapshot` 事件，核心在持有
+/// `&mut Window`/`&mut App` 时读 `InputHandler` 并写槽，本函数随后读回。
+pub(crate) fn refresh_snapshot(window: &super::window::AndroidWindow) {
+    let slot = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    window.handle_ime(ImeEvent::Snapshot(slot.clone()));
+    let snapshot = slot.lock().clone();
+    *IME_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
+    push_snapshot_to_java();
+}
+
+/// 取当前快照的克隆（Java 查询缓存刷新用）。
+pub(crate) fn current_snapshot() -> Option<rgpui::ImeSnapshot> {
+    IME_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 把快照单向推给 Java 侧 `GpuiInputConnection.updateSnapshot`。
+///
+/// 这一步只在原生事件线程执行，不等 Java 回值；Java 查询只读本地缓存。
+fn push_snapshot_to_java() {
+    let Some(snapshot) = current_snapshot() else {
+        return;
+    };
+    let _ = super::bridge::with_env(|env| {
+        let class = super::bridge::find_app_class(env, "rs.rgpui.GpuiInputConnection")?;
+        let text = env
+            .new_string(&snapshot.text)
+            .map_err(|error| error.to_string())?;
+        let marked_start = snapshot.marked_start.unwrap_or(0) as i32;
+        let marked_end = snapshot.marked_end.unwrap_or(0) as i32;
+        env.call_static_method(
+            &class,
+            jni::jni_str!("updateSnapshot"),
+            jni::jni_sig!("(Ljava/lang/String;IIII)V"),
+            &[
+                jni::objects::JValue::Object(&text),
+                jni::objects::JValue::Int(snapshot.selection_start as i32),
+                jni::objects::JValue::Int(snapshot.selection_end as i32),
+                jni::objects::JValue::Int(marked_start),
+                jni::objects::JValue::Int(marked_end),
+            ],
+        )
+        .map_err(|error| {
+            env.exception_describe();
+            env.exception_clear();
+            error.to_string()
+        })?;
+        Ok(())
+    });
 }
 
 // ── JNI 入口（Java `GpuiInputConnection` / `GpuiInputActivity` 调） ─────────────
@@ -115,6 +189,26 @@ pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeSetComposingTex
             text,
             cursor: new_cursor,
         });
+    });
+}
+
+/// 输入法移动光标/选区（UTF-16 偏移）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeSetSelection(
+    raw_env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jobject,
+    start: jni::sys::jint,
+    end: jni::sys::jint,
+) {
+    super::bridge::run_jni(raw_env, |_env| {
+        let start = start.max(0) as usize;
+        let end = end.max(0) as usize;
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        push_ime_op(ImeEvent::SetSelection { start, end });
     });
 }
 

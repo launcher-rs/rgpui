@@ -155,6 +155,18 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         &template_dir.join("app/src/main/java/rs/rgpui/GpuiInputConnection.java"),
         &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiInputConnection.java"),
     )?;
+    copy_file(
+        &template_dir.join("app/src/main/java/rs/rgpui/GpuiPathPicker.java"),
+        &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiPathPicker.java"),
+    )?;
+    copy_file(
+        &template_dir.join("app/src/main/java/rs/rgpui/GpuiPermissions.java"),
+        &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiPermissions.java"),
+    )?;
+    copy_file(
+        &template_dir.join("app/src/main/java/rs/rgpui/GpuiPermissionActivity.java"),
+        &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiPermissionActivity.java"),
+    )?;
 
     // 防错校验
     validate_project(&project_dir, name, &lib_name, &package_id, cfg)?;
@@ -231,9 +243,12 @@ fn validate_project(
         "android/app/src/main/java/rs/rgpui/GpuiInputActivity.java",
         "android/app/src/main/java/rs/rgpui/GpuiInputView.java",
         "android/app/src/main/java/rs/rgpui/GpuiInputConnection.java",
+        "android/app/src/main/java/rs/rgpui/GpuiPathPicker.java",
+        "android/app/src/main/java/rs/rgpui/GpuiPermissions.java",
+        "android/app/src/main/java/rs/rgpui/GpuiPermissionActivity.java",
     ] {
         if !dir.join(java).exists() {
-            errors.push(format!("缺输入法 Java 文件：{java}"));
+            errors.push(format!("缺 Java 桥接文件：{java}"));
         }
     }
 
@@ -543,6 +558,19 @@ fn android_manifest(lib_name: &str, display_name: &str) -> String {
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- SAF 文件选择器：导入 content:// 文档到缓存目录（cx.prompt_for_paths） -->
+        <activity
+            android:name="rs.rgpui.GpuiPathPicker"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+        />
+        <!-- 运行时权限代收（NativeActivity 收不到 onRequestPermissionsResult） -->
+        <activity
+            android:name="rs.rgpui.GpuiPermissionActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+        />
     </application>
 </manifest>
 "#

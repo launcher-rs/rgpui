@@ -117,7 +117,7 @@ fn battery_line(battery: &BatteryStatus) -> String {
 pub fn open_main_window(cx: &mut App) {
     cx.open_window(rgpui::WindowOptions::default(), |window, cx| {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("在此输入（拼音可组词）"));
-        cx.new(|cx| HelloMobile { taps: 0, input })
+        cx.new(|_cx| HelloMobile { taps: 0, input })
     })
     .expect("打开主窗口失败");
     cx.activate(true);

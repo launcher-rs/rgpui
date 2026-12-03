@@ -121,7 +121,7 @@ fn java_vm_safe() -> Result<&'static JavaVM, String> {
 /// 在 JNI 入口（Java UI 线程）跑闭包：只做入队/读值等轻活，
 /// 异常转日志；panic 由 `with_env` 截获，不会 unwind 进 JVM 保进程不 abort。
 pub(crate) fn run_jni(raw_env: *mut jni::sys::JNIEnv, task: impl FnOnce(&mut jni::Env)) {
-    let mut unowned = unsafe { jni::JNIEnv::from_raw(raw_env) };
+    let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
     let _ = unowned.with_env(|env| {
         task(env);
         Ok::<(), jni::errors::Error>(())
@@ -147,6 +147,49 @@ pub fn activity<'local>(env: &jni::Env<'local>) -> Result<JObject<'local>, Strin
         return Err("Activity 不可用".into());
     }
     Ok(unsafe { JObject::from_raw(env, ptr as jni::sys::jobject) })
+}
+
+/// 用 Activity 的 ClassLoader 查找应用类（点分名，如 `rs.rgpui.GpuiPathPicker`）。
+///
+/// 原生线程上的 `FindClass` 走系统 ClassLoader，看不到应用自己的类；必须从
+/// Activity 实例拿 `getClassLoader()` 再 `loadClass()`。`NativeActivity` 属于
+/// 框架类，其 `getClass().getClassLoader()` 同样看不到应用类，不能用。
+pub fn find_app_class<'local>(
+    env: &mut jni::Env<'local>,
+    class_name: &str,
+) -> Result<jni::objects::JClass<'local>, String> {
+    use jni::objects::JValue;
+
+    let act = activity(env)?;
+    let loader = env
+        .call_method(
+            &act,
+            jni::jni_str!("getClassLoader"),
+            jni::jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )
+        .and_then(|value| value.l())
+        .map_err(|error| {
+            env.exception_clear();
+            format!("getClassLoader 失败：{error}")
+        })?;
+    let name = env
+        .new_string(class_name)
+        .map_err(|error| error.to_string())?;
+    let loaded = env
+        .call_method(
+            &loader,
+            jni::jni_str!("loadClass"),
+            jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[JValue::Object(&name)],
+        )
+        .and_then(|value| value.l())
+        .map_err(|error| {
+            env.exception_describe();
+            env.exception_clear();
+            format!("loadClass({class_name}) 失败：{error}")
+        })?;
+    Ok(unsafe { jni::objects::JClass::from_raw(env, loaded.as_raw()) })
 }
 
 /// Java `String` 转 Rust `String`（空/错给空串）。
@@ -355,7 +398,10 @@ pub fn run_event_loop(app: &AndroidApp) {
 /// 消化 IME 操作队列（主循环调；经窗口回调交核心，无窗即丢）。
 fn drain_ime_ops() {
     let ops = super::ime::take_ime_ops();
-    if ops.is_empty() {
+    // 文本也可能被非 IME 队列的路径改掉（软键盘文本回调、native 直接改 buffer），
+    // 所以除了队列里的操作，还要看独立的快照脏标记。
+    let snapshot_dirty = super::ime::take_snapshot_dirty();
+    if ops.is_empty() && !snapshot_dirty {
         return;
     }
     log::debug!("ime：消化 {} 个操作", ops.len());
@@ -365,6 +411,9 @@ fn drain_ime_ops() {
     for op in ops {
         window.handle_ime(op);
     }
+    // 提交/组合/删除后刷新输入法快照：native 单向推给 Java 缓存，
+    // 下一次 getTextBeforeCursor 等查询即可拿到真实文本（Java 不等 native）。
+    super::ime::refresh_snapshot(&window);
 }
 
 /// 挂载原生窗口（`InitWindow` 与静默换面共用；首窗开新、旧窗重挂）。

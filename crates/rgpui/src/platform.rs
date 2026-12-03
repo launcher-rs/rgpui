@@ -1898,6 +1898,25 @@ impl From<TileId> for etagere::AllocId {
     }
 }
 
+/// 输入处理器快照：供移动端输入法查询光标上下文（UTF-16 偏移）。
+///
+/// Java `InputConnection.getTextBeforeCursor` 等查询必须同步返回，而文本在
+/// native 线程的 `InputHandler` 里；native 侧据此生成快照、单向推给 Java，
+/// Java 查询读本地缓存，避免 Java UI 线程阻塞等 native（ANR + 死锁）。
+#[derive(Clone, Debug, Default)]
+pub struct ImeSnapshot {
+    /// 聚焦输入框全文（UTF-8 字符串，偏移按 UTF-16 计）。
+    pub text: String,
+    /// 选区起点（UTF-16 偏移）。
+    pub selection_start: usize,
+    /// 选区终点（UTF-16 偏移）。
+    pub selection_end: usize,
+    /// 组合串起点（UTF-16 偏移，无组合为 None）。
+    pub marked_start: Option<usize>,
+    /// 组合串终点（UTF-16 偏移）。
+    pub marked_end: Option<usize>,
+}
+
 /// 输入法编辑器（IME）组合事件（移动端 `InputConnection` / 桌面 IME 统一通道）。
 #[derive(Clone, Debug)]
 pub enum ImeEvent {
@@ -1919,9 +1938,59 @@ pub enum ImeEvent {
         /// 光标后删除数。
         after: i32,
     },
+    /// 输入法移动光标/选区（Android `InputConnection.setSelection`）。
+    /// 偏移以 UTF-16 单元计。
+    SetSelection {
+        /// 选区起点。
+        start: usize,
+        /// 选区终点。
+        end: usize,
+    },
+    /// 请求把当前输入框状态写入共享槽（Android IME 查询用）。
+    ///
+    /// 由原生事件线程经 `handle_ime` 投递，在持有 `&mut Window`/`&mut App` 的
+    /// 上下文里读取 `InputHandler`，结果写回槽；调用方只在此线程读取，
+    /// Java 侧不阻塞等待。
+    Snapshot(std::sync::Arc<parking_lot::Mutex<Option<ImeSnapshot>>>),
 }
 
-/// 平台输入处理器，封装异步窗口上下文和文本输入回调，处理选区、标记文本等 IME 操作。
+/// 计算 IME 删除的 UTF-16 范围，端点向外对齐到字符边界，避免劈开代理对。
+///
+/// Android 的 `deleteSurroundingText` 以 UTF-16 单元计数；emoji 等增补平面
+/// 字符占两个单元，直接相减/相加可能落在代理对中间，删出无效字符串。
+fn ime_deletion_range(
+    text: &str,
+    selection: ops::Range<usize>,
+    before: usize,
+    after: usize,
+) -> ops::Range<usize> {
+    let mut boundaries = vec![0usize];
+    for ch in text.chars() {
+        let next = boundaries.last().copied().unwrap_or(0) + ch.len_utf16();
+        boundaries.push(next);
+    }
+    let last = boundaries.len() - 1;
+    let start_offset = selection.start.saturating_sub(before);
+    let end_offset = selection
+        .end
+        .saturating_add(after)
+        .min(boundaries.last().copied().unwrap_or(0));
+    // 起点向下取整到字符边界，终点向上取整，宁可多删一个完整字符也不劈开。
+    let start_index = boundaries
+        .partition_point(|offset| *offset <= start_offset)
+        .saturating_sub(1);
+    let end_index = boundaries.partition_point(|offset| *offset < end_offset);
+    boundaries[start_index]..boundaries[end_index.min(last)]
+}
+
+/// 把输入法给出的选区端点钳到文档长度并规整方向。
+fn ime_selection_range(start: usize, end: usize, len: usize) -> ops::Range<usize> {
+    let start = start.min(len);
+    let end = end.min(len);
+    if start <= end { start..end } else { end..start }
+}
+
+/// 平台输入处理器：持有窗口异步上下文与核心输入处理器。
 pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
@@ -2025,6 +2094,24 @@ impl PlatformInputHandler {
     /// 不经过 `AsyncWindowContext::update`，在 App 已借出时后者会静默失败）。
     pub fn apply_ime_event(&mut self, event: &ImeEvent, window: &mut Window, cx: &mut App) {
         match event {
+            ImeEvent::Snapshot(slot) => {
+                let mut snapshot = ImeSnapshot {
+                    text: self
+                        .handler
+                        .text_for_range(0..usize::MAX, &mut None, window, cx)
+                        .unwrap_or_default(),
+                    ..ImeSnapshot::default()
+                };
+                if let Some(selection) = self.handler.selected_text_range(false, window, cx) {
+                    snapshot.selection_start = selection.range.start;
+                    snapshot.selection_end = selection.range.end;
+                }
+                if let Some(marked) = self.handler.marked_text_range(window, cx) {
+                    snapshot.marked_start = Some(marked.start);
+                    snapshot.marked_end = Some(marked.end);
+                }
+                *slot.lock() = Some(snapshot);
+            }
             ImeEvent::Commit(text) => {
                 self.handler.replace_text_in_range(None, text, window, cx);
             }
@@ -2051,24 +2138,44 @@ impl PlatformInputHandler {
                     cx,
                 );
             }
+            ImeEvent::SetSelection { start, end } => {
+                // 端点钳到文档 UTF-16 长度，避免输入法给出越界选区。
+                let len = self
+                    .handler
+                    .text_length_utf16(window, cx)
+                    .or_else(|| {
+                        self.handler
+                            .text_for_range(0..usize::MAX, &mut None, window, cx)
+                            .map(|text| text.encode_utf16().count())
+                    })
+                    .unwrap_or(usize::MAX);
+                self.handler.set_selected_text_range(
+                    ime_selection_range(*start, *end, len),
+                    window,
+                    cx,
+                );
+            }
             ImeEvent::FinishComposing => {
                 self.handler.unmark_text(window, cx);
             }
             ImeEvent::DeleteSurrounding { before, after } => {
                 if let Some(selection) = self.handler.selected_text_range(false, window, cx) {
-                    let full_len = self
-                        .handler
-                        .text_for_range(0..usize::MAX, &mut None, window, cx)
-                        .map(|text| text.encode_utf16().count())
-                        .unwrap_or(selection.range.end);
-                    let start = selection
-                        .range
-                        .start
-                        .saturating_sub((*before).max(0) as usize);
-                    let end = (selection.range.end + (*after).max(0) as usize).min(full_len);
-                    if start < end {
+                    if let Some(text) =
                         self.handler
-                            .replace_text_in_range(Some(start..end), "", window, cx);
+                            .text_for_range(0..usize::MAX, &mut None, window, cx)
+                    {
+                        // 直接按 UTF-16 数字减法会劈开 emoji 的代理对，留下无效
+                        // 的半个字符。把端点向外对齐到字符边界（移植自 gpui-mobile）。
+                        let range = ime_deletion_range(
+                            &text,
+                            selection.range,
+                            (*before).max(0) as usize,
+                            (*after).max(0) as usize,
+                        );
+                        if range.start < range.end {
+                            self.handler
+                                .replace_text_in_range(Some(range), "", window, cx);
+                        }
                     }
                 }
             }
@@ -3619,5 +3726,31 @@ mod tests {
     #[test]
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
+    }
+}
+
+#[cfg(test)]
+mod ime_deletion_tests {
+    use super::{ime_deletion_range, ime_selection_range};
+
+    #[test]
+    fn ime_delete_never_splits_surrogate_pair() {
+        // "你😀好" 的 UTF-16 边界是 0,1,3,4；😀 占 1..3。
+        assert_eq!(ime_deletion_range("你😀好", 3..3, 1, 0), 1..3);
+        assert_eq!(ime_deletion_range("你😀好", 1..1, 0, 1), 1..3);
+        // 超长删除钳制到全文
+        assert_eq!(ime_deletion_range("你😀好", 0..0, 99, 99), 0..4);
+        // 普通 BMP 字符按单元删除
+        assert_eq!(ime_deletion_range("abc", 2..2, 1, 1), 1..3);
+    }
+
+    #[test]
+    fn ime_selection_clamps_and_normalizes() {
+        assert_eq!(ime_selection_range(2, 5, 10), 2..5);
+        // 输入法可能给出反向选区，规整为 start <= end。
+        assert_eq!(ime_selection_range(5, 2, 10), 2..5);
+        // 越界端点钳到文档 UTF-16 长度。
+        assert_eq!(ime_selection_range(1, 99, 4), 1..4);
+        assert_eq!(ime_selection_range(99, 1, 4), 1..4);
     }
 }
