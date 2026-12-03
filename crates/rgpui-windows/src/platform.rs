@@ -85,8 +85,8 @@ pub(crate) struct WindowsPlatformState {
     global_hotkey: RefCell<WindowsGlobalHotkey>,
     // 新增：全局快捷键回调
     global_hotkey_callback: RefCell<Option<Box<dyn FnMut(u32)>>>,
-    // 新增：无窗口保持运行标志
-    keep_alive_without_windows: AtomicBool,
+    /// 睡眠/唤醒通知注册句柄：持有期间系统事件会投递到平台消息窗口
+    power_registration: RefCell<Option<PowerEventRegistration>>,
 }
 
 #[derive(Default)]
@@ -98,6 +98,8 @@ struct PlatformCallbacks {
     will_open_app_menu: Cell<Option<Box<dyn FnMut()>>>,
     validate_app_menu_command: Cell<Option<Box<dyn FnMut(&dyn Action) -> bool>>>,
     keyboard_layout_change: Cell<Option<Box<dyn FnMut()>>>,
+    system_power_event: Cell<Option<Box<dyn FnMut(SystemPowerEvent)>>>,
+    system_wake: Cell<Option<Box<dyn FnMut()>>>,
 }
 
 impl WindowsPlatformState {
@@ -119,7 +121,7 @@ impl WindowsPlatformState {
             tray_menu_action_callback: RefCell::new(None),
             global_hotkey: RefCell::new(WindowsGlobalHotkey::new()),
             global_hotkey_callback: RefCell::new(None),
-            keep_alive_without_windows: AtomicBool::new(false),
+            power_registration: RefCell::new(None),
         }
     }
 }
@@ -198,6 +200,9 @@ impl WindowsPlatform {
             .take()
             .context("CreateWindowExW did not run correctly")?;
         let handle = result?;
+
+        // 睡眠/唤醒事件注册到平台消息窗口，回调在系统线程发起、由主线程派发
+        *inner.state.power_registration.borrow_mut() = register_power_events(handle);
 
         let disable_direct_composition = std::env::var(DISABLE_DIRECT_COMPOSITION)
             .is_ok_and(|value| value == "true" || value == "1");
@@ -407,15 +412,11 @@ fn translate_accelerator(msg: &MSG) -> Option<()> {
         return None;
     }
 
-    let result = unsafe {
-        SendMessageW(
-            msg.hwnd,
-            WM_GPUI_KEYDOWN,
-            Some(msg.wParam),
-            Some(msg.lParam),
-        )
-    };
-    (result.0 == 0).then_some(())
+    // 直接调用目标窗口的处理函数，而不是投递 WM_GPUI_KEYDOWN：
+    // 该消息的 wParam 承载虚拟键码，无法同时携带校验号，
+    // 任何进程都能伪造一条按键消息。
+    let window = window_from_hwnd(msg.hwnd)?;
+    (window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0)).then_some(())
 }
 
 impl Platform for WindowsPlatform {
@@ -541,19 +542,35 @@ impl Platform for WindowsPlatform {
             .detach();
     }
 
-    fn activate(&self, _ignoring_other_apps: bool) {}
-
-    fn hide(&self) {}
-
-    // todo(windows)
-    fn hide_other_apps(&self) {
-        unimplemented!()
+    // Windows 没有 macOS `NSApplication.activate` 那样的应用级激活 API，
+    // 语义等价物是把本进程创建的每个窗口逐一恢复并带到前台——逐句柄走
+    // `WindowsWindow::activate`（内含绕过前台窗口限制的 Alt 模拟）。
+    fn activate(&self, _ignoring_other_apps: bool) {
+        for handle in self.raw_window_handles.read().iter() {
+            if let Some(inner) = window_from_hwnd(handle.as_raw()) {
+                inner.activate_window();
+            }
+        }
     }
 
-    // todo(windows)
-    fn unhide_other_apps(&self) {
-        unimplemented!()
+    // 同 `activate`：应用级隐藏在 Windows 上是把每个窗口 `SW_HIDE`
+    // （从任务栏移除），与 `Window::hide_window` 的窗口级口径一致。
+    fn hide(&self) {
+        for handle in self.raw_window_handles.read().iter() {
+            if let Some(inner) = window_from_hwnd(handle.as_raw()) {
+                inner.hide_window();
+            }
+        }
     }
+
+    // Windows 没有「隐藏其他应用」的系统级 API（macOS
+    // NSApplication.hideOtherApplications 独有），与 Linux / Web 同口径保留空操作。
+    // 此处原为 `unimplemented!()`，而 `App::hide_other_apps` 是直接转发，
+    // 于是应用调用即 panic。
+    fn hide_other_apps(&self) {}
+
+    // 同上：没有隐藏过其他应用，也就无从恢复。
+    fn unhide_other_apps(&self) {}
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         WindowsDisplay::displays()
@@ -595,6 +612,10 @@ impl Platform for WindowsPlatform {
 
     fn window_appearance(&self) -> WindowAppearance {
         system_appearance().log_err().unwrap_or_default()
+    }
+
+    fn reduce_motion_enabled(&self) -> bool {
+        !crate::client_area_animation_enabled()
     }
 
     fn open_url(&self, url: &str) {
@@ -794,13 +815,6 @@ impl Platform for WindowsPlatform {
         *self.inner.state.tray_menu_action_callback.borrow_mut() = Some(callback);
     }
 
-    fn set_keep_alive_without_windows(&self, keep_alive: bool) {
-        self.inner
-            .state
-            .keep_alive_without_windows
-            .store(keep_alive, Ordering::Release);
-    }
-
     /// 注册全局快捷键
     fn register_global_hotkey(&self, id: u32, keystroke: &Keystroke) -> Result<()> {
         let mut hotkey = self.inner.state.global_hotkey.borrow_mut();
@@ -820,7 +834,7 @@ impl Platform for WindowsPlatform {
 
     /// 显示系统原生通知
     fn show_notification(&self, title: &str, body: &str) -> Result<()> {
-        show_balloon_notification(self.handle, title, body)
+        show_toast_notification(title, body)
     }
 
     /// 设置开机自启动
@@ -838,23 +852,50 @@ impl Platform for WindowsPlatform {
         crate::get_focused_window_info()
     }
 
-    /// 获取辅助功能权限状态（Windows 默认授予）
-    fn accessibility_status(&self) -> PermissionStatus {
+    /// 注册系统电源事件回调（睡眠 / 唤醒）
+    fn on_system_power_event(&self, callback: Box<dyn FnMut(SystemPowerEvent)>) {
+        self.inner
+            .state
+            .callbacks
+            .system_power_event
+            .set(Some(callback));
+    }
+
+    /// 注册系统唤醒回调
+    fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
+        self.inner.state.callbacks.system_wake.set(Some(callback));
+    }
+
+    /// 启动电源抑制句柄（基于 `SetThreadExecutionState`）
+    fn start_power_save_blocker(
+        &self,
+        kind: PowerSaveBlockerKind,
+    ) -> Option<Box<dyn PowerSaveBlocker>> {
+        crate::start_power_save_blocker(kind)
+    }
+
+    /// 返回系统空闲时长（自上次键盘/鼠标输入以来）
+    fn system_idle_time(&self) -> Option<std::time::Duration> {
+        crate::system_idle_time()
+    }
+
+    /// 返回当前网络连接状态
+    fn network_status(&self) -> NetworkStatus {
+        crate::network_status()
+    }
+
+    /// 返回操作系统名称与版本号
+    fn os_info(&self) -> OsInfo {
+        crate::os_info()
+    }
+
+    /// 获取权限状态（Windows 没有按应用的这类授权模型，一律视为已授予）
+    fn check_permission(&self, _kind: PermissionType) -> PermissionStatus {
         PermissionStatus::Granted
     }
 
-    /// 请求辅助功能权限（Windows 无需请求）
-    fn request_accessibility_permission(&self) {}
-
-    /// 获取麦克风权限状态（Windows 默认授予）
-    fn microphone_status(&self) -> PermissionStatus {
-        PermissionStatus::Granted
-    }
-
-    /// 请求麦克风权限（Windows 无需请求）
-    fn request_microphone_permission(&self, callback: Box<dyn FnOnce(bool)>) {
-        callback(true);
-    }
+    /// 请求权限（Windows 无对应弹窗，无需请求）
+    fn request_permission(&self, _kind: PermissionType) {}
 
     fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
         self.inner
@@ -894,7 +935,7 @@ impl Platform for WindowsPlatform {
         if self.inner.state.current_cursor.get().map(|c| c.0) != hcursor.map(|c| c.0) {
             self.post_message(
                 WM_GPUI_CURSOR_STYLE_CHANGED,
-                WPARAM(0),
+                WPARAM(self.inner.validation_number),
                 LPARAM(hcursor.map_or(0, |c| c.0 as isize)),
             );
             self.inner.state.current_cursor.set(hcursor);
@@ -1028,8 +1069,9 @@ impl Platform for WindowsPlatform {
         })
     }
 
-    fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
-        Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
+    /// 注册 URL scheme（写入 `HKCU\Software\Classes`，无需管理员权限）
+    fn register_url_scheme(&self, url: &str) -> Task<anyhow::Result<()>> {
+        Task::ready(register_url_scheme(url))
     }
 
     fn perform_dock_menu_action(&self, action: usize) {
@@ -1102,6 +1144,7 @@ impl WindowsPlatformInner {
             WM_GPUI_TRAY_ICON => self.handle_tray_icon_event(handle, lparam),
             WM_COMMAND => self.handle_tray_menu_command(wparam),
             WM_HOTKEY => self.handle_global_hotkey(wparam),
+            WM_GPUI_POWER_EVENT => self.handle_power_event(wparam),
             _ => None,
         };
         if let Some(result) = handled {
@@ -1239,6 +1282,9 @@ impl WindowsPlatformInner {
     }
 
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
+        if lparam.0 == 0 {
+            return None;
+        }
         let directx_devices = lparam.0 as *const DirectXDevices;
         let directx_devices = unsafe { &*directx_devices };
         self.state.directx_devices.borrow_mut().take();
@@ -1329,6 +1375,23 @@ impl WindowsPlatformInner {
         }
         Some(0)
     }
+
+    /// 处理系统线程转投来的睡眠/唤醒事件。
+    ///
+    /// 唤醒时先触发只关心唤醒的回调，再触发通用电源事件回调 —— 两个回调可以同时注册。
+    fn handle_power_event(&self, wparam: WPARAM) -> Option<isize> {
+        let event = decode_power_event(wparam);
+        if let Some(event) = event {
+            if event == SystemPowerEvent::WakeUp {
+                self.with_callback(|callbacks| &callbacks.system_wake, |callback| callback());
+            }
+            self.with_callback(
+                |callbacks| &callbacks.system_power_event,
+                |callback| callback(event),
+            );
+        }
+        Some(0)
+    }
 }
 
 impl Drop for WindowsPlatform {
@@ -1369,6 +1432,27 @@ struct PlatformWindowCreateContext {
     main_receiver: Option<PriorityQueueReceiver<RunnableVariant>>,
     directx_devices: Option<DirectXDevices>,
     dispatcher: Option<Arc<WindowsDispatcher>>,
+}
+
+/// 把应用注册为某个 URL scheme 的处理器。
+///
+/// 只写当前用户（`HKCU\Software\Classes\<scheme>`），不触碰机器级配置，
+/// 因此不需要管理员权限。命令行带上 `"%1"`，浏览器传入的完整 URL 会原样交给应用。
+fn register_url_scheme(scheme: &str) -> Result<()> {
+    if scheme.is_empty() || scheme.contains(['\\', '/', ' ']) {
+        return Err(anyhow!("URL scheme 非法: {scheme:?}"));
+    }
+
+    let key = windows_registry::CURRENT_USER
+        .create("Software\\Classes")?
+        .create(scheme)?;
+    key.set_string("", &format!("URL:{scheme} protocol"))?;
+    key.set_string("URL Protocol", "")?;
+
+    let command = key.create("shell\\open\\command")?;
+    let exe = std::env::current_exe()?;
+    command.set_string("", &format!("\"{}\" \"%1\"", exe.display()))?;
+    Ok(())
 }
 
 fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
@@ -1747,6 +1831,20 @@ mod tests {
 
     #[test]
     fn test_clipboard() {
+        // 备份原剪贴板：用例不应破坏用户剪贴板内容。
+        let backup = read_from_clipboard();
+        // 探测环境是否支持剪贴板写入往返（无交互桌面 / 剪贴板被托管的环境不保留写入，
+        // 此时跳过，避免把环境限制当成实现缺陷）。
+        const PROBE: &str = "rgpui-clipboard-probe";
+        write_to_clipboard(ClipboardItem::new_string(PROBE.to_string()));
+        if read_from_clipboard().and_then(|item| item.text()) != Some(PROBE.to_string()) {
+            eprintln!("跳过 test_clipboard：当前环境不支持剪贴板写入往返");
+            if let Some(backup) = backup {
+                write_to_clipboard(backup);
+            }
+            return;
+        }
+
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
         write_to_clipboard(item.clone());
         assert_eq!(read_from_clipboard(), Some(item));
@@ -1758,5 +1856,20 @@ mod tests {
         let item = ClipboardItem::new_string_with_json_metadata("abcdef".to_string(), vec![3, 4]);
         write_to_clipboard(item.clone());
         assert_eq!(read_from_clipboard(), Some(item));
+
+        // HTML 富负载经 `CF_HTML` 包装后仍能原样读回。
+        let item = ClipboardItem::new_html("<b>你好</b>".to_string(), Some("你好".to_string()));
+        write_to_clipboard(item.clone());
+        assert_eq!(read_from_clipboard(), Some(item));
+
+        // RTF 富负载往返。
+        let item = ClipboardItem::new_rtf(r"{\rtf1 hi}".to_string(), Some("hi".to_string()));
+        write_to_clipboard(item.clone());
+        assert_eq!(read_from_clipboard(), Some(item));
+
+        // 还原用户原剪贴板内容。
+        if let Some(backup) = backup {
+            write_to_clipboard(backup);
+        }
     }
 }

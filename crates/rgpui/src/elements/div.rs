@@ -12,6 +12,18 @@
 //! 它们共同提供了完整的类 Dom 事件和类 Tailwind 样式能力，你可以用它们来构建
 //! 自定义元素。Div 通过将这两个系统组合成一个全能元素来构建。
 
+/// 内部不变量：值为 `None` 说明类型 / 状态前提被破坏，必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
+/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
 use crate::PinchEvent;
 use crate::collections::HashMap;
 use crate::refineable::Refineable;
@@ -30,7 +42,7 @@ use smallvec::SmallVec;
 use stacksafe::{StackSafe, stacksafe};
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Ordering,
     fmt::Debug,
     marker::PhantomData,
@@ -69,10 +81,12 @@ pub struct DragMoveEvent<T> {
 impl<T: 'static> DragMoveEvent<T> {
     /// 返回此事件的拖拽状态。
     pub fn drag<'b>(&self, cx: &'b App) -> &'b T {
-        cx.active_drag
-            .as_ref()
-            .and_then(|drag| drag.value.downcast_ref::<T>())
-            .expect("DragMoveEvent is only valid when the stored active drag is of the same type.")
+        invariant(
+            cx.active_drag
+                .as_ref()
+                .and_then(|drag| drag.value.downcast_ref::<T>()),
+            "DragMoveEvent is only valid when the stored active drag is of the same type.",
+        )
     }
 
     /// 即将被释放（drop）的项目。
@@ -404,7 +418,7 @@ impl Interactivity {
         self.action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
-                let action = action.downcast_ref().unwrap();
+                let action = invariant(action.downcast_ref(), "action type checked by TypeId");
                 if phase == DispatchPhase::Capture {
                     (listener)(action, window, cx)
                 } else {
@@ -423,7 +437,7 @@ impl Interactivity {
         self.action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
-                let action = action.downcast_ref().unwrap();
+                let action = invariant(action.downcast_ref(), "action type checked by TypeId");
                 if phase == DispatchPhase::Bubble {
                     (listener)(action, window, cx)
                 }
@@ -535,7 +549,14 @@ impl Interactivity {
         self.drop_listeners.push((
             TypeId::of::<T>(),
             Box::new(move |dragged_value, window, cx| {
-                listener(dragged_value.downcast_ref().unwrap(), window, cx);
+                listener(
+                    invariant(
+                        dragged_value.downcast_ref(),
+                        "drop payload type checked by TypeId",
+                    ),
+                    window,
+                    cx,
+                );
             }),
         ));
     }
@@ -597,7 +618,13 @@ impl Interactivity {
         self.drag_listener = Some((
             Arc::new(value),
             Box::new(move |value, offset, window, cx| {
-                constructor(value.downcast_ref().unwrap(), offset, window, cx).into()
+                constructor(
+                    invariant(value.downcast_ref(), "drag payload type checked by TypeId"),
+                    offset,
+                    window,
+                    cx,
+                )
+                .into()
             }),
         ));
     }
@@ -670,6 +697,10 @@ impl Interactivity {
 
     /// 将此元素的边界设置为平台窗口的窗口控制区域。
     /// [`InteractiveElement::window_control_area`] 的命令式 API 等价物。
+    ///
+    /// **仅 Windows / Web 生效**：其它平台忽略该标记，没有返回值或错误提示。
+    /// 跨平台代码请改用显式鼠标事件 + `Window::start_window_move` 等 API，
+    /// 详见 [`WindowControlArea`] 的文档。
     pub fn window_control_area(&mut self, area: WindowControlArea) {
         self.window_control = Some(area);
     }
@@ -692,6 +723,17 @@ pub trait InteractiveElement: Sized {
     /// 获取与此元素关联的交互状态
     fn interactivity(&mut self) -> &mut Interactivity;
 
+    /// 设置此元素的无障碍角色。
+    ///
+    /// 参见[无障碍指南](crate::_accessibility)了解概述。
+    fn role(mut self, role: accesskit::Role) -> Self {
+        debug_assert!(
+            role != accesskit::Role::GenericContainer,
+            "GenericContainer is filtered out of the a11y tree and has no effect"
+        );
+        self.interactivity().override_role = Some(role);
+        self
+    }
     /// 将此元素分配到可一起设置样式的分组中
     fn group(mut self, group: impl Into<SharedString>) -> Self {
         self.interactivity().group = Some(group.into());
@@ -1090,7 +1132,10 @@ pub trait InteractiveElement: Sized {
             Box::new(move |currently_dragged: &dyn Any, window, cx| {
                 f(
                     StyleRefinement::default(),
-                    currently_dragged.downcast_ref::<S>().unwrap(),
+                    invariant(
+                        currently_dragged.downcast_ref::<S>(),
+                        "drag-over style type checked by TypeId",
+                    ),
                     window,
                     cx,
                 )
@@ -1147,6 +1192,8 @@ pub trait InteractiveElement: Sized {
 
     /// 将此元素的边界设置为平台窗口的窗口控制区域。
     /// [`Interactivity::window_control_area`] 的流式 API 等价物。
+    ///
+    /// **仅 Windows / Web 生效**，其它平台静默忽略；跨平台做法见 [`WindowControlArea`]。
     fn window_control_area(mut self, area: WindowControlArea) -> Self {
         self.interactivity().window_control_area(area);
         self
@@ -1196,18 +1243,6 @@ pub trait InteractiveElement: Sized {
 
 /// 希望使用需要状态的标准 RGPUI 交互功能的元素的 trait。
 pub trait StatefulInteractiveElement: InteractiveElement {
-    /// 设置此元素的无障碍角色。
-    ///
-    /// 参见[无障碍指南](crate::_accessibility)了解概述。
-    fn role(mut self, role: accesskit::Role) -> Self {
-        debug_assert!(
-            role != accesskit::Role::GenericContainer,
-            "GenericContainer is filtered out of the a11y tree and has no effect"
-        );
-        self.interactivity().override_role = Some(role);
-        self
-    }
-
     /// 设置此元素的无障碍标签。
     fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
         self.interactivity().aria.label = Some(label.into());
@@ -1270,6 +1305,24 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// 设置此元素的展开状态。
     fn aria_expanded(mut self, expanded: bool) -> Self {
         self.interactivity().aria.expanded = Some(expanded);
+        self
+    }
+
+    /// 设置此元素的禁用状态。
+    ///
+    /// 只影响无障碍树（辅助技术播报「不可用」），不改视觉样式与事件；
+    /// 组件侧仍需自己跳过交互（例如不注册点击监听、不进入焦点链）。
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
+    /// 设置此元素的实时区域类型。
+    ///
+    /// 用于内容会在无用户操作时变化的区域（通知、进度、日志）：
+    /// `Polite` 不打断当前朗读，`Assertive` 立即打断。
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
         self
     }
 
@@ -1808,6 +1861,9 @@ impl Element for Div {
 
         if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             scroll_handle.scroll_to_active_item();
+            // Retained P1b：滚动容器绘制即记录其共享版本号；偏移变化使引用视图过期。
+            // 子边界等每帧刷新不递增版本号（`ScrollHandleState::version` 约定）。
+            cx.note_state_read(&scroll_handle.version());
         }
 
         self.interactivity.prepaint(
@@ -1922,6 +1978,13 @@ impl Element for Div {
 
         let mut dom_style = DomStyle::from_bounds(bounds);
 
+        // 容器也输出文字颜色：子 `<span>` 自己会写 `color`（取自 `window.text_style()`，
+        // 已在父级 prepaint 的 `with_text_style` 内解析），这里再写一遍是给没有显式
+        // 颜色的后代（如 `<img>` 之外的裸节点、伪元素）保留 CSS 继承链。
+        if let Some(color) = style.text.color {
+            dom_style.color = Some(color);
+        }
+
         // 布局由 Taffy 完成，DOM 只负责绝对定位呈现，因此 Block/Flex/Grid 统一映射为 block。
         dom_style.display = match style.display {
             crate::Display::None => DomDisplay::None,
@@ -1981,7 +2044,8 @@ impl Element for Div {
             let max_width = widths.max();
             if max_width > Pixels::ZERO && !color.is_transparent() {
                 dom_style.border_color = Some(color);
-                dom_style.border_width = Some(max_width);
+                // 保留逐边宽度：border_b_1() 等单边样式在 DOM 里不能再被放大成整框。
+                dom_style.border_widths = widths;
                 dom_style.border_style = Some(style.border_style);
             }
         }
@@ -2068,6 +2132,10 @@ pub(crate) struct AriaProperties {
     pub(crate) column_index: Option<usize>,
     pub(crate) row_count: Option<usize>,
     pub(crate) column_count: Option<usize>,
+    /// 禁用态：辅助技术据此播报「灰化/不可用」，并让点击动作失去意义。
+    pub(crate) disabled: bool,
+    /// 实时区域类型：内容自行变化的区域（通知、进度）用它宣告播报策略。
+    pub(crate) live: Option<accesskit::Live>,
 }
 
 /// 交互状态结构体。驱动 `Div` 元素中所有通用交互功能。
@@ -2395,10 +2463,38 @@ impl Interactivity {
             let scroll_max = Point::from(padded_content_size - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
-            // Clamp scroll offset in case scroll max is smaller now (e.g., if children
-            // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
 
+            // DOM 模式下滚动位置由浏览器原生承载，浏览器才是权威：Rust 侧的
+            // `content_size` 只是 Taffy 估算（padding/子像素/绝对定位差异都会让
+            // 它与 `scrollHeight` 对不上）。若在这里按估算值 clamp，浏览器允许的
+            // 位置会被每帧拉回，表现就是「滚到底部自动回弹」。
+            #[cfg(feature = "dom-backend")]
+            let dom_owns_scroll = window.dom_builder_active();
+            #[cfg(not(feature = "dom-backend"))]
+            let dom_owns_scroll = false;
+
+            if dom_owns_scroll {
+                if scroll_to_bottom {
+                    scroll_offset.y = -scroll_max.y;
+                    let landed = *scroll_offset;
+                    if let Some(mut scroll_handle_state) = tracked_scroll_handle {
+                        scroll_handle_state.max_offset = scroll_max;
+                        scroll_handle_state.bounds = bounds;
+                        // `scroll_to_bottom` 是 Rust 主动滚动，需要推给浏览器。
+                        scroll_handle_state.dom_scroll_request = Some(landed);
+                    }
+                    return landed;
+                }
+                if let Some(mut scroll_handle_state) = tracked_scroll_handle {
+                    scroll_handle_state.max_offset = scroll_max;
+                    scroll_handle_state.bounds = bounds;
+                }
+                return *scroll_offset;
+            }
+
+            // Clamp scroll offset in case scroll max is smaller now (e.g., if children
+            // were removed or the bounds became larger).
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
             if scroll_to_bottom {
                 scroll_offset.y = -scroll_max.y;
@@ -2445,8 +2541,8 @@ impl Interactivity {
                 if let Some(debug_selector) = &self.debug_selector {
                     window
                         .next_frame
-                        .debug_bounds
-                        .insert(debug_selector.clone(), bounds);
+                        .debug_bounds_log
+                        .push((debug_selector.clone(), bounds));
                 }
 
                 self.paint_hover_group_handler(window, cx);
@@ -2823,10 +2919,10 @@ impl Interactivity {
                         let drag_state_type = drag.value.as_ref().type_id();
                         for (drop_state_type, listener) in &drop_listeners {
                             if *drop_state_type == drag_state_type {
-                                let drag = cx
-                                    .active_drag
-                                    .take()
-                                    .expect("checked for type drag state type above");
+                                let drag = invariant(
+                                    cx.active_drag.take(),
+                                    "checked for type drag state type above",
+                                );
 
                                 let mut can_drop = true;
                                 if let Some(predicate) = &can_drop_predicate {
@@ -3092,9 +3188,10 @@ impl Interactivity {
                     .clone();
 
                 let tooltip_is_hoverable = tooltip_builder.hoverable;
-                let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
-                    Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
-                });
+                let build_tooltip: Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>> =
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
+                    });
                 // Use bounds instead of testing hitbox since this is called during prepaint.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
@@ -3114,11 +3211,32 @@ impl Interactivity {
                 register_tooltip_mouse_handlers(
                     &active_tooltip,
                     self.tooltip_id,
-                    build_tooltip,
+                    build_tooltip.clone(),
                     check_is_hovered,
                     check_is_hovered_during_prepaint,
                     self.tooltip_show_delay,
                     window,
+                );
+
+                // 键盘聚焦同样要展开提示：焦点变化不派发鼠标事件，
+                // 上面的悬停状态机因此永远不会被唤醒，键盘用户看不到任何提示。
+                let shown_by_focus = element_state
+                    .tooltip_shown_by_focus
+                    .get_or_insert_with(Default::default)
+                    .clone();
+                let is_focused = self
+                    .tracked_focus_handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.is_focused(window));
+                let anchor = hitbox.bounds.bottom_center();
+                show_or_hide_tooltip_on_focus(
+                    is_focused,
+                    &active_tooltip,
+                    &build_tooltip,
+                    &shown_by_focus,
+                    anchor,
+                    window,
+                    cx,
                 );
             }
 
@@ -3220,6 +3338,14 @@ impl Interactivity {
         window: &mut Window,
         _cx: &mut App,
     ) {
+        // DOM 模式下滚轮由浏览器原生滚动承载（容器是 `overflow:auto`）。
+        // 这里若再改一次 `scroll_offset`，就会和原生滚动互相覆盖：每帧
+        // `update()` 按 Rust 侧的旧偏移回写 `scrollTop`，表现为滚动抖动/回弹。
+        #[cfg(feature = "dom-backend")]
+        if window.dom_builder_active() {
+            return;
+        }
+
         if let Some(scroll_offset) = self.scroll_offset.clone() {
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
@@ -3466,6 +3592,12 @@ impl Interactivity {
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
         }
+        if self.aria.disabled {
+            node.set_disabled();
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
+        }
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
         }
@@ -3494,6 +3626,8 @@ pub struct InteractiveElementState {
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    /// 提示是否由键盘焦点展开（用于失焦时精确收起，不影响悬停态）。
+    pub(crate) tooltip_shown_by_focus: Option<Rc<Cell<bool>>>,
 }
 
 /// 元素或包含它的分组是否被鼠标点击。
@@ -3576,6 +3710,48 @@ pub(crate) fn set_tooltip_on_window(
         Some(ActiveTooltip::WaitingForHide { tooltip, .. }) => tooltip.clone(),
     };
     Some(window.set_tooltip(tooltip))
+}
+
+/// 按焦点状态展开或收起元素的工具提示。
+///
+/// 与鼠标路径共用 `active_tooltip` 状态：聚焦时立刻构建（不等悬停延时），
+/// 失焦时收起。`shown_by_focus` 保证同一段焦点期间只构建一次视图。
+fn show_or_hide_tooltip_on_focus(
+    is_focused: bool,
+    active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+    shown_by_focus: &Rc<Cell<bool>>,
+    anchor: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !is_focused {
+        if shown_by_focus.replace(false) {
+            clear_active_tooltip(active_tooltip, window);
+        }
+        return;
+    }
+    if shown_by_focus.get() {
+        return;
+    }
+    let Some((view, is_hoverable)) = build_tooltip(window, cx) else {
+        return;
+    };
+    shown_by_focus.set(true);
+    *active_tooltip.borrow_mut() = Some(ActiveTooltip::Visible {
+        tooltip: AnyTooltip {
+            view,
+            mouse_position: anchor,
+            // 焦点期间保持可见；失焦由本函数的另一分支主动清除。
+            check_visible_and_update: Rc::new({
+                let shown_by_focus = shown_by_focus.clone();
+                move |_, _, _| shown_by_focus.get()
+            }),
+        },
+        is_hoverable,
+    });
+    // 本帧的 `set_tooltip_on_window` 已经过去，需要再来一帧把提示挂上窗口。
+    window.refresh();
 }
 
 pub(crate) fn register_tooltip_mouse_handlers(
@@ -3863,7 +4039,11 @@ impl GroupHitboxes {
     }
 
     pub fn pop(name: &SharedString, cx: &mut App) {
-        cx.default_global::<Self>().0.get_mut(name).unwrap().pop();
+        invariant(
+            cx.default_global::<Self>().0.get_mut(name),
+            "hitbox stack must exist",
+        )
+        .pop();
     }
 }
 
@@ -4046,6 +4226,16 @@ struct ScrollHandleState {
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
+    /// 外部显式请求的偏移量：在下一次 prepaint 中落地，保证布局与绘制同步更新。
+    requested_offset: Option<Point<Pixels>>,
+    /// DOM 后端专用：Rust 侧主动请求的滚动位置，等待下一帧写入浏览器 `scrollTop`。
+    ///
+    /// 浏览器原生滚动（`scroll` 事件 → `dispatch_dom_scroll`）只更新 `offset`，
+    /// **不设置**此字段。否则每帧都会拿上一帧的 `offset` 去覆盖浏览器刚滚到的位置，
+    /// 表现就是「滚动被拉回 / 滚到底部自动回弹」。
+    dom_scroll_request: Option<Point<Pixels>>,
+    /// 共享状态版本号（Retained P1b）：语义写入递增；每帧重建子边界等刷新不递增。
+    version: crate::fast::dependencies::StateVersion,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -4081,6 +4271,11 @@ impl ScrollHandle {
     /// 获取当前滚动偏移量。
     pub fn offset(&self) -> Point<Pixels> {
         *self.0.borrow().offset.borrow()
+    }
+
+    /// 获取共享状态版本号（Retained 依赖追踪用；记录后递增即视图过期）。
+    pub(crate) fn version(&self) -> crate::fast::dependencies::StateVersion {
+        self.0.borrow().version.clone()
     }
 
     /// 获取最大滚动偏移量。
@@ -4139,6 +4334,7 @@ impl ScrollHandle {
     /// 更新 [ScrollHandleState] 的活动项，以便在预绘制时滚动到
     pub fn scroll_to_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
+        state.version.bump();
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::default(),
@@ -4149,6 +4345,7 @@ impl ScrollHandle {
     /// 此方法滚动最小量以确保子元素是第一个可见元素
     pub fn scroll_to_top_of_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
+        state.version.bump();
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::Top,
@@ -4159,11 +4356,24 @@ impl ScrollHandle {
     fn scroll_to_active_item(&self) {
         let mut state = self.0.borrow_mut();
 
+        // 外部显式请求的偏移先落地（键盘跟随光标、程序化翻页）。
+        // 放在 prepaint 里做，绘制偏移与布局偏移才会在同一帧更新。
+        if let Some(requested) = state.requested_offset.take() {
+            *state.offset.borrow_mut() = requested;
+            // DOM 后端：Rust 主动滚动需要同步给浏览器。
+            #[cfg(feature = "dom-backend")]
+            {
+                state.dom_scroll_request = Some(requested);
+            }
+        }
+
         let Some(active_item) = state.active_item else {
             return;
         };
 
-        let active_item = match state.child_bounds.get(active_item.index) {
+        // 先拷贝 bounds：后面要写 `state.dom_scroll_request`，不能再持有 `child_bounds` 的借用。
+        let active_bounds = state.child_bounds.get(active_item.index).copied();
+        let active_item = match active_bounds {
             Some(bounds) => {
                 let mut scroll_offset = state.offset.borrow_mut();
 
@@ -4197,6 +4407,15 @@ impl ScrollHandle {
                         scroll_offset.x = state.bounds.right() - bounds.right();
                     }
                 }
+
+                // 定位改动了偏移：DOM 模式下要把结果推回浏览器。
+                #[cfg(feature = "dom-backend")]
+                let landed = *scroll_offset;
+                drop(scroll_offset);
+                #[cfg(feature = "dom-backend")]
+                {
+                    state.dom_scroll_request = Some(landed);
+                }
                 None
             }
             None => Some(active_item),
@@ -4207,14 +4426,42 @@ impl ScrollHandle {
     /// 滚动到底部。
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
+        state.version.bump();
         state.scroll_to_bottom = true;
     }
 
     /// 显式设置偏移量。偏移量是父容器左上角到第一个子元素左上角的距离。
     /// 随着向下滚动，偏移量变得更负。
+    ///
+    /// 注意：这里只写共享状态，保留渲染下滚动容器不会重新 prepaint，
+    /// 视觉上可能不更新。需要「立刻滚过去」时用 [`Self::request_offset`]。
     pub fn set_offset(&self, mut position: Point<Pixels>) {
         let state = self.0.borrow();
+        // 相同值写入不递增：调用方常在每帧同步偏移量，无变化即无过期。
+        state.version.bump_if(*state.offset.borrow() != position);
         *state.offset.borrow_mut() = position;
+    }
+
+    /// 请求在下一次 prepaint 时把偏移量设置为给定值。
+    ///
+    /// 与 [`Self::set_offset`] 的区别：请求会在滚动容器 prepaint 阶段落地，
+    /// 于是「布局偏移」和「绘制偏移」在同一帧一起更新，保留渲染下也能立刻看到结果
+    /// （键盘输入跟随光标、程序化翻页等场景需要这个语义）。
+    pub fn request_offset(&self, position: Point<Pixels>) {
+        let mut state = self.0.borrow_mut();
+        state.version.bump();
+        state.requested_offset = Some(position);
+        // DOM 后端：这是 Rust 主动滚动，必须同步给浏览器。
+        #[cfg(feature = "dom-backend")]
+        {
+            state.dom_scroll_request = Some(position);
+        }
+    }
+
+    /// 取出待写入浏览器的滚动请求（DOM 后端每帧消费一次）。
+    #[cfg(feature = "dom-backend")]
+    pub fn take_dom_scroll_request(&self) -> Option<Point<Pixels>> {
+        self.0.borrow_mut().dom_scroll_request.take()
     }
 
     /// 获取逻辑滚动顶部，基于子元素索引和像素偏移量。
@@ -4262,6 +4509,21 @@ mod tests {
     };
     use std::rc::Weak;
 
+    /// 无障碍语义：角色与行列索引写入 AccessKit 节点。
+    #[test]
+    fn a11y_role_and_indices_are_written() {
+        use accesskit::Node;
+        let element = div()
+            .id("cell")
+            .role(accesskit::Role::Cell)
+            .aria_row_index(2)
+            .aria_column_index(3);
+        assert_eq!(element.a11y_role(), Some(accesskit::Role::Cell));
+        let mut node = Node::new(accesskit::Role::GenericContainer);
+        element.write_a11y_info(&mut node);
+        assert_eq!(node.row_index(), Some(2));
+        assert_eq!(node.column_index(), Some(3));
+    }
     struct TestTooltipView;
 
     impl Render for TestTooltipView {
@@ -4408,6 +4670,47 @@ mod tests {
         assert_eq!(handle.offset().y, px(-25.));
     }
 
+    /// Retained P1b：语义写入递增版本号，相同值写入与 prepaint 应用不递增。
+    #[test]
+    fn scroll_handle_version_bumps_on_semantic_writes() {
+        let handle = ScrollHandle::new();
+        let baseline = handle.version().get();
+
+        // 初始偏移即原点：相同值写入不递增。
+        handle.set_offset(Point::default());
+        assert_eq!(handle.version().get(), baseline);
+
+        handle.set_offset(point(px(0.), px(-10.)));
+        assert_eq!(handle.version().get(), baseline + 1);
+
+        handle.scroll_to_bottom();
+        assert_eq!(handle.version().get(), baseline + 2);
+
+        // prepaint 应用待定滚动是意图的落实，不另递增。
+        handle.scroll_to_active_item();
+        assert_eq!(handle.version().get(), baseline + 2);
+    }
+
+    /// `request_offset` 只登记意图，偏移量在 prepaint 阶段才落地；
+    /// 这样保留渲染下布局偏移与绘制偏移会一起更新。
+    #[test]
+    fn scroll_handle_request_offset_applies_during_prepaint() {
+        let handle = ScrollHandle::new();
+        let baseline = handle.version().get();
+
+        handle.request_offset(point(px(0.), px(-120.)));
+        assert_eq!(handle.version().get(), baseline + 1);
+        assert_eq!(handle.offset().y, px(0.), "请求阶段不应直接改偏移");
+
+        handle.scroll_to_active_item();
+        assert_eq!(handle.offset().y, px(-120.));
+
+        // 请求是一次性的：再次应用不会重复生效。
+        handle.set_offset(Point::default());
+        handle.scroll_to_active_item();
+        assert_eq!(handle.offset().y, px(0.));
+    }
+
     fn setup_tooltip_owner_test(
         show_delay_override: Option<Duration>,
     ) -> (
@@ -4475,6 +4778,97 @@ mod tests {
         drop(active_tooltip);
 
         assert!(weak_active_tooltip.upgrade().is_none());
+    }
+
+    /// 提示所有者视图：目标 div 同时挂提示与焦点句柄。
+    struct FocusTooltipOwner {
+        captured_active_tooltip: CapturedActiveTooltip,
+        handle: FocusHandle,
+    }
+
+    impl Render for FocusTooltipOwner {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            TooltipCaptureElement {
+                child: div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("target")
+                            .w(px(50.))
+                            .h(px(50.))
+                            .tooltip(|_, cx| cx.new(|_| TestTooltipView).into())
+                            .track_focus(&self.handle.clone().tab_stop(true))
+                            .into_any_element(),
+                    )
+                    .into_any_element(),
+                captured_active_tooltip: self.captured_active_tooltip.clone(),
+            }
+        }
+    }
+
+    /// 键盘聚焦要展开提示，失焦要收起。
+    ///
+    /// 回归测试：提示原先只由鼠标移动事件驱动，键盘用户既看不到也等不到。
+    #[test]
+    fn tooltip_shows_on_focus_and_hides_on_blur() {
+        let mut test_app = TestAppContext::single();
+        let (handle, other) = test_app.update(|cx| (cx.focus_handle(), cx.focus_handle()));
+        let captured_active_tooltip: CapturedActiveTooltip = Rc::new(RefCell::new(None));
+        let window = test_app.add_window({
+            let captured_active_tooltip = captured_active_tooltip.clone();
+            let handle = handle.clone();
+            move |_, _| FocusTooltipOwner {
+                captured_active_tooltip,
+                handle,
+            }
+        });
+        let any_window = window.into();
+
+        let draw = |test_app: &mut TestAppContext| {
+            test_app
+                .update_window(any_window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+        };
+        draw(&mut test_app);
+
+        test_app
+            .update_window(any_window, |_, window, cx| {
+                window.focus(&handle, cx);
+            })
+            .unwrap();
+        // 聚焦那一帧只完成了提示构建，还要一帧才挂到窗口上。
+        draw(&mut test_app);
+        draw(&mut test_app);
+
+        let active = captured_active_tooltip
+            .borrow()
+            .clone()
+            .and_then(|weak| weak.upgrade())
+            .expect("聚焦后应持有活动提示");
+        assert!(
+            matches!(
+                active.borrow().as_ref(),
+                Some(ActiveTooltip::Visible { .. })
+            ),
+            "键盘聚焦要立刻展开提示（不等悬停延时）"
+        );
+
+        test_app
+            .update_window(any_window, |_, window, cx| {
+                window.focus(&other, cx);
+            })
+            .unwrap();
+        draw(&mut test_app);
+
+        let active = captured_active_tooltip
+            .borrow()
+            .clone()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        assert!(active.borrow().is_none(), "失焦后提示要收起");
     }
 
     struct HoverListenerLayoutTestView {

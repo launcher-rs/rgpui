@@ -10,15 +10,15 @@ use rgpui::tabs::{Tab, TabBar};
 use rgpui::{
     ActiveTheme, AnyElement, App, AppContext, Axis, AxisExt, BoxShadow, Button, ButtonVariants,
     Context, DefiniteLength, Entity, FocusHandle, Focusable, IconName, InteractiveElement,
-    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ScrollHandle, SharedString, Sizable, StatefulInteractiveElement,
-    Styled, Window, WindowBackgroundAppearance, WindowOptions, actions, div, h_flex, hsla, point,
-    prelude::*, px, rgb, rgba, v_flex,
+    IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString, Sizable,
+    StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowOptions, actions,
+    div, h_flex, hsla, point, prelude::*, px, rgb, rgba, v_flex,
 };
 use rgpui_platform::application;
 use rgpui_term::{
-    Clear, Copy, Event, InputOrigin, Paste, SelectAll, Terminal, TerminalBuilder, TerminalConfig,
-    TerminalContent, TerminalMiddleware, TerminalView, TextStyle, ThemeManager,
+    Clear, Copy, Event, InputOrigin, Paste, SearchStatus, SelectAll, Terminal, TerminalBuilder,
+    TerminalConfig, TerminalContent, TerminalMiddleware, TerminalView, TextStyle, ThemeManager,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -46,7 +46,8 @@ actions!(
         SaveWorkspace,
         RestoreWorkspace,
         ToggleSearch,
-        DumpText
+        DumpText,
+        ToggleTermSearch
     ]
 );
 
@@ -61,6 +62,8 @@ const SIDEBAR_HEADER_LEFT_PADDING: f32 = 68.0;
 const TEXT_PRIMARY: u32 = 0xd8d8d8;
 const TEXT_SUBTLE: u32 = 0xa6a6a6;
 const TEXT_FAINT: u32 = 0x5a5a5a;
+// 搜索无匹配 / 正则非法的提示色
+const TEXT_WARN: u32 = 0xe06c75;
 
 const SURFACE_SIDEBAR: u32 = 0x202020;
 const BORDER_SOFT: u32 = 0x3a3a3a;
@@ -175,6 +178,7 @@ fn platform_keybindings() -> Vec<KeyBinding> {
             KeyBinding::new("cmd-v", Paste, Some("Terminal")),
             KeyBinding::new("cmd-a", SelectAll, Some("Terminal")),
             KeyBinding::new("cmd-k", Clear, Some("Terminal")),
+            KeyBinding::new("cmd-f", ToggleTermSearch, Some("Terminal")),
             KeyBinding::new("cmd-t", NewTab, None),
             KeyBinding::new("cmd-w", CloseTab, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
@@ -191,6 +195,7 @@ fn platform_keybindings() -> Vec<KeyBinding> {
             KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
             KeyBinding::new("ctrl-shift-a", SelectAll, Some("Terminal")),
             KeyBinding::new("ctrl-shift-k", Clear, Some("Terminal")),
+            KeyBinding::new("ctrl-f", ToggleTermSearch, Some("Terminal")),
             KeyBinding::new("ctrl-shift-t", NewTab, None),
             KeyBinding::new("ctrl-shift-w", CloseTab, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
@@ -301,7 +306,7 @@ fn main() {
         // Initialize theme manager with config
         let terminal_config =
             TerminalConfig::load_or_create().unwrap_or_else(|_| TerminalConfig::default());
-        let theme_manager = ThemeManager::new(Some(terminal_config.theme.clone()));
+        let theme_manager = ThemeManager::new(Some(terminal_config.theme));
         cx.set_global(theme_manager);
 
         let background_appearance = if ENABLE_BLUR {
@@ -375,6 +380,9 @@ fn main() {
                     selected_theme: "One Dark".into(),
                     search_visible: false,
                     search_query: String::new(),
+                    term_search_visible: false,
+                    term_search_query: String::new(),
+                    term_search_regex: false,
                     favorites,
                     recent_dirs,
                     saved_workspaces,
@@ -565,6 +573,11 @@ struct AgentTermApp {
     // Search
     search_visible: bool,
     search_query: String,
+    // 终端内容搜索（Ctrl/Cmd+F 呼出，与侧栏会话过滤无关）
+    term_search_visible: bool,
+    term_search_query: String,
+    // 关键词是否按正则处理；默认关闭（字面量），Alt+R 切换
+    term_search_regex: bool,
     // Favorites
     favorites: FavoritesData,
     // Recent directories
@@ -695,6 +708,12 @@ impl AgentTermApp {
                         }
                     }
                     cx.notify();
+                }
+                // OSC 8 超链接：Ctrl/Cmd+点击交给系统浏览器打开，只放行 http(s)
+                Event::HyperlinkClick(uri)
+                    if uri.starts_with("http://") || uri.starts_with("https://") =>
+                {
+                    cx.open_url(uri);
                 }
                 _ => {}
             },
@@ -882,6 +901,253 @@ impl AgentTermApp {
         // Also dump full text
         let text = terminal.get_all_text();
         eprintln!("=== Terminal Full Text ===\n{}\n=== End ===", text);
+    }
+
+    /// 当前活动面板所属的终端实体。
+    fn active_terminal(&self) -> Option<Entity<Terminal>> {
+        let tab = self.tabs.get(self.active_tab_index)?;
+        tab.root.find_terminal(self.active_pane_id).cloned()
+    }
+
+    /// 开/关终端内容搜索条；打开时焦点移到根视图，按键归搜索条。
+    fn on_toggle_term_search(
+        &mut self,
+        _: &ToggleTermSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.term_search_visible {
+            self.close_term_search(window, cx);
+        } else {
+            self.term_search_visible = true;
+            self.term_search_query.clear();
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// 关闭搜索条并清空当前终端的搜索状态与高亮。
+    fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.term_search_visible = false;
+        self.term_search_query.clear();
+        if let Some(terminal) = self.active_terminal() {
+            terminal.update(cx, |terminal, _| terminal.clear_search());
+        }
+        // 焦点交还终端视图，后续按键恢复直送 PTY
+        if let Some(tab) = self.tabs.get(self.active_tab_index) {
+            let view = tab.root.first_terminal_view();
+            view.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 把搜索条里的查询词下发给活动终端（增量重算首个匹配）。
+    ///
+    /// 默认走字面量入口：用户输入的 `.` `(` `[` 就是它本身，不会被当成正则元字符；
+    /// 按 Alt+R 切到正则模式后才交给 `Terminal::search`。
+    fn apply_term_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.term_search_query.clone();
+        let regex = self.term_search_regex;
+        if let Some(terminal) = self.active_terminal() {
+            terminal.update(cx, |terminal, _| {
+                if regex {
+                    terminal.search(&query);
+                } else {
+                    terminal.search_literal(&query);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// 当前活动终端的搜索状态（非法 / 无匹配 / 命中 / 未激活）。
+    fn term_search_status(&self, cx: &App) -> SearchStatus {
+        self.active_terminal()
+            .map(|terminal| terminal.read(cx).search_status())
+            .unwrap_or(SearchStatus::Idle)
+    }
+
+    /// 搜索状态的中文提示（搜索条右侧回显，区分「非法正则」与「无匹配」）。
+    fn term_search_status_text(&self, cx: &App) -> Cow<'static, str> {
+        match self.term_search_status(cx) {
+            SearchStatus::Idle => Cow::from(""),
+            SearchStatus::Invalid => Cow::from("正则非法"),
+            SearchStatus::NotFound => Cow::from("无匹配"),
+            SearchStatus::Matched => Cow::from("已命中"),
+        }
+    }
+
+    /// 搜索条打开期间的按键路由：可打印字符进查询词，Enter/Shift+Enter 跳匹配，
+    /// Esc 关闭。根视图持有焦点，这些键不会到达终端。
+    fn on_term_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.term_search_visible {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = &keystroke.modifiers;
+        match keystroke.key.as_str() {
+            "escape" => self.close_term_search(window, cx),
+            "return" => {
+                if let Some(terminal) = self.active_terminal() {
+                    terminal.update(cx, |terminal, _| {
+                        if modifiers.shift {
+                            terminal.search_previous();
+                        } else {
+                            terminal.search_next();
+                        }
+                    });
+                }
+            }
+            "backspace" => {
+                if self.term_search_query.pop().is_some() {
+                    self.apply_term_search(cx);
+                }
+            }
+            "space" => {
+                self.term_search_query.push(' ');
+                self.apply_term_search(cx);
+            }
+            // Alt+R 切换字面量 / 正则模式，切换后立刻按新模式重算
+            "r" if modifiers.alt => {
+                self.term_search_regex = !self.term_search_regex;
+                self.apply_term_search(cx);
+            }
+            key => {
+                if key.chars().count() == 1
+                    && !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.platform
+                {
+                    self.term_search_query.push_str(key);
+                    self.apply_term_search(cx);
+                }
+            }
+        }
+    }
+
+    /// 渲染悬浮在终端区右上角的搜索条。
+    fn render_term_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("term-search-bar")
+            .absolute()
+            .top(px(24.0))
+            .right(px(24.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgba(0x202020ee))
+            .border_1()
+            .border_color(rgba(rgba_u32(BORDER_SOFT, 0.4)))
+            .child(div().text_sm().text_color(rgb(TEXT_FAINT)).child("⌕"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(if self.term_search_query.is_empty() {
+                        rgb(TEXT_FAINT)
+                    } else {
+                        rgb(TEXT_PRIMARY)
+                    })
+                    .child(if self.term_search_query.is_empty() {
+                        "搜索终端内容…（Alt+R 切换字面/正则，Esc 关闭）".to_string()
+                    } else {
+                        format!("{}▏", self.term_search_query)
+                    }),
+            )
+            .child(
+                div()
+                    .id("term-search-prev")
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(TEXT_SUBTLE))
+                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                    .child("↑")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(terminal) = this.active_terminal() {
+                                terminal.update(cx, |terminal, _| terminal.search_previous());
+                            }
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("term-search-next")
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(TEXT_SUBTLE))
+                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                    .child("↓")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(terminal) = this.active_terminal() {
+                                terminal.update(cx, |terminal, _| terminal.search_next());
+                            }
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("term-search-mode")
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .text_sm()
+                    .bg(if self.term_search_regex {
+                        rgb(TEXT_FAINT)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_color(if self.term_search_regex {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_SUBTLE)
+                    })
+                    .child(if self.term_search_regex {
+                        "正则"
+                    } else {
+                        "字面"
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.term_search_regex = !this.term_search_regex;
+                            this.apply_term_search(cx);
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(if self.term_search_status(cx) == SearchStatus::Matched {
+                        rgb(TEXT_SUBTLE)
+                    } else {
+                        rgb(TEXT_WARN)
+                    })
+                    .child(self.term_search_status_text(cx)),
+            )
+            .child(
+                div()
+                    .id("term-search-close")
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(TEXT_SUBTLE))
+                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                    .child("×")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close_term_search(window, cx)),
+                    ),
+            )
     }
 
     fn split_active_pane(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
@@ -1676,7 +1942,7 @@ impl AgentTermApp {
                 let mut menu = div();
                 for theme_name in available_themes {
                     let is_selected = theme_name == self.selected_theme.as_ref();
-                    let theme_name_shared: SharedString = theme_name.clone().into();
+                    let theme_name_shared: SharedString = theme_name.into();
                     menu = menu.child(
                         div()
                             .px(px(12.0))
@@ -1704,7 +1970,7 @@ impl AgentTermApp {
                                     .when(is_selected, |s| {
                                         s.font_weight(rgpui::FontWeight::SEMIBOLD)
                                     })
-                                    .child(theme_name.clone()),
+                                    .child(theme_name_shared),
                             )
                             .when(is_selected, |el| {
                                 el.child(div().text_xs().text_color(rgb(TEXT_PRIMARY)).child("✓"))
@@ -1946,7 +2212,7 @@ impl AgentTermApp {
                                                 .text_color(rgb(TEXT_PRIMARY))
                                                 .overflow_x_hidden()
                                                 .max_w(px(120.0))
-                                                .child(name.clone()),
+                                                .child(name),
                                         ),
                                 )
                                 .child(
@@ -2056,6 +2322,9 @@ impl AgentTermApp {
                         .child(pane_el),
                 )
             })
+            .when(self.term_search_visible, |el| {
+                el.child(self.render_term_search_bar(cx))
+            })
             .when(self.tabs.is_empty(), |el| {
                 el.flex()
                     .items_center()
@@ -2159,6 +2428,8 @@ impl Render for AgentTermApp {
                     .on_action(cx.listener(Self::on_split_right))
                     .on_action(cx.listener(Self::on_split_down))
                     .on_action(cx.listener(Self::on_dump_text))
+                    .on_action(cx.listener(Self::on_toggle_term_search))
+                    .on_key_down(cx.listener(Self::on_term_search_key))
                     .on_mouse_move(cx.listener(Self::update_resize_drag))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::stop_resize_drag))
                     .child(self.render_terminal_container(window, cx))

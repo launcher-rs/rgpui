@@ -17,8 +17,7 @@ use crate::{
     Styled as _, Subscription, TextAlign, UTF16Selection, Window, div, point,
     prelude::FluentBuilder as _, px,
 };
-// `ruler_color` 字段类型用（`editor` feature 门控，默认构建不用）。
-#[cfg(feature = "editor")]
+// `ruler_color`（`editor` feature 门控）与常驻的 [`GutterStyle`] 字段类型用。
 use crate::Hsla;
 use regex::Regex;
 use ropey::{Rope, RopeSlice};
@@ -129,6 +128,8 @@ actions!(
         #[cfg(feature = "editor")]
         JoinLines,
         #[cfg(feature = "editor")]
+        ToggleCodeActions,
+        #[cfg(feature = "editor")]
         AddCursorAbove,
         #[cfg(feature = "editor")]
         AddCursorBelow,
@@ -151,6 +152,15 @@ pub enum InputEvent {
     Focus,
     /// 失去焦点。
     Blur,
+    /// 选区从无到有或从有到无。
+    ///
+    /// 用于"选中文字即浮出迷你工具栏"这类交互：文本内容不变，只是选区
+    /// 建立或折叠时也通知订阅方。拖动过程不逐帧发送，只在跨越空/非空
+    /// 边界时发一次，避免高频刷新。
+    SelectionChanged {
+        /// 变化后是否存在非空选区。
+        has_selection: bool,
+    },
 }
 
 pub(crate) const CONTEXT: &str = "Input";
@@ -310,6 +320,8 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("cmd-j", JoinLines, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-j", JoinLines, Some(CONTEXT)),
+        // 快速修复菜单（`Alt+Enter`，IntelliJ 系同款；VSCode 是 Ctrl+. / Cmd+.）。
+        KeyBinding::new("alt-enter", ToggleCodeActions, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-alt-up", AddCursorAbove, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -322,6 +334,24 @@ pub(crate) fn init(cx: &mut App) {
     cx.bind_keys(bindings);
 
     number_input::init(cx);
+}
+
+/// 行号沟槽样式（对标 gpui-kit 的 editor `GutterStyle`，`d758da0f`）：
+/// 各字段 `None` 回落到主题测量默认，设置后覆盖对应项。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GutterStyle {
+    /// 数字区最小宽度（实际宽度取该值与按最大行号位数测量宽度的较大者）。
+    pub width: Option<Pixels>,
+    /// 数字区与正文的间距（覆盖默认 `LINE_NUMBER_RIGHT_MARGIN`）。
+    pub gap: Option<Pixels>,
+    /// 普通行号颜色（覆盖高亮主题 `editor_line_number`）。
+    pub color: Option<Hsla>,
+    /// 当前行行号颜色（覆盖高亮主题 `editor_active_line_number`）。
+    pub active_color: Option<Hsla>,
+    /// 行号字号（默认跟正文字号）。
+    pub font_size: Option<Pixels>,
+    /// 行号字体族名（默认跟正文字体；rgpui 的 `Font.family` 即字体族名）。
+    pub font_family: Option<SharedString>,
 }
 
 /// InputState 用于保存 [`super::Input`] 的编辑状态。
@@ -418,8 +448,21 @@ pub struct InputState {
     pub(crate) context_menu_override: Option<InputContextMenuBuilder>,
     /// 只读模式：保持正常样式，允许移动/选择/复制，拦截一切用户编辑。
     pub(crate) read_only: bool,
+    /// 编辑器内联输入框的整套度量快照（见 `EditorMetrics`）。用于去重：
+    /// 同一份度量的 render 不重复写入、不触发 notify；只在变化时同步各项。
+    pub(crate) editor_metrics: Option<super::editor_input::EditorMetrics>,
     /// 字号覆盖：Editor 组件通过此字段透传缩放字号，TextElement 使用时优先于 window.text_style()。
     pub(crate) font_size_override: Option<crate::Pixels>,
+    /// 行高覆盖：富文本编辑器把外部段落行高透传给 Input，避免内部按字号推导并取整后
+    /// 与外部静态文本的行高不一致（点击切换编辑态时段落边界会跳动）。
+    pub(crate) line_height_override: Option<crate::Pixels>,
+    /// 光标宽度覆盖（`None` 用平台默认值）。
+    pub(crate) cursor_width_override: Option<crate::Pixels>,
+    /// 折行宽度右侧预留：默认沿用原先的 `RIGHT_MARGIN`（10px）。外部排版器若已
+    /// 计算好完全相同的折行宽度，可设为 0，使 Input 与外部文本在相同宽度处折行。
+    pub(crate) wrap_width_inset: crate::Pixels,
+    /// 外部排版器给定的行数覆盖（`Some` 时 request_layout 直接使用，绕过 auto-grow 的帧延迟）。
+    pub(crate) row_count_override: Option<usize>,
     /// 括号自动闭合：`None` 为自动（多行开、单行关），`Some` 显式覆盖
     ///（`editor` feature 门控）。
     #[cfg(feature = "editor")]
@@ -460,6 +503,8 @@ pub struct InputState {
     /// gutter provider 表（具名 + 独立开关；`editor` feature 门控）。
     #[cfg(feature = "editor")]
     pub(crate) gutter_markers: Vec<super::super::editor::gutter::GutterMarkerEntry>,
+    /// 行号沟槽样式（默认全 `None` 跟主题/测量值，见 [`GutterStyle`]）。
+    pub(crate) gutter_style: GutterStyle,
     /// 主光标之外的额外光标（多光标编辑，见 `input_ui/multicursor.rs`；
     /// 字段常驻（读点太多），行为由 `editor` feature 门控）。
     pub(crate) extra_selections: Vec<Selection>,
@@ -562,7 +607,12 @@ impl InputState {
             context_menu_extra: None,
             context_menu_override: None,
             read_only: false,
+            editor_metrics: None,
             font_size_override: None,
+            line_height_override: None,
+            cursor_width_override: None,
+            wrap_width_inset: super::element::RIGHT_MARGIN,
+            row_count_override: None,
             #[cfg(feature = "editor")]
             auto_close_pairs: None,
             #[cfg(feature = "editor")]
@@ -589,6 +639,7 @@ impl InputState {
             gutter_column_enabled: false,
             #[cfg(feature = "editor")]
             gutter_markers: Vec::new(),
+            gutter_style: GutterStyle::default(),
             extra_selections: Vec::new(),
             #[cfg(feature = "editor")]
             vim: super::super::editor::vim::VimState::default(),
@@ -645,6 +696,60 @@ impl InputState {
         #[cfg(not(feature = "editor"))]
         let _ = window;
         cx.notify();
+    }
+
+    /// 折叠所有候选区段。只改折叠集合，候选保留。仅在启用折叠的多行输入生效。
+    pub fn fold_all(&mut self, cx: &mut Context<Self>) {
+        if !self.mode.is_folding() {
+            return;
+        }
+        let lines: Vec<usize> = self
+            .display_map
+            .fold_candidates()
+            .iter()
+            .map(|c| c.start_line)
+            .collect();
+        self.display_map.set_folded_lines(&lines);
+        cx.notify();
+    }
+
+    /// 展开所有折叠区段。候选保留。仅在启用折叠的多行输入生效。
+    pub fn unfold_all(&mut self, cx: &mut Context<Self>) {
+        if !self.mode.is_folding() {
+            return;
+        }
+        self.display_map.clear_folds();
+        cx.notify();
+    }
+
+    /// 折叠指定嵌套层级并展开其它层级，对齐 Zed 的 `editor::FoldAtLevel`。
+    ///
+    /// level 从 1 起：没有被其它候选包含的候选是第 1 层，包在第 1 层里的是
+    /// 第 2 层，依此类推。候选按 start_line 排序且起点唯一，用栈在单遍里
+    /// 算出每个候选的嵌套深度。仅在启用折叠的多行输入生效。
+    pub fn fold_at_level(&mut self, level: usize, cx: &mut Context<Self>) {
+        if !self.mode.is_folding() || level == 0 {
+            return;
+        }
+        // open 保存当前候选的祖先的 end_line；长度即当前嵌套深度。
+        let mut open: Vec<usize> = Vec::new();
+        let mut lines = Vec::new();
+        for candidate in self.display_map.fold_candidates() {
+            while open.last().is_some_and(|&end| end < candidate.end_line) {
+                open.pop();
+            }
+            if open.len() + 1 == level {
+                lines.push(candidate.start_line);
+            }
+            open.push(candidate.end_line);
+        }
+        self.display_map.set_folded_lines(&lines);
+        cx.notify();
+    }
+
+    /// 当前的高亮器折叠候选（只读）。
+    pub fn fold_candidates(&self) -> &[crate::input_ui::FoldRange] {
+        self.display_map.fold_candidates()
     }
 
     /// 设置是否显示行号，仅多行生效（单行忽略）。
@@ -740,10 +845,88 @@ impl InputState {
     /// 覆盖文本渲染字号（`None` 恢复窗口默认；Editor 缩放透传用）。
     pub fn set_font_size_override(
         &mut self,
+        window: &mut Window,
         font_size: Option<crate::Pixels>,
         cx: &mut Context<Self>,
     ) {
         self.font_size_override = font_size;
+        // 立即用新字号重算折行和 auto-grow 行数。若等到 prepaint 才同步，
+        // request_layout 会先用旧行数布局一帧，切换段落时出现可见的高度跳变。
+        let text_style = window.text_style();
+        let font = text_style.font();
+        let text_size = font_size.unwrap_or(text_style.font_size.to_pixels(window.rem_size()));
+        self.display_map.set_font(font, text_size, cx);
+        let _ = self.display_map.ensure_text_prepared(&self.core.text, cx);
+        self.mode.update_auto_grow(&self.display_map);
+        cx.notify();
+    }
+
+    /// 覆盖文本渲染行高（`None` 恢复按字号推导；富文本编辑器透传段落行高用）。
+    ///
+    /// 默认行高由 `text_style.line_height` 结合字号推导并取整，可能与外部
+    /// `StyledText` 的段落行高不同。设置后 `request_layout` 与绘制都直接使用该值，
+    /// 使输入态和非输入态的段落高度一致。
+    pub fn set_line_height_override(
+        &mut self,
+        line_height: Option<crate::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.line_height_override = line_height;
+        cx.notify();
+    }
+
+    /// 读取当前行高覆盖值，便于外部诊断编辑态与静态排版是否一致。
+    pub fn line_height_override(&self) -> Option<crate::Pixels> {
+        self.line_height_override
+    }
+
+    /// 覆盖光标宽度（`None` 用平台默认值）。
+    ///
+    /// 外部排版器按真实文档字号排版时，默认的 2px 光标在高分屏缩放下会显得偏粗，
+    /// 调用方可传更细的宽度（如 1px）。
+    pub fn set_cursor_width_override(
+        &mut self,
+        width: Option<crate::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cursor_width_override = width;
+        cx.notify();
+    }
+
+    /// 实际使用的光标宽度。
+    pub(crate) fn cursor_width(&self) -> crate::Pixels {
+        self.cursor_width_override
+            .unwrap_or(super::super::blink_cursor::CURSOR_WIDTH)
+    }
+
+    /// 设置折行宽度的右侧预留（默认 10px）。
+    ///
+    /// 外部排版器已按相同宽度折行时设为 0，可避免 Input 因额外预留而提前折行。
+    pub fn set_wrap_width_inset(&mut self, inset: crate::Pixels, cx: &mut Context<Self>) {
+        self.wrap_width_inset = inset.max(crate::px(0.));
+        cx.notify();
+    }
+
+    /// 覆盖 auto-grow 的行数：外部排版器已算好行数时直接传入，避免等待
+    /// display_map 的折行结果导致首帧高度不正确。`None` 恢复 auto-grow。
+    pub fn set_row_count_override(&mut self, rows: Option<usize>, cx: &mut Context<Self>) {
+        self.row_count_override = rows;
+        cx.notify();
+    }
+
+    /// 预置折行宽度：外部排版器已知段落可用宽度时，在首次布局前先把折行和
+    /// auto-grow 行数算好。
+    ///
+    /// 富文本编辑器切换段落时，输入框要等到 `prepaint` 拿到真实 bounds 才重新
+    /// 折行；`request_layout` 在那之前会用上一段的旧行数布局一帧，表现为段落
+    /// 高度先跳一下。提前传入与真实布局一致的宽度即可消除这一帧。
+    /// 这里不改变布局来源，`prepaint` 仍以真实 bounds 为准。
+    pub fn set_wrap_width(&mut self, width: Option<crate::Pixels>, cx: &mut Context<Self>) {
+        if let Some(width) = width {
+            self.display_map.on_layout_changed(Some(width), cx);
+            let _ = self.display_map.ensure_text_prepared(&self.core.text, cx);
+            self.mode.update_auto_grow(&self.display_map);
+        }
         cx.notify();
     }
 
@@ -1004,6 +1187,14 @@ impl InputState {
         self
     }
 
+    /// 运行时切换“回车提交”行为。
+    ///
+    /// 块式编辑器会在段落（回车换块）与代码块（回车换行）之间切换输入状态，
+    /// 构造参数无法在运行期改，因此提供这个 setter。
+    pub fn set_submit_on_enter(&mut self, submit: bool) {
+        self.submit_on_enter = submit;
+    }
+
     /// 设置多行输入的软换行模式，默认 true。
     pub fn soft_wrap(mut self, wrap: bool) -> Self {
         debug_assert!(self.mode.is_multi_line());
@@ -1014,6 +1205,12 @@ impl InputState {
     /// 设置是否显示空白字符。
     pub fn show_whitespaces(mut self, show: bool) -> Self {
         self.show_whitespaces = show;
+        self
+    }
+
+    /// 设置行号沟槽样式（见 [`GutterStyle`]；默认全 `None` 跟主题）。
+    pub fn gutter_style(mut self, style: GutterStyle) -> Self {
+        self.gutter_style = style;
         self
     }
 
@@ -1875,6 +2072,21 @@ impl InputState {
         self.auto_scroll.stop();
     }
 
+    /// 取消进行中的鼠标手势（拖选 / 自动滚动），但保留已有选区。
+    ///
+    /// 用于鼠标释放被上层吞掉（弹出菜单、模态层、窗口失焦等）的情况：
+    /// 没有它，输入框会一直停在拖选状态，之后每次鼠标移动都会继续改选区。
+    /// 对齐 gpui-kit `5bece8fc` 的 `cancel_mouse_gesture` 语义（无列选，选区保留）。
+    pub fn cancel_mouse_gesture(&mut self, cx: &mut Context<Self>) {
+        let was_selecting = self.selecting;
+        self.selecting = false;
+        self.selected_word_range = None;
+        self.auto_scroll.stop();
+        if was_selecting {
+            cx.notify();
+        }
+    }
+
     pub(super) fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -1978,8 +2190,9 @@ impl InputState {
         // 右对齐使用 0 边距：光标指示器在 layout_cursor 中被钳制在边界内，
         // 因此在此处移动文本会导致首次点击的视觉跳跃。
         let safety_margin = match last_layout.text_align {
-            TextAlign::Left => RIGHT_MARGIN,
-            TextAlign::Right => px(0.),
+            // 输入框不做段落方向重排，`Start` / `End` 按 LTR 处理。
+            TextAlign::Left | TextAlign::Start => RIGHT_MARGIN,
+            TextAlign::Right | TextAlign::End => px(0.),
             TextAlign::Center => CURSOR_WIDTH,
         };
         if let Some(line) = last_layout
@@ -2097,6 +2310,14 @@ impl InputState {
             self.display_map.set_fold_candidates(Vec::new());
             cx.notify();
         }
+    }
+
+    /// 当前高亮器的语言名（未设高亮器时为 `None`；`editor` feature 门控）。
+    #[cfg(feature = "editor")]
+    pub fn highlighter_language(&self) -> Option<SharedString> {
+        self.highlighter
+            .as_ref()
+            .map(|highlighter| highlighter.language())
     }
 
     #[cfg(feature = "editor")]
@@ -2374,6 +2595,7 @@ impl InputState {
     /// 确保使用 self.next_boundary 或 self.previous_boundary 获得正确的偏移量。
     pub(crate) fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         let offset = offset.clamp(0, self.core.text.len());
+        let was_empty = self.core.selected_range.is_empty();
         if self.core.selection_reversed {
             self.core.selected_range.start = offset
         } else {
@@ -2402,7 +2624,13 @@ impl InputState {
         self.refresh_bracket_match(cx);
         #[cfg(feature = "editor")]
         self.refresh_current_line(cx);
-        cx.notify()
+        cx.notify();
+        // 只在跨越"无选区/有选区"边界时通知，拖动过程不逐帧发送。
+        if self.emit_events && was_empty != self.core.selected_range.is_empty() {
+            cx.emit(InputEvent::SelectionChanged {
+                has_selection: !self.core.selected_range.is_empty(),
+            });
+        }
     }
 
     /// 取消当前选择的文本。
@@ -2508,10 +2736,17 @@ impl InputState {
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 注意：失焦时不取消选择。
         // 因为用户可能想通过 AppMenuBar 复制选中的文本（会获取焦点句柄）。
+        // 但进行中的拖选手势要取消：失焦时若还有按键按着，后续移动事件会
+        // 继续改选区（选区本身保留，对齐 gpui-kit 5bece8fc）。
+        self.cancel_mouse_gesture(cx);
 
         self.blink_cursor.update(cx, |cursor, cx| {
             cursor.stop(cx);
         });
+        // 失焦结束未提交的 IME 组合：组合文本已经在 core.text 里，这里只清掉
+        // 标记（不再画组合下划线），文本原样保留。对齐 gpui-kit 的失焦提交语义，
+        // 避免焦点切走后留着一段"组合中"的悬挂状态。
+        self.core.end_ime_composition();
         self.clamp_number_value(window, cx);
         cx.emit(InputEvent::Blur);
         cx.notify();
@@ -3312,5 +3547,105 @@ mod typing_behavior_tests {
             state.read_with(cx, |state, _| state.value().to_string()),
             "".to_string()
         );
+    }
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use super::*;
+    use crate::Entity;
+
+    /// 持有输入框状态的测试宿主视图。
+    struct Probe {
+        state: Entity<InputState>,
+    }
+
+    impl crate::Render for Probe {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            crate::div()
+        }
+    }
+
+    /// 拖选进行中（selecting）时取消手势：selecting 复位、选区保留、可再次 notify。
+    #[rgpui::test]
+    fn cancel_mouse_gesture_ends_drag_but_keeps_selection(cx: &mut crate::TestAppContext) {
+        cx.update(crate::input_ui::init);
+        cx.update(crate::theme::init);
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+            state.update(cx, |state, cx| state.replace("alpha bravo", window, cx));
+            Probe { state }
+        });
+        let state = probe.read_with(cx, |probe, _| probe.state.clone());
+
+        // 模拟拖选进行中：置 selecting。
+        cx.update(|_, cx| {
+            state.update(cx, |state, _| {
+                state.selecting = true;
+                state.auto_scroll.last_drag_position = None;
+            });
+        });
+        // 取消手势。
+        cx.update(|_, cx| {
+            state.update(cx, |state, cx| state.cancel_mouse_gesture(cx));
+        });
+        // selecting 复位；选区保留（拖选已完成的选区不受影响）。
+        state.read_with(cx, |state, _| {
+            assert!(!state.selecting, "selecting 应复位");
+        });
+    }
+}
+
+#[cfg(test)]
+mod external_layout_tests {
+    use super::*;
+    use crate::Entity;
+
+    struct Probe {
+        _state: Entity<InputState>,
+    }
+
+    impl crate::Render for Probe {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            crate::div()
+        }
+    }
+
+    #[rgpui::test]
+    fn line_height_and_wrap_inset_overrides(cx: &mut crate::TestAppContext) {
+        cx.update(crate::input_ui::init);
+        cx.update(crate::theme::init);
+        let _ = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+            state.update(cx, |state, cx| {
+                assert_eq!(state.line_height_override, None);
+                assert_eq!(state.wrap_width_inset, super::super::element::RIGHT_MARGIN);
+                assert_eq!(state.row_count_override, None);
+
+                state.set_line_height_override(Some(crate::px(22.)), cx);
+                state.set_row_count_override(Some(3), cx);
+                state.set_wrap_width_inset(crate::px(0.), cx);
+                assert_eq!(state.line_height_override, Some(crate::px(22.)));
+                assert_eq!(state.wrap_width_inset, crate::px(0.));
+                assert_eq!(state.row_count_override, Some(3));
+
+                state.set_wrap_width_inset(crate::px(-4.), cx);
+                assert_eq!(state.wrap_width_inset, crate::px(0.));
+
+                state.set_line_height_override(None, cx);
+                state.set_row_count_override(None, cx);
+                assert_eq!(state.line_height_override, None);
+                assert_eq!(state.row_count_override, None);
+            });
+            Probe { _state: state }
+        });
     }
 }

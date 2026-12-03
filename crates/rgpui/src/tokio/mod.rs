@@ -10,6 +10,7 @@ pub use tokio::task::JoinError;
 ///
 /// 如果需要更多线程（或在 RGPUI 外部访问运行时），可以自行创建运行时
 /// 并将 Handle 传递给 `init_from_handle`。
+#[allow(clippy::expect_used)] // 环境致命：运行时构建失败（资源耗尽）即启动失败
 pub fn init(cx: &mut App) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         // 由于现在有两个执行器，尽量保持占用最小
@@ -50,6 +51,13 @@ impl Drop for GlobalTokio {
             runtime.shutdown_background();
         }
     }
+}
+
+/// 是否已经初始化 Tokio 运行时。
+///
+/// 控制通道等能力会在缺失时自动补一次 [`init`]，避免调用方必须先记得初始化。
+pub fn is_initialized(cx: &App) -> bool {
+    cx.try_global::<GlobalTokio>().is_some()
 }
 
 /// Tokio 异步任务包装器

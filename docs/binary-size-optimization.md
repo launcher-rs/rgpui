@@ -1,7 +1,6 @@
 # rgpui 二进制体积优化指南
 
 > 文档日期：2026-09-22
-> 基线：`examples/hello_world`，Windows x86_64 MSVC，`cargo build --release`
 >
 > | 构建 | 优化前 | 优化后 | 说明 |
 > |------|--------|--------|------|
@@ -77,7 +76,7 @@ strip = true          # 去符号表；PDB 照常单独生成，不影响崩溃�
 lto = "thin"          # 跨 crate 内联 + 死代码消除，增量代价可接受
 codegen-units = 1     # 更好内联，配合 LTO 压缩
 
-[size]
+[profile.size]
 inherits = "release"
 opt-level = "z"       # 体积优先，构建更慢，只用于打安装包
 lto = true            # fat LTO
@@ -99,7 +98,7 @@ strip = true
 ### 2.3 `hdrhistogram` 改为可选依赖
 
 - `input-latency-histogram = ["dep:hdrhistogram"]`，代码零改动（门控早就在）。
-- 唯一开启该特性的 `examples/input_latency` 检查通过。
+- 唯一开启该特性的 `showcase` 的 `input_latency` bin 检查通过。
 
 ### 2.4 `windows` 特性表 52 → 37
 

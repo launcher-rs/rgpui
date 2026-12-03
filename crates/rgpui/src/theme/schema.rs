@@ -11,6 +11,19 @@ use super::color::{
 };
 use super::{Colorize, Theme, ThemeColor, ThemeMode, ThemeToken, ThemeTokens};
 
+/// 内部不变量：结果为 `Err` 说明前提被破坏（序列化自生成的 schema 不应失败），必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
+/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant_result<T, E>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => panic!("{message}"),
+    }
+}
+
 fn try_parse_theme_token(value: &str) -> anyhow::Result<ThemeToken> {
     Ok(ThemeToken::new(
         try_parse_theme_color(value)?,
@@ -850,7 +863,8 @@ impl ThemeColor {
         apply_background_color!(overlay);
         apply_color!(window_border, fallback = self.border);
 
-        // TODO: Apply default fallback colors to highlight.
+        // 高亮主题的缺省颜色不在这里补：`Theme::apply_config` 会用刚应用的主题色
+        // 调用 `HighlightThemeStyle::fill_missing_from`，那时调色板才是最终的。
 
         // Ensure opacity for list_active, table_active, selection.
         let clamp_alpha = |raw: Option<&str>, color: Hsla, background: Background, max: f32| {
@@ -936,7 +950,37 @@ impl Theme {
 
         self.tokens = self.colors.apply_config(&config, &default_colors);
         self.mode = config.mode;
+
+        // 主题色落地后，再把高亮主题里缺失的编辑器颜色补成本主题的语义色
+        if let Some(style) = &config.highlight {
+            let mut style = style.clone();
+            style.fill_missing_from(&self.colors, config.mode);
+            self.highlight_theme = Arc::new(HighlightTheme {
+                name: config.name.to_string(),
+                appearance: config.mode,
+                style,
+            });
+        }
     }
+}
+
+/// 主题文件（[`ThemeSet`]）的 JSON Schema 字符串。
+///
+/// 生成一次即可供编辑器与主题作者做补全、校验；建议写入 `.theme-schema.json`，
+/// 并在主题文件顶部用 `"$schema": "./.theme-schema.json"` 指向它。
+/// `ThemeSet` / `ThemeConfig` 等均派生 `JsonSchema`，未知字段沿用解析时的宽容口径。
+pub fn theme_json_schema() -> String {
+    let schema = schemars::schema_for!(ThemeSet);
+    // 序列化自生成的 schema 不应失败
+    invariant_result(
+        serde_json::to_string_pretty(&schema),
+        "主题 JSON Schema 序列化不应失败",
+    )
+}
+
+/// 将主题 JSON Schema 写入指定路径（如 `.theme-schema.json`）。
+pub fn write_theme_json_schema(path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+    std::fs::write(path, theme_json_schema())
 }
 
 #[cfg(test)]
@@ -945,6 +989,17 @@ mod tests {
 
     use crate::theme::color::{blue_600, red_500};
     use crate::{Theme, ThemeConfig, ThemeMode, try_parse_color};
+
+    /// 主题 JSON Schema 可生成且为合法 JSON 对象。
+    #[test]
+    fn test_theme_json_schema_is_valid_json_object() {
+        let schema = super::theme_json_schema();
+        let value: serde_json::Value =
+            serde_json::from_str(&schema).expect("主题 schema 应为合法 JSON");
+        assert!(value.is_object());
+        // 应覆盖主题集的核心字段。
+        assert!(value.to_string().contains("themes"));
+    }
 
     #[test]
     fn test_apply_config_preserves_gradient_background_and_solid_color_fallback() {
@@ -1037,5 +1092,55 @@ mod tests {
                 linear_color_stop(blue.alpha(0.3), 1.),
             )
         );
+    }
+
+    /// 自定义主题只写部分 `highlight` 颜色时：显式值保留，关键编辑器颜色用主题语义色补齐，
+    /// 装饰色（活动行、行号栏底色）保持缺失 —— 省略等于关闭，不能被兜底强行打开。
+    #[test]
+    fn test_apply_config_fills_missing_highlight_colors() {
+        let config = serde_json::from_value::<ThemeConfig>(serde_json::json!({
+            "name": "Partial Highlight",
+            "mode": "light",
+            "colors": {
+                "foreground": "#112233",
+                "muted.foreground": "#445566"
+            },
+            "highlight": {
+                "editor.foreground": "#0f0f0f"
+            }
+        }))
+        .unwrap();
+
+        let mut theme = Theme::default();
+        theme.apply_config(&std::rc::Rc::new(config));
+
+        let style = &theme.highlight_theme.style;
+        assert_eq!(
+            style.editor_foreground,
+            Some(try_parse_color("#0f0f0f").unwrap()),
+            "显式给出的编辑器前景色不能被兜底覆盖"
+        );
+        assert_eq!(
+            style.editor_background,
+            Some(try_parse_color("#ffffff").unwrap()),
+            "缺省的编辑器背景应跟随主题背景"
+        );
+        assert_eq!(
+            style.editor_line_number,
+            Some(try_parse_color("#445566").unwrap()),
+            "缺省的行号颜色应跟随弱化前景色"
+        );
+        assert_eq!(
+            style.editor_active_line_number,
+            Some(try_parse_color("#112233").unwrap()),
+            "缺省的当前行行号应跟随正文前景色"
+        );
+        assert_eq!(
+            style.editor_invisible,
+            Some(try_parse_color("#445566").unwrap().opacity(0.4)),
+            "缺省的不可见字符颜色应是弱化前景色的低透明度版本"
+        );
+        assert_eq!(style.editor_active_line, None);
+        assert_eq!(style.editor_gutter_background, None);
     }
 }

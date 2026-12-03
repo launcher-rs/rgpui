@@ -6,6 +6,7 @@ use std::{
     ops::Range,
 };
 
+use crate::bidi::TextDirection;
 use crate::collections::HashSet;
 use crate::refineable::Refineable;
 use crate::{
@@ -437,6 +438,43 @@ pub enum TextAlign {
 
     /// 将文本对齐到元素的右侧
     Right,
+
+    /// 对齐到文本的**起始边**：按段落基准方向解析（LTR 段落为左、RTL 段落为右）。
+    ///
+    /// 段落方向由 [`TextDirection::resolve`](crate::bidi::TextDirection::resolve) 从文本
+    /// 自身推出（HTML `dir=auto` 口径），中英混排与 RTL 文本因此都能「向起始边对齐」，
+    /// 而不必由应用判断该用左还是右。
+    Start,
+
+    /// 对齐到文本的**结束边**：LTR 段落为右、RTL 段落为左。
+    End,
+}
+
+impl TextAlign {
+    /// 把 `Start` / `End` 解析成绝对方向（`Left` / `Right`）。
+    ///
+    /// `Left` / `Center` / `Right` 原样返回；`Start` / `End` 依 `direction` 翻转。
+    /// 文本行绘制时以**段落自身**的方向调用本方法，因此同一份布局在 LTR / RTL
+    /// 文本下呈现相反的对齐。
+    pub fn resolve(self, direction: TextDirection) -> TextAlign {
+        match self {
+            TextAlign::Start => {
+                if direction.is_rtl() {
+                    TextAlign::Right
+                } else {
+                    TextAlign::Left
+                }
+            }
+            TextAlign::End => {
+                if direction.is_rtl() {
+                    TextAlign::Left
+                } else {
+                    TextAlign::Right
+                }
+            }
+            TextAlign::Left | TextAlign::Center | TextAlign::Right => self,
+        }
+    }
 }
 
 /// 可用于在 RGPUI 中设置文本样式的属性
@@ -563,8 +601,12 @@ impl TextStyle {
     }
 
     /// 将此文本样式转换为给定文本长度的 [`TextRun`]。
+    ///
+    /// 字号不在这里给出：同一个 `TextStyle` 可能被用在基准字号不同的行里，
+    /// 需要逐段字号的调用方（如输入框）直接给 `TextRun::font_size` 赋值。
     pub fn to_run(&self, len: usize) -> TextRun {
         TextRun {
+            font_size: None,
             len,
             font: Font {
                 family: self.font_family.clone(),
@@ -594,6 +636,11 @@ pub struct HighlightStyle {
     /// 字体样式，例如 italic
     pub font_style: Option<FontStyle>,
 
+    /// 字号的像素值；`None` 表示沿用所在行基准字号。
+    ///
+    /// 用于输入框等需要逐片段字号的场景（Word 里一行内几个字放大）。
+    pub font_size: Option<Pixels>,
+
     /// 文本的背景颜色
     pub background_color: Option<Hsla>,
 
@@ -614,6 +661,11 @@ impl Hash for HighlightStyle {
         self.color.hash(state);
         self.font_weight.hash(state);
         self.font_style.hash(state);
+        state.write_u32(u32::from_be_bytes(
+            self.font_size
+                .map(|f| f.0.to_be_bytes())
+                .unwrap_or_default(),
+        ));
         self.background_color.hash(state);
         self.underline.hash(state);
         self.strikethrough.hash(state);
@@ -963,6 +1015,10 @@ impl From<&TextStyle> for HighlightStyle {
             color: Some(other.color),
             font_weight: Some(other.font_weight),
             font_style: Some(other.font_style),
+            font_size: match other.font_size {
+                AbsoluteLength::Pixels(size) => Some(size),
+                AbsoluteLength::Rems(_) => None,
+            },
             background_color: other.background_color,
             underline: other.underline,
             strikethrough: other.strikethrough,
@@ -996,6 +1052,7 @@ impl HighlightStyle {
                 .or(self.color),
             font_weight: other.font_weight.or(self.font_weight),
             font_style: other.font_style.or(self.font_style),
+            font_size: other.font_size.or(self.font_size),
             background_color: other.background_color.or(self.background_color),
             underline: other.underline.or(self.underline),
             strikethrough: other.strikethrough.or(self.strikethrough),
@@ -1306,13 +1363,13 @@ pub enum Position {
 impl From<AlignItems> for taffy::style::AlignItems {
     fn from(value: AlignItems) -> Self {
         match value {
-            AlignItems::Start => Self::Start,
-            AlignItems::End => Self::End,
-            AlignItems::FlexStart => Self::FlexStart,
-            AlignItems::FlexEnd => Self::FlexEnd,
-            AlignItems::Center => Self::Center,
-            AlignItems::Baseline => Self::Baseline,
-            AlignItems::Stretch => Self::Stretch,
+            AlignItems::Start => Self::START,
+            AlignItems::End => Self::END,
+            AlignItems::FlexStart => Self::FLEX_START,
+            AlignItems::FlexEnd => Self::FLEX_END,
+            AlignItems::Center => Self::CENTER,
+            AlignItems::Baseline => Self::BASELINE,
+            AlignItems::Stretch => Self::STRETCH,
         }
     }
 }
@@ -1320,15 +1377,15 @@ impl From<AlignItems> for taffy::style::AlignItems {
 impl From<AlignContent> for taffy::style::AlignContent {
     fn from(value: AlignContent) -> Self {
         match value {
-            AlignContent::Start => Self::Start,
-            AlignContent::End => Self::End,
-            AlignContent::FlexStart => Self::FlexStart,
-            AlignContent::FlexEnd => Self::FlexEnd,
-            AlignContent::Center => Self::Center,
-            AlignContent::Stretch => Self::Stretch,
-            AlignContent::SpaceBetween => Self::SpaceBetween,
-            AlignContent::SpaceEvenly => Self::SpaceEvenly,
-            AlignContent::SpaceAround => Self::SpaceAround,
+            AlignContent::Start => Self::START,
+            AlignContent::End => Self::END,
+            AlignContent::FlexStart => Self::FLEX_START,
+            AlignContent::FlexEnd => Self::FLEX_END,
+            AlignContent::Center => Self::CENTER,
+            AlignContent::Stretch => Self::STRETCH,
+            AlignContent::SpaceBetween => Self::SPACE_BETWEEN,
+            AlignContent::SpaceEvenly => Self::SPACE_EVENLY,
+            AlignContent::SpaceAround => Self::SPACE_AROUND,
         }
     }
 }

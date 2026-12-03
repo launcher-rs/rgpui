@@ -9,11 +9,14 @@ use std::ops::Range;
 use crate::{App, AppContext as _, Context, Entity, Pixels, SharedString, Window, px};
 
 use super::super::InputState;
+use super::super::input::GutterStyle;
+use super::code_actions::CodeActionsState;
 use super::codelens::CodelensState;
 use super::extensions::ExtensionsState;
 use super::inlay_hints::InlayState;
 use super::lsp_attach::LspAttach;
 use super::minimap::MinimapState;
+use super::semantic::SemanticState;
 use super::snippets::SnippetSession;
 use crate::highlight::{DocumentSymbol, Highlighter};
 
@@ -33,6 +36,10 @@ pub struct EditorState {
     pub(super) minimap: MinimapState,
     /// 透镜接入状态（provider + 已落位透镜，见 `codelens.rs`，O4）。
     pub(super) codelens: CodelensState,
+    /// 快速修复接入状态（provider + 菜单，见 `code_actions.rs`）。
+    pub(super) code_actions: CodeActionsState,
+    /// 语义高亮接入状态（provider + 类型映射，见 `semantic.rs`）。
+    pub(super) semantic: SemanticState,
     /// 扩展表 + 变更订阅表运行时状态（见 `extensions.rs`，O7）。
     pub(super) extensions: ExtensionsState,
     /// 粘性滚动开关（默认开，见 `sticky_scroll.rs`）。
@@ -73,6 +80,8 @@ impl EditorState {
             inlay: InlayState::new(),
             minimap: MinimapState::new(),
             codelens: CodelensState::new(),
+            code_actions: CodeActionsState::new(),
+            semantic: SemanticState::new(),
             extensions: ExtensionsState::new(),
             sticky_scroll: true,
             sticky_position: super::sticky_scroll::StickyPosition::Top,
@@ -81,6 +90,7 @@ impl EditorState {
         };
         this.refresh_outline(cx);
         // 文本一改：刷新大纲 → 自动补全（开关开时）→ 透镜（有 provider 即刷新）→
+        // 收起修复菜单（列表按旧文本算的，留着就是僵尸）→
         // 分发变更事件（扩展表/订阅表，O7）。
         //（`subscribe_in` 带 window，`request_*` 与钩子要 window 才能调。）
         cx.subscribe_in(&this.input, window, move |this, _, event, window, cx| {
@@ -90,6 +100,7 @@ impl EditorState {
             this.refresh_outline(cx);
             this.maybe_auto_complete(window, cx);
             this.request_codelenses(window, cx);
+            this.dismiss_code_actions(cx);
             let edit = this.edit_event(cx);
             this.fire_edit_event(&edit, window, cx);
         })
@@ -176,6 +187,21 @@ impl EditorState {
         let _ = self.input.update(cx, |state, cx| {
             state.set_ruler_color(color, cx);
         });
+    }
+
+    /// 设置行号沟槽样式（宽度/间距/颜色/字体；见 [`GutterStyle`]，
+    /// 对标 gpui-kit editor 的 `GutterStyle`；默认全 `None` 跟主题）。
+    pub fn set_gutter_style(&self, style: GutterStyle, cx: &mut App) {
+        let _ = self.input.update(cx, |state, cx| {
+            state.gutter_style = style;
+            cx.notify();
+        });
+    }
+
+    /// 当前行号沟槽样式。
+    pub fn gutter_style(&self, cx: &App) -> GutterStyle {
+        self.input
+            .read_with(cx, |state, _| state.gutter_style.clone())
     }
 
     /// 设置括号彩虹开关（O5；透传内部输入）。
@@ -326,10 +352,15 @@ impl EditorState {
     }
 
     /// 设置编辑器字号（覆盖窗口默认，仅影响本编辑器）。
-    pub fn set_font_size(&mut self, font_size: Option<Pixels>, cx: &mut Context<Self>) {
+    pub fn set_font_size(
+        &mut self,
+        window: &mut Window,
+        font_size: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         self.font_size = font_size;
         self.input.update(cx, |state, cx| {
-            state.set_font_size_override(font_size, cx);
+            state.set_font_size_override(window, font_size, cx);
         });
     }
 
@@ -388,6 +419,39 @@ mod tests {
         assert_eq!(text, "fn main() {}\n");
         let cursor = editor.read_with(cx, |state, cx| state.cursor(cx));
         assert_eq!(cursor, "fn main() {}\n".len());
+    }
+
+    /// 行号沟槽样式透传：默认全 `None`，设置后原样读回（对标 gpui-kit GutterStyle）。
+    #[rgpui::test]
+    fn gutter_style_roundtrip(cx: &mut crate::TestAppContext) {
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx, "fn main() {}\n"));
+            Probe { state: editor }
+        });
+        let editor = probe.read_with(cx, |probe, _| probe.state.clone());
+        // 默认：全 `None`（跟主题/测量值）。
+        assert_eq!(
+            editor.read_with(cx, |state, cx| state.gutter_style(cx)),
+            GutterStyle::default()
+        );
+        // 显式设置后原样读回。
+        let style = GutterStyle {
+            width: Some(px(80.)),
+            gap: Some(px(12.)),
+            color: Some(crate::red()),
+            active_color: Some(crate::blue()),
+            font_size: Some(px(11.)),
+            font_family: Some("Iosevka".into()),
+        };
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_gutter_style(style.clone(), cx);
+            });
+        });
+        assert_eq!(
+            editor.read_with(cx, |state, cx| state.gutter_style(cx)),
+            style
+        );
     }
 
     /// 未注册语言静默降级（语言记 `None`，大纲为空，不 panic）。

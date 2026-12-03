@@ -3,6 +3,7 @@ use crate::{
     auto_launch::MacAutoLaunch, events::key_to_native, focused_window,
     global_hotkey::MacGlobalHotkey, notifications::MacNotifications, ns_string,
     pasteboard::Pasteboard, permissions::MacPermissions, renderer, set_active_window_cursor_style,
+    tray::MacTray,
 };
 use anyhow::{Context as _, anyhow};
 use block::ConcreteBlock;
@@ -44,15 +45,17 @@ use rgpui::util::{
 };
 use rgpui::{
     Action, AnyWindowHandle, BackgroundExecutor, BatteryStatus, ClipboardItem, CursorStyle,
-    FocusedWindowInfo, ForegroundExecutor, KeyContext, Keymap, Keystroke, Menu, MenuItem, OsMenu,
-    OwnedMenu, PathPromptOptions, PermissionStatus, PermissionType, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Result,
-    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
-    popup::PopupNotSupportedError,
+    FocusedWindowInfo, ForegroundExecutor, KeyContext, Keymap, Keystroke, Menu, MenuItem,
+    NetworkStatus, OsInfo, OsMenu, OwnedMenu, PathPromptOptions, PermissionStatus, PermissionType,
+    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    PlatformWindow, PowerSaveBlocker, PowerSaveBlockerKind, Result, SharedString, SystemMenuType,
+    SystemPowerEvent, Task, ThermalState, TrayIconEvent, TrayMenuItem, WindowAppearance,
+    WindowButton, WindowButtonLayout, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use semver::Version;
 use std::{
     cell::Cell,
+    collections::HashMap,
     ffi::{CStr, OsStr, c_void},
     os::{raw::c_char, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
@@ -95,7 +98,7 @@ unsafe fn build_classes() {
             );
             decl.add_method(
                 sel!(applicationShouldHandleReopen:hasVisibleWindows:),
-                should_handle_reopen as extern "C" fn(&mut Object, Sel, id, bool),
+                should_handle_reopen as extern "C" fn(&mut Object, Sel, id, bool) -> BOOL,
             );
             decl.add_method(
                 sel!(applicationWillTerminate:),
@@ -182,6 +185,9 @@ pub(crate) struct MacPlatformState {
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
     menu_actions: Vec<Box<dyn Action>>,
+    /// 旧 set_tray API 的菜单项自带动作：id → Action。
+    /// 点击托盘菜单时优先查这里派发（与 Windows / Linux 同口径）。
+    tray_menu_actions: HashMap<SharedString, Box<dyn Action>>,
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     finish_launching: Option<Box<dyn FnOnce()>>,
     dock_menu: Option<id>,
@@ -191,8 +197,12 @@ pub(crate) struct MacPlatformState {
     cursor_visible: Arc<AtomicBool>,
     /// 全局快捷键管理器
     global_hotkey: MacGlobalHotkey,
-    /// 全局快捷键触发回调
-    on_global_hotkey: Option<Box<dyn FnMut(u32)>>,
+    /// 菜单栏状态栏图标（托盘）
+    tray: Option<MacTray>,
+    /// 托盘图标点击回调
+    tray_icon_event_callback: Option<Box<dyn FnMut(TrayIconEvent)>>,
+    /// 托盘菜单项回调（菜单项 id）
+    tray_menu_action_callback: Option<Box<dyn FnMut(SharedString)>>,
 }
 
 impl MacPlatform {
@@ -233,6 +243,7 @@ impl MacPlatform {
             validate_menu_command: None,
             will_open_menu: None,
             menu_actions: Default::default(),
+            tray_menu_actions: HashMap::default(),
             open_urls: None,
             finish_launching: None,
             dock_menu: None,
@@ -242,8 +253,56 @@ impl MacPlatform {
             keyboard_mapper,
             cursor_visible: Arc::new(AtomicBool::new(true)),
             global_hotkey: MacGlobalHotkey::new(),
-            on_global_hotkey: None,
+            tray: None,
+            tray_icon_event_callback: None,
+            tray_menu_action_callback: None,
         }))
+    }
+
+    /// 处理状态栏图标点击：先派发事件，再弹菜单。
+    ///
+    /// 回调与弹菜单都不持锁：应用可能在回调里回头调平台方法（隐藏窗口、激活窗口……），
+    /// 菜单项点击也会在 AppKit 的模态循环里再进平台层；持锁会死锁。
+    pub(crate) fn handle_tray_icon_event(&self, event: TrayIconEvent) {
+        let callback = self.0.lock().tray_icon_event_callback.take();
+        if let Some(mut callback) = callback {
+            callback(event);
+            self.0.lock().tray_icon_event_callback = Some(callback);
+        }
+
+        let anchor = self
+            .0
+            .lock()
+            .tray
+            .as_ref()
+            .and_then(|tray| tray.menu_anchor());
+        if let Some((status_item, menu)) = anchor {
+            crate::tray::pop_up_menu(status_item, menu);
+        }
+    }
+
+    /// 处理状态栏菜单项点击：旧 API 自带的 Action 优先经 on_app_menu_action 派发，
+    /// 找不到才把 id 交给 on_tray_menu_action（与 Windows / Linux 同口径）。
+    pub(crate) fn handle_tray_menu_action(&self, id: SharedString) {
+        let action = self
+            .0
+            .lock()
+            .tray_menu_actions
+            .get(&id)
+            .map(|a| a.boxed_clone());
+        if let Some(action) = action {
+            let callback = self.0.lock().menu_command.take();
+            if let Some(mut callback) = callback {
+                callback(&*action);
+                self.0.lock().menu_command = Some(callback);
+            }
+            return;
+        }
+        let callback = self.0.lock().tray_menu_action_callback.take();
+        if let Some(mut callback) = callback {
+            callback(id);
+            self.0.lock().tray_menu_action_callback = Some(callback);
+        }
     }
 
     unsafe fn create_menu_bar(
@@ -467,7 +526,8 @@ impl MacPlatform {
         }
     }
 
-    fn os_version() -> Version {
+    /// 返回系统版本（供 `os_info` 与 URL scheme 注册共用）
+    pub(crate) fn os_version() -> Version {
         let version = unsafe {
             let process_info = NSProcessInfo::processInfo(nil);
             process_info.operatingSystemVersion()
@@ -678,6 +738,18 @@ impl Platform for MacPlatform {
             let app = NSApplication::sharedApplication(nil);
             let appearance: id = msg_send![app, effectiveAppearance];
             crate::window_appearance::window_appearance_from_native(appearance)
+        }
+    }
+
+    fn reduce_motion_enabled(&self) -> bool {
+        // 对应「系统设置 → 辅助功能 → 显示 → 减少动态效果」。
+        unsafe {
+            let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if workspace.is_null() {
+                return false;
+            }
+            let reduce: BOOL = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
+            reduce == YES
         }
     }
 
@@ -994,6 +1066,19 @@ impl Platform for MacPlatform {
         self.0.lock().menus.clone()
     }
 
+    /// macOS 的红绿灯按钮固定在标题栏左侧（关闭 / 最小化 / 缩放）。
+    /// 此前走 trait 默认返回 None，调用方误以为平台不提供布局信息。
+    fn button_layout(&self) -> Option<WindowButtonLayout> {
+        let mut left = [None; rgpui::MAX_BUTTONS_PER_SIDE];
+        left[0] = Some(WindowButton::Close);
+        left[1] = Some(WindowButton::Minimize);
+        left[2] = Some(WindowButton::Maximize);
+        Some(WindowButtonLayout {
+            left,
+            right: [None; rgpui::MAX_BUTTONS_PER_SIDE],
+        })
+    }
+
     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap) {
         unsafe {
             let app: id = msg_send![APP_CLASS, sharedApplication];
@@ -1185,12 +1270,20 @@ impl Platform for MacPlatform {
         })
     }
 
-    fn accessibility_status(&self) -> PermissionStatus {
-        MacPermissions::new().query_permission(PermissionType::Accessibility)
+    /// 查询权限状态：三类权限都按 TCC 实测
+    fn check_permission(&self, kind: PermissionType) -> PermissionStatus {
+        MacPermissions::new().query_permission(kind)
     }
 
-    fn request_accessibility_permission(&self) {
-        MacPermissions::request_accessibility_permission()
+    /// 请求权限：仅辅助功能有系统弹窗，屏幕录制/输入监控由 TCC 在首次使用时自动询问
+    fn request_permission(&self, kind: PermissionType) {
+        match kind {
+            PermissionType::Accessibility => MacPermissions::request_accessibility_permission(),
+            PermissionType::InputMonitoring => {
+                MacPermissions::request_input_monitoring_permission()
+            }
+            _ => {}
+        }
     }
 
     fn register_global_hotkey(&self, id: u32, keystroke: &Keystroke) -> Result<()> {
@@ -1202,7 +1295,71 @@ impl Platform for MacPlatform {
     }
 
     fn on_global_hotkey(&self, callback: Box<dyn FnMut(u32)>) {
-        self.0.lock().on_global_hotkey = Some(callback);
+        crate::global_hotkey::set_callback(callback);
+    }
+
+    /// 旧 `App::set_tray(tray, menus, ..)` 入口：此前 macOS 完全没有覆写，
+    /// 导致只显示图标、菜单和菜单项自带的 Action 全部失效。
+    fn set_tray(&self, tray: rgpui::Tray, menus: Option<Vec<MenuItem>>, _keymap: &Keymap) {
+        let items = menus
+            .as_ref()
+            .map(|menus| convert_menu_items_to_tray(menus))
+            .unwrap_or_default();
+        let mut actions = HashMap::default();
+        if let Some(menus) = menus.as_ref() {
+            collect_tray_menu_actions_into(menus, &mut actions);
+        }
+        let mut state = self.0.lock();
+        state.tray_menu_actions = actions;
+        let mac_tray = state
+            .tray
+            .get_or_insert_with(|| MacTray::new(self as *const Self as *mut c_void));
+        mac_tray.set_icon(tray.icon_data.as_ref().map(|d| d.data.as_slice()));
+        if let Some(tooltip) = tray.tooltip.as_ref() {
+            mac_tray.set_tooltip(tooltip);
+        }
+        mac_tray.set_menu(items);
+        mac_tray.set_visible(tray.visible);
+    }
+
+    fn set_tray_icon(&self, icon: Option<&[u8]>) {
+        let mut state = self.0.lock();
+        let tray = state
+            .tray
+            .get_or_insert_with(|| MacTray::new(self as *const Self as *mut c_void));
+        tray.set_icon(icon);
+    }
+
+    fn set_tray_menu(&self, menu: Vec<TrayMenuItem>) {
+        let mut state = self.0.lock();
+        // 换成新 API 后旧菜单项动作已不存在，清空避免派发失效的 Action
+        state.tray_menu_actions.clear();
+        let tray = state
+            .tray
+            .get_or_insert_with(|| MacTray::new(self as *const Self as *mut c_void));
+        tray.set_menu(menu);
+    }
+
+    fn set_tray_tooltip(&self, tooltip: &str) {
+        let mut state = self.0.lock();
+        let tray = state
+            .tray
+            .get_or_insert_with(|| MacTray::new(self as *const Self as *mut c_void));
+        tray.set_tooltip(tooltip);
+    }
+
+    /// 托盘图标在屏幕上的边界：从 NSStatusItem 的 button.frame 读取，
+    /// 供应用在其下方定位窗口（此前 macOS 恒返回 None）。
+    fn get_tray_icon_bounds(&self) -> Option<rgpui::Bounds<rgpui::Pixels>> {
+        self.0.lock().tray.as_ref()?.icon_bounds()
+    }
+
+    fn on_tray_icon_event(&self, callback: Box<dyn FnMut(TrayIconEvent)>) {
+        self.0.lock().tray_icon_event_callback = Some(callback);
+    }
+
+    fn on_tray_menu_action(&self, callback: Box<dyn FnMut(SharedString)>) {
+        self.0.lock().tray_menu_action_callback = Some(callback);
     }
 
     fn show_notification(&self, title: &str, body: &str) -> Result<()> {
@@ -1227,6 +1384,39 @@ impl Platform for MacPlatform {
 
     fn focused_window_info(&self) -> Option<FocusedWindowInfo> {
         focused_window::get_focused_window_info()
+    }
+
+    /// 注册系统电源事件回调（睡眠 / 唤醒）
+    fn on_system_power_event(&self, callback: Box<dyn FnMut(SystemPowerEvent)>) {
+        crate::power::set_power_event_callback(callback);
+    }
+
+    /// 注册系统唤醒回调
+    fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
+        crate::power::set_wake_callback(callback);
+    }
+
+    /// 启动电源抑制句柄（IOKit 电源管理断言）
+    fn start_power_save_blocker(
+        &self,
+        kind: PowerSaveBlockerKind,
+    ) -> Option<Box<dyn PowerSaveBlocker>> {
+        crate::power::start_power_save_blocker(kind)
+    }
+
+    /// 返回系统空闲时长（自上次 HID 输入以来）
+    fn system_idle_time(&self) -> Option<std::time::Duration> {
+        crate::system_info::system_idle_time()
+    }
+
+    /// 返回当前网络连接状态
+    fn network_status(&self) -> NetworkStatus {
+        crate::system_info::network_status()
+    }
+
+    /// 返回操作系统名称与版本号
+    fn os_info(&self) -> OsInfo {
+        crate::system_info::os_info()
     }
 }
 
@@ -1292,7 +1482,14 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
     }
 }
 
-extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_windows: bool) {
+/// AppKit 的 `applicationShouldHandleReopen:hasVisibleWindows:` 返回 `BOOL`。
+/// 此前注册成 `void`，回调返回的是栈上垃圾值，Dock 重开行为不稳定。
+extern "C" fn should_handle_reopen(
+    this: &mut Object,
+    _: Sel,
+    _: id,
+    has_open_windows: bool,
+) -> BOOL {
     if !has_open_windows {
         let platform = unsafe { get_mac_platform(this) };
         let mut lock = platform.0.lock();
@@ -1302,6 +1499,8 @@ extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_wi
             platform.0.lock().reopen.get_or_insert(callback);
         }
     }
+    // 让 AppKit 不必再做默认的「新建/恢复窗口」处理 —— 重开逻辑由回调负责
+    NO
 }
 
 extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {
@@ -1481,6 +1680,41 @@ unsafe extern "C" {
     pub(super) static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
     pub(super) static kTISPropertyInputSourceType: CFStringRef;
     pub(super) static kTISTypeKeyboardInputMode: CFStringRef;
+}
+
+/// 把旧 `MenuItem` 转成托盘菜单项（与 Linux 的口径一致）。
+fn convert_menu_items_to_tray(items: &[MenuItem]) -> Vec<TrayMenuItem> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            MenuItem::Separator => Some(TrayMenuItem::Separator),
+            MenuItem::Action { name, .. } => Some(TrayMenuItem::Action {
+                label: name.clone(),
+                id: name.clone(),
+            }),
+            MenuItem::Submenu(menu) => Some(TrayMenuItem::Submenu {
+                label: menu.name.clone(),
+                items: convert_menu_items_to_tray(&menu.items),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 递归收集旧菜单项自带的动作，键与 convert_menu_items_to_tray 生成的 id 一致。
+fn collect_tray_menu_actions_into(
+    items: &[MenuItem],
+    out: &mut HashMap<SharedString, Box<dyn Action>>,
+) {
+    for item in items {
+        match item {
+            MenuItem::Action { name, action, .. } => {
+                out.insert(name.clone(), action.boxed_clone());
+            }
+            MenuItem::Submenu(menu) => collect_tray_menu_actions_into(&menu.items, out),
+            _ => {}
+        }
+    }
 }
 
 mod security {

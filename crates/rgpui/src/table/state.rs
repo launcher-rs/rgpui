@@ -21,6 +21,19 @@ use crate::{
 
 use super::*;
 
+/// 内部不变量：值为 `None` 说明前提被破坏（列索引越界等），必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
+/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
+
 /// 测量是否开启的辅助函数。
 ///
 /// 读取环境变量 `ZED_MEASUREMENTS` 或 `rgpui_MEASUREMENTS` 判断是否输出渲染耗时。
@@ -1074,11 +1087,10 @@ where
         }
 
         let sort = self.col_groups.get(col_ix).and_then(|g| g.column.sort);
-        if sort.is_none() {
+        // 无排序设置则不动
+        let Some(sort) = sort else {
             return;
-        }
-
-        let sort = sort.unwrap();
+        };
         let sort = match sort {
             ColumnSort::Ascending => ColumnSort::Default,
             ColumnSort::Descending => ColumnSort::Ascending,
@@ -1311,11 +1323,12 @@ where
                             let ix = *ix;
                             view.resizing_col = Some(ix);
 
-                            let col_group = view
-                                .col_groups
-                                .get(ix)
-                                .expect("BUG: invalid col index")
-                                .clone();
+                            // 列索引来自命中测试的行内序号，必在 col_groups 内
+                            let col_group = invariant(
+                                view.col_groups.get(ix),
+                                "表格：命中列索引必在 col_groups 内",
+                            )
+                            .clone();
 
                             view.resize_cols(
                                 ix,
@@ -1367,6 +1380,9 @@ where
             .bg(cx.theme().tokens.table_head)
             .flex_shrink_0()
             .table_cell_size(self.options.size)
+            // 无障碍语义：行号列是 RowHeader。
+            .role(accesskit::Role::RowHeader)
+            .aria_row_index(row_ix)
             .when(!is_head, |this| {
                 this.when(self.row_selectable, |this| {
                     this.on_click(cx.listener(move |table, _, _window, cx| {
@@ -1425,7 +1441,11 @@ where
     /// 其 `scroll_to_item` 方法的条目位置。
     fn render_th(&mut self, col_ix: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let entity_id = cx.entity_id();
-        let col_group = self.col_groups.get(col_ix).expect("BUG: invalid col index");
+        // col_ix 来自表头渲染循环，必在 col_groups 内
+        let col_group = invariant(
+            self.col_groups.get(col_ix),
+            "表格：表头列索引必在 col_groups 内",
+        );
 
         let movable = self.col_movable && col_group.column.movable;
         let paddings = col_group.column.paddings;
@@ -1436,6 +1456,9 @@ where
             .child(
                 self.render_cell(None, col_ix, window, cx)
                     .id(("col-header", col_ix))
+                    // 无障碍语义：表头列。
+                    .role(accesskit::Role::ColumnHeader)
+                    .aria_column_index(col_ix)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.on_col_head_click(col_ix, window, cx);
                     }))
@@ -1802,6 +1825,8 @@ where
             tr.h_flex()
                 .w_full()
                 .h(row_height)
+                // 无障碍语义：行。
+                .role(accesskit::Role::Row)
                 .when(need_render_border, |this| {
                     this.border_b_1().border_color(cx.theme().table_row_border)
                 })
@@ -1838,6 +1863,9 @@ where
                                             .child(
                                                 self.render_cell(Some(row_ix), col_ix, window, cx)
                                                     .id(format!("table-cell:{}:{}", row_ix, col_ix))
+                                                    .role(accesskit::Role::Cell)
+                                                    .aria_row_index(row_ix)
+                                                    .aria_column_index(col_ix)
                                                     .relative()
                                                     .child(self.measure_render_td(
                                                         row_ix, col_ix, window, cx,
@@ -1943,6 +1971,9 @@ where
                                                 table
                                                     .render_cell(Some(row_ix), col_ix, window, cx)
                                                     .id(format!("table-cell-{}:{}", row_ix, col_ix))
+                                                    .role(accesskit::Role::Cell)
+                                                    .aria_row_index(row_ix)
+                                                    .aria_column_index(col_ix)
                                                     .relative()
                                                     .child(table.measure_render_td(
                                                         row_ix, col_ix, window, cx,

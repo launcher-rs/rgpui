@@ -4,7 +4,7 @@ use std::{panic::Location, rc::Rc};
 
 use crate::StyledExt;
 
-use super::{Scrollbar, ScrollbarAxis, ScrollbarHandle};
+use super::{Overscroll, Scrollbar, ScrollbarAxis, ScrollbarHandle};
 use crate::{
     App, Div, Element, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
     ScrollHandle, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
@@ -69,6 +69,8 @@ pub struct Scrollable<E: InteractiveElement + Styled + ParentElement + Element> 
     id: ElementId,
     element: E,
     axis: ScrollbarAxis,
+    /// 越界回弹（默认关；开后滚动区包一层 [`Overscroll`]，到边拉伸松手回弹）。
+    overscroll: bool,
 }
 
 impl<E> Scrollable<E>
@@ -81,7 +83,14 @@ where
             id: caller_id(),
             element,
             axis: axis.into(),
+            overscroll: false,
         }
+    }
+
+    /// 开启越界回弹（`reduce_motion` 下自动退化为普通滚动区）。
+    pub fn overscroll(mut self, enabled: bool) -> Self {
+        self.overscroll = enabled;
+        self
     }
 }
 
@@ -134,7 +143,11 @@ where
             .map(|this| match self.axis {
                 ScrollbarAxis::Vertical => this.h_auto().min_h_full(),
                 ScrollbarAxis::Horizontal => this.w_auto().min_w_full(),
-                ScrollbarAxis::Both => this.size_auto().min_size_full(),
+                // `Both` 的滚动区是行向 flex，交叉轴即垂直方向：默认的
+                // `align-items: stretch` 会把内容高度压成视口高度，纵向溢出随之消失
+                // （`max_offset.y = 0`，既滚不动也无从回弹）。显式 `self_start`
+                // 让交叉轴尺寸回到内容驱动，`min_size_full` 仍保证不满一屏时撑满。
+                ScrollbarAxis::Both => this.size_auto().min_size_full().self_start(),
             });
 
         // 保持滚动区域在正常流中：其内容尺寸必须传递给 auto 尺寸的祖先
@@ -152,6 +165,12 @@ where
             // 单轴区域上 rgpui 会把另一轴的增量映射到本轴，导致纯水平手势触发垂直滚动。
             .restrict_scroll_to_axis()
             .child(content);
+        // 越界回弹（opt-in）：与滚动区共享跟踪句柄做边缘判定，只加视觉位移。
+        let scroll_area = if self.overscroll {
+            Overscroll::new(scroll_area, &scroll_handle, self.axis).into_any_element()
+        } else {
+            scroll_area.into_any_element()
+        };
 
         div()
             .id(root_id)
@@ -613,6 +632,30 @@ mod tests {
         let second = cx.debug_bounds("both-axis-vertical-second-row").unwrap();
 
         assert_eq!(second.top() - first.bottom(), px(10.));
+    }
+
+    #[crate::test]
+    fn overflow_scrollbar_scrolls_vertically(cx: &mut TestAppContext) {
+        cx.update(crate::theme::init);
+        let (_, cx) = cx.add_window_view(|_, _| OverflowScrollbarVerticalTest);
+        let cx: &mut VisualTestContext = cx;
+        draw(cx);
+
+        let last_initial_y = cx
+            .debug_bounds("both-axis-vertical-last-row")
+            .unwrap()
+            .origin
+            .y;
+        scroll(cx, 10., 10., 0., -50.);
+
+        assert!(
+            cx.debug_bounds("both-axis-vertical-last-row")
+                .unwrap()
+                .origin
+                .y
+                < last_initial_y,
+            "Both 轴的纵向溢出应可滚"
+        );
     }
 
     #[crate::test]

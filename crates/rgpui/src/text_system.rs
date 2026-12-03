@@ -34,6 +34,20 @@ use std::{
     sync::Arc,
 };
 
+/// 内部不变量：值为 `None` 说明前提被破坏（句柄已被取走、池中无对应项等），
+/// 必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
+/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
+
 /// 特定字体的不透明标识符。
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
 #[repr(C)]
@@ -55,7 +69,9 @@ pub struct TextSystem {
     font_ids_by_font: RwLock<FxHashMap<Font, Result<FontId>>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
-    wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<LineWrapper>>>,
+    // 池里只缓存字符宽度：包装器持有 `Arc<TextSystem>`，缓存整个包装器
+    // 会形成 TextSystem -> 池 -> 包装器 -> TextSystem 的引用环。
+    wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
     font_runs_pool: Mutex<Vec<Vec<FontRun>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
 }
@@ -146,6 +162,8 @@ impl TextSystem {
     /// # Panics
     ///
     /// 如果字体和所有回退字体都无法解析，则会 panic。
+    // 环境/配置错误：字体与所有回退字体都解析不了（公开 API 已在 # Panics 中声明）
+    #[allow(clippy::panic)]
     pub fn resolve_font(&self, font: &Font) -> FontId {
         if let Ok(font_id) = self.font_id(font) {
             return font_id;
@@ -213,6 +231,7 @@ impl TextSystem {
                 buffer,
                 font_size,
                 &[FontRun {
+                    font_size: font_size,
                     len: buffer.len(),
                     font_id,
                 }],
@@ -308,9 +327,8 @@ impl TextSystem {
         let wrappers = lock
             .entry(FontIdWithSize { font_id, font_size })
             .or_default();
-        let wrapper = wrappers
-            .pop()
-            .unwrap_or_else(|| LineWrapper::new(font_id, font_size, self.clone()));
+        let char_widths = wrappers.pop().unwrap_or_default();
+        let wrapper = LineWrapper::new(font_id, font_size, self.clone(), char_widths);
 
         LineWrapperHandle {
             wrapper: Some(wrapper),
@@ -553,11 +571,13 @@ impl WindowTextSystem {
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
+                    && run.font_size.unwrap_or(font_size) == font_run.font_size
                     && !decoration_changed
                 {
                     font_run.len += run_len_within_line;
                 } else {
                     font_runs.push(FontRun {
+                        font_size: run.font_size.unwrap_or(font_size),
                         len: run_len_within_line,
                         font_id,
                     });
@@ -666,11 +686,13 @@ impl WindowTextSystem {
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && run.font_size.unwrap_or(font_size) == font_run.font_size
                 && !decoration_changed
             {
                 font_run.len += run.len;
             } else {
                 font_runs.push(FontRun {
+                    font_size: run.font_size.unwrap_or(font_size),
                     len: run.len,
                     font_id,
                 });
@@ -698,6 +720,7 @@ impl WindowTextSystem {
                 buffer,
                 font_size,
                 &[FontRun {
+                    font_size: font_size,
                     len: buffer.len(),
                     font_id,
                 }],
@@ -747,11 +770,13 @@ impl WindowTextSystem {
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && run.font_size.unwrap_or(font_size) == font_run.font_size
                 && !decoration_changed
             {
                 font_run.len += run.len;
             } else {
                 font_runs.push(FontRun {
+                    font_size: run.font_size.unwrap_or(font_size),
                     len: run.len,
                     font_id,
                 });
@@ -809,11 +834,13 @@ impl WindowTextSystem {
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && run.font_size.unwrap_or(font_size) == font_run.font_size
                 && !decoration_changed
             {
                 font_run.len += run.len;
             } else {
                 font_runs.push(FontRun {
+                    font_size: run.font_size.unwrap_or(font_size),
                     len: run.len,
                     font_id,
                 });
@@ -850,14 +877,17 @@ pub struct LineWrapperHandle {
 impl Drop for LineWrapperHandle {
     fn drop(&mut self) {
         let mut state = self.text_system.wrapper_pool.lock();
-        let wrapper = self.wrapper.take().unwrap();
-        state
-            .get_mut(&FontIdWithSize {
+        // 句柄构造时必带 wrapper，Drop 只执行一次；
+        // 借出的 wrapper 与字体/字号配对，池中必有对应槽位
+        let wrapper = invariant(self.wrapper.take(), "LineWrapperHandle：wrapper 必存在");
+        let pool = invariant(
+            state.get_mut(&FontIdWithSize {
                 font_id: wrapper.font_id,
                 font_size: wrapper.font_size,
-            })
-            .unwrap()
-            .push(wrapper);
+            }),
+            "LineWrapperHandle：wrapper 池中必有对应槽位",
+        );
+        pool.push(wrapper.into_char_widths());
     }
 }
 
@@ -865,13 +895,15 @@ impl Deref for LineWrapperHandle {
     type Target = LineWrapper;
 
     fn deref(&self) -> &Self::Target {
-        self.wrapper.as_ref().unwrap()
+        // 构造时必带 wrapper，仅 Drop 会取走（而 Drop 之后不会再有借用）
+        invariant(self.wrapper.as_ref(), "LineWrapperHandle：wrapper 必存在")
     }
 }
 
 impl DerefMut for LineWrapperHandle {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.wrapper.as_mut().unwrap()
+        // 构造时必带 wrapper，仅 Drop 会取走（而 Drop 之后不会再有借用）
+        invariant(self.wrapper.as_mut(), "LineWrapperHandle：wrapper 必存在")
     }
 }
 
@@ -984,6 +1016,11 @@ pub struct TextRun {
     pub len: usize,
     /// 本段使用的字体。
     pub font: Font,
+    /// 本段使用的字号；`None` 表示沿用所在行的基准字号。
+    ///
+    /// 有值时该段可与其他段不同字号（Word 那样一行里几个字放大），
+    /// 排版时字形按本段字号塑形，基线由行内最大字号对齐。
+    pub font_size: Option<Pixels>,
     /// 文本颜色
     pub color: Hsla,
     /// 背景颜色（如果有）

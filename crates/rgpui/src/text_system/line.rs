@@ -1,3 +1,4 @@
+use crate::bidi::TextDirection;
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
     ShapedGlyph, ShapedRun, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
@@ -87,6 +88,9 @@ impl ShapedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
+        // `Start` / `End` 依赖段落基准方向（HTML `dir=auto` 口径），在此解析成绝对方向。
+        let align = align.resolve(TextDirection::resolve(&self.text));
+
         paint_line(
             origin,
             &self.layout,
@@ -112,6 +116,9 @@ impl ShapedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
+        // `Start` / `End` 依赖段落基准方向（HTML `dir=auto` 口径），在此解析成绝对方向。
+        let align = align.resolve(TextDirection::resolve(&self.text));
+
         paint_line_background(
             origin,
             &self.layout,
@@ -152,6 +159,7 @@ impl ShapedLine {
 
             if split_pos > 0 {
                 left_runs.push(ShapedRun {
+                    font_size: run.font_size,
                     font_id: run.font_id,
                     glyphs: run.glyphs[..split_pos].to_vec(),
                 });
@@ -168,6 +176,7 @@ impl ShapedLine {
                     })
                     .collect();
                 right_runs.push(ShapedRun {
+                    font_size: px(16.0),
                     font_id: run.font_id,
                     glyphs: right_glyphs,
                 });
@@ -302,6 +311,9 @@ impl WrappedLine {
             None => self.layout.wrap_width,
         };
 
+        // `Start` / `End` 依赖段落基准方向（HTML `dir=auto` 口径），在此解析成绝对方向。
+        let align = align.resolve(TextDirection::resolve(&self.text));
+
         paint_line(
             origin,
             &self.layout.unwrapped_layout,
@@ -332,6 +344,9 @@ impl WrappedLine {
             None => self.layout.wrap_width,
         };
 
+        // `Start` / `End` 依赖段落基准方向（HTML `dir=auto` 口径），在此解析成绝对方向。
+        let align = align.resolve(TextDirection::resolve(&self.text));
+
         paint_line_background(
             origin,
             &self.layout.unwrapped_layout,
@@ -348,6 +363,30 @@ impl WrappedLine {
     }
 }
 
+/// 判断一行文本的绘制范围是否与当前裁剪区相交。
+///
+/// 行完全在裁剪区外时可以跳过整个逐字形循环（位置推进 + 装饰状态机）。
+/// 外扩量取行高与字号中较大者，覆盖下划线、删除线、下标与斜体等可能超出
+/// line box 的像素，避免边缘误裁。
+fn line_is_visible(
+    origin: Point<Pixels>,
+    layout: &LineLayout,
+    line_height: Pixels,
+    wrap_boundaries: &[WrapBoundary],
+    window: &Window,
+) -> bool {
+    let line_bounds = Bounds::new(
+        origin,
+        size(
+            layout.width,
+            line_height * (wrap_boundaries.len() as f32 + 1.),
+        ),
+    );
+    line_bounds
+        .dilate(line_height.max(layout.font_size))
+        .intersects(&window.content_mask().bounds)
+}
+
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -359,14 +398,11 @@ fn paint_line(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
-    let line_bounds = Bounds::new(
-        origin,
-        size(
-            layout.width,
-            line_height * (wrap_boundaries.len() as f32 + 1.),
-        ),
-    );
-    window.paint_layer(line_bounds, |window| {
+    if !line_is_visible(origin, layout, line_height, wrap_boundaries, window) {
+        return Ok(());
+    }
+
+    window.paint_layer(|window| {
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
         let mut decoration_runs = decoration_runs.iter();
@@ -391,7 +427,7 @@ fn paint_line(
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
         for (run_ix, run) in layout.runs.iter().enumerate() {
-            max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
+            max_glyph_size = text_system.bounding_box(run.font_id, run.font_size).size;
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x += glyph.position.x - prev_glyph_position.x;
@@ -546,14 +582,14 @@ fn paint_line(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
-                            layout.font_size,
+                            run.font_size,
                         )?;
                     } else {
                         window.paint_glyph(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
-                            layout.font_size,
+                            run.font_size,
                             color,
                         )?;
                     }
@@ -605,14 +641,12 @@ fn paint_line_background(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
-    let line_bounds = Bounds::new(
-        origin,
-        size(
-            layout.width,
-            line_height * (wrap_boundaries.len() as f32 + 1.),
-        ),
-    );
-    window.paint_layer(line_bounds, |window| {
+    // 整行落在裁剪区外时直接返回，背景段一定也不可见。
+    if !line_is_visible(origin, layout, line_height, wrap_boundaries, window) {
+        return Ok(());
+    }
+
+    window.paint_layer(|window| {
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
         let mut run_end = 0;
@@ -632,7 +666,7 @@ fn paint_line_background(
         let mut prev_glyph_position = Point::default();
         let mut max_glyph_size = size(px(0.), px(0.));
         for (run_ix, run) in layout.runs.iter().enumerate() {
-            max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
+            max_glyph_size = text_system.bounding_box(run.font_id, run.font_size).size;
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x += glyph.position.x - prev_glyph_position.x;
@@ -763,6 +797,10 @@ fn aligned_origin_x(
         TextAlign::Left => origin.x,
         TextAlign::Center => (origin.x * 2.0 + align_width - line_width) / 2.0,
         TextAlign::Right => origin.x + align_width - line_width,
+        // 绘制入口（`ShapedLine::paint` 等）已按段落方向把 `Start` / `End` 解析成
+        // 绝对方向；这里按 LTR 兜底，保证直接调用者不会 panic。
+        TextAlign::Start => origin.x,
+        TextAlign::End => origin.x + align_width - line_width,
     }
 }
 
@@ -796,6 +834,7 @@ mod tests {
                 ascent: px(12.0),
                 descent: px(4.0),
                 runs: vec![ShapedRun {
+                    font_size: px(16.0),
                     font_id: FontId(0),
                     glyphs: shaped_glyphs,
                 }],
@@ -871,6 +910,7 @@ mod tests {
                 descent: px(4.0),
                 runs: vec![
                     ShapedRun {
+                        font_size: px(16.0),
                         font_id: FontId(0),
                         glyphs: vec![
                             ShapedGlyph {
@@ -894,6 +934,7 @@ mod tests {
                         ],
                     },
                     ShapedRun {
+                        font_size: px(16.0),
                         font_id: FontId(1),
                         glyphs: vec![
                             ShapedGlyph {

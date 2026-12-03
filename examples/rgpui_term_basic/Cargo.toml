@@ -1,4 +1,5 @@
 [package]
+autobins = false
 name = "rgpui_term_basic"
 version = "0.1.0"
 edition = "2024"
@@ -7,19 +8,26 @@ publish = false
 [[bin]]
 name = "basic"
 path = "src/main.rs"
+test = false
+
+# 外接 IO 后端（new_external）演示：无本地 PTY，自喂远端字节流
+[[bin]]
+name = "external_io"
+path = "src/bin/external_io.rs"
+test = false
 
 [dependencies]
 log.workspace = true
 rgpui-term.workspace = true
 rgpui.workspace = true
 rgpui-platform.workspace = true
-portable-pty.workspace = true
-smallvec = "1"
-env_logger = "0.11"
+smallvec = "1.16.6"
 serde.workspace = true
 dirs.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-cocoa = "0.26"
-objc = "0.2"
+cocoa = "0.27.0"
+objc = "0.2.7"
 
+[lints]
+workspace = true

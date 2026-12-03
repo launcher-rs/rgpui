@@ -83,6 +83,8 @@ pub struct WindowsWindowState {
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
+    /// 最近一次真实鼠标位置（逻辑像素），用于过滤窗口重绘时系统合成的移动消息。
+    pub(crate) mouse_position: Cell<Point<Pixels>>,
     pub direct_manipulation: DirectManipulationHandler,
 
     pub renderer: RefCell<DirectXRenderer>,
@@ -194,6 +196,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
+            mouse_position: Cell::new(Point::default()),
             renderer: RefCell::new(renderer),
             force_render_after_recovery: Cell::new(false),
             click_state,
@@ -606,13 +609,8 @@ impl WindowsWindow {
             set_dwm_corner_round(hwnd);
         }
         this.state.border_offset.update(hwnd)?;
-        let placement = retrieve_window_placement(
-            hwnd,
-            display,
-            params.bounds,
-            this.state.scale_factor.get(),
-            &this.state.border_offset,
-        )?;
+        let placement =
+            retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
         if params.show {
             unsafe { SetWindowPlacement(hwnd, &placement)? };
         } else {
@@ -677,6 +675,69 @@ impl WindowsWindowInner {
                 .log_err();
             }
         }
+    }
+    /// 激活窗口并将其置于前台。
+    ///
+    /// 放在 Inner 上而不是 `WindowsWindow` 上：`WindowsWindow` 的 Drop 会销毁
+    /// 真正的 HWND，平台层用临时包装去调用就会把窗口一起销毁。
+    pub(crate) fn activate_window(self: &Rc<Self>) {
+        let hwnd = self.hwnd;
+        let this = self.clone();
+        self.executor
+            .spawn(async move {
+                this.set_window_placement().log_err();
+
+                unsafe {
+                    // 如果窗口已最小化，则恢复
+                    if IsIconic(hwnd).as_bool() {
+                        ShowWindowAsync(hwnd, SW_RESTORE).ok().log_err();
+                    }
+                    // 如果窗口已隐藏，则显示
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        ShowWindowAsync(hwnd, SW_SHOWNORMAL).ok().log_err();
+                    }
+
+                    SetActiveWindow(hwnd).ok();
+                    SetFocus(Some(hwnd)).ok();
+                }
+
+                // Windows 要求窗口必须接收到输入事件才能设置为前台窗口
+                // 通过模拟 Alt 键输入来绕过此限制
+                // 更多信息: https://gist.github.com/Aetopia/1581b40f00cc0cadc93a0e8ccb65dc8c
+                let inputs = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_MENU,
+                                dwFlags: KEYBD_EVENT_FLAGS(0),
+                                ..Default::default()
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_MENU,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                ..Default::default()
+                            },
+                        },
+                    },
+                ];
+                unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+
+                // todo(windows)
+                // crate `windows 0.56` reports true as Err
+                unsafe { SetForegroundWindow(hwnd).as_bool() };
+            })
+            .detach();
+    }
+
+    /// 隐藏窗口（从任务栏移除）。
+    pub(crate) fn hide_window(&self) {
+        unsafe { ShowWindowAsync(self.hwnd, SW_HIDE).ok().log_err() };
     }
 }
 
@@ -891,63 +952,38 @@ impl PlatformWindow for WindowsWindow {
         Some(done_rx)
     }
 
-    /// 激活窗口并将其置于前台
-    /// 如果窗口已最小化则恢复，如果已隐藏则显示
-    /// 通过模拟 Alt 键输入绕过 Windows 前台窗口限制
-    fn activate(&self) {
-        let hwnd = self.0.hwnd;
-        let this = self.0.clone();
+    /// 在客户区的指定位置弹出 Win32 原生菜单，选中项的 id 经通道回传。
+    ///
+    /// `TrackPopupMenuEx` 在自己的消息循环里阻塞，因此放进前台执行器的任务中执行：
+    /// 任务要等当前这次事件处理返回、`App` 的借用结束以后才跑，菜单弹出期间不会再有
+    /// 框架代码重入。
+    fn show_native_menu(
+        &self,
+        position: Point<Pixels>,
+        menu: NativeMenu,
+    ) -> Option<oneshot::Receiver<SharedString>> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let handle = self.0.clone();
+        let scale_factor = self.state.scale_factor.get();
+        // 框架的客户区坐标是逻辑像素，Win32 菜单要的是物理像素。
+        let point = POINT {
+            x: (position.x.as_f32() * scale_factor) as i32,
+            y: (position.y.as_f32() * scale_factor) as i32,
+        };
         self.0
             .executor
             .spawn(async move {
-                this.set_window_placement().log_err();
-
-                unsafe {
-                    // 如果窗口已最小化，则恢复
-                    if IsIconic(hwnd).as_bool() {
-                        ShowWindowAsync(hwnd, SW_RESTORE).ok().log_err();
-                    }
-                    // 如果窗口已隐藏，则显示
-                    if !IsWindowVisible(hwnd).as_bool() {
-                        ShowWindowAsync(hwnd, SW_SHOWNORMAL).ok().log_err();
-                    }
-
-                    SetActiveWindow(hwnd).ok();
-                    SetFocus(Some(hwnd)).ok();
+                if let Some(id) = crate::native_menu::track_native_menu(handle.hwnd, point, menu) {
+                    let _ = done_tx.send(id);
                 }
-
-                // Windows 要求窗口必须接收到输入事件才能设置为前台窗口
-                // 通过模拟 Alt 键输入来绕过此限制
-                // 更多信息: https://gist.github.com/Aetopia/1581b40f00cc0cadc93a0e8ccb65dc8c
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_MENU,
-                                dwFlags: KEYBD_EVENT_FLAGS(0),
-                                ..Default::default()
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_MENU,
-                                dwFlags: KEYEVENTF_KEYUP,
-                                ..Default::default()
-                            },
-                        },
-                    },
-                ];
-                unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-
-                // todo(windows)
-                // crate `windows 0.56` reports true as Err
-                unsafe { SetForegroundWindow(hwnd).as_bool() };
             })
             .detach();
+
+        Some(done_rx)
+    }
+
+    fn activate(&self) {
+        self.0.activate_window();
     }
 
     fn is_active(&self) -> bool {
@@ -1006,7 +1042,22 @@ impl PlatformWindow for WindowsWindow {
 
     /// 隐藏窗口（从任务栏移除）
     fn hide(&self) {
-        unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
+        self.0.hide_window();
+    }
+
+    /// 请求再出一帧：把窗口标为失效，等 WM_PAINT 到来时走 draw_window。
+    ///
+    /// 场景级定时变换动画（`Scene::advance_animations`）依赖它持续出帧：
+    /// 动画只推进场景、不重绘视图，但仍需平台交付帧回调。
+    fn request_frame(&self) {
+        unsafe {
+            let _ = RedrawWindow(
+                Some(self.0.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_NOERASE | RDW_NOFRAME,
+            );
+        }
     }
 
     /// 最大化窗口
@@ -1098,6 +1149,14 @@ impl PlatformWindow for WindowsWindow {
             .log_err();
     }
 
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        self.state
+            .renderer
+            .borrow_mut()
+            .render_to_image(scene, self.state.background_appearance.get())
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.state.renderer.borrow().sprite_atlas()
     }
@@ -1157,10 +1216,6 @@ impl PlatformWindow for WindowsWindow {
         }
     }
 
-    fn a11y_update_window_bounds(&self) {
-        // Windows UIA handles window bounds tracking automatically.
-    }
-
     /// 开始由系统接管的窗口拖动
     fn start_window_move(&self) {
         unsafe {
@@ -1184,31 +1239,6 @@ impl PlatformWindow for WindowsWindow {
     fn set_mouse_passthrough(&self, passthrough: bool) {
         self.0.state.mouse_passthrough.set(passthrough);
         self.0.sync_mouse_passthrough_style(passthrough);
-    }
-
-    /// 获取窗口扩展样式（GWL_EXSTYLE）
-    fn window_extended_style(&self) -> u32 {
-        unsafe { get_window_long(self.0.hwnd, GWL_EXSTYLE) as u32 }
-    }
-
-    /// 设置窗口扩展样式（GWL_EXSTYLE）
-    ///
-    /// 设置后调用 `SetWindowPos` 刷新窗口以应用更改。
-    /// 可用于调试，调用者负责确保样式的合法性。
-    fn set_window_extended_style(&self, style: u32) {
-        unsafe {
-            set_window_long(self.0.hwnd, GWL_EXSTYLE, style as isize);
-            SetWindowPos(
-                self.0.hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-            )
-            .log_err();
-        }
     }
 
     /// 设置标题栏和边框是否可见
@@ -1720,7 +1750,6 @@ fn retrieve_window_placement(
     hwnd: HWND,
     display: WindowsDisplay,
     initial_bounds: Bounds<Pixels>,
-    scale_factor: f32,
     border_offset: &WindowBorderOffset,
 ) -> Result<WINDOWPLACEMENT> {
     let mut placement = WINDOWPLACEMENT {
@@ -1734,7 +1763,9 @@ fn retrieve_window_placement(
     } else {
         display.default_bounds()
     };
-    let bounds = bounds.to_device_pixels(scale_factor);
+    // 用目标显示器自己的 DPI，而不是窗口被系统临时放到别处时读到的 DPI：
+    // 主副屏缩放不同时，后者会把逻辑边界换算成错误的物理矩形。
+    let bounds = bounds.to_device_pixels(display.scale_factor());
     placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
     Ok(placement)
 }

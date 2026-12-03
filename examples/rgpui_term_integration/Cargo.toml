@@ -3,15 +3,23 @@ name = "rgpui_term_integration"
 version = "0.1.0"
 edition = "2024"
 publish = false
+autobins = false
+
+[[bin]]
+name = "rgpui_term_integration"
+path = "src/main.rs"
+test = false
 
 [dependencies]
 rgpui = { workspace = true, features = ["bundled-themes"] }
 rgpui-platform.workspace = true
 rgpui-term.workspace = true
-anyhow.workspace = true
 log.workspace = true
-env_logger = "0.11"
+env_logger = "0.11.12"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-cocoa = "0.26"
-objc = "0.2"
+cocoa = "0.27.0"
+objc = "0.2.7"
+
+[lints]
+workspace = true

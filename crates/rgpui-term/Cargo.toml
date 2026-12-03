@@ -3,23 +3,22 @@ name = "rgpui-term"
 version.workspace = true
 edition.workspace = true
 publish = true
-description = "终端模拟器组件"
+description = "rgpui 终端组件：Alacritty 仿真内核 + 本地 PTY / 外接字节流后端、内容搜索、OSC 8 超链接、IME 输入"
 license = "Apache-2.0"
+readme = "README.md"
+keywords = ["terminal", "pty", "tui", "gui"]
+categories = ["gui", "asynchronous"]
 repository = "https://github.com/launcher-rs/rgpui"
 
 [dependencies]
 
 rgpui.workspace = true
 alacritty_terminal.workspace = true
-portable-pty.workspace = true
 futures.workspace = true
 smol.workspace = true
-parking_lot.workspace = true
-thiserror.workspace = true
 anyhow.workspace = true
 log.workspace = true
 itertools.workspace = true
-smallvec.workspace = true
 serde.workspace = true
 toml.workspace = true
 dirs.workspace = true

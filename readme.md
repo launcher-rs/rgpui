@@ -1,6 +1,11 @@
 # rgpui
 
-rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、macOS、Linux（X11/Wayland）和 Web/WASM。
+[![CI](https://github.com/launcher-rs/rgpui/actions/workflows/ci.yml/badge.svg)](https://github.com/launcher-rs/rgpui/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/rgpui)](https://crates.io/crates/rgpui)
+[![Docs.rs](https://docs.rs/rgpui/badge.svg)](https://docs.rs/rgpui)
+[![License](https://img.shields.io/crates/l/rgpui)](https://github.com/launcher-rs/rgpui/blob/main/LICENSE)
+
+rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、Linux（X11/Wayland）和 Web/WASM。macOS 平台代码保留在仓库中，但项目暂无 macOS 设备，未做真机验证，暂不承诺 macOS 支持。
 
 ## 功能特性
 
@@ -15,18 +20,31 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 ### 组件库
 - **基础**：Button、Checkbox、Radio、Switch、Toggle、Slider、Spinner、Badge、Tag、Separator、Tooltip、Icon、Avatar、Alert、Card、Typography
 - **表单**：Form、Field、Input、MaskedInput、NumberInput、PasswordInput、TextArea
-- **菜单**：PopupMenu（含 danger 样式）、ContextMenu、DropdownMenu、MenuBar、HoverCard、Notification、Toast、Popconfirm
+- **菜单**：PopupMenu（含 danger 样式）、ContextMenu、DropdownMenu、MenuBar、HoverCard、Notification、Toast、Popconfirm、NativeMenu（OS 原生弹出菜单，Linux 自动回退自绘菜单）
 - **对话框**：Dialog（按标识关闭 `DialogId`）、AlertDialog、遮罩可见性控制
 - **列表/表格**：List、VirtualList、DataTable
 - **标签页**：Tab、TabBar、无状态 Tabs（值驱动，v1.3）、Accordion、TabDragDrop（拖拽排序）
 - **滚动**：Scrollable、Scrollbar、ScrollHandle、VirtualScroll
 - **状态栏**：StatusBar（v1.3 数据驱动重写，纯值驱动无实体）
-- **搜索**：SearchPanel
+- **搜索**：SearchPanelState
 - **聊天**：ChatView、Bubble、MessageScroller、Marker、Prompts、Suggestion、ThoughtChain
 - **侧边栏**：Sidebar、SidebarSection
 - **导航**：Breadcrumb、Steps、Timeline、Pagination
-- **选择器**：Select、Combobox、DatePicker、ColorPicker、Rate
-- **其他**：Carousel、Upload、TagInput、Skeleton、Kbd
+- **选择器**：Select、ComboboxState、DatePickerState、ColorPickerState、Rate
+- **其他**：Carousel、UploadState、TagInput、Skeleton、Kbd
+
+### 应用套件基座（`ribbon` / `viewport` / `spreadsheet` / `document` / `control-channel` feature，默认关闭）
+- **命令注册表**（核心，不随 feature 开关）：`CommandDescriptor` / `CommandRegistry`（inventory 全局单例）/ `register_command!` / `App::dispatch_command` / `label_for`，命令面板已接入（`CommandPaletteState::from_registry`）；`validate()` 做命令清单体检
+- **Ribbon 功能区**（`ribbon`）：数据驱动 选项卡/分组/大·小·切换·下拉按钮/上下文选项卡，命令按 id 绑定、点击统一派发
+- **按键提示 KeyTips**（`ribbon`）：`Alt`/`F10` 逐层键盘导航（先选项卡、再命令），提示键与命令注册表同源
+- **快速访问工具栏 QAT**（`ribbon`）：`QuickAccessToolbar` 一排紧凑图标按钮，按命令 id 派发，可置于标题栏/Ribbon 之上
+- **迷你工具栏 MiniToolbar**（`ribbon`）：选中后就近浮出的紧凑命令条，与 QAT 共用 `QatItem`，支持绝对定位落点；**不自动绑定编辑器选区**，由应用把 `InputState` 的选区变化接到它（见 `showcase --bin ribbon_gallery --features ribbon -- mini_toolbar`）
+- **应用菜单 Backstage**（`ribbon`）：覆盖整窗的文件面板，左导航 + 右内容，页面可为自定义内容或一条命令，`Esc` 关闭
+- **视口**（`viewport`）：`Viewport` 屏幕↔文档坐标映射、锚点缩放、平移、`fit`/`center`、滚轮交互
+- **标尺 + 对齐参考线/吸附**（`viewport`）：`ruler_ticks` 刻度与 `align` 六锚点吸附（产出参考线）；对象选择把手/缩放旋转/对齐分布见 `object_toolkit`（`SelectionHandles`/`ResizeHandle`）
+- **电子表格基座**（`spreadsheet`）：`FormulaBar`（名称框 + `fx` + 公式输入）+ `SheetGrid`（行列头/双轴虚拟化/矩形选区/填充柄/`SheetDelegate`）。**只做 UI 基座与单元格模型，不含公式求值引擎** —— 计算由宿主实现 `SheetDelegate` 自行完成
+- **文档基座**（`document`，蕴含 `viewport`）：`PageView` 分页画布 + 页眉页脚 + `PageSetup`/`PageSize`/`PageMargins`/`PageArrangement`/`PageLabels`
+- **控制通道 + MCP**（`control-channel`，蕴含 `tokio`/`tokio/net`）：`ControlChannel` 本机 TCP 上的 JSON-RPC（密钥校验）与 `McpServer` stdio 工具面，外部脚本/AI 客户端调同一批命令；示例 `showcase --bin automation`
 
 ### 编辑器能力
 - **编辑器核心**：EditorState + Editor 组件（右键菜单/查找/行操作/多光标可点）
@@ -49,6 +67,14 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 - **面板插槽化**：Header/Section 可覆盖，支持自定义面板
 - **AI 可读**：`Window::inspector_tree_text` 导出 Markdown 缩进树
 
+### 终端（rgpui-term）
+- **仿真内核**：Alacritty `Term` + `vte` 状态机，VT100/xterm、256 色与 TrueColor、同步输出
+- **两种字节来源**：本地 PTY（`TerminalBuilder::new`）与**外接 IO**（`TerminalBuilder::new_external`：SSH / Telnet / 串口等外部字节流接入，`FeedHandle::feed` 下行、`PtyBoundReceiver` 上行键入与 resize，无本地进程）
+- **内容搜索**：`search`（正则）/ `search_literal`（字面量，元字符按原样）+ `search_next` / `search_previous`（覆盖滚动历史、自动回绕），`search_status` / `Event::SearchUpdated` 区分「正则非法 / 无匹配 / 命中」，新输出后按轮次重定位高亮
+- **OSC 8 超链接**：链接单元格着色 + 下划线，`Ctrl`/`Cmd` + 点击发 `Event::HyperlinkClick`
+- **中文/日文输入**：IME 组合预览留在终端内，确认后按 UTF-16 区间上屏给 PTY
+- **其他**：代码块跟踪（`Block`）、输入中间件（`TerminalMiddleware`）、主题热切换、`TerminalElement` 低层渲染元素
+
 ### 系统集成
 - 系统托盘（图标、右键菜单、窗口隐藏/恢复）
 - 全局系统快捷键 + 全局动作 helper（`on_global_action`）
@@ -56,7 +82,7 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 - 剪贴板（含 Linux Primary Selection、macOS Find Pasteboard）
 - 凭据管理（系统密钥链）
 - 屏幕捕获（feature-gated）
-- 电源管理、网络状态、媒体键、生物识别
+- 电源管理、网络状态
 
 ### 桌面增强
 - **国际化**：I18nManager（Global + `load_locale_dir` + 快照回退 + `translate_global`）
@@ -66,8 +92,8 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 
 ### 平台特有
 - **Windows**：Mica/Acrylic 毛玻璃、鼠标穿透（NCHITTEST）、自动启动、窗口扩展样式
-- **macOS**：标签页管理、红绿灯按钮、Dock 徽标、系统字符面板
-- **Linux**：X11/Wayland 双后端、CSD、layer-shell
+- **macOS**（代码保留，暂无设备验证）：标签页管理、红绿灯按钮、Dock 徽标、系统字符面板
+- **Linux**：X11/Wayland 双后端、CSD、layer-shell。下游应经 `rgpui_platform::application()` 启动（或显式开启 `rgpui` 的 `wayland`/`x11` feature），否则会静默退化成无头后端；构建需 `libwebkit2gtk-4.1-dev` / `libgtk-3-dev` / `libglib2.0-dev`（见 AGENTS.md）。平台能力差异见 [Linux 审计清单](docs/linux-api-parity-audit.md)。
 - **Web/WASM**：Canvas 渲染、DOM 覆盖层（文本选择/复制）、tokio 集成
 
 ## 项目结构
@@ -88,19 +114,20 @@ crates/
 ├── rgpui-wgpu/         # wgpu 渲染后端
 └── rgpui-windows/      # Windows 平台实现
 
-examples/               # 45+ 示例（showcase 类多 binary）
-├── v1_3_showcase/      # v1.3 新 API 集中演示
-├── v1_2_showcase/      # v1.2 组件演示
-├── inspector/          # 检查器默认面板
-├── inspector_custom/   # 检查器自定义面板
-├── dialog/             # Dialog/AlertDialog/焦点陷阱
-├── sidebar/            # 侧边栏（亮/暗切换）
+examples/               # 示例（索引见 examples/README.md）
+├── showcase/           # 核心示例集合：一个功能一个 bin
+│                       #   i18n / editor / markdown / tabs / tree / chat
+│                       #   / dock / keymap / form / input / dialog / ...
+├── image_showcase/     # 图片加载/查看
+├── list_showcase/      # 列表/虚拟列表
+├── text_showcase/      # 文本/编辑
+├── overlay_showcase/   # 浮层/Overlay
+├── window_showcase/    # 窗口能力
 ├── rgpui_story/        # 组件 Storybook
 ├── desktop_pet/        # 桌面宠物（托盘、单实例）
-├── image_showcase/     # 图片加载/查看
-├── input/              # 输入组件
-├── form/               # 表单组件
-├── ...                 # 更多见 examples/ 目录
+├── tray/               # 系统托盘
+├── webview/            # WebView 集成
+├── ...                 # 更多见 examples/README.md
 ```
 
 ## 开发命令
@@ -111,7 +138,7 @@ cargo test --workspace             # 全量测试
 cargo test -p rgpui                # 单包测试
 cargo clippy -p <pkg> --all-targets -- -D warnings  # lint
 cargo fmt --all                    # 格式化
-cargo run -p <pkg>                 # 运行示例
+cargo run -p showcase --bin <名称>   # 运行核心示例（见 examples/README.md）
 ```
 
 ## 文档
@@ -121,6 +148,8 @@ cargo run -p <pkg>                 # 运行示例
 - [Web DOM 后端用法](docs/web-dom-backend-usage.md)
 - [UTF-8 切片安全](docs/utf8-slice-safety.md)
 - [开发指南](AGENTS.md)
+- [Linux / macOS 平台契约审计](docs/linux-api-parity-audit.md)
+- [Linux 平台历史审计](docs/linux-platform-audit.md)
 - [贡献指南](CONTRIBUTING.md)
 
 ## 许可证

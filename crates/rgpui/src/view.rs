@@ -1,5 +1,28 @@
 //! 视图系统 —— 提供 AnyView、ViewContext 等核心视图抽象与渲染管线。
 
+/// 内部不变量：值为 `None` 说明前提被破坏（视图类型不符、元素缺失等），必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
+/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
+
+/// 内部不变量：结果为 `Err` 说明前提被破坏（类型 downcast 失败等），必须立刻暴露。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant_result<T, E>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => panic!("{message}"),
+    }
+}
+
 use crate::collections::FxHashSet;
 use crate::refineable::Refineable;
 use crate::{
@@ -149,6 +172,7 @@ impl std::fmt::Debug for AnyWeakView {
 }
 
 mod any_view {
+    use super::invariant_result;
     use crate::{AnyElement, AnyView, App, IntoElement, Render, Window};
 
     pub(crate) fn render<V: 'static + Render>(
@@ -156,7 +180,7 @@ mod any_view {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let view = view.clone().downcast::<V>().unwrap();
+        let view = invariant_result(view.clone().downcast::<V>(), "view type must match");
         // Record the view's Render type name so the accessibility debug dump can
         // attribute nodes to the view that produced them.
         #[cfg(debug_assertions)]
@@ -237,6 +261,10 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    /// 布局阶段记录的访问集（Retained P2a）：供 prepaint 存入元素状态，复用时重放。
+    pending_accessed_entities: Option<FxHashSet<EntityId>>,
+    /// 布局阶段记录的依赖快照（Retained P2a）：与 prepaint／paint 期记录合并后存储。
+    pending_dependencies: Option<crate::fast::dependencies::DependencySet>,
     #[cfg(debug_assertions)]
     source: &'static core::panic::Location<'static>,
 }
@@ -250,6 +278,8 @@ impl<V: View> ViewElement<V> {
             entity_id,
             cached_style: None,
             view: Some(view),
+            pending_accessed_entities: None,
+            pending_dependencies: None,
             #[cfg(debug_assertions)]
             source: core::panic::Location::caller(),
         }
@@ -282,6 +312,15 @@ struct ViewElementState {
     paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
     accessed_entities: FxHashSet<EntityId>,
+    /// 上次绘制记录的依赖快照（Retained P1）：读过的实体／全局变化即旁路复用。
+    /// 只会多重建、不会复用过期帧；paint 阶段读取 P2 再纳入。
+    dependencies: crate::fast::dependencies::DependencySet,
+    /// 记录帧序号（Retained 范围守卫）：复用要求 `frame_seq + 1 == 当前帧`，
+    /// 即区间必须来自上一帧；缺席一帧即重建。
+    frame_seq: u64,
+    /// 记录焦点代际（Retained 焦点守卫）：`focus`/`blur` 即重建，
+    /// 保证 `is_focused` 门控的处理器注册与聚焦外观不过期。
+    focus_generation: u64,
 }
 
 struct ViewElementCacheKey {
@@ -330,13 +369,24 @@ impl<V: View> Element for ViewElement<V> {
                         (layout_id, None)
                     }
                     _ => {
-                        let mut element = self
-                            .view
-                            .take()
-                            .unwrap()
-                            .render(window, cx)
-                            .into_any_element();
-                        let layout_id = element.request_layout(window, cx);
+                        // Retained P2a：渲染期同步记录访问集与依赖快照，
+                        // 供 prepaint 复用判定与元素状态存储。
+                        // 注：曾尝试干净视图跳过 render（P3b），但 render 附带不可判定的
+                        // 副作用（定时器泵、keyed-state 生命周期、Rc 簿记），回退为始终渲染；
+                        // prepaint／paint 复用与布局保留仍然生效。
+                        cx.begin_dependency_recording();
+                        let ((element, layout_id), accessed_entities) = cx
+                            .detect_accessed_entities(|cx| {
+                                let mut element =
+                                    invariant(self.view.take(), "view must exist before rendering")
+                                        .render(window, cx)
+                                        .into_any_element();
+                                let layout_id = element.request_layout(window, cx);
+                                (element, layout_id)
+                            });
+                        let dependencies = cx.end_dependency_recording();
+                        self.pending_accessed_entities = Some(accessed_entities);
+                        self.pending_dependencies = Some(dependencies);
                         (layout_id, Some(element))
                     }
                 }
@@ -346,12 +396,10 @@ impl<V: View> Element for ViewElement<V> {
             window.with_id(
                 ElementId::Name(std::any::type_name::<V>().into()),
                 |window| {
-                    let mut element = self
-                        .view
-                        .take()
-                        .unwrap()
-                        .render(window, cx)
-                        .into_any_element();
+                    let mut element =
+                        invariant(self.view.take(), "view must exist before rendering")
+                            .render(window, cx)
+                            .into_any_element();
                     let layout_id = element.request_layout(window, cx);
                     (layout_id, Some(element))
                 },
@@ -372,53 +420,124 @@ impl<V: View> Element for ViewElement<V> {
             // Stateful path.
             window.set_view_id(entity_id);
             window.with_rendered_view(entity_id, |window| {
-                if let Some(mut element) = element.take() {
-                    element.prepaint(window, cx);
-                    return Some(element);
-                }
-
+                let prepaint_start = window.prepaint_index();
                 window.with_element_state::<ViewElementState, _>(
-                    global_id.unwrap(),
-                    |element_state, window| {
+                    invariant(global_id, "view with an id must have a global element id"),
+                    |mut element_state, window| {
                         let content_mask = window.content_mask();
                         let text_style = window.text_style();
                         // 检查器打开时禁用 prepaint 复用，保证树记录完整。
+                        // 面板自举期（`inspector` 暂存、`suspended` 置位）同样禁用：
+                        // 此时 `is_open` 瞬时为假，不补门会复用过期面板帧。
                         #[cfg(any(feature = "inspector", debug_assertions))]
-                        let inspector_open = window.is_inspector_open();
+                        let inspector_reuse_disabled =
+                            window.is_inspector_open() || window.inspector_tree_suspended;
                         #[cfg(not(any(feature = "inspector", debug_assertions)))]
-                        let inspector_open = false;
+                        let inspector_reuse_disabled = false;
+                        // DOM 树在 prepaint 阶段收集；复用会整棵跳过该阶段，使后端误删保留子树。
+                        #[cfg(feature = "dom-backend")]
+                        let dom_reuse_disabled = window.dom_builder_active();
+                        #[cfg(not(feature = "dom-backend"))]
+                        let dom_reuse_disabled = false;
 
-                        if let Some(mut element_state) = element_state
-                            && element_state.cache_key.bounds == bounds
-                            && element_state.cache_key.content_mask == content_mask
-                            && element_state.cache_key.text_style == text_style
+                        // Retained P2a：干净视图复用上帧输出，
+                        // 无论本帧是否渲染（非缓存视图照常渲染，仅输出被丢弃）。
+                        if let Some(state) = element_state.as_mut()
+                            && state.cache_key.bounds == bounds
+                            && state.cache_key.content_mask == content_mask
+                            && state.cache_key.text_style == text_style
                             && !window.dirty_views.contains(&entity_id)
+                            // 全量重执行门：`refresh()` 语义即要求重跑（滚动偏移等
+                            // Rc 状态不经过代际系统，prepaint 期 processor 亦只在
+                            // 重建时执行），refresh-draw 不复用。
                             && !window.refreshing
-                            && !inspector_open
+                            // 焦点守卫：`is_focused` 门控的处理器注册只在渲染期发生，
+                            // 且 draw 期内 `focus()` 不置 refreshing 旗（见 keyboard
+                            // activation 回归）；代际变化即重建。
+                            && state.focus_generation == window.focus_generation
+                            && !inspector_reuse_disabled
+                            && !dom_reuse_disabled
+                            // 总开关关闭即全量重建（oracle 对照基线；默认跟随环境变量）。
+                            && window.retention_enabled()
+                            // 无障碍激活时禁用复用（焦点／树 bookkeeping 在绘制期，跳过即过期）。
+                            && !window.a11y.is_active()
+                            // 范围守卫：区间必须来自上一帧（缺席一帧即重建）。
+                            && state.frame_seq.wrapping_add(1) == window.frame_seq
+                            && !state.dependencies.is_stale(
+                                &|id| cx.entity_generation(id),
+                                &|global_type| cx.global_generation_by_type(global_type),
+                            )
                         {
-                            let prepaint_start = window.prepaint_index();
+                            // 丢弃本帧渲染产物（布局树本帧末清空，无残留）。
+                            let _ = element.take();
+                            self.pending_accessed_entities = None;
+                            self.pending_dependencies = None;
+                            let mut element_state =
+                                invariant(element_state, "view element state must exist");
                             window.reuse_prepaint(element_state.prepaint_range.clone());
                             cx.entities
                                 .extend_accessed(&element_state.accessed_entities);
                             let prepaint_end = window.prepaint_index();
                             element_state.prepaint_range = prepaint_start..prepaint_end;
+                            element_state.frame_seq = window.frame_seq;
+                            window.fast_stats.note_view_reused();
 
                             return (None, element_state);
                         }
 
+                        window.fast_stats.note_view_rebuilt();
+                        if let Some(mut element) = element.take() {
+                            // 布局阶段已渲染并布局：直接 prepaint，
+                            // 并把布局阶段记录与本阶段记录合并后存储。
+                            let accessed_entities =
+                                self.pending_accessed_entities.take().unwrap_or_default();
+                            let mut dependencies =
+                                self.pending_dependencies.take().unwrap_or_default();
+                            cx.begin_dependency_recording();
+                            element.prepaint(window, cx);
+                            dependencies.merge(cx.end_dependency_recording());
+                            let prepaint_end = window.prepaint_index();
+                            let mut element_state =
+                                element_state.unwrap_or_else(|| ViewElementState {
+                                    accessed_entities: FxHashSet::default(),
+                                    dependencies: crate::fast::dependencies::DependencySet::default(
+                                    ),
+                                    prepaint_range: prepaint_start.clone()..prepaint_end.clone(),
+                                    paint_range: PaintIndex::default()..PaintIndex::default(),
+                                    cache_key: ViewElementCacheKey {
+                                        bounds,
+                                        content_mask,
+                                        text_style: text_style.clone(),
+                                    },
+                                    frame_seq: window.frame_seq,
+                                    focus_generation: window.focus_generation,
+                                });
+                            element_state.accessed_entities = accessed_entities;
+                            element_state.dependencies = dependencies;
+                            element_state.prepaint_range = prepaint_start..prepaint_end;
+                            element_state.frame_seq = window.frame_seq;
+                            element_state.focus_generation = window.focus_generation;
+                            element_state.cache_key = ViewElementCacheKey {
+                                bounds,
+                                content_mask,
+                                text_style,
+                            };
+                            return (Some(element), element_state);
+                        }
+
                         let refreshing = mem::replace(&mut window.refreshing, true);
-                        let prepaint_start = window.prepaint_index();
+                        // Retained P1：绘制前后开关依赖记录。
+                        cx.begin_dependency_recording();
                         let (mut element, accessed_entities) = cx.detect_accessed_entities(|cx| {
-                            let mut element = self
-                                .view
-                                .take()
-                                .unwrap()
-                                .render(window, cx)
-                                .into_any_element();
+                            let mut element =
+                                invariant(self.view.take(), "view must exist before rendering")
+                                    .render(window, cx)
+                                    .into_any_element();
                             element.layout_as_root(bounds.size.into(), window, cx);
                             element.prepaint_at(bounds.origin, window, cx);
                             element
                         });
+                        let dependencies = cx.end_dependency_recording();
 
                         let prepaint_end = window.prepaint_index();
                         window.refreshing = refreshing;
@@ -427,6 +546,7 @@ impl<V: View> Element for ViewElement<V> {
                             Some(element),
                             ViewElementState {
                                 accessed_entities,
+                                dependencies,
                                 prepaint_range: prepaint_start..prepaint_end,
                                 paint_range: PaintIndex::default()..PaintIndex::default(),
                                 cache_key: ViewElementCacheKey {
@@ -434,6 +554,8 @@ impl<V: View> Element for ViewElement<V> {
                                     content_mask,
                                     text_style,
                                 },
+                                frame_seq: window.frame_seq,
+                                focus_generation: window.focus_generation,
                             },
                         )
                     },
@@ -444,10 +566,10 @@ impl<V: View> Element for ViewElement<V> {
             window.with_id(
                 ElementId::Name(std::any::type_name::<V>().into()),
                 |window| {
-                    element.as_mut().unwrap().prepaint(window, cx);
+                    invariant(element.as_mut(), "view element must exist").prepaint(window, cx);
                 },
             );
-            Some(element.take().unwrap())
+            Some(invariant(element.take(), "view element must exist"))
         }
     }
 
@@ -470,9 +592,10 @@ impl<V: View> Element for ViewElement<V> {
                 let caching_disabled = false;
                 if self.cached_style.is_some() && !caching_disabled {
                     window.with_element_state::<ViewElementState, _>(
-                        global_id.unwrap(),
+                        invariant(global_id, "view with an id must have a global element id"),
                         |element_state, window| {
-                            let mut element_state = element_state.unwrap();
+                            let mut element_state =
+                                invariant(element_state, "view element state must exist");
 
                             let paint_start = window.paint_index();
 
@@ -490,8 +613,38 @@ impl<V: View> Element for ViewElement<V> {
                             ((), element_state)
                         },
                     )
+                } else if let Some(mut fresh) = element.take() {
+                    // 非缓存视图新鲜绘制：记录 paint 区间并存入元素状态，
+                    // 把 paint 期读取并入快照（三阶段记录闭环）。
+                    let paint_start = window.paint_index();
+                    cx.begin_dependency_recording();
+                    fresh.paint(window, cx);
+                    let paint_reads = cx.end_dependency_recording();
+                    let paint_end = window.paint_index();
+                    window.with_element_state::<ViewElementState, _>(
+                        invariant(global_id, "view with an id must have a global element id"),
+                        |element_state, _window| {
+                            let mut element_state =
+                                invariant(element_state, "view element state must exist");
+                            element_state.paint_range = paint_start..paint_end;
+                            element_state.dependencies.merge(paint_reads);
+                            (Some(fresh), element_state)
+                        },
+                    );
                 } else {
-                    element.as_mut().unwrap().paint(window, cx);
+                    // prepaint 已复用：重放 paint 区间。
+                    window.with_element_state::<ViewElementState, _>(
+                        invariant(global_id, "view with an id must have a global element id"),
+                        |element_state, window| {
+                            let mut element_state =
+                                invariant(element_state, "view element state must exist");
+                            let paint_start = window.paint_index();
+                            window.reuse_paint(element_state.paint_range.clone());
+                            let paint_end = window.paint_index();
+                            element_state.paint_range = paint_start..paint_end;
+                            ((), element_state)
+                        },
+                    );
                 }
             });
         } else {
@@ -499,7 +652,7 @@ impl<V: View> Element for ViewElement<V> {
             window.with_id(
                 ElementId::Name(std::any::type_name::<V>().into()),
                 |window| {
-                    element.as_mut().unwrap().paint(window, cx);
+                    invariant(element.as_mut(), "view element must exist").paint(window, cx);
                 },
             );
         }
@@ -512,5 +665,71 @@ pub struct EmptyView;
 impl Render for EmptyView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         Empty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AppContext, ParentElement, SharedString, TestAppContext, div};
+
+    /// 静态探针视图：无实体／全局读取，帧间恒定。
+    struct StaticProbe;
+
+    impl Render for StaticProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().child(SharedString::from("static"))
+        }
+    }
+
+    /// 无变化第二帧复用视图输出（P2a 验收：复用计数增长见证）。
+    #[test]
+    fn static_view_reused_across_frames() {
+        let mut test_app = TestAppContext::single();
+        let window = test_app.add_window(|_, _| StaticProbe);
+        let any_window = window.into();
+
+        let draw = |test_app: &mut TestAppContext| {
+            test_app
+                .update_window(any_window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.fast_stats.snapshot()
+                })
+                .unwrap()
+        };
+
+        let first = draw(&mut test_app);
+        assert!(first.views_rebuilt > 0);
+        let second = draw(&mut test_app);
+        // 静态帧必有复用（窗口创建时可能已绘制过首帧，故不断言绝对值，只看增量）。
+        assert!(second.views_reused > first.views_reused);
+    }
+
+    /// DOM 后端每帧需要完整 prepaint 树，局部重绘时不得复用并漏掉保留子树。
+    #[cfg(feature = "dom-backend")]
+    #[test]
+    fn dom_backend_disables_view_reuse() {
+        let mut test_app = TestAppContext::single();
+        let window = test_app.add_window(|_, _| StaticProbe);
+        let any_window = window.into();
+        test_app
+            .update_window(any_window, |_, window, _| {
+                window.dom_builder = Some(crate::DomTreeBuilder::new());
+            })
+            .unwrap();
+
+        let draw = |test_app: &mut TestAppContext| {
+            test_app
+                .update_window(any_window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.fast_stats.snapshot()
+                })
+                .unwrap()
+        };
+
+        let first = draw(&mut test_app);
+        let second = draw(&mut test_app);
+        assert_eq!(second.views_reused, first.views_reused);
+        assert!(second.views_rebuilt > first.views_rebuilt);
     }
 }

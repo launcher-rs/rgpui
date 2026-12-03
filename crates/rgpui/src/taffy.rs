@@ -33,6 +33,34 @@ type NodeMeasureFn = StackSafe<
 struct NodeContext {
     measure: NodeMeasureFn,
 }
+
+/// 跨帧保留的布局节点记录（P3a）。
+///
+/// 节点按 [`LayoutSlot`](crate::fast::layout_key::LayoutSlot)（路径键 + 本帧出现
+/// 序号）复用：命中后仍全量比对样式与子节点（正确性不依赖键）；
+/// 测量节点另比对测量指纹（文本 carry）。
+struct RetainedNode {
+    node: NodeId,
+    children: Vec<NodeId>,
+    /// 测量指纹（`request_measured_layout` 调用方提供；`None` 永不 carry）。
+    measure_fingerprint: Option<u64>,
+    /// 是否带测量闭包（种类切换时重写上下文）。
+    has_measure: bool,
+    /// 上次测量的文本状态（carry 时交还调用方，使新元素直接持有旧测量）。
+    measured_state: Option<crate::TextLayout>,
+}
+
+/// 一帧布局保留统计（帧末汇总入 `FrameStats`，量化口径）。
+#[derive(Default)]
+pub(crate) struct LayoutFrameStats {
+    /// 无写入复用（样式／子节点／测量全命中，Taffy 缓存保留）。
+    pub(crate) reused_clean: u64,
+    /// 命中但改写（样式或子节点或测量变化，仅省分配）。
+    pub(crate) rewritten: u64,
+    /// 新分配（含同键重复请求新开的槽位）。
+    pub(crate) allocated: u64,
+}
+
 pub struct TaffyLayoutEngine {
     taffy: TaffyTree<NodeContext>,
     absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
@@ -40,9 +68,51 @@ pub struct TaffyLayoutEngine {
     absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// 槽位 → 保留节点（跨帧常驻；`end_frame` 释放无人认领者）。
+    ///
+    /// 槽位是路径键 + 本帧出现序号：同一条路径一帧内被请求多次时各占一个槽位、
+    /// 各持一个节点（见
+    /// [`LayoutSlot`](crate::fast::layout_key::LayoutSlot)）。这样第二次请求不会
+    /// 复用或共享第一次的节点 —— 共享会让 Taffy 里出现双父残留，错位与 panic
+    /// 都源自那里。
+    retained: FxHashMap<crate::fast::layout_key::LayoutSlot, RetainedNode>,
+    /// 本帧各路径键已出现的次数（`begin_frame` 清空，用于分配出现序号）。
+    occurrences: FxHashMap<crate::fast::layout_key::LayoutKey, u32>,
+    /// 本帧已认领的节点（sweep 存活依据）。
+    claimed_nodes: FxHashSet<NodeId>,
+    /// 帧是否已开（首个请求时开；跳过绘制的帧不开也不释放）。
+    frame_open: bool,
+    /// 各计算根上次的可用空间（空间变化而样式不变时仍须致脏，否则读缓存旧尺寸）。
+    last_spaces: FxHashMap<LayoutId, Size<AvailableSpace>>,
+    layout_nodes_reused: u64,
+    layout_nodes_rewritten: u64,
+    layout_nodes_allocated: u64,
 }
 
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
+
+/// taffy 布局操作的结果：节点 id 失效等属框架内部不变量被破坏，必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `expect`：语义与原先完全一致（同样 panic、同样消息），
+/// 但把「这是不变量断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：失败即框架被破坏，必须立刻暴露
+fn taffy_invariant<T>(result: Result<T, taffy::TaffyError>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => panic!("{message}"),
+    }
+}
+
+/// 内部不变量：值为 `None` 说明框架状态被破坏（缓存未建立等），必须立刻暴露。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：失败即框架被破坏，必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
 
 impl TaffyLayoutEngine {
     pub fn new() -> Self {
@@ -54,14 +124,174 @@ impl TaffyLayoutEngine {
             absolute_outer_origins: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            retained: FxHashMap::default(),
+            occurrences: FxHashMap::default(),
+            claimed_nodes: FxHashSet::default(),
+            frame_open: false,
+            last_spaces: FxHashMap::default(),
+            layout_nodes_reused: 0,
+            layout_nodes_rewritten: 0,
+            layout_nodes_allocated: 0,
         }
     }
 
-    pub fn clear(&mut self) {
-        self.taffy.clear();
+    /// 开始一帧的布局请求收集（首个请求时惰性调用亦可）。
+    ///
+    /// 只重置出现序号、认领集、计算标记与备注缓存；Taffy 树与保留节点跨帧常驻。
+    /// `LayoutId` 跨帧稳定，故备注缓存必须每帧清空，否则读到上帧边界。
+    pub fn begin_frame(&mut self) {
+        self.occurrences.clear();
+        self.claimed_nodes.clear();
+        self.computed_layouts.clear();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
-        self.computed_layouts.clear();
+        self.layout_nodes_reused = 0;
+        self.layout_nodes_rewritten = 0;
+        self.layout_nodes_allocated = 0;
+        self.frame_open = true;
+    }
+
+    /// 结束一帧：释放无人认领的保留节点，返回本帧统计。
+    ///
+    /// 未开帧时直接返回零统计（跳过绘制的帧不释放任何节点）。
+    /// 保留关闭时恢复旧行为（整树清空，零逐节点开销；基准诚实）。
+    pub fn end_frame(&mut self, retain: bool) -> LayoutFrameStats {
+        if !self.frame_open {
+            return LayoutFrameStats::default();
+        }
+        if !retain {
+            self.taffy.clear();
+            self.retained.clear();
+            self.claimed_nodes.clear();
+            self.occurrences.clear();
+            self.last_spaces.clear();
+            self.frame_open = false;
+            return LayoutFrameStats {
+                reused_clean: 0,
+                rewritten: 0,
+                allocated: self.layout_nodes_allocated,
+            };
+        }
+
+        // 收出无人认领的保留节点，并按【先子后父】顺序删除。
+        //
+        // `TaffyTree::remove` 会把被删节点的子节点 parent 指针清空，并按
+        // `parents[node]` 把自己从父节点的 `children` 列表里摘除。一致树上父先子后
+        // 同样成立，但一旦树里出现「父节点的 children 列表里挂着已删子节点」的残留
+        // （历史缺陷：同键第二次请求会 `new_with_children` 抢走第一次的子节点），
+        // 删除父节点时就会在 `self.parents[child] = None` 处索引到已失效的键而 panic。
+        // 先子后父让这种残留在删到子节点时就自行解体，顺序也不再取决于哈希遍历次序。
+        let mut doomed = Vec::new();
+        self.retained.retain(|_, retained| {
+            if self.claimed_nodes.contains(&retained.node) {
+                return true;
+            }
+            doomed.push(retained.node);
+            false
+        });
+        let doomed_set: FxHashSet<NodeId> = doomed.iter().copied().collect();
+        let mut ordered = Vec::with_capacity(doomed.len());
+        let mut visited = FxHashSet::default();
+        let mut stack: Vec<(NodeId, bool)> = doomed.iter().map(|node| (*node, false)).collect();
+        while let Some((node, expanded)) = stack.pop() {
+            // 第二趟（expanded）才落盘，保证子节点先于父节点。
+            if expanded {
+                if visited.insert(node) {
+                    ordered.push(node);
+                }
+                continue;
+            }
+            stack.push((node, true));
+            for child in taffy_invariant(self.taffy.children(node), EXPECT_MESSAGE) {
+                if doomed_set.contains(&child) {
+                    stack.push((child, false));
+                }
+            }
+        }
+        for node in ordered {
+            taffy_invariant(self.taffy.remove(node), EXPECT_MESSAGE);
+        }
+        self.claimed_nodes.clear();
+        self.occurrences.clear();
+        self.frame_open = false;
+        LayoutFrameStats {
+            reused_clean: self.layout_nodes_reused,
+            rewritten: self.layout_nodes_rewritten,
+            allocated: self.layout_nodes_allocated,
+        }
+    }
+
+    /// 确保帧已开（请求入口调用）。
+    fn ensure_frame_open(&mut self) {
+        if !self.frame_open {
+            self.begin_frame();
+        }
+    }
+
+    /// 取本帧给定路径键的下一个槽位（同键重复请求各占一个）。
+    ///
+    /// 除首次出现外，`occurrence > 0` 说明元素树里两处共享了同一个 `ElementId`：
+    /// 最常见的是默认 id 取自调用点的组件（`caller_element_id`）被放进循环、又没显式
+    /// 传 id。布局侧已按槽位分开，不会再损坏 Taffy 树；但 id 撞车通常同时意味着
+    /// keyed state 与命中测试取错实例，故用 debug 日志点出来，便于应用方定位。
+    fn next_slot(
+        &mut self,
+        key: crate::fast::layout_key::LayoutKey,
+    ) -> crate::fast::layout_key::LayoutSlot {
+        let occurrence = self.occurrences.entry(key).or_insert(0);
+        let slot = crate::fast::layout_key::LayoutSlot::new(key, *occurrence);
+        *occurrence += 1;
+        if slot.occurrence() > 0 {
+            log::debug!(
+                "同帧内布局键重复：{slot:?}（元素树里两处共享同一路径，通常是组件默认 id 进了循环而未显式传 id）"
+            );
+        }
+        slot
+    }
+
+    /// 把已挂在别的父节点上的子节点摘下来（正常路径不会走到）。
+    ///
+    /// `taffy::new_with_children` 只改写子节点的 parent 指针，不会把子节点从旧父节点
+    /// 的 `children` 列表里摘除，所以挂载前必须自己做一次。留双父残留的后果见
+    /// [`LayoutSlot`] 的文档。
+    fn detach_if_parented(&mut self, child: NodeId) {
+        let Some(old_parent) = self.taffy.parent(child) else {
+            return;
+        };
+        log::debug!(
+            "布局节点 {child:?} 被重复挂载，先从其旧父节点 {old_parent:?} 摘除，避免 Taffy 树出现双父残留"
+        );
+        // 直接调 `remove_child` 会在「旧父节点的列表里没有这个子节点」时自身 panic，
+        // 这里改成先查位置（`children` 返回克隆，仅这条异常路径上付出分配）。
+        if let Ok(siblings) = self.taffy.children(old_parent)
+            && let Some(index) = siblings.iter().position(|sibling| *sibling == child)
+        {
+            let _ = self.taffy.remove_child_at_index(old_parent, index);
+        }
+    }
+
+    /// 新建一个布局节点并挂上给定子节点。
+    ///
+    /// 调用点只有两处：槽位首次出现、以及保留关闭时的每帧新分配；两种情况下子节点
+    /// 都应当是本帧新建、尚无父节点的节点。挂载前仍统一做一次
+    /// [`detach_if_parented`](Self::detach_if_parented)，把「双父残留」从
+    /// 「依赖调用方不漏」变成「结构上不可能」。
+    fn new_node(&mut self, style: taffy::style::Style, children: &[LayoutId]) -> NodeId {
+        for child in children {
+            self.detach_if_parented((*child).into());
+        }
+        taffy_invariant(
+            if children.is_empty() {
+                self.taffy.new_leaf(style)
+            } else {
+                self.taffy.new_with_children(
+                    style,
+                    // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
+                    LayoutId::to_taffy_slice(children),
+                )
+            },
+            EXPECT_MESSAGE,
+        )
     }
 
     pub fn request_layout(
@@ -70,21 +300,69 @@ impl TaffyLayoutEngine {
         rem_size: Pixels,
         scale_factor: f32,
         children: &[LayoutId],
+        key: crate::fast::layout_key::LayoutKey,
+        retain: bool,
     ) -> LayoutId {
+        self.ensure_frame_open();
         let taffy_style = style.to_taffy(rem_size, scale_factor);
 
-        if children.is_empty() {
-            self.taffy
-                .new_leaf(taffy_style)
-                .expect(EXPECT_MESSAGE)
-                .into()
-        } else {
-            self.taffy
-                // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
-                .new_with_children(taffy_style, LayoutId::to_taffy_slice(children))
-                .expect(EXPECT_MESSAGE)
-                .into()
+        // 保留关闭：旧行为（每帧新分配，帧末整树清空；不跟踪槽位）。
+        // 注意 `children_nodes` 在此之后才构造：关闭路径沿用零分配切片。
+        if !retain {
+            let node = self.new_node(taffy_style, children);
+            self.layout_nodes_allocated += 1;
+            return LayoutId::from(node);
         }
+
+        let children_nodes: Vec<NodeId> = children.iter().map(|id| NodeId::from(*id)).collect();
+        let slot = self.next_slot(key);
+
+        if let Some(retained) = self.retained.get_mut(&slot) {
+            let node = retained.node;
+            self.claimed_nodes.insert(node);
+            let mut clean = true;
+            // 样式比对：不写即不脏，Taffy 布局缓存保留（核心收益）。
+            if taffy_invariant(self.taffy.style(node), EXPECT_MESSAGE) != &taffy_style {
+                taffy_invariant(self.taffy.set_style(node, taffy_style), EXPECT_MESSAGE);
+                clean = false;
+            }
+            if retained.children != children_nodes {
+                taffy_invariant(
+                    self.taffy.set_children(node, &children_nodes),
+                    EXPECT_MESSAGE,
+                );
+                retained.children = children_nodes;
+                clean = false;
+            }
+            // 之前是测量节点、现在不是：清除上下文（致脏，正确）。
+            if retained.has_measure {
+                taffy_invariant(self.taffy.set_node_context(node, None), EXPECT_MESSAGE);
+                retained.has_measure = false;
+                retained.measure_fingerprint = None;
+                clean = false;
+            }
+            if clean {
+                self.layout_nodes_reused += 1;
+            } else {
+                self.layout_nodes_rewritten += 1;
+            }
+            return LayoutId::from(node);
+        }
+
+        let node = self.new_node(taffy_style, children);
+        self.claimed_nodes.insert(node);
+        self.retained.insert(
+            slot,
+            RetainedNode {
+                node,
+                children: children_nodes,
+                measure_fingerprint: None,
+                has_measure: false,
+                measured_state: None,
+            },
+        );
+        self.layout_nodes_allocated += 1;
+        LayoutId::from(node)
     }
 
     pub fn request_measured_layout(
@@ -92,6 +370,8 @@ impl TaffyLayoutEngine {
         style: Style,
         rem_size: Pixels,
         scale_factor: f32,
+        fingerprint: Option<u64>,
+        text_state: Option<crate::TextLayout>,
         measure: impl FnMut(
             Size<Option<Pixels>>,
             Size<AvailableSpace>,
@@ -99,18 +379,93 @@ impl TaffyLayoutEngine {
             &mut App,
         ) -> Size<Pixels>
         + 'static,
-    ) -> LayoutId {
+        key: crate::fast::layout_key::LayoutKey,
+        retain: bool,
+    ) -> (LayoutId, Option<crate::TextLayout>) {
+        self.ensure_frame_open();
         let taffy_style = style.to_taffy(rem_size, scale_factor);
 
-        self.taffy
-            .new_leaf_with_context(
+        // 保留关闭：旧行为（每帧新分配，帧末整树清空；不跟踪槽位）。
+        if !retain {
+            let node = taffy_invariant(
+                self.taffy.new_leaf_with_context(
+                    taffy_style,
+                    NodeContext {
+                        measure: StackSafe::new(Box::new(measure)),
+                    },
+                ),
+                EXPECT_MESSAGE,
+            );
+            self.layout_nodes_allocated += 1;
+            return (LayoutId::from(node), None);
+        }
+
+        let slot = self.next_slot(key);
+
+        if let Some(retained) = self.retained.get_mut(&slot) {
+            let node = retained.node;
+            self.claimed_nodes.insert(node);
+            // 文本 carry：指纹俱在且相等 → 不碰闭包，节点保持干净，
+            // 并把上次测量的文本状态交还调用方（新元素直接持有旧测量）。
+            let carried = match (fingerprint, retained.measure_fingerprint) {
+                (Some(new), Some(old)) if new == old => retained.measured_state.clone(),
+                _ => None,
+            };
+            let mut clean = carried.is_some();
+            if taffy_invariant(self.taffy.style(node), EXPECT_MESSAGE) != &taffy_style {
+                taffy_invariant(self.taffy.set_style(node, taffy_style), EXPECT_MESSAGE);
+                clean = false;
+            }
+            if !retained.children.is_empty() {
+                taffy_invariant(self.taffy.set_children(node, &[]), EXPECT_MESSAGE);
+                retained.children = Vec::new();
+                clean = false;
+            }
+            if carried.is_none() {
+                taffy_invariant(
+                    self.taffy.set_node_context(
+                        node,
+                        Some(NodeContext {
+                            measure: StackSafe::new(Box::new(measure)),
+                        }),
+                    ),
+                    EXPECT_MESSAGE,
+                );
+                retained.measure_fingerprint = fingerprint;
+                retained.measured_state = text_state;
+                retained.has_measure = true;
+                clean = false;
+            }
+            if clean {
+                self.layout_nodes_reused += 1;
+            } else {
+                self.layout_nodes_rewritten += 1;
+            }
+            return (LayoutId::from(node), carried);
+        }
+
+        let node = taffy_invariant(
+            self.taffy.new_leaf_with_context(
                 taffy_style,
                 NodeContext {
                     measure: StackSafe::new(Box::new(measure)),
                 },
-            )
-            .expect(EXPECT_MESSAGE)
-            .into()
+            ),
+            EXPECT_MESSAGE,
+        );
+        self.claimed_nodes.insert(node);
+        self.retained.insert(
+            slot,
+            RetainedNode {
+                node,
+                children: Vec::new(),
+                measure_fingerprint: fingerprint,
+                has_measure: true,
+                measured_state: text_state,
+            },
+        );
+        self.layout_nodes_allocated += 1;
+        (LayoutId::from(node), None)
     }
 
     /// 将给定节点样式的任何 `auto` 尺寸视为填充 `size`。
@@ -124,22 +479,25 @@ impl TaffyLayoutEngine {
         size: Size<Pixels>,
         scale_factor: f32,
     ) {
-        let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
+        let style = taffy_invariant(self.taffy.style(id.0), EXPECT_MESSAGE);
         let stretch_width = style.size.width.is_auto();
         let stretch_height = style.size.height.is_auto();
         if !stretch_width && !stretch_height {
             return;
         }
-        let mut style = style.clone();
+        let mut stretched = style.clone();
         if stretch_width {
-            style.size.width =
+            stretched.size.width =
                 taffy::style::Dimension::length(round_to_device_pixel(size.width.0, scale_factor));
         }
         if stretch_height {
-            style.size.height =
+            stretched.size.height =
                 taffy::style::Dimension::length(round_to_device_pixel(size.height.0, scale_factor));
         }
-        self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        // Retained：样式不变不写，否则每帧致脏根节点、布局缓存全废。
+        if stretched != *style {
+            taffy_invariant(self.taffy.set_style(id.0, stretched), EXPECT_MESSAGE);
+        }
     }
 
     // Used to understand performance
@@ -162,6 +520,17 @@ impl TaffyLayoutEngine {
         // }
         //
 
+        // Taffy 缓存不感知可用空间变化：空间变化而样式不变时仍须致脏，
+        // 否则读到旧尺寸下的缓存布局（窗口缩放场景）。
+        let space_changed = self
+            .last_spaces
+            .get(&id)
+            .is_none_or(|last| *last != available_space);
+        if space_changed {
+            taffy_invariant(self.taffy.mark_dirty(id.into()), EXPECT_MESSAGE);
+            self.last_spaces.insert(id, available_space);
+        }
+
         if !self.computed_layouts.insert(id) {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
@@ -169,9 +538,7 @@ impl TaffyLayoutEngine {
                 self.absolute_layout_bounds.remove(&id);
                 self.absolute_outer_origins.remove(&id);
                 stack.extend(
-                    self.taffy
-                        .children(id.into())
-                        .expect(EXPECT_MESSAGE)
+                    taffy_invariant(self.taffy.children(id.into()), EXPECT_MESSAGE)
                         .into_iter()
                         .map(LayoutId::from),
                 );
@@ -192,39 +559,51 @@ impl TaffyLayoutEngine {
             transform(available_space.height),
         );
 
-        self.taffy
-            .compute_layout_with_measure(
+        taffy_invariant(
+            self.taffy.compute_layout_with_measure(
                 id.into(),
                 available_space.into(),
-                |known_dimensions, available_space, _id, node_context, _style| {
-                    let Some(node_context) = node_context else {
-                        return taffy::geometry::Size::default();
-                    };
-
-                    let known_dimensions = Size {
-                        width: known_dimensions.width.map(|e| Pixels(e / scale_factor)),
-                        height: known_dimensions.height.map(|e| Pixels(e / scale_factor)),
-                    };
-
-                    let available_space: Size<AvailableSpace> = available_space.into();
-                    let untransform = |ev: AvailableSpace| match ev {
-                        AvailableSpace::Definite(pixels) => {
-                            AvailableSpace::Definite(Pixels(pixels.0 / scale_factor))
-                        }
-                        AvailableSpace::MinContent => AvailableSpace::MinContent,
-                        AvailableSpace::MaxContent => AvailableSpace::MaxContent,
-                    };
-                    let available_space = size(
-                        untransform(available_space.width),
-                        untransform(available_space.height),
-                    );
-
-                    let measured_size: Size<Pixels> =
-                        (node_context.measure)(known_dimensions, available_space, window, cx);
-                    snap_measured_size_to_device_pixels(measured_size, scale_factor).into()
+                |inputs: taffy::tree::LayoutInput,
+                 _node_id,
+                 node_context: Option<&mut NodeContext>,
+                 style: &taffy::style::Style| {
+                    taffy::compute_leaf_layout(
+                        inputs,
+                        style,
+                        |_, _| 0.0,
+                        |known_dimensions, available_space| {
+                            let known_dimensions = Size {
+                                width: known_dimensions.width.map(|e| Pixels(e / scale_factor)),
+                                height: known_dimensions.height.map(|e| Pixels(e / scale_factor)),
+                            };
+                            let available_space: Size<AvailableSpace> = available_space.into();
+                            let untransform = |ev: AvailableSpace| match ev {
+                                AvailableSpace::Definite(pixels) => {
+                                    AvailableSpace::Definite(Pixels(pixels.0 / scale_factor))
+                                }
+                                AvailableSpace::MinContent => AvailableSpace::MinContent,
+                                AvailableSpace::MaxContent => AvailableSpace::MaxContent,
+                            };
+                            let available_space = size(
+                                untransform(available_space.width),
+                                untransform(available_space.height),
+                            );
+                            let Some(node_context) = node_context else {
+                                return taffy::geometry::Size::default();
+                            };
+                            let measured_size: Size<Pixels> = (node_context.measure)(
+                                known_dimensions,
+                                available_space,
+                                window,
+                                cx,
+                            );
+                            snap_measured_size_to_device_pixels(measured_size, scale_factor).into()
+                        },
+                    )
                 },
-            )
-            .expect(EXPECT_MESSAGE);
+            ),
+            EXPECT_MESSAGE,
+        );
     }
 
     // Pixel snapping
@@ -307,7 +686,7 @@ impl TaffyLayoutEngine {
             return layout;
         }
 
-        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let layout = taffy_invariant(self.taffy.layout(id.into()), EXPECT_MESSAGE);
         let layout_location = layout.location;
         let layout_size = layout.size;
         let parent = self.taffy.parent(id.0);
@@ -316,10 +695,10 @@ impl TaffyLayoutEngine {
             Some(parent_id) => {
                 let parent_id = LayoutId::from(parent_id);
                 self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = *self
-                    .absolute_outer_origins
-                    .get(&parent_id)
-                    .expect("parent absolute outer origin should be cached");
+                let parent_origin = invariant(
+                    self.absolute_outer_origins.get(&parent_id).copied(),
+                    "parent absolute outer origin should be cached",
+                );
                 parent_origin + Point::from(layout_location)
             }
             None => Point::from(layout_location),
@@ -453,10 +832,19 @@ impl ToTaffy<taffy::style::Style> for Style {
             margin: self.margin.to_taffy(rem_size, scale_factor),
             padding: self.padding.to_taffy(rem_size, scale_factor),
             border: border_widths_to_taffy(&self.border_widths, rem_size, scale_factor),
-            align_items: self.align_items.map(|x| x.into()),
-            align_self: self.align_self.map(|x| x.into()),
-            align_content: self.align_content.map(|x| x.into()),
-            justify_content: self.justify_content.map(|x| x.into()),
+            align_items: self
+                .align_items
+                .map(Into::into)
+                .unwrap_or(taffy::style::AlignItems::NORMAL),
+            align_self: self.align_self.map(Into::into),
+            align_content: self
+                .align_content
+                .map(Into::into)
+                .unwrap_or(taffy::style::AlignContent::NORMAL),
+            justify_content: self
+                .justify_content
+                .map(Into::into)
+                .unwrap_or(taffy::style::AlignContent::NORMAL),
             gap: self.gap.to_taffy(rem_size, scale_factor),
             flex_direction: self.flex_direction.into(),
             flex_wrap: self.flex_wrap.into(),
@@ -704,6 +1092,100 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 请求一帧：同一条「父 → 子」路径出现两次（模拟同帧两处元素共享 `ElementId`），
+    /// 两次各带自己的子节点，返回 `(父A, 子A, 父B, 子B)`。
+    fn request_duplicated_frame(
+        engine: &mut TaffyLayoutEngine,
+        keys: &mut crate::fast::layout_key::WindowLayout,
+        style: &Style,
+    ) -> (LayoutId, LayoutId, LayoutId, LayoutId) {
+        let mut occurrence =
+            |engine: &mut TaffyLayoutEngine, keys: &mut crate::fast::layout_key::WindowLayout| {
+                let parent_key = keys.begin_node(None);
+                let child_key = keys.begin_node(None);
+                let child =
+                    engine.request_layout(style.clone(), Pixels(16.0), 1.0, &[], child_key, true);
+                keys.end_node();
+                let parent = engine.request_layout(
+                    style.clone(),
+                    Pixels(16.0),
+                    1.0,
+                    &[child],
+                    parent_key,
+                    true,
+                );
+                keys.end_node();
+                (parent, child)
+            };
+        let (parent_a, child_a) = occurrence(engine, keys);
+        let (parent_b, child_b) = occurrence(engine, keys);
+        (parent_a, child_a, parent_b, child_b)
+    }
+
+    /// 同键重复请求必须各占一个槽位：节点不复用、子节点不共享、且都跨帧保留。
+    ///
+    /// 回归 1.4 的保留式布局缺陷。旧实现把同键的第二次请求做成「临时节点」：它与
+    /// 第一次共享子节点时，`new_with_children` 只把子节点的 parent 指针改指到临时节点，
+    /// 第一次的父节点 `children` 列表里仍留着这个子节点，帧末删临时节点又把子节点清成
+    /// 无父（`layout_bounds` 随即把它当成根节点、子树整体错位），再往后清理父节点就在
+    /// taffy 的 `parents[child] = None` 处索引到失效键而 panic（`invalid SlotMap key used`）。
+    #[test]
+    fn duplicated_layout_key_uses_its_own_slot() {
+        let mut engine = TaffyLayoutEngine::new();
+        let mut keys = crate::fast::layout_key::WindowLayout::new();
+        let style = Style::default();
+
+        // 帧 1：一条「父 → 子」路径，全部新分配。
+        engine.begin_frame();
+        let parent_key = keys.begin_node(None);
+        let child_key = keys.begin_node(None);
+        let child = engine.request_layout(style.clone(), Pixels(16.0), 1.0, &[], child_key, true);
+        keys.end_node();
+        let parent =
+            engine.request_layout(style.clone(), Pixels(16.0), 1.0, &[child], parent_key, true);
+        keys.end_node();
+        let first = engine.end_frame(true);
+        assert_eq!(first.allocated, 2);
+        assert_eq!(engine.taffy.parent(child.into()), Some(parent.into()));
+
+        // 帧 2：同一条路径出现两次（两处元素共享同一个 `ElementId`）。
+        engine.begin_frame();
+        keys.begin_frame();
+        let (parent_a, child_a, parent_b, child_b) =
+            request_duplicated_frame(&mut engine, &mut keys, &style);
+        let second = engine.end_frame(true);
+
+        assert_eq!(second.reused_clean, 2, "第一次出现应命中上帧槽位");
+        assert_eq!(second.allocated, 2, "第二次出现应新开槽位");
+        assert_eq!(second.rewritten, 0);
+        assert_eq!(parent_a, parent);
+        assert_eq!(child_a, child);
+        assert_ne!(parent_b, parent_a, "同键两次请求必须是两个节点");
+        assert_ne!(child_b, child_a, "同键两次请求必须是两个节点");
+        // 子节点的父指针必须仍指向自己的父节点 —— 错位的根因就在这里。
+        assert_eq!(engine.taffy.parent(child_a.into()), Some(parent_a.into()));
+        assert_eq!(engine.taffy.parent(child_b.into()), Some(parent_b.into()));
+        // 两次请求的节点都要活到帧末：旧实现的第二次是临时节点，这里只会剩 2 个。
+        assert_eq!(engine.taffy.total_node_count(), 4);
+
+        // 帧 3：同样的重复结构再现，四个槽位全部无写入复用（旧实现每帧重开并丢弃两个节点）。
+        engine.begin_frame();
+        keys.begin_frame();
+        let _ = request_duplicated_frame(&mut engine, &mut keys, &style);
+        let third = engine.end_frame(true);
+        assert_eq!(third.reused_clean, 4);
+        assert_eq!(third.allocated, 0);
+        assert_eq!(third.rewritten, 0);
+
+        // 帧 4：整条路径消失，四个节点按先子后父清理，不得 panic。
+        engine.begin_frame();
+        keys.begin_frame();
+        let swept = engine.end_frame(true);
+        assert_eq!(swept.reused_clean, 0);
+        assert!(engine.retained.is_empty());
+        assert_eq!(engine.taffy.total_node_count(), 0);
+    }
 
     #[test]
     fn border_widths_to_taffy_use_stroke_snapping() {

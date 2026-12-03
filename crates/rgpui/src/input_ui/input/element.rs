@@ -3,11 +3,11 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::{
-    AnyElement, App, Bounds, Corners, Edges, Element, ElementId, ElementInputHandler, Entity,
+    AnyElement, App, Bounds, Corners, Edges, Element, ElementId, ElementInputHandler, Entity, Font,
     GlobalElementId, Half, HighlightStyle, Hsla, IntoElement, LayoutId, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Path, PathBuilder, Pixels, Point, Position, ShapedLine,
-    SharedString, Size, Style, TextAlign, TextRun, TextStyle, UnderlineStyle, Window, fill, point,
-    px, relative, size,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Path, PathBuilder, Pixels, Point, Position,
+    ShapedLine, SharedString, Size, Style, TextAlign, TextRun, TextStyle, UnderlineStyle, Window,
+    fill, point, px, relative, size,
 };
 use ropey::Rope;
 
@@ -18,8 +18,8 @@ use crate::theme::ActiveTheme as _;
 use crate::{DomNode, DomNodeKind, DomStyle};
 
 use super::super::{
-    LastLayout, MASK_CHAR, RopeExt as _, TextDecoration, WhitespaceIndicators,
-    blink_cursor::CURSOR_WIDTH, display_map::LineLayout,
+    LastLayout, MASK_CHAR, RopeExt as _, RowTopY, TextDecoration, WhitespaceIndicators,
+    display_map::LineLayout,
 };
 use super::{InputState, mode::InputMode};
 
@@ -27,6 +27,40 @@ const BOTTOM_MARGIN_ROWS: usize = 3;
 pub(super) const RIGHT_MARGIN: Pixels = px(10.);
 pub(crate) const LINE_NUMBER_RIGHT_MARGIN: Pixels = px(10.);
 pub(crate) const FOLD_ICON_HITBOX_WIDTH: Pixels = px(18.);
+
+/// 内部不变量：值为 `None` 说明前提被破坏（索引不在行内、可见行缺失等），
+/// 必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
+/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
+
+/// 计算输入框实际使用的行高：外部覆盖优先，否则沿用原先的按字号推导逻辑。
+///
+/// 结果统一对齐到设备像素网格（`Window::pixel_snap`），与 `TextLayout`（styled text）
+/// 的行高处理保持完全一致。两者若差零点几像素，`paint_line` 计算出的基线
+/// `(line_height - ascent - descent) / 2 + ascent` 就会偏移，字形光栅化后表现为
+/// 文本整体上下移动 1 个像素——外部排版器把静态文字替换成 Input 时肉眼可见的“下沉”。
+fn effective_line_height(state: &InputState, window: &Window) -> Pixels {
+    let text_style = window.text_style();
+    let raw = match state.line_height_override {
+        Some(line_height) => line_height,
+        None => match state.font_size_override {
+            Some(font_size) => text_style
+                .line_height
+                .to_pixels(crate::AbsoluteLength::Pixels(font_size), window.rem_size()),
+            None => window.line_height(),
+        },
+    };
+    window.pixel_snap(raw)
+}
 
 /// 将文本装饰范围限制在可见范围内并合并样式。
 fn compose_decorations(
@@ -328,6 +362,12 @@ fn empty_bottom_height(
     }
 }
 
+/// 行号位数：最大行号的十进制位数再加一列留白，按总行数自适应
+/// （9 位行号——亿级行——天然覆盖，对标 gpui-kit `e028806a` 的 9 位行号）。
+pub(crate) fn line_number_digits(total_lines: usize) -> usize {
+    total_lines.max(1).ilog10() as usize + 2
+}
+
 /// 文本元素，负责渲染输入框中的文本、光标、选区、行号与折叠图标。
 pub(crate) struct TextElement {
     pub(crate) state: Entity<InputState>,
@@ -354,10 +394,34 @@ impl TextElement {
         window.on_mouse_event({
             let state = self.state.clone();
 
-            move |event: &MouseMoveEvent, _, window, cx| {
+            move |event: &MouseMoveEvent, phase, window, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
                     state.update(cx, |state, cx| {
                         state.on_drag_move(event, window, cx);
+                    });
+                } else if phase.capture() {
+                    // 捕获阶段到来的移动事件（无按键拖拽中）说明合成器接管了
+                    // 输入路由——拖选已失效，取消手势，避免选区被后续移动继续
+                    // 拖走（对齐 gpui-kit 5bece8fc）。
+                    state.update(cx, |state, cx| {
+                        if state.selecting {
+                            state.cancel_mouse_gesture(cx);
+                        }
+                    });
+                }
+            }
+        });
+
+        window.on_mouse_event({
+            let state = self.state.clone();
+            move |_: &MouseExitEvent, phase, _, cx| {
+                if phase.capture() {
+                    // 指针离开输入框时取消拖选（保留选区），防止在框外继续
+                    // 改选区。
+                    state.update(cx, |state, cx| {
+                        if state.selecting {
+                            state.cancel_mouse_gesture(cx);
+                        }
                     });
                 }
             }
@@ -400,6 +464,7 @@ impl TextElement {
         Vec<Bounds<Pixels>>,
     ) {
         let state = self.state.read(cx);
+        let cursor_width = state.cursor_width();
 
         let line_height = last_layout.line_height;
         let visible_range = &last_layout.visible_range;
@@ -482,9 +547,10 @@ impl TextElement {
                 // 右对齐使用 0 边距：光标被单独钳制在边界内，
                 // 因此我们从不针对边界光标滚动文本，避免首次点击跳变。
                 let safety_margin = match last_layout.text_align {
-                    TextAlign::Left => RIGHT_MARGIN,
-                    TextAlign::Right => px(0.),
-                    TextAlign::Center => CURSOR_WIDTH,
+                    // 输入框不做段落方向重排，`Start` / `End` 按 LTR 处理。
+                    TextAlign::Left | TextAlign::Start => RIGHT_MARGIN,
+                    TextAlign::Right | TextAlign::End => px(0.),
+                    TextAlign::Center => cursor_width,
                 };
 
                 scroll_offset.x = if scroll_offset.x + cursor_pos.x
@@ -543,7 +609,7 @@ impl TextElement {
             // 使其无需移动文本即可保持可见。
             let cursor_x = bounds.left() + cursor_pos.x + line_number_width + cursor_scroll_x;
             let cursor_x = if last_layout.text_align == TextAlign::Right {
-                cursor_x.min(bounds.right() - CURSOR_WIDTH)
+                cursor_x.min(bounds.right() - cursor_width)
             } else {
                 cursor_x
             };
@@ -552,7 +618,7 @@ impl TextElement {
                     cursor_x,
                     bounds.top() + cursor_pos.y + ((line_height - cursor_height) / 2.),
                 ),
-                size(CURSOR_WIDTH, cursor_height),
+                size(cursor_width, cursor_height),
             ))
         };
 
@@ -596,7 +662,7 @@ impl TextElement {
         range: Range<usize>,
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         if range.is_empty() {
             return None;
         }
@@ -615,8 +681,8 @@ impl TextElement {
         let start_ix = range.start;
         let end_ix = range.end;
 
-        // 从 visible_top 开始（已包含可见范围前所有行）
-        let mut offset_y = visible_top;
+        // 从 visible_top 开始（已包含可见范围前所有行）；f64 累加防超长文档漂移
+        let mut offset_y = RowTopY::new(visible_top);
         let mut line_corners = vec![];
 
         // 仅遍历可见（非隐藏）buffer 行
@@ -629,7 +695,7 @@ impl TextElement {
             let line_size = line.size(line_height);
             let line_wrap_width = line_size.width;
 
-            let line_origin = point(px(0.), offset_y);
+            let line_origin = point(px(0.), offset_y.pixels());
 
             let line_cursor_start = line.position_for_index(
                 start_ix.saturating_sub(prev_lines_offset),
@@ -643,12 +709,19 @@ impl TextElement {
             );
 
             if line_cursor_start.is_some() || line_cursor_end.is_some() {
-                let start = line_cursor_start
-                    .unwrap_or_else(|| line.position_for_index(0, last_layout, false).unwrap());
+                // 行首/行尾索引必在行内，position_for_index 必有结果
+                let start = line_cursor_start.unwrap_or_else(|| {
+                    invariant(
+                        line.position_for_index(0, last_layout, false),
+                        "输入元素：行首索引必在行内",
+                    )
+                });
 
                 let end = line_cursor_end.unwrap_or_else(|| {
-                    line.position_for_index(line.len(), last_layout, false)
-                        .unwrap()
+                    invariant(
+                        line.position_for_index(line.len(), last_layout, false),
+                        "输入元素：行尾索引必在行内",
+                    )
                 });
 
                 // 将选区拆分为多个片段
@@ -692,7 +765,7 @@ impl TextElement {
                 break;
             }
 
-            offset_y += line_size.height;
+            offset_y.advance(line_size.height);
         }
 
         let mut points = vec![];
@@ -725,7 +798,8 @@ impl TextElement {
         }
 
         let path_origin = bounds.origin + point(line_number_width, px(0.));
-        let first_p = *points.get(0).unwrap();
+        // 上方已检查 line_corners 非空，每个角点必推入 3 个点
+        let first_p = *invariant(points.first(), "输入元素：选区路径必有点");
         let mut builder = PathBuilder::fill();
         builder.move_to(path_origin + first_p);
         for p in points.iter().skip(1) {
@@ -742,7 +816,7 @@ impl TextElement {
         bounds: &mut Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<Path<Pixels>> {
+    ) -> Vec<Path> {
         let state = self.state.read(cx);
         if !state.focus_handle.is_focused(window) {
             return Vec::new();
@@ -879,15 +953,26 @@ impl TextElement {
     ) -> (Pixels, usize) {
         let total_lines = text.lines_len();
         // 在最大行号之外再加一列，使右对齐数字与左边缘保持间距。
-        let line_number_len = total_lines.max(1).ilog10() as usize + 2;
+        let line_number_len = line_number_digits(total_lines);
+        // 行号沟槽样式（宽度/间距/字体覆盖，`None` 跟默认；对标 gpui-kit GutterStyle）。
+        let gutter = &state.gutter_style;
 
         let mut line_number_width = if state.mode.line_number() {
+            let measure_size = gutter.font_size.unwrap_or(font_size);
+            let measure_font = match &gutter.font_family {
+                Some(family) => Font {
+                    family: family.clone(),
+                    ..style.font()
+                },
+                None => style.font(),
+            };
             let empty_line_number = window.text_system().shape_line(
                 "+".repeat(line_number_len).into(),
-                font_size,
+                measure_size,
                 &[TextRun {
+                    font_size: None,
                     len: line_number_len,
-                    font: style.font(),
+                    font: measure_font,
                     color: crate::black(),
                     background_color: None,
                     underline: None,
@@ -896,7 +981,10 @@ impl TextElement {
                 None,
             );
 
-            empty_line_number.width + LINE_NUMBER_RIGHT_MARGIN
+            let gap = gutter.gap.unwrap_or(LINE_NUMBER_RIGHT_MARGIN);
+            let measured = empty_line_number.width + gap;
+            // 最小宽度覆盖：实际宽度取测量宽与设定值的较大者。
+            gutter.width.map(|w| measured.max(w)).unwrap_or(measured)
         } else if state.mode.is_multi_line() && state.mode.is_folding() {
             LINE_NUMBER_RIGHT_MARGIN
         } else {
@@ -946,6 +1034,7 @@ impl TextElement {
             space_text.clone(),
             space_font_size,
             &[TextRun {
+                font_size: None,
                 len: space_text.len(),
                 font: style.font(),
                 color: invisible_color,
@@ -961,6 +1050,7 @@ impl TextElement {
             tab_text.clone(),
             tab_font_size,
             &[TextRun {
+                font_size: None,
                 len: tab_text.len(),
                 font: style.font(),
                 color: invisible_color,
@@ -1027,10 +1117,11 @@ impl TextElement {
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
             let line_text: String = display_text.slice_line(buffer_line).into();
-            let line_item = state
-                .display_map
-                .line(buffer_line)
-                .expect("line should exists in wrapper");
+            // 可见行索引来自 display_map 的快照，必能取到对应行
+            let line_item = invariant(
+                state.display_map.line(buffer_line),
+                "输入元素：可见行必存在于 display_map",
+            );
 
             debug_assert_eq!(line_item.len(), line_text.len());
 
@@ -1122,11 +1213,11 @@ pub(crate) struct PrepaintState {
     /// 当前行索引（0 起始，无换行，与光标同行）。
     current_row: Option<usize>,
     /// 选区路径（主选区 + 额外选区）。
-    selection_paths: Vec<Path<Pixels>>,
-    indent_guides_path: Option<Path<Pixels>>,
+    selection_paths: Vec<Path>,
+    indent_guides_path: Option<Path>,
     /// 标尺路径（O5；`None` 即关闭；颜色 paint 阶段读 state）。
     #[cfg(feature = "editor")]
-    rulers_path: Option<Path<Pixels>>,
+    rulers_path: Option<Path>,
     bounds: Bounds<Pixels>,
     /// 折叠图标布局数据（`editor` feature 门控，类型见 `editor_ui`）。
     #[cfg(feature = "editor")]
@@ -1234,6 +1325,7 @@ impl Element for TextElement {
                         && state.core.selected_range.start == state.core.selected_range.end;
                     if at_end {
                         let run = TextRun {
+                            font_size: None,
                             len: display.len(),
                             font: text_style.font(),
                             color: crate::black(),
@@ -1245,12 +1337,10 @@ impl Element for TextElement {
                             .text_system()
                             .shape_line(display.clone(), text_size, &[run], None)
                             .width;
-                        let line_height = text_style
-                            .line_height
-                            .to_pixels(crate::AbsoluteLength::Pixels(text_size), rem_size);
+                        let line_height = effective_line_height(state, window);
                         Some(Bounds {
                             origin: point(bounds.origin.x + caret_x, bounds.origin.y),
-                            size: size(CURSOR_WIDTH, line_height),
+                            size: size(state.cursor_width(), line_height),
                         })
                     } else if let Some(last_layout) = last_layout {
                         let mut cbounds = bounds;
@@ -1281,11 +1371,7 @@ impl Element for TextElement {
         container_style.font_family = Some(text_style.font_family.clone());
         container_style.font_weight = Some(text_style.font_weight);
         container_style.font_style = Some(text_style.font_style);
-        container_style.line_height = Some(
-            text_style
-                .line_height
-                .to_pixels(text_style.font_size, rem_size),
-        );
+        container_style.line_height = Some(effective_line_height(&self.state.read(cx), window));
         container_style.white_space = Some(text_style.white_space);
 
         // 文本子节点（沿用 from_bounds 绝对定位，作为容器首个子节点）。
@@ -1296,11 +1382,7 @@ impl Element for TextElement {
         text_style2.font_family = Some(text_style.font_family.clone());
         text_style2.font_weight = Some(text_style.font_weight);
         text_style2.font_style = Some(text_style.font_style);
-        text_style2.line_height = Some(
-            text_style
-                .line_height
-                .to_pixels(text_style.font_size, rem_size),
-        );
+        text_style2.line_height = Some(effective_line_height(&self.state.read(cx), window));
         text_style2.white_space = Some(text_style.white_space);
 
         let mut children = vec![DomNode {
@@ -1344,31 +1426,25 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = self.state.read(cx);
-        let text_style = window.text_style();
-        let font_size_override = state.font_size_override;
-        let text_size =
-            font_size_override.unwrap_or(text_style.font_size.to_pixels(window.rem_size()));
-        let line_height = if font_size_override.is_some() {
-            text_style
-                .line_height
-                .to_pixels(crate::AbsoluteLength::Pixels(text_size), window.rem_size())
-                .round()
-        } else {
-            window.line_height()
-        };
+        let line_height = effective_line_height(state, window);
 
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         if state.mode.is_multi_line() {
             style.flex_grow = 1.0;
             style.size.height = relative(1.).into();
-            if state.mode.is_auto_grow() {
-                // 自动增长，使高度匹配行数但不超出最大行数。
-                let rows = state.mode.max_rows().min(state.mode.rows());
-                style.min_size.height = (rows * line_height).into();
-            } else {
-                style.min_size.height = line_height.into();
-            }
+            // 外部排版器给定行数时直接采用，避免 auto-grow 缓存造成首帧高度跳变。
+            let rows = state
+                .row_count_override
+                .unwrap_or_else(|| {
+                    if state.mode.is_auto_grow() {
+                        state.mode.max_rows().min(state.mode.rows())
+                    } else {
+                        1
+                    }
+                })
+                .max(1);
+            style.min_size.height = (rows * line_height).into();
         } else {
             // 单行输入的最小高度应为行高。
             style.size.height = line_height.into();
@@ -1394,6 +1470,13 @@ impl Element for TextElement {
         self.state.update(cx, |state, cx| {
             state.display_map.set_font(font, text_size, cx);
             state.display_map.ensure_text_prepared(&state.core.text, cx);
+            // 字号变化会重算折行，但 auto-grow 的行数是缓存值。若不同步，切换段落后的
+            // 首帧仍按旧行数布局，下一帧才跳到正确高度，表现为点击时行边界抖动。
+            let rows_before = state.mode.rows();
+            state.mode.update_auto_grow(&state.display_map);
+            if state.mode.rows() != rows_before {
+                cx.notify();
+            }
         });
 
         let state = self.state.read(cx);
@@ -1405,7 +1488,15 @@ impl Element for TextElement {
         let text_style = window.text_style();
         let disabled = state.disabled;
         let dim = |color: Hsla| if disabled { color.opacity(0.5) } else { color };
-        let fg = dim(text_style.color);
+        // 编辑器正文色优先取高亮主题的 `editor.foreground`（主题可把正文压得比 UI 文字柔），
+        // 普通输入框继续跟随容器的文本色。
+        let editor_foreground = cx
+            .theme()
+            .highlight_theme
+            .style
+            .editor_foreground
+            .filter(|_| state.mode.has_editor_chrome());
+        let fg = dim(editor_foreground.unwrap_or(text_style.color));
         let (display_text, text_color) = if is_empty {
             (
                 &Rope::from(placeholder.as_str()),
@@ -1426,7 +1517,7 @@ impl Element for TextElement {
 
         let mut bounds = bounds;
         let wrap_width = if multi_line && state.soft_wrap {
-            Some(bounds.size.width - line_number_width - RIGHT_MARGIN)
+            Some(bounds.size.width - line_number_width - state.wrap_width_inset)
         } else {
             None
         };
@@ -1448,18 +1539,17 @@ impl Element for TextElement {
             self.state.update(cx, |state, cx| {
                 state.display_map.on_layout_changed(wrap_width, cx);
                 state.display_map.set_wrapping_indent(wrapping_indent, cx);
+                // 折行变化同样会改变 auto-grow 的目标行数，立即同步，避免下一帧跳高。
+                let rows_before = state.mode.rows();
+                state.mode.update_auto_grow(&state.display_map);
+                if state.mode.rows() != rows_before {
+                    cx.notify();
+                }
             });
         }
 
         let state = self.state.read(cx);
-        let line_height = if font_size_override.is_some() {
-            text_style
-                .line_height
-                .to_pixels(crate::AbsoluteLength::Pixels(text_size), window.rem_size())
-                .round()
-        } else {
-            window.line_height()
-        };
+        let line_height = effective_line_height(state, window);
 
         let (visible_range, visible_buffer_lines, visible_top) =
             self.calculate_visible_range(&state, line_height, bounds.size.height);
@@ -1517,6 +1607,7 @@ impl Element for TextElement {
         };
 
         let run = TextRun {
+            font_size: None,
             len: display_text.len(),
             font: style.font(),
             color: text_color,
@@ -1525,6 +1616,7 @@ impl Element for TextElement {
             strikethrough: None,
         };
         let marked_run = TextRun {
+            font_size: None,
             len: 0,
             font: style.font(),
             color: text_color,
@@ -1578,6 +1670,9 @@ impl Element for TextElement {
             }
             for (range, style) in &highlight_styles {
                 let mut run = text_style.clone().highlight(*style).to_run(range.len());
+                // 装饰里带字号时逐片段生效（Word 那种一行内几个字放大），
+                // 没有字号的片段继续用行基准字号。
+                run.font_size = style.font_size;
                 if disabled {
                     run.color = run.color.opacity(0.5);
                 }
@@ -1639,6 +1734,7 @@ impl Element for TextElement {
                     longest_line.clone(),
                     text_size,
                     &[TextRun {
+                        font_size: None,
                         len: longest_line.len(),
                         font: style.font(),
                         color: crate::black(),
@@ -1693,19 +1789,40 @@ impl Element for TextElement {
 
         let state = self.state.read(cx);
         let line_numbers = if state.mode.line_number() {
+            // 行号颜色跟着高亮主题走，主题没写时退回弱化/正文前景色；
+            // `GutterStyle.color/active_color` 优先于主题（对标 gpui-kit）。
+            let gutter = &state.gutter_style;
+            let line_number_color = gutter
+                .color
+                .or(cx.theme().highlight_theme.style.editor_line_number)
+                .unwrap_or(cx.theme().muted_foreground);
+            let active_line_number_color = gutter
+                .active_color
+                .or(cx.theme().highlight_theme.style.editor_active_line_number)
+                .unwrap_or(cx.theme().foreground);
+            let line_number_font = || match &gutter.font_family {
+                Some(family) => Font {
+                    family: family.clone(),
+                    ..style.font()
+                },
+                None => style.font(),
+            };
+            let line_number_size = gutter.font_size.unwrap_or(text_size);
             let mut line_numbers = Vec::with_capacity(last_layout.visible_buffer_lines.len());
             let other_line_runs = vec![TextRun {
+                font_size: None,
                 len: line_number_len,
-                font: style.font(),
-                color: cx.theme().muted_foreground,
+                font: line_number_font(),
+                color: line_number_color,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
             }];
             let current_line_runs = vec![TextRun {
+                font_size: None,
                 len: line_number_len,
-                font: style.font(),
-                color: cx.theme().foreground,
+                font: line_number_font(),
+                color: active_line_number_color,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -1727,11 +1844,12 @@ impl Element for TextElement {
                 };
 
                 let mut sub_lines: SmallVec<[ShapedLine; 1]> = SmallVec::new();
-                sub_lines.push(
-                    window
-                        .text_system()
-                        .shape_line(line_no, text_size, &runs, None),
-                );
+                sub_lines.push(window.text_system().shape_line(
+                    line_no,
+                    line_number_size,
+                    &runs,
+                    None,
+                ));
                 for _ in 0..line.wrapped_lines.len().saturating_sub(1) {
                     sub_lines.push(ShapedLine::default());
                 }
@@ -1842,10 +1960,10 @@ impl Element for TextElement {
             .editor_active_line
             .map(|color| if disabled { color.opacity(0.5) } else { color });
 
-        // 绘制活动行
-        let mut offset_y = px(0.);
+        // 绘制活动行（行顶 f64 累加）
+        let mut offset_y = RowTopY::new(px(0.));
         if let Some(line_numbers) = prepaint.line_numbers.as_ref() {
-            offset_y += invisible_top_padding;
+            offset_y.advance(invisible_top_padding);
 
             // 每项为普通行。
             for (lines, &buffer_line) in line_numbers
@@ -1853,7 +1971,7 @@ impl Element for TextElement {
                 .zip(prepaint.last_layout.visible_buffer_lines.iter())
             {
                 let is_active = prepaint.current_row == Some(buffer_line);
-                let p = point(input_bounds.origin.x, origin.y + offset_y);
+                let p = point(input_bounds.origin.x, origin.y + offset_y.pixels());
                 let height = line_height * lines.len() as f32;
                 // 绘制当前行背景
                 if is_active {
@@ -1864,7 +1982,7 @@ impl Element for TextElement {
                         ));
                     }
                 }
-                offset_y += height;
+                offset_y.advance_rows(lines.len(), line_height);
             }
         }
 
@@ -1897,11 +2015,11 @@ impl Element for TextElement {
 
         // 绘制装饰背景（搜索标黄/语法高亮块等），在选区之下、文本之下。
         {
-            let mut bg_offset_y = invisible_top_padding;
+            let mut bg_offset_y = RowTopY::new(invisible_top_padding);
             for line in prepaint.last_layout.lines.iter() {
                 let p = point(
                     origin.x + prepaint.last_layout.line_number_width + (scroll_offset),
-                    origin.y + bg_offset_y,
+                    origin.y + bg_offset_y.pixels(),
                 );
                 let _ = line.paint_background(
                     p,
@@ -1911,7 +2029,7 @@ impl Element for TextElement {
                     window,
                     cx,
                 );
-                bg_offset_y += line.size(line_height).height;
+                bg_offset_y.advance(line.size(line_height).height);
             }
         }
 
@@ -1922,8 +2040,8 @@ impl Element for TextElement {
             }
         }
 
-        // 绘制文本
-        let mut offset_y = invisible_top_padding;
+        // 绘制文本（行顶 f64 累加，装饰背景同口径）
+        let mut offset_y = RowTopY::new(invisible_top_padding);
 
         for (line, &buffer_line) in prepaint
             .last_layout
@@ -1932,7 +2050,7 @@ impl Element for TextElement {
             .zip(prepaint.last_layout.visible_buffer_lines.iter())
         {
             let _row = buffer_line;
-            let line_y = origin.y + offset_y;
+            let line_y = origin.y + offset_y.pixels();
             let p = point(
                 origin.x + prepaint.last_layout.line_number_width + (scroll_offset),
                 line_y,
@@ -1947,7 +2065,7 @@ impl Element for TextElement {
                 window,
                 cx,
             );
-            offset_y += line.size(line_height).height;
+            offset_y.advance(line.size(line_height).height);
         }
 
         // 绘制闪烁光标（含额外光标，同闪烁）
@@ -1962,10 +2080,10 @@ impl Element for TextElement {
             }
         }
 
-        // 绘制行号
-        let mut offset_y = px(0.);
+        // 绘制行号（行顶 f64 累加，与文本绘制同口径）
+        let mut offset_y = RowTopY::new(px(0.));
         if let Some(line_numbers) = prepaint.line_numbers.as_ref() {
-            offset_y += invisible_top_padding;
+            offset_y.advance(invisible_top_padding);
 
             if let Some(gutter_bg) = cx.theme().highlight_theme.style.editor_gutter_background {
                 window.paint_quad(fill(
@@ -1989,10 +2107,10 @@ impl Element for TextElement {
                 #[cfg(feature = "editor")]
                 let p = point(
                     input_bounds.origin.x + prepaint.gutter_width,
-                    origin.y + offset_y,
+                    origin.y + offset_y.pixels(),
                 );
                 #[cfg(not(feature = "editor"))]
-                let p = point(input_bounds.origin.x, origin.y + offset_y);
+                let p = point(input_bounds.origin.x, origin.y + offset_y.pixels());
                 let is_active = prepaint.current_row == Some(buffer_line);
 
                 let height = line_height * lines.len() as f32;
@@ -2012,7 +2130,7 @@ impl Element for TextElement {
 
                 for line in lines {
                     _ = line.paint(p, line_height, TextAlign::Left, None, window, cx);
-                    offset_y += line_height;
+                    offset_y.advance(line_height);
                 }
             }
         }
@@ -2238,6 +2356,20 @@ mod tests {
 
     use super::*;
 
+    /// 行号位数按总行数自适应：9 位行号（亿级行）宽度 = 位数 + 一列留白
+    /// （对标 gpui-kit `e028806a` 的 9 位行号）。
+    #[test]
+    fn test_line_number_digits_adaptive() {
+        assert_eq!(line_number_digits(0), 2);
+        assert_eq!(line_number_digits(1), 2);
+        assert_eq!(line_number_digits(9), 2);
+        assert_eq!(line_number_digits(10), 3);
+        assert_eq!(line_number_digits(99_999_999), 9);
+        // 9 位行号：最大行号 100,000,000 共 9 位，加留白列 = 10。
+        assert_eq!(line_number_digits(100_000_000), 10);
+        assert_eq!(line_number_digits(1_000_000_000), 11);
+    }
+
     #[test]
     fn test_plain_text_decorations_include_unstyled_gaps() {
         let decoration = HighlightStyle {
@@ -2338,6 +2470,7 @@ mod tests {
     #[test]
     fn test_runs_for_range() {
         let run = TextRun {
+            font_size: None,
             len: 0,
             font: font(".SystemUIFont"),
             color: black(),
@@ -2484,6 +2617,7 @@ mod tests {
     #[test]
     fn test_placeholder_line_runs() {
         let run = TextRun {
+            font_size: None,
             len: 0,
             font: font(".SystemUIFont"),
             color: black(),
@@ -2522,6 +2656,7 @@ mod tests {
     #[test]
     fn test_split_runs_by_bg_segments() {
         let run = TextRun {
+            font_size: None,
             len: 0,
             font: font(".SystemUIFont"),
             color: blue(),

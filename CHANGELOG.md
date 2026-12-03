@@ -2,6 +2,728 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+dev 分支自 1.8.5 以来的累计变更；版本号待定版时再确定，暂不发布。
+
+### 新增
+
+- **WASM 交互文档站 `rgpui-docs`**：桌面与浏览器共用同一 crate，左侧目录 + 正文 +
+  实时组件预览 + 可复制代码片段；默认启用 DOM 覆盖层让正文可选中，`?canvas=1`
+  切回纯 canvas。71 页示例覆盖基础 / 扩展组件、常用功能、框架指南与技能索引。
+- **rgpui-book mdBook + GitHub Pages 双版本发布**：main 稳定版 / dev 预览版，
+  同时发布 WASM 画廊；新增按意图找组件的「组件速查」章节（写 UI 前先查已有组件）。
+- **EditorInput**：统一 Word / Markdown / Excel 的内联编辑输入框度量
+  （`EditorMetrics`：字号、行高、光标宽度、折行、内边距），带去重避免 notify 循环；
+  修 Markdown 漏设字号导致的点击抖动与 Excel 编辑态下沉。
+- **输入增强**：`InputEvent::SelectionChanged`（仅选区跨非空边界通知）；
+  `MiniToolbar` 支持多行、任意元素与窗口坐标锚点，表格提供选区矩形；
+  `InputState::set_cursor_width_override`、`set_wrap_width`、行高 / 折行右侧内边距
+  与外部行数覆盖接口；`ScrollHandle::request_offset` 在 prepaint 阶段落地偏移，
+  键盘跟随光标 / 程序化翻页当帧可见。
+- **逐片段字号**：文本 run / 高亮 / DirectWrite / CoreText 全链路支持按 span 指定字号，
+  草稿与折行按最大字号留空间。
+- **sheet-grid**：左上角交叉方块全选工作表，整行 / 整列选中反馈（`table_active`
+  背景 + 强调色文字），单元格右键按下处理（选区外单选、选区内保留多选）。
+- **Ribbon**：下拉项支持 JSON 参数与勾选态，小控件紧凑排列。
+- **Slider**：`focusable(false)` 让辅助滑杆不进焦点链，`is_dragging()` 区分真实拖动与
+  程序同步。
+
+### 修复
+
+- **文档站中文字体子集残缺**：原子集仅 120 个字形 / 8 个汉字，导致标题里部分汉字
+  回退系统字体、字形不一致，且 canvas 测宽与浏览器实际绘制宽度不符、按钮文字被裁切；
+  重新生成覆盖源码中全部 1477 个汉字，新增 `tools/gen_font_subset.py` 与
+  `tests/font_coverage.rs` 守卫并接入 Pages CI。
+- **图片查看器按钮无反应**：浮层实体原先在 `render()` 里每次新建，切图 `notify()`
+  触发整页重绘后状态回到第 1 张；实体改为在 `DocsApp::new()` 创建一次并跨帧复用，
+  左右切换、缩略图、缩放与关闭全部恢复。
+- **Spotlight 光斑不可见**：`event.position` 是窗口绝对坐标，被当作容器内的
+  `left/top` 后落到容器外并被 `overflow_hidden` 裁掉；改为 `on_prepaint` 记住容器
+  边界，鼠标事件里换算成容器内坐标。
+- **外部排版场景行高 / 行数跳变**：行高对齐设备像素网格（`Window::pixel_snap`），
+  字体与折行变化后同帧 auto-grow，`request_layout` 优先使用外部行数。
+- **CI / 构建**：GPU-less runner 处理；dom-backend 编译与格式检查修复；TextRun
+  补齐 `font_size` 字段；Pages 过渡页脚本缩进与 tooling 输入边界、部署安全加固。
+- 依赖：wry 0.57.3 → 0.58.2、muda 0.21.2 → 0.22.0（解决 GTK 链接冲突）。
+
+### 性能
+
+- WASM 画廊：页面视图改为首次打开时创建 + `wasm` profile（`opt-level="z"` / LTO /
+  单 codegen unit）+ 固定 wasm-opt 版本，降低启动开销与包体积。
+
+### 其他
+
+- 文档：组件速查、Input / EditorInput 使用指南、showcase 侧栏与布局示例扩充。
+
+## [1.8.5] - 2026-11-27
+
+本版为维护版，所有发布 crate 统一到 1.8.5。核心公开 API 未新增或删除，主线是
+Linux / macOS 平台 API 契约对等性修复与示例整理。
+
+### 修复
+
+- **Linux / macOS 平台能力与实际行为对齐**（#97）：按第二轮审计清单逐项收口，
+  不再有「注册成功但回调永不触发」「能力声明为真却只返回错误」这类静默失效。
+  - Linux：后端不可用时逐级回退（Wayland → X11/XWayland → 无头）并消除启动期
+    panic；Wayland 初始化失败改为可回退错误；窗口能力标志在 X11 写入
+    `_MOTIF_WM_HINTS`、在 Wayland 与合成器能力取交集，`is_resizable: false`
+    通过 `WM_SIZE_HINTS` min=max 真正禁止缩放；装饰回退由 info 提为 warn，
+    客户端装饰时补画默认标题栏；URL scheme 回调在启动时从 argv 提取并派发；
+    托盘 `visible`、无头帧回调、剪贴板交接失败、SNI 注册兜底与滚动条自动隐藏
+    跟随 GNOME `overlay-scrolling` 等落地；屏幕捕获能力声明改为如实返回
+    （X11 为真、Wayland 与无头为假）。
+  - macOS：默认启用 font-kit，避免文字系统静默退化为 Noop；托盘聚合入口
+    `set_tray`、`request_attention`、按钮布局、窗口定位/隐藏、托盘边界、
+    鼠标穿透与输入监控权限等能力落地；修正重开回调 ABI、最大化状态保存、
+    嵌套关闭询问误放行、自动启动 plist 转义与通知类缺失 panic。
+  - 文档：平台契约、审计清单、技能索引与入门教程批量更新，逐项标注各 API
+    在各平台的落地程度与替代做法。
+
+### 其他
+
+- **示例整理**（#98）：5 个小示例 crate 合并进 showcase，showcase 收敛为
+  8 个 gallery bin；示例改为单文件 + 内联 demo 模块，`rgpui_story` 汇总
+  showcase 示例并按组件分类重排；移除未使用依赖，修复 cargo-machete 检查。
+
+## [1.8.4] - 2026-11-25
+
+本版为维护版，所有发布 crate 统一到 1.8.4。
+
+### 修复
+
+- **Linux X11 中文输入导致崩溃**：更新 XIM 输入法组件，修复中文输入时因字符编码解码失败而退出的问题。
+
+### 其他
+
+- **CI 构建提速（不改变对外行为）**：示例 bin 由 116 个精简合并到 77 个（小示例合并为
+  带子命令的 gallery，无真实测试的 bin 设 `test = false`），删除零调用点的复现示例
+  `shadow_repro` 与死代码 `TempTree`（连带移除 vendored libgit2 的 C 编译）；CI 删除
+  冗余重复步骤、合并 feature 检查命令、把平台无关的 fmt 移到单次 hygiene job、
+  webview 改为可选 feature，并为 rust-cache 开启 `cache-on-failure`。
+  **TLS provider 保持默认**：曾尝试把 reqwest/rustls 从 `aws-lc-rs` 切到 `ring` 以省去
+  CMake 编译，但该方案要求任何直接使用 `reqwest::Client` 的调用方先安装 crypto
+  provider，是一种隐性行为变更；当前版本不引入该变更，待需要发布大版本时再作为
+  有意变更（配套迁移说明）评估。
+
+## [1.8.3] - 2026-11-24
+
+本版为维护版，所有发布 crate 统一到 1.8.3。
+
+### 修复
+
+- **圆角阴影 diagonal 灰块与竖线与弹窗多重阴影环带**：修复右键菜单、下拉菜单、
+  通知和对话框共用 `BoxShadow` 管线中的阴影渲染异常。场景排序与图层裁剪现在覆盖
+  完整的 3σ 高斯扩散范围；SDF 使用独立形状边界，多个外阴影统一裁剪到元素边框盒
+  外侧（与 CSS `box-shadow` 一致），既不会污染自身内部，也不会把双层阴影切成
+  两圈分离的环带。Direct3D、wgpu 与 Metal 三后端同步更新。弹窗样式仅保留单层
+  主题边框，不再叠加外阴影，避免灰底上出现第二层轮廓。新增 `shadow_repro`
+  独立复现示例及 CPU、GPU 像素回归测试。
+- **弹窗被下层文字盖住**：修复 `Scene::push_layer` 用 `Bounds::default()`（原点
+  0,0）作为图层并集起点的问题。此前每个文本行图层的边界都从窗口左上角开始，
+  图层之间被误判为互相相交、绘制顺序被抬高；右键菜单/下拉菜单与下层文字重叠时，
+  文字会穿透菜单。图层边界现在从首个图元的真实边界开始，并新增顺序回归测试。
+- **Web DOM 后端悬停后内容消失**：DOM 树在 prepaint 阶段收集，视图复用会整棵跳过
+  该阶段并交付不完整树，导致未重绘子树被差异更新误删。启用 DOM 后端时禁用视图
+  prepaint 复用，保证每帧生成完整树；原生画布路径的保留渲染不受影响，并新增回归测试。
+- **终端拖动滚动条出界松手后卡死**（#93）：释放捕获时正确结束解析循环，避免解析线程
+  持续运行导致 Ctrl+C 看似失效。
+
+### 其他
+
+- 清理未使用的工作区依赖与包字段，所有示例统一继承工作区 lint，并修复因此暴露的
+  冗余克隆；`cargo run` 与工作区检查不再输出对应清单警告。
+
+## [1.8.2] - 2026-11-23
+
+本版为维护版，所有发布 crate 统一到 1.8.2。
+
+### 修复
+
+- **Linux/Wayland 托盘恢复窗口**（issue #89，#91/#92）：实现 StatusNotifierItem
+  的 `ProvideXdgActivationToken`，接收 Plasma/KWin 在点击托盘菜单时下发的有效
+  xdg-activation 令牌，令牌随托盘事件投递并在本次激活后清空，避免应用自造令牌
+  因 serial 过期被合成器拒绝。隐藏到托盘改为真正 `unmap`（`attach(NULL)` 配合
+  `wl_display.sync` 与窗口映射状态机），窗口不再残留于任务切换器；恢复时重置
+  首次 configure 标志（#92），避免 remap 后首帧不绘制导致窗口卡死。
+- Linux 托盘菜单注册时序（#92）：延迟 300ms 启动 SNI 服务，避免主机在图标/菜单
+  就绪前拉取到空菜单导致菜单永久打不开；延迟注册成功后补发状态信号。
+- **终端长历史日志拖动滚动条卡顿**（#90）：消除 `rgpui-term` 滚动时的重复布局计算。
+- CI：固定 Ubuntu runner 到 24.04，规避 `ubuntu-latest` 滚动到 26.04 后的 apt 源故障。
+
+### 其他
+
+- `examples/tray` 完善窗口内按钮（隐藏到托盘 / 激活窗口 / 退出）与自绘标题栏，
+  左键不抢焦点以免顶掉主机托盘菜单，并补充 Wayland 隐藏说明与菜单回归步骤，
+  便于验证托盘恢复流程。
+- README 与仓库 About 调整 macOS 表述：平台代码保留，但暂无 macOS 设备做真机验证，
+  暂不承诺 macOS 支持。
+
+## [1.8.1] - 2026-11-22
+
+本版为依赖升级维护版，rgpui 自身公开 API 未新增或删除；所有发布 crate 统一到 1.8.1。
+
+### 变更
+
+- 依赖升级到最新稳定版：taffy 0.15.1（适配 LayoutInput/compute_leaf_layout 与非 Option 对齐）、
+  bindgen 0.73.2（prettyplease 0.3 / syn 3）、x11rb 0.14.0、wgpu 30.0.2、
+  tree-sitter 0.27.2、AccessKit 0.25 系列、core-video 0.6.1（显式启用 `metal`
+  feature，适配 `create_texture_from_image` 的 `&CVImageBuffer` 签名）等。
+- zed git 源改为自有发布：`rgpui-font-kit 0.14.2`、`rgpui-wasm-thread 0.3.3`、
+  `rgpui-xim 0.4.1`（后者适配 x11rb 0.14，保留 `reset_ic`）。
+- 注意：本版更新了 taffy / AccessKit 等被 re-export 的依赖大版本；直接依赖这些
+  re-export 类型的下游代码需确认与之兼容。
+
+## [1.8.0] - 2026-11-21
+
+本版所有发布 crate 统一到 1.8.0。主线是上游借鉴批次 A–D 的渲染管线升级
+（路径 / 深度缓冲 / 批处理 / 部分重绘）与文本系统升级（UAX #14、大文档），
+完整对照与升级指南见 `docs/1.8-vs-1.7-upgrade.md`。
+
+### 新增
+
+- **环绕数路径渲染**（对齐 zed `ffe0fa29e4`）：`Path` 从 CPU 镶嵌三角形改为
+  Slug 式 GPU 逐像素环绕数填充（CPU 分桶瓦片 + backdrop），不再需要 4x MSAA
+  与中间纹理。上游实测 GPU 时间 −79%～−81%（rgpui 未复测）。
+- **深度缓冲 anti-overdraw**（对齐 zed `be07e43ea0`）：不透明矩形从前到后绘制 +
+  逐实例深度，混合通道深度剔除被遮挡图元。三后端（wgpu/DX/Metal）。
+- **Windows 软适配器部分重绘**（D4a–D4c，对齐 gpui-fast `3268abe`）：双 canvas
+  交替 + damage 矩形 scissor 重画 + 滚动块搬移，逐像素对拍验收后默认开启；
+  `RGPUI_PARTIAL_REDRAW=0` 可关闭。
+- **SVG 场景层变换动画**（对齐 zed `aff99ecc32`）：`Svg::with_timed_transformation`
+  + `TimedTransformation`，动画只推进场景矩阵与 alpha，不重绘视图；
+  `reduce_motion` 开启时静态绘制。
+- **UAX #14 软换行**（对齐 zed `f0210f1621`）：软换行候选断点改为 `icu_segmenter`
+  分段器口径（连字符后/URL 可断、emoji 序列不拆、禁则由 LB13 涵盖）。
+- **GutterStyle**：行号沟槽样式可配（宽度/颜色/字号/右边距）。
+- **大文档三件套**：软换行增量重换（`set_wrap_width` 只重换受影响行）、
+  f64 行顶累加（`RowTopY`，百万行不漂移）、9 位行号自适应。
+- **帧间隔可配置**：`WindowOptions::inactive_frame_interval` /
+  `thermal_frame_interval`（失焦 ≈30fps / 温控 ≈60fps，默认与旧硬编码一致）。
+- **借用诊断**：App 借用冲突 panic 带「尝试位置 + 已存在借用组起点」；
+  `AppContext::update_window` 全链路 `#[track_caller]`。
+- **sheet-grid**：合并单元格、列宽/行高拖拽、单元格内编辑、`ResetRowHeight`。
+- **输入**：公开折叠 API（`fold_all`/`unfold_all`/`fold_at_level`）、
+  IME 失焦结束组合、`GutterStyle`。
+
+### 变更
+
+- **`Path` 去泛型**：`Path<Pixels>` → `Path`（= `Arc<[PathCurve]>`），只能由
+  `PathBuilder` 构建；`Path::new`/`push_triangle`/`scale`/`build_path` 删除。
+- **`paint_layer(bounds, ...)` → `paint_layer(...)`**：边界由场景按图层内容
+  自动计算；`Scene::push_layer` 同步去 bounds 参数。
+- **`MonochromeSprite.pad` → `animation` 字段**（`SpriteAnimationId`）。
+- **依赖**：`lyon` → `lyon_path`（tessellation 不再使用）；新增
+  `tiny-skia-path`（描边/虚线展开为闭合轮廓）。
+- **软换行位置变化**：UAX #14 口径与旧 `is_word_char` 不同（连字符后/URL 可断
+  等）；软换行 CPU 变慢（本机基准：拉丁 3.6× / CJK 2.4×，`segment_str`
+  0.66 µs/行，上游自述同口径取舍）；C2 增量重换部分抵消。
+
+### 修复
+
+- 拖动让锁窗口覆盖一个 UI 帧周期（rgpui-term 刷屏时 UI 帧率错拍 ~27% → 恢复）。
+- Metal shader 的 `clip_distance` 聚合赋值与 `stage_in` 兼容性（macOS CI）。
+- Markdown 解析 panic 降级为纯文本段落（外部来源防御兜底）。
+- sheet-grid「键入即编辑」保留首字符：同一单元格绑定输入框时不再清空 `typed_char`，
+  仅在切换或退出编辑时清空。
+- SVG 场景层动画帧纳入三档帧节流；节流早退改用一次性 timer 延迟续帧，避免动画卡死。
+- opaque quad 与非 quad 图元的 z-order：三后端引入视口深度游标，非 quad 批按深度
+  测试剔除被不透明矩形遮挡的片元。
+- 二次审查完整记录与验证数据见 `docs/1.8-review-2026-11-21.md`。
+
+## [1.7.0] - 2026-11-06
+
+本版所有发布 crate 统一到 1.7.0（`rgpui-3d` 此前单独发过 1.6.1，本版起与其他 crate 同步）。
+
+### 新增（`rgpui-3d`）
+
+- **半透明与双面材质**：`AlphaMode::Mask(cutoff)` 在片元着色器按 `params.x` 裁剪
+  （`discard`），`AlphaMode::Blend` 输出实时采样 alpha（`params.y = -1` 哨兵）并走
+  `ALPHA_BLENDING` 管线——保留深度测试、关闭深度写入，在不透明绘制之后按
+  back-to-front 单独提交；`double_sided` 材质切换 `cull_mode: None` 管线。普通/蒙皮 ×
+  单双面 × 不透明/混合共 8 条管线由 `create_render_pipeline` 统一构造，渲染循环按
+  连续同值只切一次管线。
+- **静态 glTF 资产注册**：`register_static_gltf` 把 `GltfAsset` 的 mesh / material /
+  texture 按传入偏移量重映射 ID 后注册，并把资产场景克隆到指定父节点（跳过无 GPU
+  资源的光源/相机节点）。
+- **动画剪辑过滤**：`retain_animations` 只保留许可片段并重置播放状态，调用方按名称
+  重新解析索引。
+- **动画基底自省**：`joint_animated_local_trs` 返回手动覆盖之前的纯动画姿态，供应用层
+  在动画之上叠加增量。
+
+### 新增（组件）
+
+- **`Questionnaire` 向导式表单**：`QuestionnaireState` + `Questionnaire` 元素，把多步问答
+  收进一条流程——顶部步骤条 + 当前步内容 + 底部导航（上一步 / 下一步 / 提交），并按步接收
+  调用方的校验结果，未通过的步不放行前进、仍可后退。答值不进组件模型，由调用方持有（与
+  `Form` / `Field` 组合使用）。事件 `QuestionnaireEvent::{StepChanged, Submit}`。
+  内容页数与步骤数不一致时页码钳制、导航仍以步骤模型为准；空向导不渲染导航。
+  用例：`cargo run -p showcase --bin questionnaire`。
+- **`DiffView` 差异查看器**（`diff` feature）：`DiffState` + `DiffView` 元素，基于 `similar`
+  crate 计算行级差异，以统一视图形式展示——新增行绿色背景、删除行红色背景、未变更行默认背景，
+  可选显示行号。行内容去掉行尾换行与 CRLF 的 `\r`；行列表走 `uniform_list` 虚拟化，
+  长行不折行、可横向滚动。提供 `added_count/removed_count/unchanged_count` 统计方法。
+  用例：`cargo run -p showcase --bin diff --features rgpui/diff`。
+
+### 修复（滚动）
+
+- **`Both` 轴经 `Scrollable` 的越界回弹不生效**：`Scrollable`（`Both`）的内容层是行向
+  flex 容器的唯一子项，垂直方向即交叉轴，默认 `align-items: stretch` 把它压成视口高度，
+  `max_offset.y = 0` —— 纵向既滚不动，回弹也因 `max <= 0` 从不触发。内容层改用
+  `self_start()`（交叉轴尺寸由内容驱动）并保留 `min_size_full()`（不满一屏仍撑满）。
+  回归测试：`overflow_scrollbar_scrolls_vertically`、`overscroll_both_axis_vertical_pull`。
+- **到边后首个滚轮事件被吞**：`Overscroll` 的「上次逻辑位」原先只在滚轮路径更新，
+  滚条拖动、`ScrollHandle::set_offset` / `scroll_to_bottom`、内容变矮后的 prepaint
+  钳制都会让它与真实逻辑位脱节，下一次滚轮被误判成「逻辑位动了」从而吞掉增量。
+  现在每次 `render` 按钳制口径同步一次。回归测试：
+  `overscroll_first_wheel_after_programmatic_scroll`。
+
+## [1.6.1] - 2026-10-27
+
+**本版仅 `rgpui-3d` 发布 1.6.1，其余 crate 保持 1.6.0。**
+
+### 3D（`rgpui-3d`）：morph target + 多层动画 + 关节自省
+
+按动捕可行性报告（`ru_pet/docs/mocap-feasibility-research.md` §5.2 / §5.3）补齐 P0
+引擎侧能力，scenekit 同步到 0.2：
+
+- **Morph target**：`load_gltf_skins` 读取 `primitive.morph_targets()` 并按 `MeshId`
+  保存增量（位置 + 法线），GPU 侧在 `@group(4) @binding(1..2)` 挂 morph 增量 / 权重
+  两个 storage buffer，避开 `max_bind_groups = 5` 的上限；`vs_skin` 在蒙皮循环前
+  先做 morph 混合，且放宽了 `mesh() && skin()` 门——**只有 morph 没有蒙皮的网格**
+  （VRM 表情）现在也能渲染。新增 `morph_mesh_ids` / `morph_mesh_count` /
+  `morph_target_names` / `morph_weights` / `set_morph_weight` /
+  `set_morph_weight_by_name` / `clear_morph_weights`，`mesh.extras().targetNames`
+  可读（VRM 0.x 无该字段时回退 `morph-N`）
+- **多层动画与 cross-fade**：`add_animation_layer` / `add_additive_animation_layer` /
+  `set_animation_layer_{weight,time,speed,additive,joint_mask}` /
+  `remove_animation_layer` / `clear_animation_layers` / `fade_to` / `is_cross_fading`；
+  每层独立采样，additive 层以静止姿态为基准叠加增量，cross-fade 用 smoothstep
+  淡出旧剪辑，morph 权重同样参与混合
+- **修 sampler 全局/局部索引 bug**：此前通道记录的是 glTF 全局 sampler 索引，
+  却按动画内局部数组取值，跨动画时错位；现在每个剪辑建立全局 → 局部的映射
+- **关节自省与手动摆姿**：`joint_names` / `joint_name` / `joint_index_by_name` /
+  `joint_rest_trs` / `joint_local_trs`、`set_joint_{translation,rotation,scale,trs}_override` /
+  `clear_joint_override(s)` / `joint_override_count`；覆盖在最后应用，**暂停或没有
+  动画剪辑时依然生效**（移除了 `advance_animation` 的早退）
+- glTF `extras` 与 `serde_json` 依赖随 morph 目标名解析启用
+
+已知未做（报告 §5.2 的 #4 / #5，与应用层无关）：非阻塞双缓冲回读（需 rgpui 侧
+atlas 提供 `upload_texture` 钩子）、透明 pass 的真 alpha 混合。
+
+## [1.6.0] - 2026-10-25
+
+### 终端（`rgpui-term`）：外接 IO 后端 + 内容搜索 + OSC 8 超链接
+
+- **外接 IO 后端**：`TerminalBuilder::new_external` 建出不依赖本地 PTY 的终端，
+  `take_external_handles()` 交出 `ExternalHandles::{feed, rx}`——下行由传输层注入
+  远端字节，上行以 `PtyBoundMessage::{Input, Resize}` 回吐按键与缩放。SSH / 串口 /
+  远程开发这类「字节来自别处」的场景不用再 fork 一份终端实现。真实调用点：
+  `cargo run -p rgpui_term_basic --bin external_io`（内置模拟远端，回显输入并应答
+  `help` / `date` / `echo` / `exit`）
+- **内容搜索**：`Terminal::search`（正则）/ `search_literal`（字面量）/
+  `search_next` / `search_previous` / `clear_search`，`TerminalView` 侧同名方法 +
+  `SearchNext` / `SearchPrevious` / `ClearSearch` 三个 action
+- **搜索状态不再静默**：非法正则此前只 `log::warn`、按下一处无匹配时界面无反馈，
+  现在统一经 `Event::SearchUpdated(SearchStatus)` 回传 `Idle` / `Invalid` /
+  `NotFound` / `Matched`，搜索条可以直接把结论显示给用户
+- **命中区间随输出重定位**：此前高亮存的是过期的网格坐标，新行压进 scrollback 或
+  窗口缩放后就飘到别的内容上；现在按 `output_revision` 在 `sync()` 里重新定位
+- `search_literal` 自带元字符转义（`escape_literal`），不为此引入 `regex` 依赖
+- **OSC 8 超链接**：`Terminal::hyperlink_at(point)` 取出单元格链接，点击发
+  `Event::HyperlinkClick(uri)`；元素层给带链接的单元格加下划线与主题色
+- 演示：`term_basic` 的搜索条默认按字面量匹配，`Alt+R` 切字面/正则，`Esc` 关闭
+
+### 应用套件基座（`ribbon` / `viewport` / `spreadsheet` / `document` / `control-channel`）
+
+为文档 / 表格 / 演示类应用补齐的套件基座，均由 feature 门控、不进根 glob，按
+`rgpui::<模块>::*` 使用；`commands`（命令注册表）为核心，不随 feature 开关。
+
+- **命令注册表**（`commands.rs`）：`CommandDescriptor` / `CommandRegistry` /
+  `register_command!` / `App::dispatch_command`，UI 元数据与派发同源；
+  `CommandRegistry::validate()` 作为「声明了却没接线」的 CI gate
+- **Ribbon 功能区**（`ribbon.rs`）：`Ribbon` / `RibbonState` / `RibbonTab` /
+  `RibbonGroup` / `RibbonItem`（按钮、开关、下拉、拆分按钮、画廊、组合框）
+- **按键提示 KeyTip**（`keytips.rs`）：`Alt` / `F10` 逐层键盘导航，
+  `derive_keytip` 从标签自动取键、`resolve_key` 解析匹配
+- **快速访问工具栏**（`qat.rs`）与**迷你工具栏**（`mini_toolbar.rs`）：后者是选中后
+  就近浮出的临时条；**不自动绑定编辑器选区**，由宿主自行挂接
+- **Backstage**（`backstage.rs`）：覆盖整窗的应用菜单 / 文件面板
+- **视口**（`viewport.rs`）：屏幕 ↔ 文档坐标映射与缩放平移
+- **标尺与参考线**（`guides.rs`）：`ruler_ticks` / `nice_step` / `Guide` /
+  `GuideAxis` / `Anchor` / `SnapResult` / `align`
+- **对象操作**（`object_toolkit.rs`）：8 向 `ResizeHandle`（含旋转态）、框选
+  `marquee_bounds` / `marquee_hits`、对齐分布 `align` / `distribute`、
+  `SelectionHandles`
+- **电子表格 UI**（`spreadsheet`：`formula_bar.rs` + `sheet_grid.rs`）：
+  `SheetGrid` / `SheetGridState` / `SheetDelegate` / `CellRef` / `CellRange` /
+  `column_label` + `FormulaBar`。**口径说明：这一批只做 UI 基座与单元格模型，
+  仓库内没有公式求值引擎**——公式的解析与计算由宿主实现 `SheetDelegate` 提供；
+  无障碍侧根为 `Role::Grid`、单元格带行列索引
+- **分页文档**（`document`：`page_view.rs`）：`PageView` / `PageLayout` /
+  `PageSetup` / `PageSize` / `PageMargins` / `PageArrangement` / `PageLabels`，
+  多页排布 + 内容参考线
+- **控制通道与 MCP**（`control-channel`：`control_channel.rs` + `mcp.rs`）：
+  `App::start_control_channel` 起一个 JSON-RPC 服务，把命令注册表暴露给外部自动化 /
+  MCP 客户端；Web 端无 `net` 能力，随 feature 排除
+- 整合示例 `cargo run -p showcase --bin app_suite`（六大区域可切换）与
+  `--bin automation`（控制通道）
+
+### 富文本 / Markdown / 编辑器
+
+- **富文本**（`rich_text.rs`）：撤销重做（`RichTextHistory`）、批注（`Annotation`，
+  区间随编辑平移）、脚注、表格 `RichTable`、节 `RichSection`（分栏 + 标题）、
+  修订标记（`mark_inserted` / `mark_deleted` / `effective_text`）、查找替换、
+  段落样式（标题级别 1–6、行高、段前距、引用块）、行内代码；HTML 双向与
+  `to_markdown` 导出补齐表格与节
+- **Markdown**（`rgpui-markdown`）：`latex` feature（ratex → SVG → 光栅化，行内
+  `$...$` 与展示 `$$...$$`，失败降级为源码）、`mermaid` feature（围栏代码自动成图，
+  配色跟随主题深浅）、文档大纲 `extract_headings`、脚注引用按链接色渲染、任务列表
+  渲染真复选框
+- **代码高亮**：tree-sitter 多语言包 16 个 feature（Rust/JSON/TOML/js/ts/python/
+  bash/go/c/cpp/c#/java/ruby/php/css/html/yaml），编辑器 `set_language` 走注册表
+- **编辑器**：LSP 语义高亮接线（provider + 载荷解码 + 高亮器装配）；
+  `highlighter_language` 访问器随 `editor` feature 门控修正
+
+### 组件与无障碍
+
+- **屏幕取色**（`screen-capture`）：`open_eyedropper` 全屏冻结 + 十字线 + 放大镜，
+  `ColorPickerState::begin_eyedropper` 接线
+- **画布语义**（`canvas_a11y.rs`）：`CanvasSemantics` 把 canvas 绘制内容暴露为语义
+  节点（阅读顺序、命中测试、ActionKit 桥）；Ink / Sparkline / Waveform / 各类图表
+  接入摘要节点
+- **表格结构化语义**：`DataTable` 与 `SheetGrid` 的 `Role` 与 `aria_row_index` /
+  `aria_column_index`
+- **任务窗格**：多窗格垂直堆叠与分隔条拖拽（`TaskPaneStack`）
+- **动画时间线**：值曲线（`curve_points`）与关键帧改值、框选多选、缓动插值
+- **缩略图排序器**：拖拽时按指针位置画半透明预览副本
+- **色板**（`ColorPalette`）：主题语义色 / 命名色阶 / 最近颜色
+
+### 工程质量
+
+- `unwrap` / `expect` / `panic!` 迁移共 17 批：`rgpui` 核心 crate 全量以
+  `#![deny]` 封死，`rgpui-term` / `rgpui-3d` / `rgpui-platform` 补上同一条 crate 根
+  deny，三个 `build.rs` 也纳入体系
+- CI 的 clippy 抬到 `--workspace --all-targets -- -D warnings`（旧口径 `--lib --bins`
+  看不见 `#[cfg(test)]` 与库内 `examples/` 目标）；Windows 端全绿
+- 完整性检查清单新增：套件基座模块齐全 + 五个 feature 开关两侧可编译 +
+  `CommandRegistry::validate()` 为空
+
+### AI 编码技能（`skills/rgpui`）
+
+- 新增 9 篇参考：**terminal**（终端 crate 全貌：两种字节来源、搜索、OSC 8、IME、
+  中间件/主题/代码块）、**rich-text**、**ink**、**sorter**、**anim-timeline**、
+  **mdi**、**task-pane**、**canvas-a11y**、**text-direction**（RTL 基准方向 + 中文断行
+  禁则）；`SKILL.md` 路由表与 `description` 同步扩面（45 篇 → 54 篇）
+- `markdown.md` 补 `latex` / `mermaid` / `extract_headings`；`components.md` 的取色器
+  条目重写为真实类型 `ColorPickerState`（旧文档写的 `ColorPicker` **在代码里不存在**），
+  并补 `ColorPalette` 与屏幕取色；`feature-components.md` 补 `screen-capture` 一节、
+  删掉「`scap` 编译失败」的过期结论、修正 `treemap::{TreeMap, TreeMapNode}` 类型名
+- 技能此前**不会被任何 AI 工具加载**：仓库根 `skills/` 不是 CLI 的扫描路径。现在补
+  `.qoder-plugin/plugin.json`（`"skills": "./skills/"`），`qodercli plugins validate .`
+  零告警通过，按 `qodercli plugins install <仓库路径>` 装起来用；AGENTS.md 新增
+  「AI 编码技能」一节记录发现路径、刷新方式与口径规则（**改公开 API 必须同步改
+  references**，技能里的每个符号都要能在源码 grep 到）
+- `examples/rgpui_term_basic/README.md` 的「不含真实 shell，仅做界面还原」是错的
+  （`--bin basic` 走 `TerminalBuilder::new` 起真实 shell），改写为两个 bin 的真实行为，
+  并补上 `cargo run -p rgpui_term_basic` 现在必须带 `--bin` 的说明
+- `ink.rs` 模块头的「本版暂缓：橡皮的局部切割」过期（`erase_local` 已实现且示例在用）、
+  `anim_timeline.rs` 模块头的「线性 / 保持 / 平滑」少列三个缓动变体，两处按实现更正
+- `rich_text` 的 HTML **解析侧**不认 `text-align:start|end`（一律降级成 `left`），与
+  序列化侧写出的值不对称：现在保留逻辑对齐，新增
+  `html_logical_alignment_round_trip` 回归
+
+### 本次发布前的审查修复
+
+- `showcase` 的 `app_suite` bin 缺 `viewport` required-feature（`document` 传递启用
+  才没炸，显式声明才对）；`page_view` bin 同类问题一并补
+- `app_suite` 缩放四个命令声明了 `ctrl-up` / `ctrl-down` / `ctrl-0` /
+  `ctrl-shift-f` 却没进 `bind_keys`，注释还写着「与描述符同源」——补齐绑定
+- `app_suite` 的「标尺 / 参考线」区域声称用 `ruler_ticks` / `align`，实际画的是
+  `PageView::content_guide`——文案改回真实来源
+- `rgpui-term` 公开文档注释里泄露了内部项目名，改为「由应用侧的传输层持有」
+- `crates/rgpui-term` 补齐 crates.io 元数据（readme / keywords / categories，
+  description 不再只是「终端模拟器组件」）
+- 文档口径校正：`readme.md` 的套件基座章节此前只列了 ribbon / viewport，现在五个
+  feature 与全部模块都在，并新增终端章节
+- 组件索引里的 `ColorPicker` / `Combobox` / `DatePicker` / `Upload` / `SearchPanel`
+  都是**不存在的类型名**（实现是 `*State` 自渲染实体），`readme.md` 与 `AGENTS.md`
+  一并改为真实符号
+
+## [1.5.0] - 2026-10-16
+
+### 示例目录重构：核心示例按功能独立成 bin
+
+- 删除按版本号组织的 `v1_1_features` / `v1_1_showcase` / `v1_2_showcase` /
+  `v1_3_showcase`；新增 `examples/showcase` 单一包：**一个功能一个 bin**
+  （`cargo run -p showcase --bin <名称>`）。高频能力（i18n、editor、markdown、
+  tabs、tree、chat、dock、keymap、status_bar、fps_hud、component_gallery 等）
+  都有独立命名、便于检索的示例，不再埋在版本导航里。
+- 顶层 `examples/` 由 49 个 crate 精简为 17 个；重依赖/平台相关示例（webview、
+- 新增 `examples/README.md` 作为示例索引（分类 + 一句话说明 + 运行命令）；带
+  feature 的 bin（charts/effects/qr-code/input-latency/editor）用 `required-features`
+  门控，CI 增加 `cargo check -p showcase --all-features` 覆盖。
+
+### 保留式布局：修复同键重复请求导致的偶发错位与 panic
+
+- 症状（下游 rucode 报回，1.4.0／1.5.0 均中）：保留模式默认开启时，界面某块内容整体
+  上移、盖住标题栏，随后偶发 `invalid SlotMap key used` panic，栈顶为
+  `TaffyLayoutEngine::end_frame` ← `Window::draw`。
+- 根因：同一帧里两处元素路径相同时（同一 `ElementId` 在同一父节点下出现两次，最常见
+  来源是默认 id 取自调用点的组件被放进循环却没显式传 id），旧实现把第二次请求做成
+  「临时节点」并与第一次共享子节点。`taffy::new_with_children` 只把子节点的 parent
+  指针改指到新节点、**不**把它从旧父节点的 `children` 列表里摘掉，于是留下「旧父节点
+  仍列着这个子节点」的残留：`layout_bounds` 先把该子节点当成根节点（子树整体错位），
+  之后清理节点时在 `TaffyTree::remove` 的 `parents[child] = None` 处索引到已失效的
+  Key 而 panic（顺序取决于哈希遍历次序，故表现为偶发）。
+- 修法：路径键升级为**路径槽位**（`fast::layout_key::LayoutSlot` = 路径键 + 本帧出现
+  序号）。同键多次请求各占一个槽位、各持一个 Taffy 节点，互不复用、互不共享子节点，
+  且**各自跨帧复用**（旧实现的临时节点每帧重开重删，纯属浪费）。删除 `claimed` /
+  `transient` 临时节点机制。
+- 同时加固三处：① 新建节点挂子节点前先按 taffy 口径把已挂父的子节点摘除
+  （把「不留双父残留」从“依赖调用方不漏”变成结构保证）；② 帧末 sweep 改为按认领节点
+  先子后父删除，清理顺序不再取决于哈希遍历次序；③ 布局键栈按帧复位
+  （`Window::begin_layout_frame`）——根种子帧的同级序号此前跨帧累加，导致根级无 id
+  元素的键每帧都变、保留永远命中不上。
+- 同键重复请求属应用侧 id 撞车（也意味着 keyed state／命中测试会取错实例），但布局
+  不再因此损坏：`RUST_LOG=debug` 会点出重复的槽位，便于定位调用点。
+- 回归：新增 `taffy::tests::duplicated_layout_key_uses_its_own_slot`（引擎级：两次请求
+  两个节点、父指针不丢、四槽位跨帧复用、消失后先子后父清理不 panic）与
+  `fast::tests::duplicate_key`（元素级：两处同 id 兄弟连绘三帧，场景逐帧一致、子元素
+  不错位、静止帧零新分配）。两条用例在旧实现下均失败。
+
+### 无障碍：尊重系统「减少动态效果」设置
+
+- `Platform` 新增 `reduce_motion_enabled()`，四平台各自读取系统设置：Windows
+  `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)`（对应「设置 → 辅助功能 →
+  视觉效果 → 动画效果」）、macOS `NSWorkspace.accessibilityDisplayShouldReduceMotion`、
+  Linux 经 XDG 桌面门户读 `org.freedesktop.appearance` 的 `reduced-motion`（`u`，
+  1 表示减少），
+  桌面环境未实现该键时回退 GNOME `org.gnome.desktop.interface` 的 `enable-animations`
+  （语义相反）并取反、Web `prefers-reduced-motion: reduce`
+- 此前 `App::reduce_motion` 只有 `elements/animation.rs` 与 `elements/img.rs` 在读，
+  `set_reduce_motion` 全仓仅测试调用 —— 即系统设置从来没人写进核心层。现在每次创建
+  窗口都会同步一次平台值，这是平台值进入核心层的唯一路径
+- 新增 `App::set_reduce_motion` 的覆盖语义：应用一旦显式设置过，后续创建窗口不再被
+  系统值改写（`App::reduce_motion_override`）；不加这层锁，应用的手动选择会被每个新
+  窗口冲掉，`test_reduce_motion_renders_single_static_frame` 正是如此失败的
+- 如实标注限制：Linux 门户值是异步送达的，若首个窗口创建早于门户回包，本窗口按默认
+  （动画开启）渲染，后续窗口才跟随系统；Windows/macOS 的实时切换需重开窗口生效
+
+### 编辑器：接通 Code Action（快速修复）
+
+- 新增 `input_ui::editor::code_actions`：`CodeActionProvider` trait（默认空实现）+
+  `EditorState` 侧 `set_code_action_provider` / `request_code_actions` /
+  `toggle_code_actions` / `accept_code_action` / `dismiss_code_actions` /
+  `select_next_code_action` / `select_previous_code_action` / `code_action_menu_active`
+- 此前 `LspClient::code_actions` 与 stdio 传输都在，全仓零调用点 —— 补的是编辑器侧
+  接线，不是新传输能力；修复菜单浮层由 `Editor` 自带渲染，应用注入 provider 即可用
+- 键位：新增 `ToggleCodeActions` 动作绑 `Alt+Enter`；菜单激活时 ↑↓ 改选、Enter 应用、
+  Esc 收起（与补全菜单共用捕获通道，补全优先）；文本变更即收起，不留僵尸菜单
+- 编辑应用只认**当前文档**：按起始偏移倒序落笔，LSP 行列按 UTF-8 字节列换算，
+  应用后光标回原位；多文件 `documentChanges` 中别家文件、文件创建/重命名/删除操作、
+  命令型动作（只有 `command` 没有 `edit`）均不执行，v1 边界已在模块头注明
+- 程序化写入同样发 `Change`：应用时逐段抑制一次自动补全（`accept_completion`
+  同款），避免插入文本刚好命中触发条件就在写入处弹出补全菜单
+- 新增 `EditorState::document_uri()` 访问器（修复应用按 URI 挑本文档的编辑）
+- 调用点：`examples/v1_2_showcase/src/bin/editor.rs` 的 `DemoCodeActionProvider`
+  （行首加注释 / 选区替换 / 有诊断时首选标注）；`cargo test -p rgpui --lib`
+  全绿（含 4 条 code_action 用例），`cargo check --workspace` 与改动包
+  clippy 全绿，验证细节见 `docs/1.4.2/gpui-kit-borrow-plan.md` §四
+
+### 无障碍：基础组件标注补齐
+
+- `Checkbox` 报 `CheckBox` + 切换态 + 标签，`Radio` 报 `RadioButton` +
+  切换态 + 选中态 + 标签，`RadioGroup` 容器报 `RadioGroup` + 布局方向，
+  `Slider` 报 `Slider` + 数值/范围/步长/方向 + 递增递减动作，禁用态不挂增减
+  （辅助技术拿不到改值入口，与 checkbox/radio 同款口径，照抄 gpui-kit）。
+- 新增 `SliderState::min_value/max_value/step_value` 取值器；渲染树零变化。
+- `Switch` 本来就有，`Toggle` 经 `Button` 间接继承，都不动。
+
+### 滚动：越界回弹接进滚动层
+
+- 新增 `elements/scroll::Overscroll` 包装器 + `Scrollable::overscroll(bool)`
+  （默认关）：逻辑位保持钳制，只做视觉位移；物理直接用既有 `ScrollPhysics`
+  （每轴一个，边界 `[0, 0]`），该模块至此有了生产调用点。
+- 触摸与滚轮走同一条 `ScrollWheelEvent` 路径；`reduce_motion` 下自动退化。
+- 调用点：`examples/gradient` 开了一处；v1 边界见模块头注释。
+
+### CI 卫生与死代码清理
+
+- CI 新增 hygiene job（ubuntu 单跑）：`typos`（根 `_typos.toml`）、
+  `cargo machete`、`check_platform_calls.py`；矩阵 job 加 feature 组合检查
+  （`editor,tokio,charts,effects,qr-code,dom-backend,tree-sitter*` 三平台 +
+  `webview` 仅 Linux）与 `cargo test -p rgpui-dom`。
+- `.rustfmt.toml` 故意不加（等于全仓重排），逐包 `fmt --check` 已够。
+- 删掉 13 个无调用点的 `Platform`/`PlatformWindow` 死方法及 5 个连带孤儿类型
+  （麦克风/生物识别特例、媒体键、网络回调、注意力、Dock 徽章、原生弹窗、
+  扩展样式、`a11y_update_window_bounds`），以及 `cargo-machete` 报的 13 个死依赖；
+  `get_raw_handle` 核实为后端内部正当调用后保留。AGENTS.md 平台清单同步更新。
+- 另修无头 Windows 上 `rgpui-wgpu` 测试进程崩溃：Intel Vulkan 驱动在
+  `request_device` 里段错误，测试 helper 在 Windows 改走 DX12（同块卡正常，
+  无头时 WARP 兜底），Linux/macOS 不动；`RGPUI_TEST_BACKENDS` 可强制后端。
+
+### 审查修正（1.4.2 合入后的回归排查）
+
+- **Linux「减少动态效果」此前读的门户键名不存在**：代码读的是
+  `org.freedesktop.appearance`/`animations-disabled`（`bool`），门户规范里只有
+  `reduced-motion`（`u`，0/1）。KDE/Sway 等只实现门户的桌面因此完全读不到，
+  只有 GNOME 回退生效。读取与变更订阅一并改成 `reduced-motion`
+- **Windows 读取失败被反向判定**：`SPI_GETCLIENTAREAANIMATION` 调用失败时被当成
+  「用户要求减少动画」，全站动画被静默关闭（与函数注释相反）。改为失败即保持动画
+- **编辑器 Code Action 僵尸菜单**：`dismiss_code_actions` 在菜单不可见时早退、
+  跳过 epoch 作废，而请求在途期正是该状态；打字后旧请求回来仍会弹出用旧文本算出的
+  菜单。改为无条件作废在途请求
+- **Slider 无障碍增减不发事件**：a11y `Increment`/`Decrement` 只调 `set_value`，
+  漏发 `SliderEvent::Change`，订阅方（如 color_picker 的颜色预览）不跟随更新；
+  与拖动路径对齐补发
+- **越界回弹两轴互相清拉伸**：`Both` 轴下两轴共用「逻辑位是否动了」判定，一轴逻辑
+  滚动会清掉另一轴已拉出的视觉位移。改为按轴独立判定；`Cancelled`/`reduce_motion`
+  清零位移后按需补一次重绘
+
+### 主题：自定义主题目录加载与热重载
+
+- `ThemeRegistry` 此前有 `themes_dir` 字段（默认 `./themes`）但**存了从不读**。
+  现在 `theme::init` 在目录存在时启动即加载其中所有 `*.json`（`ThemeSet` 同形），
+  并启动轮询监视（700ms，`mtime`/大小变化即重载）；重载经 `set_global` 触发全局
+  观察者，重新应用当前主题并刷新所有窗口
+- 新增公开 API：`ThemeRegistry::{themes_dir, set_themes_dir, load_themes_from_dir,
+  reload_themes_from_dir, watch_themes_dir}`；目录内同名主题以文件内容覆盖内置主题，
+  单个文件解析失败只跳过该文件并 `tracing::warn`，不影响其余文件
+- 目录扫描在后台执行器、重载在前台切换，不阻塞 UI；Web 平台无文件系统，自动跳过
+
+### 小组件补齐：GroupBox / DescriptionList / Clipboard
+
+- 新增 `GroupBox`（`GroupBoxVariant` + `GroupBoxVariants`）：带可选标题与页脚的
+  内容分组容器，`Normal`/`Fill`/`Outline` 三态；主题令牌 `tokens.group_box`、
+  `group_box_foreground`、`muted_foreground`、`border` 此前已定义却无用武之地
+- 新增 `DescriptionList` / `DescriptionItem` / `DescriptionText`：水平（默认 3 列，
+  可设标签宽与列跨度）与垂直两种布局的「标签/值」列表；令牌
+  `tokens.description_list_label`、`description_list_label_foreground` 落地
+- 新增 `Clipboard`：一键复制图标按钮，点击经 `App::write_to_clipboard` 写入系统
+  剪贴板，2 秒内显示对勾后自动恢复；支持 `value` / `value_fn` / `on_copied` /
+  `tooltip` / `aria_label` 与尺寸
+- `Button` 新增 `aria_label`：图标按钮没有可见标签，此前无障碍名只能由 `label`
+  派生，纯图标按钮因此无名；现在可显式提供，未设置时仍回退 `label`
+
+### 主题：JSON Schema 生成
+
+- 新增 `theme::theme_json_schema()`（`ThemeSet` 的 JSON Schema 字符串）与
+  `theme::write_theme_json_schema(path)`，供编辑器与主题作者生成
+  `.theme-schema.json` 做补全、校验；`ThemeSet`/`ThemeConfig` 等此前已派生
+  `JsonSchema`，缺的只是生成入口
+
+### 组件：FPS 监控 HUD 自带采样
+
+- `FpsHudState` 从「数据全靠调用方手填」变为自带采样：新增 `record_frame(now)`
+  按相邻帧 `Instant` 间隔算瞬时帧率，经指数移动平均（系数 0.1）平滑后写入，
+  并维护最近 60 条历史（`average_fps()` 可取均值）；首帧只记时间戳
+- 新增 `FpsHudState::new()`、`reset_sampling()`；`toggle()` 隐藏时同时重置计时，
+  避免重新显示时把隐藏期间算成一帧超长间隔
+- `FpsHud` 新增 `position(Point)`（默认贴右上角）、`show_cpu` / `show_memory`、
+  `continuous(bool)`（默认开：每帧请求下一帧以保证读数实时跳动；关掉则只在应用
+  自然重绘时采样）
+- 面板改用主题令牌（`popover` / `popover_foreground` / `muted_foreground` /
+  `border` / `radius`）配色，浅色主题下同样可读
+- **如实标注限制**：rgpui 不内置按平台采集 CPU/GPU/内存，CPU/内存两行默认关闭，
+  需调用方经 `update_cpu` / `update_memory` 喂值后再 `show_cpu(true)` /
+  `show_memory(true)`（gpui-kit `crates/fps` 的按平台采集属独立特性，本次未移植）
+
+### 调试：帧覆盖层（`debug_overlay`）
+
+- 新增 `debug_overlay` 模块（移植自上游 `gpui`）：把帧耗时读数**直接写进 `Scene`**，
+  绕过布局、文本与失效机制 —— 不参与元素树、不产生文本图元，因此常驻显示也
+  不会自我驱动成新的绘制来源（这正是它不会引起无限帧循环的原因）
+- 读数用一套 5x7 点阵字形绘制（把每行连续点亮的单元格合并成单个四边形），面板
+  固定在右上角；显示模式为「隐藏 → 最小（最近一帧耗时）→ 完整（CUR / 1% / 10% /
+  MAX / FRAMES）」三级
+- `Window` 新增 `debug_overlay_mode()` / `set_debug_overlay_mode()` /
+  `cycle_debug_overlay()` / `reset_debug_overlay_stats()` /
+  `is_debug_overlay_enabled()`；未启用时 `draw()` 内零开销（不取时间戳、不画图元）
+- 图元只在本帧 `swap` 之后追加进 `rendered_frame.scene`：若画进 `next_frame`，会被
+  `reuse_paint` 的区间重放复制到下一帧，导致重复与索引错位（已在代码注释注明）
+- 调用点：`examples/inspector` 绑定 F11 循环切换（与检查器解耦，release 也保留）
+- 迁移了上游全部 6 条用例 + 1 条「只插四边形、不产生文本精灵」的落地校验；
+  `cargo test -p rgpui --lib` / `cargo test -p inspector` 全绿
+
+## [1.4.2] - 2026-10-09
+
+> 本次只发布 `rgpui-linux` 一个 crate：X11 后端修复全部落在该 crate 内，其余 crate 的源码与
+> 已发布的 1.4.1 逐字节一致，重新发版没有意义。因此 `crates/rgpui-linux/Cargo.toml` 暂时写死
+> `version = "1.4.2"`，跳出了「全 workspace 版本统一」的约定，**下次发版需改回
+> `version.workspace = true`**。下游按 `cargo update -p rgpui-linux` 单独取用即可。
+
+### Linux / X11：窗口可见性与启动行为（Rupix 反馈，详见 `docs/linux-platform-audit.md` §3.5 / §2.5 / §2.7 / §2.8）
+
+- **不透明窗口不再被强制走 32 位 ARGB visual**：visual 选择改成三条与 —— 请求的背景非
+  `Opaque`、X 服务器存在 32 位 visual、且合成管理器在场；任一不满足即回退不透明 visual。
+  `WindowKind::Overlay` 不再单独等同于 ARGB（此前 Rupix 的全屏选区浮层在 Linux 上整层不可见
+  即由此而来）
+- 新增 `compositing_manager_running()`：按 EWMH 查 `_NET_WM_CM_S<screen>` selection 有没有主人，
+  无合成器的会话下窗口级 alpha 没有意义，不再选 ARGB
+- 窗口实际没有 alpha visual 时，运行时 `set_background_appearance` 的「透明」请求一并降级为
+  `Opaque`，避免交换链 alpha 模式与真实 visual 不一致；初始 surface 配置的 `transparent`
+  由硬编码 `false` 改为跟随 `needs_alpha`
+- **启动黑闪改为主题底色**：`win_aux` 补 `background_pixel`（透明窗口 → 0，浅色外观 →
+  `0x00FFFFFF`，深色外观 → `black_pixel`），首帧之前的暴露区不再由 X server 填纯黑。
+  A/B 同一 binary 实测：窗口可见时缓冲由 `black 99.3%` 变成 `white 100%`。
+  如实标注：消除的是「黑」，**「窗口已可见但还没内容」的空窗期本身没动** —— 那需要把
+  `map_window()` 推迟到首帧提交之后（全平台共用路径，另案评估）
+- **尊重 `WindowOptions::show == false`**：X11 `map_window()` 吞掉核心创建流程那一次无条件映射
+  （`starts_hidden` 用 `take` 读走，只影响创建期），「启动即隐藏到托盘」在 X11 生效；
+  托盘「显示窗口」走的 `activate()` 自带 `xcb.map_window`，不受影响
+- **EWMH 帧同步握手补完**：`WM_PROTOCOLS` 改挂协议原子 `_NET_WM_SYNC_REQUEST_PROTOCOL`
+  （原先只挂了作为 client message 的 `_NET_WM_SYNC_REQUEST`，严格按 EWMH 判读的合成器不认），
+  并把 SYNC counter 的回写从「只在 `set_bounds()`」扩展到「每次 `draw()` 提交后」
+  （`ignore_error()` + `xcb_flush`，不增加每帧同步往返）—— 固定尺寸、不发 resize 事件的窗口
+  也能完成握手
+- 新增探针 `examples/window_showcase/src/bin/overlay_probe.rs`：Overlay/普通窗口 ×
+  透明/不透明背景 × `show` 的可见性回归判据（纯色满屏 + 方块，`xwd`/`GetImage` 直接统计）
+
+> 已知环境限制：本机 xrdp Xorg + 软件 Vulkan（无 DRI3）会话下，**32 位窗口收不到任何呈现**，
+> 真正需要逐像素 alpha 的窗口在该机上仍不可见；本次修复保证不透明窗口不再陪葬。
+
+## [1.4.1] - 2026-10-08
+
+### Linux 平台能力补齐
+
+- 系统托盘：StatusNotifierItem + dbusmenu 实现，应用菜单回调与旧 `set_tray` 的菜单动作
+  接回派发；修复关闭主窗口后托盘「显示窗口」无响应
+- 窗口：X11 用 Motif 装饰位实现 `set_titlebar_visible`；X11 EWMH strut 与 Wayland 运行时
+  exclusive zone 实现独占区域；X11 鼠标穿透与输入区域（Wayland 补齐
+  `set_mouse_passthrough`）；修复 X11 窗口内容完全不上屏
+- `Platform` 能力：`network_status`、`os_info`、`system_idle_time`、X11
+  `request_attention`、全局热键真正注册到显示服务器、电源事件与休眠/息屏抑制接回 `App`
+- 权限查询改为如实探测 AT-SPI 与门户能力；`keep_alive_without_windows` 的状态收回核心层
+- 离屏 wgpu 渲染器打通截图与视觉测试链路（按能否回读选适配器）
+
+### 核心
+
+- 新增 `rgpui::init_logging()` 日志入口
+- 权限与系统信息能力补上应用层调用点（此前实现了但 `App` 侧一行都调不到）
+
+### Windows
+
+- 原生通知改用 WinRT toast：原 `Shell_NotifyIconW(NIM_MODIFY)` 未先 `NIM_ADD` 托盘图标，
+  调用必然失败；应用名必须写在 AUMID 键的 `DisplayName` 值里，写在默认值上时通知会落库
+  但不渲染横幅
+- 平台回调重入（Windows 在窗口过程里嵌套泵消息，`RefCell<App>` 还在借用期内）降级为
+  debug 日志并跳过本次回调，不再刷 `RefCell already borrowed`
+
+## [1.4.0] - 2026-10-05
+
+### 保留模式（Retained Mode）
+
+- 干净子树默认复用上帧输出（无需逐个标注 `cached`），60 面板 × 64 标签仪表盘
+  headless release 基准提升约六成；Taffy 布局节点跨帧保留＋文本测量 carry
+- `Window::request_measured_layout` 新增文本指纹／状态交还参数，不需要文本复用的
+  调用方走新增的 `Window::request_measured_layout_simple`（旧签名）
+- 详见 `docs/retained-mode.md`（行为变化、应用层契约、开关与验证方法）
+
+### 版本统一
+
+- 全 workspace crate（含 `rgpui-wgpu`，原 `1.3.1`）统一继承 workspace 版本 `1.4.0`
+
 ## [1.3.0] - 2026-09-20
 
 ### 检查器完善（Inspector）

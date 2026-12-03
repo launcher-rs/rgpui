@@ -16,14 +16,20 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::lsp::{
-    CompletionPopupState, CompletionProvider, CompletionState, DiagnosticEntry,
-    DiagnosticsProvider, HoverProvider, HoverState, PositionMapping,
+    CompletionPopupState, CompletionProvider, CompletionState, DefinitionProvider, DefinitionState,
+    DiagnosticEntry, DiagnosticsProvider, FormattingProvider, HoverProvider, HoverState,
+    PositionMapping, RenameProvider, SemanticTokenTypeMap, SemanticTokensHighlighter,
+    SemanticTokensPayload, SemanticTokensProvider, SignatureHelpProvider, SignatureHelpState,
 };
-use crate::{App, Context, Entity, HighlightStyle, Hsla, Task, UnderlineStyle, Window, px};
+use crate::prelude::ActiveTheme as _;
+use crate::{
+    App, Context, Entity, HighlightStyle, Hsla, SharedString, Task, UnderlineStyle, Window, px,
+};
 use lsp_types::{
     CompletionContext, CompletionResponse, CompletionTriggerKind, DiagnosticSeverity,
-    InsertTextFormat, Uri,
+    InsertTextFormat, PositionEncodingKind, TextEdit, Uri,
 };
+use std::ops::Range;
 
 use super::super::decorations::{TextDecoration, normalize};
 use super::state::EditorState;
@@ -44,8 +50,26 @@ pub(super) struct LspAttach {
     diagnostics_provider: Option<Rc<dyn DiagnosticsProvider>>,
     /// 悬停 provider（应用注入，传输自理）。
     hover_provider: Option<Rc<dyn HoverProvider>>,
+    /// 格式化 provider（应用注入，传输自理）。
+    formatting_provider: Option<Rc<dyn FormattingProvider>>,
+    /// 重命名 provider（应用注入，传输自理）。
+    rename_provider: Option<Rc<dyn RenameProvider>>,
+    /// 定义 / 引用 provider（应用注入，传输自理）。
+    definition_provider: Option<Rc<dyn DefinitionProvider>>,
+    /// 定义 / 引用跳转结果（最近一次请求）。
+    definition: DefinitionState,
+    /// 签名提示 provider（应用注入，传输自理）。
+    signature_help_provider: Option<Rc<dyn SignatureHelpProvider>>,
+    /// 签名提示状态（最近一次请求；应用层渲染浮层）。
+    signature_help: SignatureHelpState,
+    /// 同符号高亮（最近一次请求；渲染为背景装饰）。
+    document_highlights: Vec<crate::lsp::DocumentHighlight>,
+    /// 同符号高亮装饰集合（内部输入上独立一层）。
+    highlights_collection: Option<TextDecorationCollection>,
     /// 当前文档 URI（诊断请求按 URI 取数，未设置时不请求）。
     document_uri: Option<Uri>,
+    /// LSP 列号单位（服务器 `initialize` 结果里的 `positionEncoding`；缺省 UTF-16）。
+    position_encoding: PositionEncodingKind,
     /// 补全状态（选中/可见/列表）。
     completion: CompletionState,
     /// 补全弹窗状态（应用渲染 `CompletionPopup` 用，与 `completion` 同步）。
@@ -75,7 +99,16 @@ impl LspAttach {
             completion_provider: None,
             diagnostics_provider: None,
             hover_provider: None,
+            formatting_provider: None,
+            rename_provider: None,
+            definition_provider: None,
+            definition: DefinitionState::default(),
+            signature_help_provider: None,
+            signature_help: SignatureHelpState::default(),
+            document_highlights: Vec::new(),
+            highlights_collection: None,
             document_uri: None,
+            position_encoding: PositionEncodingKind::UTF16,
             completion: CompletionState::default(),
             popup,
             diagnostics: Vec::new(),
@@ -146,6 +179,35 @@ fn diagnostic_color(severity: DiagnosticSeverity) -> Hsla {
 /// 诊断严重程度 → 下划线形状（错误波浪，警告直线，其余点状）。
 fn diagnostic_wavy(severity: DiagnosticSeverity) -> bool {
     severity == DiagnosticSeverity::ERROR
+}
+
+/// 把 LSP 编辑列表换算成字节区间，并按「倒序应用」排好序。
+///
+/// 倒序是为了让靠前编辑的字节位置不受后面写入影响。同一位置有多条编辑时
+/// 先应用范围更长的那条（短插入点落在替换区间之外，不会被吃掉）；范围
+/// 完全相同的按服务端顺序倒着写 —— 连续多次插入拼出的文本才与服务端一致。
+pub(crate) fn positioned_offsets(
+    text: &ropey::Rope,
+    edits: &[TextEdit],
+    encoding: &PositionEncodingKind,
+) -> Vec<(Range<usize>, SharedString)> {
+    let mut offsets: Vec<(Range<usize>, SharedString)> = edits
+        .iter()
+        .map(|edit| {
+            (
+                PositionMapping::position_to_offset_with(text, edit.range.start, encoding.clone())
+                    ..PositionMapping::position_to_offset_with(
+                        text,
+                        edit.range.end,
+                        encoding.clone(),
+                    ),
+                SharedString::from(edit.new_text.clone()),
+            )
+        })
+        .collect();
+    offsets.reverse();
+    offsets.sort_by(|a, b| b.0.start.cmp(&a.0.start).then(b.0.end.cmp(&a.0.end)));
+    offsets
 }
 
 impl EditorState {
@@ -234,6 +296,15 @@ impl EditorState {
         }
     }
 
+    /// 标记「紧随其后的一次文本变更不要触发自动补全」。
+    ///
+    /// 与 [`EditorState::accept_completion`] 同款：程序化写入（如应用 Code Action）
+    /// 也会发 `Change`，不抑制的话，若写入文本刚好命中触发条件（末字符是单词且
+    /// 前缀够长、或触发字符），会在写入处立刻弹出补全。多段编辑应每段写入前各调一次。
+    pub(super) fn suppress_auto_complete_once(&mut self) {
+        self.lsp.auto_suppress_once = true;
+    }
+
     /// 设置诊断 provider（应用实现传输后注入；传 `None` 断开并清空诊断）。
     pub fn set_diagnostics_provider(
         &mut self,
@@ -262,10 +333,495 @@ impl EditorState {
         }
     }
 
-    /// 设置当前文档 URI（诊断请求按 URI 取数）。
+    /// 设置格式化 provider（应用实现传输后注入；传 `None` 断开）。
+    pub fn set_formatting_provider(
+        &mut self,
+        provider: Option<Rc<dyn FormattingProvider>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp.formatting_provider = provider;
+        if self.lsp.formatting_provider.is_none() {
+            self.lsp.next_epoch();
+            cx.notify();
+        }
+    }
+
+    /// 设置签名提示 provider（应用实现传输后注入；传 `None` 断开）。
+    pub fn set_signature_help_provider(
+        &mut self,
+        provider: Option<Rc<dyn SignatureHelpProvider>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp.signature_help_provider = provider;
+        if self.lsp.signature_help_provider.is_none() {
+            self.lsp.next_epoch();
+            self.lsp.signature_help.clear();
+            cx.notify();
+        }
+    }
+
+    /// 签名提示状态（最近一次请求；应用层渲染浮层）。
+    pub fn signature_help_state(&self) -> &SignatureHelpState {
+        &self.lsp.signature_help
+    }
+
+    /// 请求同符号高亮（服务端返回的相同符号范围渲染为背景装饰）。
+    ///
+    /// 高亮走 `DefinitionProvider::document_highlights`（默认不支持时为空）。
+    pub fn request_document_highlights(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = self.lsp.definition_provider.clone() else {
+            return;
+        };
+        let epoch = self.lsp.next_epoch();
+        let text = self.input.read_with(cx, |state, _| state.text().clone());
+        let offset = self.input.read_with(cx, |state, _| state.cursor());
+        self.lsp._lsp_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let task = this
+                .update_in(cx, |this, window, cx| {
+                    if this.lsp.epoch != epoch {
+                        return None;
+                    }
+                    Some(provider.document_highlights(&text, offset, window, cx))
+                })
+                .ok()
+                .flatten();
+            let Some(task) = task else { return };
+            let response = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.lsp.epoch != epoch {
+                    return;
+                }
+                let Ok(highlights) = response else { return };
+                this.lsp.document_highlights = highlights;
+                this.refresh_highlight_decorations(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 同符号高亮刷到装饰集合（背景色；与诊断层分开）。
+    fn refresh_highlight_decorations(&mut self, cx: &mut Context<Self>) {
+        // 同符号高亮背景色（主题主色的浅底）。
+        let background = cx.theme().tokens.primary.color.opacity(0.18);
+        let highlights = self.lsp.document_highlights.clone();
+        let encoding = self.lsp.position_encoding.clone();
+        let existing = self.lsp.highlights_collection.clone();
+        let mut created = None;
+        self.input.update(cx, |state, cx| {
+            let text = state.text().clone();
+            let decorations: Vec<TextDecoration> = highlights
+                .iter()
+                .map(|highlight| {
+                    let range = PositionMapping::position_to_offset_with(
+                        &text,
+                        highlight.range.start,
+                        encoding.clone(),
+                    )
+                        ..PositionMapping::position_to_offset_with(
+                            &text,
+                            highlight.range.end,
+                            encoding.clone(),
+                        );
+                    TextDecoration::new(
+                        range,
+                        HighlightStyle {
+                            background_color: Some(background),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            if let Some(collection) = existing {
+                let decorations = normalize(&text, decorations);
+                if collection.set_in_place(&mut state.core.decorations, decorations) {
+                    cx.notify();
+                }
+            } else if !decorations.is_empty() {
+                created = Some(state.create_decorations_collection(decorations, cx));
+            }
+        });
+        if let Some(collection) = created {
+            self.lsp.highlights_collection = Some(collection);
+        }
+    }
+
+    /// 设置语义高亮 provider（应用注入；传 `None` 断开）。
+    ///
+    /// 断开时高亮器不会被自动清掉（清高亮需要窗口上下文），应用可自行
+    /// `set_highlighter(None, window, cx)`。
+    pub fn set_semantic_tokens_provider(
+        &mut self,
+        provider: Option<Rc<dyn SemanticTokensProvider>>,
+        language: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.semantic.provider = provider;
+        self.semantic.language = language.into();
+        cx.notify();
+    }
+
+    /// 设置语义高亮的类型映射表（LSP 类型名 → 主题 token 名）。
+    pub fn set_semantic_token_type_map(&mut self, map: SemanticTokenTypeMap) {
+        self.semantic.type_map = map;
+    }
+
+    /// 请求语义高亮：结果解码后作为高亮器装进内部输入。
+    ///
+    /// token 的列与长度按当前 `position_encoding` 计（缺省 UTF-16）；类型名经
+    /// 类型映射表落到主题 token 名，未映射的类型不高亮。
+    pub fn request_semantic_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = self.semantic.provider.clone() else {
+            return;
+        };
+        let Some(uri) = self.lsp.document_uri.clone() else {
+            return;
+        };
+        let epoch = self.lsp.next_epoch();
+        let language = self.semantic.language.clone();
+        let type_map = self.semantic.type_map.clone();
+        self.lsp._lsp_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let task = this
+                .update_in(cx, |this, window, cx| {
+                    if this.lsp.epoch != epoch {
+                        return None;
+                    }
+                    Some(provider.semantic_tokens_full_with_legend(&uri, window, cx))
+                })
+                .ok()
+                .flatten();
+            let Some(task) = task else { return };
+            let response = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.lsp.epoch != epoch {
+                    return;
+                }
+                let Ok(Some(payload)) = response else { return };
+                this.apply_semantic_tokens(&payload, &type_map, &language, window, cx);
+            });
+        }));
+    }
+
+    /// 应用语义高亮：解码 token → 生成高亮器 → 装进内部输入。
+    fn apply_semantic_tokens(
+        &mut self,
+        payload: &SemanticTokensPayload,
+        type_map: &SemanticTokenTypeMap,
+        language: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self
+            .input
+            .read_with(cx, |state, _| state.text().to_string());
+        let runs = SemanticTokensHighlighter::decode_runs_with(
+            &text,
+            payload,
+            type_map,
+            &self.lsp.position_encoding,
+        );
+        let highlighter = SemanticTokensHighlighter::new(language.to_string(), runs);
+        self.set_highlighter(Some(Box::new(highlighter)), window, cx);
+    }
+    /// 请求签名提示（结果写入状态，浮层由应用渲染）。
+    pub fn request_signature_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = self.lsp.signature_help_provider.clone() else {
+            return;
+        };
+        let epoch = self.lsp.next_epoch();
+        let text = self.input.read_with(cx, |state, _| state.text().clone());
+        let offset = self.input.read_with(cx, |state, _| state.cursor());
+        self.lsp._lsp_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let task = this
+                .update_in(cx, |this, window, cx| {
+                    if this.lsp.epoch != epoch {
+                        return None;
+                    }
+                    Some(provider.signature_help(&text, offset, window, cx))
+                })
+                .ok()
+                .flatten();
+            let Some(task) = task else { return };
+            let response = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.lsp.epoch != epoch {
+                    return;
+                }
+                match response {
+                    Ok(Some(response)) => {
+                        this.lsp.signature_help.response = Some(response);
+                        this.lsp.signature_help.active_signature = None;
+                        this.lsp.signature_help.active_parameter = None;
+                        this.lsp.signature_help.visible = true;
+                        cx.notify();
+                    }
+                    Ok(None) => {
+                        this.lsp.signature_help.clear();
+                        cx.notify();
+                    }
+                    Err(_) => {}
+                }
+            });
+        }));
+    }
+
+    /// 设置定义 / 引用 provider（应用实现传输后注入；传 `None` 断开）。
+    pub fn set_definition_provider(
+        &mut self,
+        provider: Option<Rc<dyn DefinitionProvider>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp.definition_provider = provider;
+        if self.lsp.definition_provider.is_none() {
+            self.lsp.next_epoch();
+            self.lsp.definition.clear();
+            cx.notify();
+        }
+    }
+
+    /// 定义 / 引用跳转结果（最近一次请求；应用层可渲染列表）。
+    pub fn definition_locations(&self) -> &[crate::lsp::DefinitionLocation] {
+        &self.lsp.definition.locations
+    }
+
+    /// 跳转到定义：命中位置在当前文档时直接移动光标。
+    pub fn goto_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = self.lsp.definition_provider.clone() else {
+            return;
+        };
+        let epoch = self.lsp.next_epoch();
+        let text = self.input.read_with(cx, |state, _| state.text().clone());
+        let offset = self.input.read_with(cx, |state, _| state.cursor());
+        self.lsp._lsp_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let task = this
+                .update_in(cx, |this, window, cx| {
+                    if this.lsp.epoch != epoch {
+                        return None;
+                    }
+                    Some(provider.definition(&text, offset, window, cx))
+                })
+                .ok()
+                .flatten();
+            let Some(task) = task else { return };
+            let response = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.lsp.epoch != epoch {
+                    return;
+                }
+                let Ok(locations) = response else { return };
+                this.apply_definition_locations(locations, window, cx);
+            });
+        }));
+    }
+
+    /// 查找引用：结果写入定义状态（应用层渲染列表）。
+    pub fn find_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = self.lsp.definition_provider.clone() else {
+            return;
+        };
+        let epoch = self.lsp.next_epoch();
+        let text = self.input.read_with(cx, |state, _| state.text().clone());
+        let offset = self.input.read_with(cx, |state, _| state.cursor());
+        self.lsp._lsp_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let task = this
+                .update_in(cx, |this, window, cx| {
+                    if this.lsp.epoch != epoch {
+                        return None;
+                    }
+                    Some(provider.references(&text, offset, true, window, cx))
+                })
+                .ok()
+                .flatten();
+            let Some(task) = task else { return };
+            let response = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.lsp.epoch != epoch {
+                    return;
+                }
+                let Ok(locations) = response else { return };
+                this.lsp.definition.locations = locations;
+                this.lsp.definition.visible = !this.lsp.definition.locations.is_empty();
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 应用定义跳转结果：当前文档内的命中点直接移动光标。
+    fn apply_definition_locations(
+        &mut self,
+        locations: Vec<crate::lsp::DefinitionLocation>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp.definition.locations = locations;
+        self.lsp.definition.visible = !self.lsp.definition.locations.is_empty();
+        // 当前文档内的首个命中点：移动光标过去。
+        let current_uri = self.lsp.document_uri.clone();
+        let encoding = self.lsp.position_encoding.clone();
+        let text = self.input.read_with(cx, |state, _| state.text().clone());
+        let target = current_uri.and_then(|uri| {
+            self.lsp
+                .definition
+                .locations
+                .iter()
+                .find(|location| location.uri == uri)
+                .map(|location| {
+                    PositionMapping::position_to_offset_with(
+                        &text,
+                        location.range.start,
+                        encoding.clone(),
+                    )
+                })
+        });
+        if let Some(target) = target {
+            self.input
+                .update(cx, |state, cx| state.set_selected_range(target..target, cx));
+        }
+        cx.notify();
+    }
+
+    /// 设置重命名 provider（应用实现传输后注入；传 `None` 断开）。
+    pub fn set_rename_provider(
+        &mut self,
+        provider: Option<Rc<dyn RenameProvider>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp.rename_provider = provider;
+        if self.lsp.rename_provider.is_none() {
+            self.lsp.next_epoch();
+            cx.notify();
+        }
+    }
+
+    /// 请求重命名光标处符号为 `new_name`（服务端返回的工作区编辑会被应用）。
+    ///
+    /// 与格式化同款 epoch 防抖：请求发出后文档再变，本次结果作废。
+    pub fn request_rename(&mut self, new_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = self.lsp.rename_provider.clone() else {
+            return;
+        };
+        let epoch = self.lsp.next_epoch();
+        let text = self.input.read_with(cx, |state, _| state.text().clone());
+        let offset = self.input.read_with(cx, |state, _| state.cursor());
+        let new_name = new_name.to_string();
+        self.lsp._lsp_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let task = this
+                .update_in(cx, |this, window, cx| {
+                    if this.lsp.epoch != epoch {
+                        return None;
+                    }
+                    Some(provider.rename(&text, offset, &new_name, window, cx))
+                })
+                .ok()
+                .flatten();
+            let Some(task) = task else { return };
+            let response = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.lsp.epoch != epoch {
+                    return;
+                }
+                let Ok(Some(edit)) = response else { return };
+                // 只应用属于当前文档的编辑（跨文件重命名由应用层处理）。
+                let edits = super::code_actions::edits_for_workspace_edit(
+                    &edit,
+                    this.lsp.document_uri.as_ref(),
+                );
+                this.apply_lsp_text_edits(&edits, window, cx);
+            });
+        }));
+    }
+
+    /// 请求整篇格式化（应用返回的文本编辑会被应用；无 provider 时不做任何事）。
+    ///
+    /// 与补全 / 悬停同款 epoch 防抖：请求发出后若文档再变，本次结果作废。
+    pub fn request_formatting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = self.lsp.formatting_provider.clone() else {
+            return;
+        };
+        let epoch = self.lsp.next_epoch();
+        let text = self.input.read_with(cx, |state, _| state.text().clone());
+        self.lsp._lsp_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let task = this
+                .update_in(cx, |this, window, cx| {
+                    if this.lsp.epoch != epoch {
+                        return None;
+                    }
+                    Some(provider.formatting(&text, window, cx))
+                })
+                .ok()
+                .flatten();
+            let Some(task) = task else { return };
+            let response = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.lsp.epoch != epoch {
+                    return;
+                }
+                if let Ok(edits) = response {
+                    this.apply_lsp_text_edits(&edits, window, cx);
+                }
+            });
+        }));
+    }
+
+    /// 应用 LSP 文本编辑（按字节偏移倒序应用，靠前编辑的位置不受后面改动影响）。
+    fn apply_lsp_text_edits(
+        &mut self,
+        edits: &[TextEdit],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        let caret = self.input.read_with(cx, |state, _| state.cursor());
+        let encoding = self.lsp.position_encoding.clone();
+        let offsets: Vec<(Range<usize>, SharedString)> = self.input.read_with(cx, |state, _| {
+            positioned_offsets(state.text(), edits, &encoding)
+        });
+        for (range, new_text) in offsets {
+            self.suppress_auto_complete_once();
+            self.input.update(cx, |state, cx| {
+                state.set_selected_range(range, cx);
+                state.replace(new_text, window, cx);
+            });
+        }
+        let caret = caret.min(self.input.read_with(cx, |state, _| state.text().len()));
+        self.input
+            .update(cx, |state, cx| state.set_selected_range(caret..caret, cx));
+    }
+
+    /// 当前文档 URI（诊断请求按 URI 取数）。
     pub fn set_document_uri(&mut self, uri: Option<Uri>, cx: &mut Context<Self>) {
         self.lsp.document_uri = uri;
         cx.notify();
+    }
+
+    /// 当前文档 URI（修复应用按 URI 挑属于本文档的编辑）。
+    pub fn document_uri(&self) -> Option<&Uri> {
+        self.lsp.document_uri.as_ref()
+    }
+
+    /// 设置 LSP 列号单位（照抄服务器 `InitializeResult.capabilities.position_encoding`）。
+    ///
+    /// 缺省 UTF-16（协议缺省）；服务器声明 UTF-8 / UTF-32 时必须同步设置，
+    /// 否则诊断下划线、编辑应用、语义高亮在含中文/emoji 的行上会错位。
+    ///
+    /// ```rust,ignore
+    /// let encoding = result.capabilities.position_encoding
+    ///     .unwrap_or(lsp_types::PositionEncodingKind::UTF16);
+    /// editor.update(cx, |state, cx| state.set_position_encoding(encoding, cx));
+    /// ```
+    pub fn set_position_encoding(
+        &mut self,
+        encoding: PositionEncodingKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp.position_encoding = encoding;
+        cx.notify();
+    }
+
+    /// 当前 LSP 列号单位。
+    pub fn position_encoding(&self) -> &PositionEncodingKind {
+        &self.lsp.position_encoding
     }
 
     /// 当前补全状态（列表/选中/可见，应用层按需读取）。
@@ -475,16 +1031,25 @@ impl EditorState {
     /// 标黄/括号匹配创建，见 [`TextDecorationCollection`] 层级规则。
     fn refresh_diagnostic_decorations(&mut self, cx: &mut Context<Self>) {
         let diagnostics = self.lsp.diagnostics.clone();
+        let encoding = self.lsp.position_encoding.clone();
         let existing = self.lsp.diagnostics_collection.clone();
         let mut created = None;
         self.input.update(cx, |state, cx| {
             let text = state.text().clone();
-            // LSP 行列按 UTF-8 字节列换算（与 Editor 状态行一致，CJK 以字节计）。
+            // 服务端报文按协商编码计列（缺省 UTF-16），这里换算成字节偏移再画下划线。
             let decorations: Vec<TextDecoration> = diagnostics
                 .iter()
                 .map(|entry| {
-                    let range = PositionMapping::position_to_offset(&text, entry.range.start)
-                        ..PositionMapping::position_to_offset(&text, entry.range.end);
+                    let range = PositionMapping::position_to_offset_with(
+                        &text,
+                        entry.range.start,
+                        encoding.clone(),
+                    )
+                        ..PositionMapping::position_to_offset_with(
+                            &text,
+                            entry.range.end,
+                            encoding.clone(),
+                        );
                     TextDecoration::new(
                         range,
                         HighlightStyle {
@@ -580,9 +1145,246 @@ mod tests {
         }
     }
 
+    /// 假格式化 provider：把整篇文本替换为小写（验证编辑能被应用）。
+    struct FakeFormattingProvider;
+
+    impl FormattingProvider for FakeFormattingProvider {
+        fn formatting(
+            &self,
+            text: &ropey::Rope,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<Vec<TextEdit>>> {
+            let original = text.to_string();
+            let lowered = original.to_lowercase();
+            let lines: Vec<&str> = original.split('\n').collect();
+            let last = lines.len().saturating_sub(1);
+            Task::ready(Ok(vec![TextEdit {
+                range: lsp_types::Range {
+                    start: lsp_types::Position::new(0, 0),
+                    end: lsp_types::Position::new(last as u32, lines[last].len() as u32),
+                },
+                new_text: lowered,
+            }]))
+        }
+    }
+
+    /// 格式化请求：provider 返回的编辑被应用到文档。
+    #[rgpui::test]
+    fn request_formatting_applies_edits(cx: &mut crate::TestAppContext) {
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx, "ABC\n"));
+            Probe { state: editor }
+        });
+        let editor = probe.read_with(cx, |probe, _| probe.state.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_formatting_provider(Some(std::rc::Rc::new(FakeFormattingProvider)), cx);
+                state.request_formatting(window, cx);
+            });
+        });
+        // 格式化任务经后台执行器返回，文本在下一轮更新后生效。
+        cx.run_until_parked();
+        let text = editor.read_with(cx, |state, cx| state.text(cx));
+        assert_eq!(text, "abc\n");
+    }
+    /// 假重命名 provider：把整篇文本替换为新名字。
+    struct FakeRenameProvider;
+
+    impl RenameProvider for FakeRenameProvider {
+        fn rename(
+            &self,
+            text: &ropey::Rope,
+            _offset: usize,
+            new_name: &str,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<Option<lsp_types::WorkspaceEdit>>> {
+            let original = text.to_string();
+            let lines: Vec<&str> = original.split('\n').collect();
+            let last = lines.len().saturating_sub(1);
+            let uri: lsp_types::Uri = "file:///rename-test.rs".parse().expect("URI");
+            Task::ready(Ok(Some(lsp_types::WorkspaceEdit {
+                changes: Some(std::collections::HashMap::from([(
+                    uri,
+                    vec![TextEdit {
+                        range: lsp_types::Range {
+                            start: lsp_types::Position::new(0, 0),
+                            end: lsp_types::Position::new(last as u32, lines[last].len() as u32),
+                        },
+                        new_text: new_name.to_string(),
+                    }],
+                )])),
+                document_changes: None,
+                change_annotations: None,
+            })))
+        }
+    }
+
+    /// 重命名请求：服务端返回的工作区编辑被应用到当前文档。
+    #[rgpui::test]
+    fn request_rename_applies_workspace_edit(cx: &mut crate::TestAppContext) {
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx, "old name\n"));
+            Probe { state: editor }
+        });
+        let editor = probe.read_with(cx, |probe, _| probe.state.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_document_uri(Some("file:///rename-test.rs".parse().unwrap()), cx);
+                state.set_rename_provider(Some(std::rc::Rc::new(FakeRenameProvider)), cx);
+                state.request_rename("new name", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let text = editor.read_with(cx, |state, cx| state.text(cx));
+        assert_eq!(text, "new name");
+    }
+    /// 假定义 provider：返回当前文档内的一个位置（偏移 2）。
+    struct FakeDefinitionProvider;
+
+    impl DefinitionProvider for FakeDefinitionProvider {
+        fn definition(
+            &self,
+            _text: &ropey::Rope,
+            _offset: usize,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<Vec<crate::lsp::DefinitionLocation>>> {
+            Task::ready(Ok(vec![crate::lsp::DefinitionLocation {
+                uri: "file:///def-test.rs".parse().expect("URI"),
+                range: lsp_types::Range {
+                    start: lsp_types::Position::new(0, 2),
+                    end: lsp_types::Position::new(0, 5),
+                },
+                display_name: None,
+            }]))
+        }
+
+        fn references(
+            &self,
+            _text: &ropey::Rope,
+            _offset: usize,
+            _include_declarations: bool,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<Vec<crate::lsp::DefinitionLocation>>> {
+            Task::ready(Ok(Vec::new()))
+        }
+
+        fn document_highlights(
+            &self,
+            _text: &ropey::Rope,
+            _offset: usize,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<Vec<crate::lsp::DocumentHighlight>>> {
+            Task::ready(Ok(vec![crate::lsp::DocumentHighlight {
+                range: lsp_types::Range {
+                    start: lsp_types::Position::new(0, 0),
+                    end: lsp_types::Position::new(0, 3),
+                },
+                kind: Some(crate::lsp::DocumentHighlightKind::Text),
+            }]))
+        }
+    }
+
+    /// 定义跳转：命中位置在当前文档时，光标移到目标偏移。
+    #[rgpui::test]
+    fn goto_definition_moves_cursor(cx: &mut crate::TestAppContext) {
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx, "fn main() {}\n"));
+            Probe { state: editor }
+        });
+        let editor = probe.read_with(cx, |probe, _| probe.state.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_document_uri(Some("file:///def-test.rs".parse().unwrap()), cx);
+                state.set_definition_provider(Some(std::rc::Rc::new(FakeDefinitionProvider)), cx);
+                state.goto_definition(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let cursor = editor.read_with(cx, |state, cx| state.cursor(cx));
+        assert_eq!(cursor, 2);
+        // 结果同时保留给应用层渲染。
+        let locations = editor.read_with(cx, |state, _| state.definition_locations().len());
+        assert_eq!(locations, 1);
+    }
+    /// 同符号高亮：请求后装饰集合带上高亮范围。
+    #[rgpui::test]
+    fn request_document_highlights_creates_decorations(cx: &mut crate::TestAppContext) {
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx, "fn main() {}\n"));
+            Probe { state: editor }
+        });
+        let editor = probe.read_with(cx, |probe, _| probe.state.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_definition_provider(Some(std::rc::Rc::new(FakeDefinitionProvider)), cx);
+                state.request_document_highlights(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let ranges = editor.read_with(cx, |state, cx| {
+            state
+                .lsp
+                .highlights_collection
+                .as_ref()
+                .map(|collection| collection.get_ranges(cx))
+                .unwrap_or_default()
+        });
+        assert_eq!(ranges, vec![0..3]);
+    }
+    /// 假签名提示 provider：返回一个固定签名。
+    struct FakeSignatureHelpProvider;
+
+    impl SignatureHelpProvider for FakeSignatureHelpProvider {
+        fn signature_help(
+            &self,
+            _text: &ropey::Rope,
+            _offset: usize,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<Option<lsp_types::SignatureHelp>>> {
+            Task::ready(Ok(Some(lsp_types::SignatureHelp {
+                signatures: vec![lsp_types::SignatureInformation {
+                    label: "fn add(a: i32, b: i32) -> i32".to_string(),
+                    documentation: None,
+                    parameters: None,
+                    active_parameter: None,
+                }],
+                active_signature: Some(0),
+                active_parameter: None,
+            })))
+        }
+    }
+
+    /// 签名提示请求：结果写入状态（应用层渲染浮层）。
+    #[rgpui::test]
+    fn request_signature_help_fills_state(cx: &mut crate::TestAppContext) {
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx, "add(1, 2)\n"));
+            Probe { state: editor }
+        });
+        let editor = probe.read_with(cx, |probe, _| probe.state.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_signature_help_provider(
+                    Some(std::rc::Rc::new(FakeSignatureHelpProvider)),
+                    cx,
+                );
+                state.request_signature_help(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let state = editor.read_with(cx, |state, _| state.signature_help_state().clone());
+        assert!(state.visible);
+        let response = state.response.expect("签名提示");
+        assert_eq!(response.signatures.len(), 1);
+    }
     /// 假补全 provider（固定返回 `println` / `print` 两个条目）。
     struct FakeCompletionProvider;
-
     impl CompletionProvider for FakeCompletionProvider {
         fn completions(
             &self,
@@ -1039,5 +1841,70 @@ mod tests {
         });
         // 0 处上移回绕到末项。
         assert_eq!(selected_index(&editor, cx), 1);
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::positioned_offsets;
+    use lsp_types::{Position, PositionEncodingKind, Range as LspRange, TextEdit};
+
+    /// 同一位置的编辑：范围长的先写，连续插入保持服务端顺序。
+    ///
+    /// 回归测试：原实现只按起点倒序（稳定排序），两条 0..0 插入会按服务端顺序
+    /// 正着写，后一条落在前面 —— 拼出来的文本与服务器给的相反。
+    #[test]
+    fn same_start_edits_apply_in_stable_order() {
+        let rope = ropey::Rope::from("abc\n");
+        let edit = |start: u32, end: u32, new_text: &str| TextEdit {
+            range: LspRange::new(Position::new(0, start), Position::new(0, end)),
+            new_text: new_text.to_string(),
+        };
+        let edits = vec![edit(0, 0, "x"), edit(0, 3, "y"), edit(0, 0, "z")];
+        let offsets = positioned_offsets(&rope, &edits, &PositionEncodingKind::UTF16);
+        assert_eq!(
+            offsets
+                .iter()
+                .map(|(range, _)| range.clone())
+                .collect::<Vec<_>>(),
+            vec![0..3, 0..0, 0..0]
+        );
+        let mut applied = rope.to_string();
+        for (range, new_text) in &offsets {
+            applied.replace_range(range.clone(), new_text);
+        }
+        // 替换先落位，两次插入 x、z 仍按服务端顺序拼在它前面。
+        assert_eq!(applied, "xzy\n");
+    }
+
+    /// 编辑区间按协商编码解码：UTF-8 与 UTF-16 对含中文的行给出不同字节位置。
+    #[test]
+    fn offsets_follow_position_encoding() {
+        let rope = ropey::Rope::from("中a\n");
+        let edit = |start: u32, end: u32| TextEdit {
+            range: LspRange::new(Position::new(0, start), Position::new(0, end)),
+            new_text: "x".into(),
+        };
+        // UTF-16：`中` 占 1 列，第 1..2 列是 `a`。
+        let utf16 = positioned_offsets(
+            &rope,
+            std::slice::from_ref(&edit(1, 2)),
+            &PositionEncodingKind::UTF16,
+        );
+        assert_eq!(utf16[0].0, 3..4);
+        // UTF-8：列即字节，第 3..4 列才是 `a`。
+        let utf8 = positioned_offsets(
+            &rope,
+            std::slice::from_ref(&edit(3, 4)),
+            &PositionEncodingKind::UTF8,
+        );
+        assert_eq!(utf8[0].0, 3..4);
+        // 声称 UTF-8 却给了非字符边界：向下取整到「中」的起点，不切半个字符。
+        let mid = positioned_offsets(
+            &rope,
+            std::slice::from_ref(&edit(1, 2)),
+            &PositionEncodingKind::UTF8,
+        );
+        assert_eq!(mid[0].0, 0..0);
     }
 }

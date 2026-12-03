@@ -12,4 +12,7 @@
 - `1.4.0-dev-plan.md`：开发计划（含 §7 分 crate 决策与平台扩展指南）。
 - `android-guide.md`：Android 接入全指南（环境/依赖/编译/release/图标/证书/底层 API/FAQ）。
 - `ios-guide.md`：iOS 接线（M1 预留状态 + M4 清单）。
+- `cli-tool-plan.md`：移动端 CLI（配置、adb 发现、打包流程）。
 - 示例：`examples/hello_mobile/`（`README.md` 快速上手 + `android/` 最小宿主工程）。
+- 发布内容以 [`CHANGELOG.md`](../../CHANGELOG.md) `[1.4.0]` 条目为准，
+  保留模式的设计、收益、契约与证伪记录见 [`docs/retained-mode.md`](../retained-mode.md)。

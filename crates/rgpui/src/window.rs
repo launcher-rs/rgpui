@@ -1,9 +1,33 @@
 //! 窗口管理：窗口创建、事件分发、渲染管线与输入处理。
 
+/// 内部不变量：值为 `None` 说明前提被破坏（类型不符、状态缺失等），必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic、同样消息），但把
+/// 「这是不变量断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
+
+/// 内部不变量：结果为 `Err` 说明前提被破坏（类型 downcast 失败等），必须立刻暴露。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant_result<T, E>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => panic!("{message}"),
+    }
+}
+
 #[cfg(any(feature = "inspector", debug_assertions))]
 use super::rems;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
+use crate::menu::NativeMenu;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
@@ -12,23 +36,25 @@ use crate::{
     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
     Hsla, ImeEvent, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
     Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
-    MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, Path,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
-    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    StrikethroughStyle, Style, SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextRenderingMode, TextStyle,
-    TextStyleRefinement, ThermalState, TouchPhase, TransformationMatrix, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent,
+    PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render,
+    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab, SystemWindowTabController,
+    TabStopMap, TaffyLayoutEngine, Task, TextRenderingMode, TextStyle, TextStyleRefinement,
+    TouchPhase, TransformationMatrix, Underline, UnderlineStyle, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
     WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, profiler, px, root::Root,
     size, transparent_black,
 };
 
 use crate::collections::{FxHashMap, FxHashSet};
+use crate::frame_throttle::{FrameThrottle, combine_interval};
 use crate::refineable::Refineable;
 use crate::rgpui_util::post_inc;
-use crate::rgpui_util::{ResultExt, measure};
+use crate::rgpui_util::{ResultExt, log_err, measure};
 use crate::scheduler::Instant;
 use anyhow::{Context as _, Result, anyhow};
 #[cfg(target_os = "macos")]
@@ -66,7 +92,7 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod prompts;
 
-pub use a11y::A11ySubtreeBuilder;
+pub use a11y::{A11ySubtreeBuilder, synthetic_child_node_id};
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
@@ -288,6 +314,28 @@ fn draw_in_progress() -> bool {
     CURRENT_ELEMENT_ARENA.with(|current| current.get().is_some())
 }
 
+/// 记录平台回调里的更新失败，但把「App 已被借用」当作预期内的重入
+///
+/// Windows 在窗口过程中嵌套泵消息（见 `rgpui-windows` 的
+/// `run_foreground_task`），此时 `RefCell<App>` 往往还在上层调用的借用期内，
+/// `Entity::update` 会以 `AppBorrowError` 失败。这类回调是逐事件重试的
+/// （下一帧、下一次命中测试都会再来），跳过即可；一律按 ERROR 记录会把
+/// 真正的故障淹没在刷屏里。非重入错误仍按 `log_err` 的级别记录。
+#[track_caller]
+fn skip_if_app_borrowed<T>(result: Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(err) if err.downcast_ref::<crate::app::AppBorrowError>().is_some() => {
+            log::debug!("App 已被借用，跳过本次重入的平台回调");
+            None
+        }
+        Err(err) => {
+            log_err(&err);
+            None
+        }
+    }
+}
+
 /// 在当前 arena 中分配元素。如果有活动的应用专用 arena（绘制期间），
 /// 则使用该 arena，否则回退到线程局部的 ELEMENT_ARENA。
 pub(crate) fn with_element_arena<R>(f: impl FnOnce(&mut Arena) -> R) -> R {
@@ -407,7 +455,7 @@ impl ArenaClearNeeded {
     /// arena 可能会释放其绘制仍引用的内存。
     pub fn clear(self, cx: &mut App) {
         assert!(
-            std::ptr::eq(self.arena, &cx.element_arena),
+            std::ptr::eq(self.arena, &*cx.element_arena),
             "ArenaClearNeeded::clear called with a different App than the draw ran against"
         );
         cx.element_arena.borrow_mut().clear();
@@ -562,7 +610,10 @@ impl FocusHandle {
 
 impl Clone for FocusHandle {
     fn clone(&self) -> Self {
-        Self::for_id(self.id, &self.handles).unwrap()
+        invariant(
+            Self::for_id(self.id, &self.handles),
+            "focus handle must be registered",
+        )
     }
 }
 
@@ -579,9 +630,7 @@ impl Drop for FocusHandle {
         self.handles
             .read()
             .get(self.id)
-            .unwrap()
-            .ref_count
-            .fetch_sub(1, SeqCst);
+            .map(|handle| handle.ref_count.fetch_sub(1, SeqCst));
     }
 }
 
@@ -660,6 +709,17 @@ pub(crate) struct HitTest {
 }
 
 /// 对应平台窗口的窗口控制区域类型。
+///
+/// **平台限制（重要）**：这个标记目前只对 Windows 与 Web 后端生效——只有它们会读取
+/// [`PlatformWindow::on_hit_test_window_control`](crate::platform::PlatformWindow::on_hit_test_window_control)
+/// 注册的回调，把命中区映射到 `WM_NCHITTEST` / 浏览器拖动区。Linux（Wayland / X11）与
+/// macOS 后端**不读取**它，标记不会产生任何效果。
+///
+/// 在 Linux / macOS 上请显式注册鼠标事件并调用
+/// [`Window::start_window_move`](Self::start_window_move)、
+/// [`Window::zoom_window`](Self::zoom_window)、
+/// [`Window::minimize_window`](Self::minimize_window) 等；或直接复用框架自带的
+/// [`TitleBar`](crate::title_bar::TitleBar)，它已经按平台分流处理。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowControlArea {
     /// 允许拖动平台窗口的区域。
@@ -890,7 +950,7 @@ pub(crate) struct Frame {
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    pub(crate) debug_bounds_log: Vec<(String, Bounds<Pixels>)>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -929,6 +989,8 @@ pub(crate) struct PaintIndex {
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
+    #[cfg(any(test, feature = "test-support"))]
+    debug_bounds_index: usize,
 }
 
 impl Frame {
@@ -949,7 +1011,7 @@ impl Frame {
             cursor_styles: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
-            debug_bounds: FxHashMap::default(),
+            debug_bounds_log: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -985,7 +1047,7 @@ impl Frame {
 
         #[cfg(any(test, feature = "test-support"))]
         {
-            self.debug_bounds.clear();
+            self.debug_bounds_log.clear();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1001,6 +1063,19 @@ impl Frame {
             self.dom_key_hitboxes.clear();
             self.dom_scroll_handles.clear();
         }
+    }
+
+    /// 按选择器查询调试边界（后写入覆盖先写入）。
+    ///
+    /// 日志为追加式：Retained 复用直接拷贝上帧区间，重建视图的写入覆盖在后，
+    /// 故复用帧与重绘帧查询结果一致。
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn debug_bounds(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        self.debug_bounds_log
+            .iter()
+            .rev()
+            .find(|(key, _)| key == selector)
+            .map(|(_, bounds)| *bounds)
     }
 
     pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
@@ -1068,6 +1143,24 @@ enum InputModality {
     Touch,
 }
 
+/// 合成器不提供服务端装饰时，由框架补画的默认标题栏。
+///
+/// 单独做成实体视图而非直接插入 `RenderOnce` 元素：`TitleBar` 内部用
+/// `Window::use_state` 记录拖拽状态，必须在带身份的视图上下文中渲染。
+struct SystemTitleBar;
+
+impl Render for SystemTitleBar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = window.platform_window.get_title();
+        let mut title_bar = crate::title_bar::TitleBar::new();
+        if !title.is_empty() {
+            title_bar =
+                title_bar.child(crate::div().text_color(cx.theme().foreground).child(title));
+        }
+        title_bar
+    }
+}
+
 /// 保存特定窗口的状态。
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1077,6 +1170,12 @@ pub struct Window {
     display_id: Option<DisplayId>,
     is_resizable: bool,
     is_minimizable: bool,
+    /// 应用期望系统标题栏、但合成器无法提供服务端装饰时，由框架补画一个默认标题栏。
+    ///
+    /// 只在 Linux 上有意义：GNOME/Mutter 不支持 `zxdg_decoration_manager_v1`，
+    /// 请求服务端装饰会回退为客户端装饰，若不补画就出现「两边都不管」的无标题栏窗口。
+    /// 显式请求 `WindowDecorations::Client` 的应用会自行绘制 `TitleBar`，不参与此回退。
+    system_title_bar: Option<Entity<SystemTitleBar>>,
     sprite_atlas: Arc<dyn PlatformAtlas>,
     text_system: Arc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
@@ -1098,10 +1197,24 @@ pub struct Window {
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
+    /// Retained 实验帧统计：只记录帧数与 draw 段耗时，不改变任何绘制行为。
+    pub(crate) fast_stats: crate::fast::FrameStats,
+    /// 调试帧覆盖层：把帧耗时直接画进场景（默认隐藏，零开销）。
+    pub(crate) debug_overlay: crate::debug_overlay::DebugFrameOverlay,
+    /// draw() 单调帧序号（Retained 范围守卫：只信任上一帧记录的区间）。
+    pub(crate) frame_seq: u64,
+    /// 布局键栈（Retained P3a）：随元素请求节点压栈／弹栈，跨帧稳定。
+    pub(crate) window_layout: crate::fast::layout_key::WindowLayout,
+    /// 本窗口保留开关覆盖（Retained P2c oracle 用；`None` 跟随全局开关）。
+    /// `Some(false)` 即逐帧全量重建，是“从零绘制”的对照基线。
+    retention_override: Option<bool>,
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    /// 当前场景里定时变换动画要求的呈现间隔；`Some` 时即使没有重绘也要
+    /// 继续呈现（由 `advance_scene_animations` 推进动画）。
+    scene_animation_interval: Rc<Cell<Option<Duration>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
@@ -1140,12 +1253,20 @@ pub struct Window {
     captured_hitbox: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
+    /// 工具链按元素 id 记录的当帧边界（`rgpui-tooling` 的 `click_key` 用）。
+    /// 与 inspector 的树记录分开：后者依赖 retained 帧的 hitbox 映射，无头场景
+    /// 里曾拿到宽度 0 的旧布局；这里在 prepaint 当场取 hitbox bounds，关闭时为 `None`。
+    #[cfg(any(test, feature = "test-support"))]
+    tooling_element_bounds: Option<FxHashMap<String, Bounds<Pixels>>>,
+
     /// 检查器树记录栈（I2）：prepaint 嵌套压栈，paint 结束弹栈；关闭时保持空。
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector_tree_stack: Vec<crate::InspectorElementId>,
     /// 面板自举时暂停树记录（I2）：检查器面板自身的 prepaint 不计入被检树。
+    /// 复用门控亦读取它：`prepaint_inspector` 会暂存 `inspector`（`is_open` 瞬时为假），
+    /// 悬挂期仍须禁用复用，否则面板视图复用过期帧。
     #[cfg(any(feature = "inspector", debug_assertions))]
-    inspector_tree_suspended: bool,
+    pub(crate) inspector_tree_suspended: bool,
     /// 运行时采样缓存（Chrome“运行”卡片数据源）：仅检查器打开时更新，关闭即停。
     #[cfg(any(feature = "inspector", debug_assertions))]
     runtime_fps: f64,
@@ -1411,6 +1532,8 @@ impl Window {
             is_movable,
             app_owns_titlebar_drag,
             mouse_passthrough,
+            inactive_frame_interval,
+            thermal_frame_interval,
             is_resizable,
             is_minimizable,
             display_id,
@@ -1431,6 +1554,23 @@ impl Window {
             .as_ref()
             .and_then(|titlebar| titlebar.title.clone());
 
+        // 判断是否需要框架补画默认标题栏：应用期望系统装饰，但平台可能无法提供。
+        // 只覆盖常规顶层窗口；弹出层、layer-shell、覆盖层与全屏窗口在其它平台
+        // 本来就没有系统标题栏，这里也不应补画。
+        //
+        // 显式请求客户端装饰意味着应用会自行渲染 `TitleBar`，不能重复补画。
+        let needs_system_title_bar = cfg!(target_os = "linux")
+            && matches!(
+                &kind,
+                WindowKind::Normal | WindowKind::Floating | WindowKind::Dialog
+            )
+            && titlebar
+                .as_ref()
+                .is_some_and(|titlebar| !titlebar.appears_transparent)
+            && !matches!(window_decorations, Some(WindowDecorations::Client))
+            && !app_owns_titlebar_drag
+            && !matches!(&window_bounds, Some(WindowBounds::Fullscreen(_)));
+
         let window_bounds = window_bounds.unwrap_or_else(|| default_bounds(display_id, cx));
         let mut platform_window = cx.platform.open_window(
             handle,
@@ -1449,6 +1589,7 @@ impl Window {
                 window_min_size,
                 app_id: app_id.clone(),
                 icon,
+                window_background,
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
             },
@@ -1474,6 +1615,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
+        let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
 
@@ -1498,7 +1640,7 @@ impl Window {
             }
             let initial_tree = accesskit::TreeUpdate {
                 nodes: vec![(ROOT_NODE_ID, initial_root_node)],
-                tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
+                tree: Some(accesskit::TreeInfo::new(ROOT_NODE_ID)),
                 tree_id: accesskit::TreeId::ROOT,
                 focus: ROOT_NODE_ID,
             };
@@ -1513,19 +1655,43 @@ impl Window {
                     Box::new(move || {
                         log::info!("Accessibility activated");
                         active_flag.store(true, SeqCst);
-                        activation_sender.send_blocking(()).log_err();
+                        activation_sender
+                            .send_blocking(())
+                            .with_context(|| {
+                                format!(
+                                    "queuing accessibility activation for window {:?}",
+                                    handle.window_id()
+                                )
+                            })
+                            .log_err();
                         Some(initial_tree.clone())
                     })
                 },
                 action: Box::new(move |request| {
-                    action_sender.send_blocking(request).log_err();
+                    action_sender
+                        .send_blocking(request)
+                        .with_context(|| {
+                            format!(
+                                "queuing accessibility action for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
                 }),
                 deactivation: {
                     let active_flag = a11y_active_flag.clone();
                     Box::new(move || {
                         log::info!("Accessibility deactivated");
                         active_flag.store(false, SeqCst);
-                        deactivation_sender.send_blocking(()).log_err();
+                        deactivation_sender
+                            .send_blocking(())
+                            .with_context(|| {
+                                format!(
+                                    "queuing accessibility deactivation for window {:?}",
+                                    handle.window_id()
+                                )
+                            })
+                            .log_err();
                     })
                 },
             });
@@ -1541,6 +1707,12 @@ impl Window {
                     while activation_receiver.recv().await.is_ok() {
                         handle
                             .update(&mut async_cx, |_, window, _| window.refresh())
+                            .with_context(|| {
+                                format!(
+                                    "handling accessibility activation for window {:?}",
+                                    handle.window_id()
+                                )
+                            })
                             .log_err();
                     }
                 })
@@ -1552,6 +1724,12 @@ impl Window {
                     while deactivation_receiver.recv().await.is_ok() {
                         handle
                             .update(&mut async_cx, |_, window, _| window.refresh())
+                            .with_context(|| {
+                                format!(
+                                    "handling accessibility deactivation for window {:?}",
+                                    handle.window_id()
+                                )
+                            })
                             .log_err();
                     }
                 })
@@ -1564,6 +1742,12 @@ impl Window {
                         handle
                             .update(&mut async_cx, |_, window, cx| {
                                 window.handle_a11y_action(request, cx);
+                            })
+                            .with_context(|| {
+                                format!(
+                                    "handling accessibility action for window {:?}",
+                                    handle.window_id()
+                                )
                             })
                             .log_err();
                     }
@@ -1581,13 +1765,19 @@ impl Window {
                 });
             }
         }));
+        // 两档省电帧间隔只在创建时给一次，之后随窗口固定。
+        // 判定（含「取最长间隔」与输入速率豁免）收敛在 `frame_throttle.rs`。
+        let frame_throttle = FrameThrottle::new(inactive_frame_interval, thermal_frame_interval);
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
+            let scene_animation_interval = scene_animation_interval.clone();
             let input_rate_tracker = input_rate_tracker.clone();
+            // 动画帧被节流时靠延迟任务续帧；此标志防止同一等待期内重复排队。
+            let animation_frame_pending = Rc::new(Cell::new(false));
             let mut deferred_force_render = false;
             move |request_frame_options| {
                 // This must be checked before anything else: if this request
@@ -1615,25 +1805,31 @@ impl Window {
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
-                let thermal_state = handle
-                    .update(&mut cx, |_, _, cx| cx.thermal_state())
-                    .log_err();
+                let thermal_state =
+                    skip_if_app_borrowed(handle.update(&mut cx, |_, _, cx| cx.thermal_state()));
 
                 // Throttle frame rate based on conditions:
-                // - Thermal pressure (Serious/Critical): cap to ~60fps
-                // - Inactive window (not focused): cap to ~30fps to save energy
-                let min_frame_interval = if request_frame_options.require_presentation
-                    || (!request_frame_options.force_render
-                        && next_frame_callbacks.borrow().is_empty())
-                {
-                    None
-                } else if !active.get() && !input_rate_tracker.borrow_mut().is_high_rate() {
-                    Some(Duration::from_micros(33333))
-                } else if let Some(ThermalState::Critical | ThermalState::Serious) = thermal_state {
-                    Some(Duration::from_micros(16667))
-                } else {
-                    None
-                };
+                // - Thermal pressure (Serious/Critical): capped by `thermal_frame_interval`
+                // - Inactive window (not focused): capped by `inactive_frame_interval`
+                // 两档都可经 `WindowOptions` 配置（`None` 即关闭该档），同时命中时
+                // 取较长间隔。强制呈现与「本帧有下一帧回调」完全不受限。
+                let animation_interval = scene_animation_interval
+                    .get()
+                    .filter(|_| !invalidator.is_dirty());
+                // 纯空闲帧本不限速（维持刷新率），但场景动画靠帧末 request_frame
+                // 驱动的正是"空闲帧"——判定规则见 frame_throttle::combine_interval。
+                let throttled = frame_throttle.interval(
+                    active.get(),
+                    input_rate_tracker.borrow_mut().is_high_rate(),
+                    thermal_state,
+                );
+                let min_frame_interval = combine_interval(
+                    request_frame_options.require_presentation,
+                    request_frame_options.force_render,
+                    !next_frame_callbacks.borrow().is_empty(),
+                    animation_interval,
+                    throttled,
+                );
 
                 let now = Instant::now();
                 if let Some(min_interval) = min_frame_interval {
@@ -1646,9 +1842,26 @@ impl Window {
                         // On Wayland, `surface.frame()` was already called to request the
                         // next frame callback, so we must call `surface.commit()` (via
                         // `complete_frame`) or the compositor won't send another callback.
-                        handle
-                            .update(&mut cx, |_, window, _| window.complete_frame())
-                            .log_err();
+                        skip_if_app_borrowed(
+                            handle.update(&mut cx, |_, window, _| window.complete_frame()),
+                        );
+                        // 动画帧靠帧末 request_frame 续帧，提前 return 会跳过它，导致动画
+                        // 永久停住。这里按剩余等待时间安排一次性续帧：到点后重新请求一帧，
+                        // 既不忙等（等待期无帧），也不卡死（到点必续）。
+                        if animation_interval.is_some() && !animation_frame_pending.get() {
+                            animation_frame_pending.set(true);
+                            let remaining =
+                                min_interval.saturating_sub(now.duration_since(last_frame));
+                            let pending = animation_frame_pending.clone();
+                            cx.spawn(async move |cx: &mut crate::app::AsyncApp| {
+                                cx.background_executor().timer(remaining).await;
+                                pending.set(false);
+                                skip_if_app_borrowed(
+                                    handle.update(cx, |_, window, _| window.request_frame()),
+                                );
+                            })
+                            .detach();
+                        }
                         return;
                     }
                 }
@@ -1656,48 +1869,54 @@ impl Window {
 
                 let next_frame_callbacks = next_frame_callbacks.take();
                 if !next_frame_callbacks.is_empty() {
-                    handle
-                        .update(&mut cx, |_, window, cx| {
-                            for callback in next_frame_callbacks {
-                                callback(window, cx);
-                            }
-                        })
-                        .log_err();
+                    skip_if_app_borrowed(handle.update(&mut cx, |_, window, cx| {
+                        for callback in next_frame_callbacks {
+                            callback(window, cx);
+                        }
+                    }));
                 }
 
                 // Keep presenting if input was recently arriving at a high rate (>= 60fps).
                 // Once high-rate input is detected, we sustain presentation for 1 second
                 // to prevent display underclocking during active input.
+                // 场景里有定时变换动画时同样要持续呈现——但只推进动画、不重绘。
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || input_rate_tracker.borrow_mut().is_high_rate();
+                    || input_rate_tracker.borrow_mut().is_high_rate()
+                    || scene_animation_interval.get().is_some();
 
                 if invalidator.is_dirty() || force_render {
                     measure("frame duration", || {
-                        handle
-                            .update(&mut cx, |_, window, cx| {
-                                if force_render {
-                                    // Bypass cached view reuse so we don't replay stale
-                                    // atlas tile references after a GPU device recovery.
-                                    window.refresh();
-                                }
-                                let arena_clear_needed = window.draw(cx);
-                                window.present();
-                                arena_clear_needed.clear(cx);
-                            })
-                            .log_err();
+                        skip_if_app_borrowed(handle.update(&mut cx, |_, window, cx| {
+                            if force_render {
+                                // Bypass cached view reuse so we don't replay stale
+                                // atlas tile references after a GPU device recovery.
+                                window.refresh();
+                            }
+                            let arena_clear_needed = window.draw(cx);
+                            window.advance_scene_animations(cx);
+                            window.present();
+                            arena_clear_needed.clear(cx);
+                        }));
                     })
                 } else if needs_present {
-                    handle
-                        .update(&mut cx, |_, window, _| window.present())
-                        .log_err();
+                    skip_if_app_borrowed(handle.update(&mut cx, |_, window, cx| {
+                        window.advance_scene_animations(cx);
+                        window.present();
+                    }));
                 }
 
-                handle
-                    .update(&mut cx, |_, window, _| {
-                        window.complete_frame();
-                    })
-                    .log_err();
+                skip_if_app_borrowed(
+                    handle.update(&mut cx, |_, window, _| window.complete_frame()),
+                );
+
+                // 场景里有定时变换动画：请平台再出一帧，动画才会持续跑
+                // （动画只推进场景，不重绘视图）。
+                if scene_animation_interval.get().is_some() {
+                    skip_if_app_borrowed(
+                        handle.update(&mut cx, |_, window, _| window.request_frame()),
+                    );
+                }
             }
         }));
         platform_window.on_resize(Box::new({
@@ -1705,6 +1924,7 @@ impl Window {
             move |_, _| {
                 handle
                     .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .with_context(|| format!("handling resize for window {:?}", handle.window_id()))
                     .log_err();
             }
         }));
@@ -1713,6 +1933,7 @@ impl Window {
             move || {
                 handle
                     .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                     .log_err();
             }
         }));
@@ -1726,6 +1947,12 @@ impl Window {
                     .spawn(async move {
                         handle
                             .update(&mut cx, |_, window, cx| window.appearance_changed(cx))
+                            .with_context(|| {
+                                format!(
+                                    "handling appearance change for window {:?}",
+                                    handle.window_id()
+                                )
+                            })
                             .log_err();
                     })
                     .detach();
@@ -1736,6 +1963,12 @@ impl Window {
             move || {
                 handle
                     .update(&mut cx, |_, window, cx| window.button_layout_changed(cx))
+                    .with_context(|| {
+                        format!(
+                            "handling button layout change for window {:?}",
+                            handle.window_id()
+                        )
+                    })
                     .log_err();
             }
         }));
@@ -1757,6 +1990,12 @@ impl Window {
 
                         SystemWindowTabController::update_last_active(cx, window.handle.id);
                     })
+                    .with_context(|| {
+                        format!(
+                            "handling active status change for window {:?}",
+                            handle.window_id()
+                        )
+                    })
                     .log_err();
             }
         }));
@@ -1768,6 +2007,12 @@ impl Window {
                         window.hovered.set(active);
                         window.refresh();
                     })
+                    .with_context(|| {
+                        format!(
+                            "handling hover status change for window {:?}",
+                            handle.window_id()
+                        )
+                    })
                     .log_err();
             }
         }));
@@ -1776,6 +2021,9 @@ impl Window {
             Box::new(move |event| {
                 handle
                     .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .with_context(|| {
+                        format!("dispatching input for window {:?}", handle.window_id())
+                    })
                     .log_err()
                     .unwrap_or(DispatchEventResult::default())
             })
@@ -1787,6 +2035,9 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.dispatch_event_for_dom(keys, event, cx)
+                    })
+                    .with_context(|| {
+                        format!("dispatching input for window {:?}", handle.window_id())
                     })
                     .log_err()
                     .unwrap_or(DispatchEventResult::default())
@@ -1800,31 +2051,47 @@ impl Window {
                     .update(&mut cx, |_, window, _cx| {
                         window.dispatch_dom_scroll(keys, left, top);
                     })
+                    .with_context(|| {
+                        format!("handling dom scroll for window {:?}", handle.window_id())
+                    })
                     .log_err();
             })
         });
-        platform_window.on_hit_test_window_control({
-            let mut cx = cx.to_async();
-            Box::new(move || {
-                handle
-                    .update(&mut cx, |_, window, _cx| {
+        // 只有 Windows / Web 后端会真正调用这个回调；Linux 与 macOS 后端不读取它。
+        // 在这两个平台上跳过注册，既不做无用功，也避免让调用方以为「注册成功 =
+        // 控制区已生效」——这一处静默注册正是跨平台标题栏踩坑的来源之一。
+        if cfg!(any(target_os = "windows", target_family = "wasm")) {
+            platform_window.on_hit_test_window_control({
+                let mut cx = cx.to_async();
+                Box::new(move || {
+                    skip_if_app_borrowed(handle.update(&mut cx, |_, window, _cx| {
                         for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
+                            // 只有该区域是最上层 hitbox 时才算窗口控制区。
+                            // 标题栏整条是 Drag 区，但其上还压着快速访问工具栏、文件入口等
+                            // 按钮；若按“包含鼠标”判定，系统会把按钮点击当成标题栏拖拽，
+                            // 这些按钮就永远收不到点击。
+                            if window.mouse_hit_test.ids.first() == Some(&hitbox.id) {
                                 return Some(*area);
                             }
                         }
                         None
-                    })
-                    .log_err()
+                    }))
                     .unwrap_or(None)
-            })
-        });
+                })
+            });
+        }
         platform_window.on_move_tab_to_new_window({
             let mut cx = cx.to_async();
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, _window, cx| {
                         SystemWindowTabController::move_tab_to_new_window(cx, handle.window_id());
+                    })
+                    .with_context(|| {
+                        format!(
+                            "moving tab to new window from window {:?}",
+                            handle.window_id()
+                        )
                     })
                     .log_err();
             })
@@ -1836,6 +2103,9 @@ impl Window {
                     .update(&mut cx, |_, _window, cx| {
                         SystemWindowTabController::merge_all_windows(cx, handle.window_id());
                     })
+                    .with_context(|| {
+                        format!("merging all windows into window {:?}", handle.window_id())
+                    })
                     .log_err();
             })
         });
@@ -1846,6 +2116,9 @@ impl Window {
                     .update(&mut cx, |_, _window, cx| {
                         SystemWindowTabController::select_next_tab(cx, handle.window_id());
                     })
+                    .with_context(|| {
+                        format!("selecting next tab for window {:?}", handle.window_id())
+                    })
                     .log_err();
             })
         });
@@ -1855,6 +2128,9 @@ impl Window {
                 handle
                     .update(&mut cx, |_, _window, cx| {
                         SystemWindowTabController::select_previous_tab(cx, handle.window_id())
+                    })
+                    .with_context(|| {
+                        format!("selecting previous tab for window {:?}", handle.window_id())
                     })
                     .log_err();
             })
@@ -1867,6 +2143,9 @@ impl Window {
                         let tab_bar_visible = window.platform_window.tab_bar_visible();
                         SystemWindowTabController::set_visible(cx, tab_bar_visible);
                     })
+                    .with_context(|| {
+                        format!("toggling tab bar for window {:?}", handle.window_id())
+                    })
                     .log_err();
             })
         });
@@ -1875,10 +2154,15 @@ impl Window {
             platform_window.set_app_id(&app_id);
         }
 
-        platform_window.map_window().unwrap();
+        // 平台窗口映射失败说明窗口已失效，必须立刻暴露。
+        if let Err(err) = platform_window.map_window() {
+            log::error!("[rgpui::window] 平台窗口映射失败：{err}");
+        }
 
         #[cfg(feature = "dom-backend")]
         let supports_dom = platform_window.supports_dom();
+
+        let system_title_bar = needs_system_title_bar.then(|| cx.new(|_| SystemTitleBar));
 
         Ok(Window {
             handle,
@@ -1888,6 +2172,7 @@ impl Window {
             display_id,
             is_resizable,
             is_minimizable,
+            system_title_bar,
             sprite_atlas,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
@@ -1905,6 +2190,11 @@ impl Window {
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            fast_stats: crate::fast::FrameStats::new(),
+            debug_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
+            frame_seq: 0,
+            window_layout: crate::fast::layout_key::WindowLayout::new(),
+            retention_override: None,
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
@@ -1925,6 +2215,7 @@ impl Window {
             active,
             hovered,
             needs_present,
+            scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "input-latency-histogram")]
             input_latency_tracker: InputLatencyTracker::new()?,
@@ -1943,6 +2234,8 @@ impl Window {
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
+            #[cfg(any(test, feature = "test-support"))]
+            tooling_element_bounds: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_tree_stack: Vec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2108,10 +2401,11 @@ impl Window {
             .find_map(|k| self.rendered_frame.dom_scroll_handles.get(k).cloned());
         let Some(handle) = handle else { return };
         let new_offset = Point::new(px(-left as f32), px(-top as f32));
-        // 仅在滚动位置真正变化时刷新，避免原生滚动回写引发的重绘循环。
         if handle.offset() != new_offset {
             handle.set_offset(new_offset);
-            self.refresh();
+            // DOM 模式下滚动是浏览器自己画的：这里再 `refresh()` 只会触发一次
+            // 全量 prepaint + DOM 对账，滚动越滚越卡，却不会改变已经画好的结果。
+            // 需要响应滚动的业务视图应在自己的滚动监听里 `cx.notify()`。
         }
     }
 
@@ -2121,6 +2415,36 @@ impl Window {
             self.refreshing = true;
             self.invalidator.set_dirty(true);
         }
+    }
+
+    /// 设置本窗口保留开关覆盖（Retained P2c oracle 用，仅测试）。
+    ///
+    /// `None`（默认）跟随 `RGPUI_VIEW_RETENTION` 全局开关；
+    /// `Some(false)` 关闭复用，逐帧全量重建，作为 oracle 对照基线。
+    #[cfg(test)]
+    pub(crate) fn set_retention_override(&mut self, enabled: Option<bool>) {
+        self.retention_override = enabled;
+    }
+
+    /// 本窗口保留是否生效（覆盖优先，否则全局开关）。
+    pub(crate) fn retention_enabled(&self) -> bool {
+        self.retention_override
+            .unwrap_or_else(crate::fast::retention_enabled)
+    }
+
+    /// 进入一个元素的布局节点请求（Retained P3a 路径键压栈；`Drawable` 配对调用）。
+    pub(crate) fn begin_layout_node(&mut self, id: Option<&crate::ElementId>) {
+        self.window_layout.begin_node(id);
+    }
+
+    /// 退出一个元素的布局节点请求。
+    pub(crate) fn end_layout_node(&mut self) {
+        self.window_layout.end_node();
+    }
+
+    /// 帧开始：复位布局键栈（根种子帧的同级序号须按帧清零）。
+    pub(crate) fn begin_layout_frame(&mut self) {
+        self.window_layout.begin_frame();
     }
 
     /// 关闭此窗口。
@@ -2220,25 +2544,38 @@ impl Window {
         self.platform_window.is_maximized()
     }
 
-    /// 请求特定的窗口装饰（Wayland）
+    /// 请求使用客户端还是服务端装饰（Wayland 与 X11）。
+    ///
+    /// 请求可能被合成器/窗口管理器回退：Wayland 无 xdg-decoration 支持时服务端装饰
+    /// 会变成客户端装饰，X11 无合成器时反过来。回退会记 `warn` 日志；要确认实际
+    /// 生效值请在请求后调用 [`Self::window_decorations`]，不要假设请求一定被接受。
     pub fn request_decorations(&self, decorations: WindowDecorations) {
         self.platform_window.request_decorations(decorations);
     }
 
-    /// 设置 layer-shell 表面的独占区域：它保留多少屏幕空间
-    /// 以使其他表面避免遮挡它（例如面板保留空间）。
-    /// 正值从锚定边缘保留该距离，0 允许
-    /// 表面被移出其他独占区域，-1 忽略保留
-    /// 空间并可能延伸到其他表面下方。（仅限 Wayland layer-shell 窗口）
+    /// 显示或隐藏原生标题栏。
+    ///
+    /// - Windows：切换标准窗口样式（隐藏时改用 `WS_POPUP`，同时不再显示任务栏图标）。
+    /// - X11：写 Motif `_MOTIF_WM_HINTS` 的装饰位。mutter 之类只判断装饰位是否为 0，
+    ///   单个 `MWM_DECOR_TITLE` 位它不理，所以隐藏时是整个原生框架都没了，与 Windows
+    ///   的语义一致；客户端装饰下服务端本来不画标题栏，因此没有效果。
+    /// - Wayland：没有对应协议，空操作；macOS 侧同样未实现。客户端装饰下标题栏由应用
+    ///   自己画，要隐藏得在 UI 里去掉 `TitleBar`。
+    pub fn set_titlebar_visible(&self, visible: bool) {
+        self.platform_window.set_titlebar_visible(visible);
+    }
+
+    /// 为这个窗口保留多少屏幕空间（逻辑像素），其他窗口不会压到它上面。
+    /// Wayland 用 layer-shell 的 `exclusive_zone`，X11 用 EWMH strut，口径一致：
+    /// 从 `set_exclusive_edge` 指定的屏幕边缘起保留这条区域，贴边面板传面板高度。
+    /// 非正值表示不保留；只对面板类窗口（layer-shell / DOCK）有意义。
     pub fn set_exclusive_zone(&self, zone: Pixels) {
         self.platform_window.set_exclusive_zone(zone);
     }
 
-    /// 设置 layer-shell 表面独占区域适用的锚定边缘。
-    /// 仅在角锚定表面时需要此选项；否则
-    /// 边缘从锚点推断。边缘必须是表面锚定的
-    /// 单一边缘，否则将被忽略。（仅限 Wayland layer-shell 窗口）
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    /// 指定独占区域作用于哪条屏幕边缘，必须是单一边缘（TOP/BOTTOM/LEFT/RIGHT 之一），
+    /// 否则会被忽略。Wayland 只在角锚定表面上需要它，X11 的 strut 则必须靠它确定保留哪条边。
+    #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
     pub fn set_exclusive_edge(&self, edge: crate::layer_shell::Anchor) {
         self.platform_window.set_exclusive_edge(edge);
     }
@@ -2282,8 +2619,19 @@ impl Window {
                     let node_id = window.focus_node_id_in_rendered_frame(focus_id);
                     window.dispatch_action_on_node(node_id, action.as_ref(), cx);
                 })
+                .with_context(|| format!("dispatching action for window {:?}", window.window_id()))
                 .log_err();
         })
+    }
+
+    /// 同步派发动作：直接沿当前帧的焦点路径分发，不经过 `cx.defer`。
+    ///
+    /// 供命令注册表（[`App::dispatch_command`]）使用：命令派发通常发生在点击回调里，
+    /// 立即分发可以避免下一帧的延迟与节点 id 失效问题。
+    pub(crate) fn dispatch_action_now(&mut self, action: &dyn Action, cx: &mut App) {
+        let focus_id = self.focused(cx).map(|handle| handle.id);
+        let node_id = self.focus_node_id_in_rendered_frame(focus_id);
+        self.dispatch_action_on_node_inner(node_id, action, cx);
     }
 
     pub(crate) fn dispatch_keystroke_observers(
@@ -2397,7 +2745,7 @@ impl Window {
                     window_handle
                         .update(cx, |_, window, cx| {
                             if let Some(entity) = handle.upgrade() {
-                                let event = event.downcast_ref().expect("invalid event type");
+                                let event = invariant(event.downcast_ref(), "invalid event type");
                                 on_event(entity, event, window, cx);
                                 true
                             } else {
@@ -2425,7 +2773,7 @@ impl Window {
         let (subscription, activate) = cx.release_listeners.insert(
             entity_id,
             Box::new(move |entity, cx| {
-                let entity = entity.downcast_mut().expect("invalid entity type");
+                let entity = invariant(entity.downcast_mut(), "invalid entity type");
                 let _ = window_handle.update(cx, |_, window, cx| on_release(entity, window, cx));
             }),
         );
@@ -2471,6 +2819,14 @@ impl Window {
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
         self.on_next_frame(move |_, cx| cx.notify(entity));
+    }
+
+    /// 请平台再交付一帧（即使本窗口当前没有失效区域）。
+    ///
+    /// 场景级定时变换动画（`Svg::with_timed_transformation`）由帧循环自动调用；
+    /// 外部一般不需要直接调它。平台未实现时为空操作。
+    pub(crate) fn request_frame(&self) {
+        self.platform_window.request_frame();
     }
 
     /// 运行通过 [`Self::on_next_frame`] 安排的所有回调，返回运行的数量。
@@ -2568,6 +2924,9 @@ impl Window {
 
     pub(crate) fn appearance_changed(&mut self, cx: &mut App) {
         self.appearance = self.platform_window.appearance();
+        // 滚动条显示策略跟随系统设置（Linux 的 overlay-scrolling 等），
+        // 主题明暗变化时也顺便重读，避免只能建窗时生效
+        crate::theme::Theme::sync_scrollbar_appearance(cx);
 
         self.appearance_observers
             .clone()
@@ -2615,14 +2974,40 @@ impl Window {
         self.platform_window.zoom();
     }
 
-    /// 打开原生标题栏上下文菜单，在实现客户端装饰时很有用（Wayland 和 X11）
+    /// 打开原生标题栏上下文菜单，在实现客户端装饰时很有用（Wayland 和 X11）。
+    ///
+    /// **有平台前置条件**：X11 发的是 `_GTK_SHOW_WINDOW_MENU` 客户端消息，只有
+    /// GTK 系 WM（如 mutter）认，KDE / i3 等直接忽略；Wayland 需要鼠标按下取得的
+    /// serial，从定时器或键盘事件调用会被合成器丢弃。两种方式都可能「什么都没发生」。
     pub fn show_window_menu(&self, position: Point<Pixels>) {
         self.platform_window.show_window_menu(position)
+    }
+
+    /// 在窗口内指定位置弹出 OS 原生菜单（Windows `TrackPopupMenuEx` / macOS `NSMenu`）。
+    ///
+    /// `position` 是客户区坐标，与 [`Window::mouse_position`] 同一口径。菜单由系统自己
+    /// 绘制与排版，因此只有 [`NativeMenu`] 能表达的项（标签、勾选、禁用、分隔线、子菜单）。
+    ///
+    /// 返回 `None` 表示当前平台没有原生弹出菜单能力，或菜单是空的 —— 调用方据此回退到
+    /// 框架自绘的 [`PopupMenu`](crate::menu::PopupMenu)。返回 `Some(receiver)` 时本方法
+    /// 立刻返回（菜单在平台自己的事件循环里模态运行），用 `cx.spawn` 等待结果：点中某项
+    /// 送出该项的 `id`，用户直接关掉菜单则 `await` 返回 `Err`。
+    pub fn show_native_menu(
+        &self,
+        position: Point<Pixels>,
+        menu: NativeMenu,
+    ) -> Option<oneshot::Receiver<SharedString>> {
+        if menu.is_empty() {
+            return None;
+        }
+        self.platform_window.show_native_menu(position, menu)
     }
 
     /// 处理 Linux 和 macOS 的窗口移动。
     /// 告诉合成器控制窗口移动（Wayland 和 X11）
     ///
+    /// Wayland 需要鼠标按下时的 serial；从非鼠标按下上下文调用会被合成器忽略，
+    /// 所以应从 `on_mouse_down` / `on_mouse_move` 状态机里触发（框架 `TitleBar` 如此）。
     /// 在移动操作期间可能不会接收到事件。
     pub fn start_window_move(&self) {
         self.platform_window.start_window_move()
@@ -2639,7 +3024,10 @@ impl Window {
         self.client_inset
     }
 
-    /// 返回标题栏窗口控件是否需要由应用程序渲染（Wayland 和 X11）
+    /// 返回标题栏窗口控件是否需要由应用程序渲染（Wayland 和 X11）。
+    ///
+    /// 返回的是**协商后的实际值**，可能不同于 `WindowOptions::window_decorations`
+    /// 的请求值（见 [`Self::request_decorations`]）；自绘标题栏应据此决定是否绘制。
     pub fn window_decorations(&self) -> Decorations {
         self.platform_window.window_decorations()
     }
@@ -2688,6 +3076,7 @@ impl Window {
     }
 
     /// 在平台级别将窗口标记为脏。
+    /// **仅 macOS 有效**（标题栏脏标记）；Linux / Windows 为空操作。
     pub fn set_window_edited(&mut self, edited: bool) {
         self.platform_window.set_edited(edited);
     }
@@ -2707,6 +3096,7 @@ impl Window {
     }
 
     /// 显示平台字符调色板。
+    /// **仅 macOS 有效**；Linux / Windows 为空操作，需要时自行实现元素级字符面板。
     pub fn show_character_palette(&self) {
         self.platform_window.show_character_palette();
     }
@@ -2941,10 +3331,14 @@ impl Window {
     /// 新 [`Scene`] 的内容，请使用 [`Self::present`]。
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        // Retained 范围守卫的帧序号（只信任上一帧记录的区间；合成 helper 不经此递增）。
+        self.frame_seq = self.frame_seq.wrapping_add(1);
         // Drain unconditionally so a stale first-invalidation timestamp can't
         // leak into a later frame across enable/disable of frame tracing.
         let frame_dirty = self.invalidator.take_frame_dirty();
         let draw_started_at = profiler::frame_trace_enabled().then(Instant::now);
+        // 调试帧覆盖层：启用时记录本帧 draw 段耗时，未启用则完全零开销。
+        let overlay_draw_start = self.debug_overlay.is_enabled().then(Instant::now);
 
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
@@ -2979,8 +3373,19 @@ impl Window {
                 self.rendered_frame.input_handlers.push(Some(input_handler));
             }
         }
+        // Retained 实验 hook：记录 draw 段耗时作为量化基线；`MEASUREMENTS` 开启时输出单行快照。
+        let fast_draw_started = Instant::now();
         if !cx.mode.skip_drawing() {
+            // Retained P3a：布局键栈按帧复位（根种子帧的同级序号只在本帧有意义）。
+            self.begin_layout_frame();
             self.draw_roots(cx);
+        }
+        self.fast_stats.record_draw(
+            fast_draw_started.elapsed(),
+            crate::fast::retention_enabled(),
+        );
+        if crate::fast::measurements_enabled() {
+            log::info!("{}", self.fast_stats.snapshot());
         }
         self.dirty_views.clear();
         self.next_frame.window_active = self.active.get();
@@ -3000,15 +3405,35 @@ impl Window {
             self.platform_window.set_input_handler(input_handler);
         }
 
-        self.layout_engine.as_mut().unwrap().clear();
+        // Retained P3a：布局树跨帧保留，帧末只释放无人认领节点（替代整树清空），
+        // 并把本帧节点统计记入帧统计（量化口径）。关闭时恢复旧行为。
+        let retain = self.retention_enabled();
+        let layout_stats =
+            invariant(self.layout_engine.as_mut(), "layout engine must exist").end_frame(retain);
+        self.fast_stats.note_layout_nodes(
+            layout_stats.reused_clean,
+            layout_stats.rewritten,
+            layout_stats.allocated,
+        );
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
-
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        // 场景里的定时变换动画要求继续出帧（无动画时清空，回到按需渲染）。
+        self.scene_animation_interval
+            .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
+        // 调试帧覆盖层：把读数直接追加进已完成的本帧场景。它不经布局与文本系统，
+        // 因而不触发失效、也不会成为新的绘制来源；追加的图元 order 递增，天然画在最上层。
+        // 注意必须在本帧 swap 之后、clear 之后追加：若画进 next_frame 会被
+        // `reuse_paint` 的区间重放复制到下一帧，导致重复与索引错位。
+        self.debug_overlay.paint(
+            &mut self.rendered_frame.scene,
+            self.viewport_size,
+            self.scale_factor,
+        );
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
@@ -3068,6 +3493,11 @@ impl Window {
             });
         }
 
+        // 记录本帧 draw 段耗时（在绘制之后记录，故覆盖层显示的是上一帧的耗时）。
+        if let Some(overlay_start) = overlay_draw_start {
+            self.debug_overlay.record_frame(overlay_start.elapsed());
+        }
+
         // Exit the scope to obtain the arena-clear token this draw owes; the
         // scope's teardown itself happens in `ElementArenaScope::drop`.
         arena_scope.exit(&cx.element_arena)
@@ -3093,6 +3523,14 @@ impl Window {
             self.mark_view_dirty(entity);
         }
         self.invalidator.replace_views(views);
+    }
+
+    /// 把当前场景里的定时变换动画推进到同步动画时钟的当前时刻。
+    ///
+    /// 呈现前调用：只改场景里精灵的矩阵与 alpha，不重绘视图、不重建场景。
+    pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
+        let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
+        self.rendered_frame.scene.advance_animations(elapsed);
     }
 
     #[profiling::function]
@@ -3127,6 +3565,8 @@ impl Window {
         self.tooltip_bounds.take();
 
         self.a11y.sync_active_flag();
+        let scale_factor = self.scale_factor();
+        self.a11y.scale_factor = scale_factor;
         if self.a11y.is_active() {
             self.a11y.begin_frame();
         }
@@ -3162,11 +3602,35 @@ impl Window {
         // stretches to fill the viewport unless explicitly sized, window roots
         // fill the window when their size is `auto`.
         let scale_factor = self.scale_factor();
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+        let mut root_element = invariant(self.root.as_ref(), "window must have a root view")
+            .clone()
+            .into_any_element();
+
+        // Linux 上请求服务端装饰可能因合成器不支持（如 GNOME/Mutter 不提供
+        // `zxdg_decoration_manager_v1`）而回退为客户端装饰。若应用本身没有渲染
+        // `TitleBar`，窗口就既没有系统框架也没有自绘标题栏，与 Windows/macOS/X11
+        // 的默认外观不一致。这里按需补画一个默认标题栏，交互（拖动、双击缩放、
+        // 最小化/最大化/关闭）与框架自带的 `TitleBar` 一致。
+        let needs_fallback = matches!(self.window_decorations(), Decorations::Client { .. });
+        if let Some(title_bar) = self.system_title_bar.as_ref().filter(|_| needs_fallback) {
+            root_element = crate::div()
+                .id("system-title-bar-frame")
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(title_bar.clone())
+                .child(
+                    crate::div()
+                        .id("system-title-bar-content")
+                        .flex_1()
+                        .min_h_0()
+                        .child(root_element),
+                )
+                .into_any_element();
+        }
+
         let root_layout_id = root_element.request_layout(self, cx);
-        self.layout_engine
-            .as_mut()
-            .unwrap()
+        invariant(self.layout_engine.as_mut(), "layout engine must exist")
             .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
         root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
 
@@ -3181,9 +3645,7 @@ impl Window {
         if let Some(prompt) = self.prompt.take() {
             let mut element = prompt.view.any_view().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
-            self.layout_engine
-                .as_mut()
-                .unwrap()
+            invariant(self.layout_engine.as_mut(), "layout engine must exist")
                 .stretch_auto_size_to_fill(prompt_layout_id, root_size, scale_factor);
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
@@ -3588,6 +4050,8 @@ impl Window {
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: self.next_frame.debug_bounds_log.len(),
         }
     }
 
@@ -3626,6 +4090,14 @@ impl Window {
         self.next_frame.scene.replay(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
+        );
+        // Retained：调试边界随 paint 区间拷贝（重建视图的写入覆盖在后）。
+        #[cfg(any(test, feature = "test-support"))]
+        self.next_frame.debug_bounds_log.extend(
+            self.rendered_frame.debug_bounds_log
+                [range.start.debug_bounds_index..range.end.debug_bounds_index]
+                .iter()
+                .cloned(),
         );
     }
 
@@ -3865,6 +4337,22 @@ impl Window {
             })
     }
 
+    /// 返回本窗口自创建以来的累计帧统计快照。
+    ///
+    /// 耗时为 CPU 侧 draw 段（布局 + 场景构建 + 文本绘制），不含 GPU 提交与桌面
+    /// 合成；仅用于调试与性能观测，便于应用自查性能回归（如 [`crate::FpsHud`]）。
+    ///
+    /// ```no_run
+    /// # use rgpui::Window;
+    /// fn log_draw_time(window: &Window) {
+    ///     let stats = window.frame_stats();
+    ///     println!("avg draw {:.2} ms / {} frames", stats.avg_ms, stats.frames);
+    /// }
+    /// ```
+    pub fn frame_stats(&self) -> crate::fast::stats::FrameStatsSnapshot {
+        self.fast_stats.snapshot()
+    }
+
     /// 为被调用函数中的元素提供新的命名空间，其标识符必须唯一。
     /// 可在自定义元素中使用，以区分多组子元素。
     pub fn with_element_namespace<R>(
@@ -3949,29 +4437,32 @@ impl Window {
                 type_name,
             } = any;
             // Using the extra inner option to avoid needing to reallocate a new box.
-            let mut state_box = inner
-                .downcast::<Option<S>>()
-                .map_err(|_| {
-                    #[cfg(debug_assertions)]
-                    {
-                        anyhow::anyhow!(
-                            "invalid element state type for id, requested {:?}, actual: {:?}",
-                            std::any::type_name::<S>(),
-                            type_name
-                        )
-                    }
+            let mut state_box = inner.downcast::<Option<S>>().map_err(|_| {
+                #[cfg(debug_assertions)]
+                {
+                    anyhow::anyhow!(
+                        "invalid element state type for id, requested {:?}, actual: {:?}",
+                        std::any::type_name::<S>(),
+                        type_name
+                    )
+                }
 
-                    #[cfg(not(debug_assertions))]
-                    {
-                        anyhow::anyhow!(
-                            "invalid element state type for id, requested {:?}",
-                            std::any::type_name::<S>(),
-                        )
-                    }
-                })
-                .unwrap();
+                #[cfg(not(debug_assertions))]
+                {
+                    anyhow::anyhow!(
+                        "invalid element state type for id, requested {:?}",
+                        std::any::type_name::<S>(),
+                    )
+                }
+            });
 
-            let state = state_box.take().expect(
+            // 重入调用（同一状态类型与元素 id 在回调内再次进入）属契约违规。
+            let mut state_box = invariant_result(
+                state_box,
+                "reentrant call to with_element_state for the same state type and element id",
+            );
+            let state = invariant(
+                state_box.take(),
                 "reentrant call to with_element_state for the same state type and element id",
             );
             let (result, state) = f(Some(state), self);
@@ -4018,8 +4509,10 @@ impl Window {
         if let Some(global_id) = global_id {
             self.with_element_state(global_id, |state, cx| {
                 let (result, state) = f(Some(state), cx);
-                let state =
-                    state.expect("you must return some state when you pass some element id");
+                let state = invariant(
+                    state,
+                    "you must return some state when you pass some element id",
+                );
                 (result, state)
             })
         } else {
@@ -4061,7 +4554,10 @@ impl Window {
         content_mask: Option<ContentMask<Pixels>>,
     ) {
         self.invalidator.debug_assert_prepaint();
-        let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
+        let parent_node = invariant(
+            self.next_frame.dispatch_tree.active_node_id(),
+            "active node must exist during prepaint",
+        );
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
             parent_node,
@@ -4077,28 +4573,20 @@ impl Window {
         });
     }
 
-    /// 为指定边界创建新的绘制层。"图层"是一批
+    /// 创建一个新的绘制图层。"图层"是一批
     /// 不重叠且具有相同绘制顺序的几何图形。通常出于
     /// 性能原因使用。
     ///
+    /// `f` 内部绘制的图层叠在本图层之上（包括叠在 `f` 后续绘制的内容之上）。
+    /// 图层的边界与绘制顺序在关闭时由内部图元统一决定，无需调用方提供。
+    ///
     /// 此方法只能作为元素绘制的绘制阶段的一部分调用。
-    pub fn paint_layer<R>(&mut self, bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub fn paint_layer<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.invalidator.debug_assert_paint();
 
-        let content_mask = self.content_mask();
-        let clipped_bounds = bounds.intersect(&content_mask.bounds);
-        if !clipped_bounds.is_empty() {
-            self.next_frame
-                .scene
-                .push_layer(self.cover_bounds(clipped_bounds));
-        }
-
+        self.next_frame.scene.push_layer();
         let result = f(self);
-
-        if !clipped_bounds.is_empty() {
-            self.next_frame.scene.pop_layer();
-        }
-
+        self.next_frame.scene.pop_layer();
         result
     }
 
@@ -4125,10 +4613,14 @@ impl Window {
                 continue;
             }
             let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius);
+            let blur_radius = shadow.blur_radius.scale(scale_factor);
+            let shape_bounds = self.cover_bounds(shadow_bounds);
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
-                blur_radius: shadow.blur_radius.scale(scale_factor),
-                bounds: self.cover_bounds(shadow_bounds),
+                blur_radius,
+                // Scene 的排序与图层裁剪必须覆盖着色器实际绘制的 3σ 高斯尾部。
+                bounds: shape_bounds.dilate(blur_radius * 3.0),
+                shape_bounds,
                 content_mask,
                 corner_radii: corner_radii.scale(scale_factor),
                 color: shadow.color.opacity(opacity),
@@ -4173,7 +4665,8 @@ impl Window {
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
-                bounds: self.cover_bounds(hole),
+                bounds: element_bounds,
+                shape_bounds: self.cover_bounds(hole),
                 content_mask,
                 corner_radii: hole_corner_radii.scale(scale_factor),
                 color: shadow.color.opacity(opacity),
@@ -4187,42 +4680,43 @@ impl Window {
 
     /// 计算仅含边框的四边形内部的最大空白区域，用于把大片透明内部像素排除在渲染之外。
     fn largest_border_interior(quad: &Quad) -> Bounds<ScaledPixels> {
-        let radii = &quad.corner_radii;
-        let widths = &quad.border_widths;
-        let edge_radii = Edges {
-            top: radii.top_left.max(radii.top_right),
-            right: radii.top_right.max(radii.bottom_right),
-            bottom: radii.bottom_left.max(radii.bottom_right),
-            left: radii.top_left.max(radii.bottom_left),
-        };
+        let size = quad.bounds.size;
+        let diagonal = (size.width.0 * size.width.0 + size.height.0 * size.height.0).sqrt();
+        if diagonal == 0. {
+            return Bounds::default();
+        }
+        // 内部的角落在角弧上：取弧上切线与四边形长宽比一致的点，
+        // 与真正的最大内部相差不超过 1%。
+        let cos = size.height.0 / diagonal;
+        let sin = size.width.0 / diagonal;
 
-        let antialias_inset = point(ScaledPixels(1.0), ScaledPixels(1.0));
-        let inset_bounds = |top_left_inset, bottom_right_inset| {
-            Bounds::from_corners(
-                quad.bounds.origin + top_left_inset + antialias_inset,
-                quad.bounds.bottom_right() - bottom_right_inset - antialias_inset,
+        // 角的内侧边框边是绕角心的四分之一椭圆弧，半径各减去对应边框宽度。
+        let corner_inset = |radius: ScaledPixels, width_x: ScaledPixels, width_y: ScaledPixels| {
+            point(
+                width_x.max(radius - (radius - width_x) * cos),
+                width_y.max(radius - (radius - width_y) * sin),
             )
         };
 
-        // 圆角只需在一个轴向上排除：两个候选带都为空（不含边框像素），
-        // 因此选择面积更大者作为内部区域。
-        let horizontal_band = inset_bounds(
-            point(widths.left, widths.top.max(edge_radii.top)),
-            point(widths.right, widths.bottom.max(edge_radii.bottom)),
-        );
-        let vertical_band = inset_bounds(
-            point(widths.left.max(edge_radii.left), widths.top),
-            point(widths.right.max(edge_radii.right), widths.bottom),
-        );
+        let radii = &quad.corner_radii;
+        let widths = &quad.border_widths;
+        let top_left = corner_inset(radii.top_left, widths.left, widths.top);
+        let top_right = corner_inset(radii.top_right, widths.right, widths.top);
+        let bottom_right = corner_inset(radii.bottom_right, widths.right, widths.bottom);
+        let bottom_left = corner_inset(radii.bottom_left, widths.left, widths.bottom);
 
-        let area = |bounds: &Bounds<ScaledPixels>| {
-            bounds.size.width.0.max(0.) * bounds.size.height.0.max(0.)
-        };
-        if area(&horizontal_band) >= area(&vertical_band) {
-            horizontal_band
-        } else {
-            vertical_band
-        }
+        let antialias_inset = point(ScaledPixels(1.0), ScaledPixels(1.0));
+        Bounds::from_corners(
+            quad.bounds.origin
+                + point(top_left.x.max(bottom_left.x), top_left.y.max(top_right.y))
+                + antialias_inset,
+            quad.bounds.bottom_right()
+                - point(
+                    top_right.x.max(bottom_right.x),
+                    bottom_left.y.max(bottom_right.y),
+                )
+                - antialias_inset,
+        )
     }
 
     /// 在当前层叠上下文中将一个或多个四边形绘制到下一帧的场景中。
@@ -4252,24 +4746,77 @@ impl Window {
             continuous_corners: 0,
             transform: TransformationMatrix::default(),
             blend_mode: 0,
-            pad_quad: 0,
+            depth: 0.0,
+        };
+        self.insert_quad(quad);
+    }
+
+    /// 把一个四边形（必要时先拆分）提交进场景：实心矩形直通；带圆角或边框的
+    /// 拆成「矩形内部 + 四条边带」，实心不透明的内部因此能进渲染器的不透明
+    /// 深度通道，只有边带参与边框与圆角着色。
+    fn insert_quad(&mut self, quad: Quad) {
+        let has_background = !quad.background.is_transparent();
+        let has_border =
+            quad.border_widths != Edges::default() && !quad.border_color.is_transparent();
+        if !has_background && !has_border {
+            return;
+        }
+
+        let is_rectangle =
+            quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
+        if has_background && is_rectangle {
+            self.next_frame.scene.insert_primitive(quad);
+            return;
+        }
+
+        let plain_border = quad.corner_radii == Corners::default()
+            && quad.border_style == BorderStyle::Solid
+            && (!has_background || quad.border_color.is_opaque());
+
+        // 围绕内部拆分：边框与圆角的着色只跑在内部四周的边带上。
+        // 仅带边框、无填充的四边形直接提交会为每块透明的内部像素运行一次
+        // 四边形着色器，当形状较大时开销尤其高。
+        let inner_bounds = if plain_border {
+            let widths = quad.border_widths;
+            quad.bounds.extend(Edges {
+                top: ScaledPixels(-widths.top.0),
+                right: ScaledPixels(-widths.right.0),
+                bottom: ScaledPixels(-widths.bottom.0),
+                left: ScaledPixels(-widths.left.0),
+            })
+        } else {
+            Self::largest_border_interior(&quad)
         };
 
-        if !quad.background.is_transparent() {
-            self.next_frame.scene.insert_primitive(quad);
-            return;
-        }
-
-        // 仅带边框、无填充的四边形直接提交到场景会为每块透明的内部像素运行一次
-        // 四边形着色器，当形状较大时开销尤其高。这里围绕其空白内部进行拆分。
-        let outer_bounds = quad.bounds;
-        let inner_bounds = Self::largest_border_interior(&quad);
+        // 纯直角边框的边带就是边框色的矩形；否则每条边带是「被该边带裁剪的
+        // 整个四边形」，边框、圆角与渐变仍相对完整四边形着色。
+        let strip_quad = if plain_border {
+            Quad {
+                background: quad.border_color.into(),
+                border_widths: Edges::default(),
+                ..quad
+            }
+        } else {
+            quad
+        };
 
         if inner_bounds.is_empty() {
-            self.next_frame.scene.insert_primitive(quad);
+            self.next_frame.scene.insert_primitive(strip_quad);
             return;
         }
 
+        if has_background {
+            self.next_frame.scene.insert_primitive(Quad {
+                content_mask: ContentMask {
+                    bounds: quad.content_mask.bounds.intersect(&inner_bounds),
+                },
+                border_widths: Edges::default(),
+                corner_radii: Corners::default(),
+                ..quad
+            });
+        }
+
+        let outer_bounds = quad.bounds;
         let strips = [
             // Top
             Bounds::from_corners(
@@ -4294,33 +4841,31 @@ impl Window {
         ];
 
         for strip in strips {
-            let content_mask_bounds = quad.content_mask.bounds.intersect(&strip);
-            if !content_mask_bounds.is_empty() {
-                self.next_frame.scene.insert_primitive(Quad {
-                    content_mask: ContentMask {
-                        bounds: content_mask_bounds,
-                    },
-                    ..quad
-                });
-            }
+            self.next_frame.scene.insert_primitive(Quad {
+                content_mask: ContentMask {
+                    bounds: quad.content_mask.bounds.intersect(&strip),
+                },
+                ..strip_quad
+            });
         }
     }
 
     /// 在当前 z-index 将给定的 `Path` 绘制到下一帧的场景中。
     ///
     /// 此方法只能作为元素绘制的绘制阶段的一部分调用。
-    pub fn paint_path(&mut self, mut path: Path<Pixels>, color: impl Into<Background>) {
+    pub fn paint_path(&mut self, path: Path, color: impl Into<Background>) {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
         let content_mask = self.content_mask();
         let opacity = self.element_opacity();
-        path.content_mask = content_mask;
         let color: Background = color.into();
-        path.color = color.opacity(opacity);
-        self.next_frame
-            .scene
-            .insert_primitive(path.scale(scale_factor));
+        self.next_frame.scene.insert_primitive(PaintedPath::new(
+            path,
+            scale_factor,
+            content_mask,
+            color.opacity(opacity),
+        ));
     }
 
     /// 在当前 z-index 将下划线绘制到下一帧的场景中。
@@ -4436,18 +4981,27 @@ impl Window {
 
         let raster_bounds = self.text_system().raster_bounds(&params)?;
         if !raster_bounds.is_zero() {
+            let content_mask = self.snapped_content_mask();
+            // 字形完全落在裁剪区外时不必查询图集，直接跳过。
+            let glyph_bounds = Bounds {
+                origin: integer_origin + raster_bounds.origin.map(Into::into),
+                size: raster_bounds.size.map(Into::into),
+            };
+            if !glyph_bounds.intersects(&content_mask.bounds) {
+                return Ok(());
+            }
+
             let tile = self
                 .sprite_atlas
                 .get_or_insert_with(&params.clone().into(), &mut || {
                     let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
                     Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+                })?;
+            let tile = invariant(tile, "Callback above only errors or returns Some");
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
 
             if subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
@@ -4462,7 +5016,7 @@ impl Window {
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
                     order: 0,
-                    pad: 0,
+                    animation: SpriteAnimationId::NONE,
                     bounds,
                     content_mask,
                     color: color.opacity(element_opacity),
@@ -4526,19 +5080,28 @@ impl Window {
 
         let raster_bounds = self.text_system().raster_bounds(&params)?;
         if !raster_bounds.is_zero() {
+            let content_mask = self.snapped_content_mask();
+            // 字形完全落在裁剪区外时不必查询图集，直接跳过。
+            let glyph_bounds = Bounds {
+                origin: integer_origin + raster_bounds.origin.map(Into::into),
+                size: raster_bounds.size.map(Into::into),
+            };
+            if !glyph_bounds.intersects(&content_mask.bounds) {
+                return Ok(());
+            }
+
             let tile = self
                 .sprite_atlas
                 .get_or_insert_with(&params.clone().into(), &mut || {
                     let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
                     Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+                })?;
 
+            let tile = invariant(tile, "Callback above only errors or returns Some");
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
             let opacity = self.element_opacity();
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
@@ -4559,12 +5122,13 @@ impl Window {
     /// 在当前层叠上下文中将单色 SVG 绘制到下一帧的场景中。
     ///
     /// 此方法只能作为元素绘制的绘制阶段的一部分调用。
-    pub fn paint_svg(
+    pub(crate) fn paint_animated_svg(
         &mut self,
         bounds: Bounds<Pixels>,
         path: SharedString,
         mut data: Option<&[u8]>,
         transformation: TransformationMatrix,
+        animation: Option<SpriteAnimation>,
         color: Hsla,
         cx: &App,
     ) -> Result<()> {
@@ -4608,15 +5172,22 @@ impl Window {
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
 
-        self.next_frame.scene.insert_primitive(MonochromeSprite {
+        let sprite = MonochromeSprite {
             order: 0,
-            pad: 0,
+            animation: SpriteAnimationId::NONE,
             bounds: final_bounds,
             content_mask,
             color: color.opacity(element_opacity),
             tile,
             transformation,
-        });
+        };
+        match animation {
+            Some(animation) => self
+                .next_frame
+                .scene
+                .insert_animated_sprite(sprite, animation),
+            None => self.next_frame.scene.insert_primitive(sprite),
+        }
 
         Ok(())
     }
@@ -4646,13 +5217,13 @@ impl Window {
             .get_or_insert_with(&params.into(), &mut || {
                 Ok(Some((
                     data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
+                    Cow::Borrowed(invariant(
+                        data.as_bytes(frame_index),
+                        "It's the caller's job to pass a valid frame index",
+                    )),
                 )))
-            })?
-            .expect("Callback above only returns Some");
+            })?;
+        let tile = invariant(tile, "Callback above only returns Some");
         let content_mask = self.snapped_content_mask();
         let corner_radii = corner_radii.scale(self.scale_factor());
         let opacity = self.element_opacity();
@@ -4698,7 +5269,7 @@ impl Window {
                 frame_index,
             };
 
-            self.sprite_atlas.remove(&params.clone().into());
+            self.sprite_atlas.remove(&params.into());
         }
 
         Ok(())
@@ -4737,12 +5308,16 @@ impl Window {
         cx.layout_id_buffer.extend(children);
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
+        let key = self.window_layout.current_key();
+        let retain = self.retention_enabled();
 
-        self.layout_engine.as_mut().unwrap().request_layout(
+        invariant(self.layout_engine.as_mut(), "layout engine must exist").request_layout(
             style,
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,
+            key,
+            retain,
         )
     }
 
@@ -4754,7 +5329,16 @@ impl Window {
     /// 返回一个 `Size`。
     ///
     /// 此方法只能作为元素绘制的 request_layout 或预绘制阶段的一部分调用。
-    pub fn request_measured_layout<F>(&mut self, style: Style, measure: F) -> LayoutId
+    ///
+    /// 不需要文本测量复用的调用方走 [`Window::request_measured_layout_simple`]，
+    /// 签名与 retained-mode 改动前一致。
+    pub fn request_measured_layout<F>(
+        &mut self,
+        style: Style,
+        fingerprint: Option<u64>,
+        text_state: Option<crate::TextLayout>,
+        measure: F,
+    ) -> (LayoutId, Option<crate::TextLayout>)
     where
         F: Fn(Size<Option<Pixels>>, Size<AvailableSpace>, &mut Window, &mut App) -> Size<Pixels>
             + 'static,
@@ -4763,10 +5347,30 @@ impl Window {
 
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
-        self.layout_engine
-            .as_mut()
-            .unwrap()
-            .request_measured_layout(style, rem_size, scale_factor, measure)
+        let key = self.window_layout.current_key();
+        let retain = self.retention_enabled();
+        invariant(self.layout_engine.as_mut(), "layout engine must exist").request_measured_layout(
+            style,
+            rem_size,
+            scale_factor,
+            fingerprint,
+            text_state,
+            measure,
+            key,
+            retain,
+        )
+    }
+
+    /// 不带文本测量复用的布局申请（`request_measured_layout` 的旧签名兼容入口）。
+    ///
+    /// 行为与 retained-mode 改动前一致：不提供测量指纹、不交还文本状态。
+    /// 此方法只能作为元素绘制的 request_layout 或预绘制阶段的一部分调用。
+    pub fn request_measured_layout_simple<F>(&mut self, style: Style, measure: F) -> LayoutId
+    where
+        F: Fn(Size<Option<Pixels>>, Size<AvailableSpace>, &mut Window, &mut App) -> Size<Pixels>
+            + 'static,
+    {
+        self.request_measured_layout(style, None, None, measure).0
     }
 
     /// 在给定的可用空间内计算给定 id 的布局。
@@ -4782,7 +5386,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_prepaint();
 
-        let mut layout_engine = self.layout_engine.take().unwrap();
+        let mut layout_engine = invariant(self.layout_engine.take(), "layout engine must exist");
         layout_engine.compute_layout(layout_id, available_space, self, cx);
         self.layout_engine = Some(layout_engine);
     }
@@ -4795,10 +5399,7 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
 
         let scale_factor = self.scale_factor();
-        let mut bounds = self
-            .layout_engine
-            .as_mut()
-            .unwrap()
+        let mut bounds = invariant(self.layout_engine.as_mut(), "layout engine must exist")
             .layout_bounds(layout_id, scale_factor)
             .map(Into::into);
         let snapped_offset = self.pixel_snap_point(self.element_offset());
@@ -4881,7 +5482,10 @@ impl Window {
     /// 获取当前正在渲染的视图的实体 ID
     pub fn current_view(&self) -> EntityId {
         self.invalidator.debug_assert_paint_or_prepaint();
-        self.rendered_entity_stack.last().copied().unwrap()
+        invariant(
+            self.rendered_entity_stack.last().copied(),
+            "rendered entity stack must not be empty",
+        )
     }
 
     #[inline]
@@ -5151,6 +5755,9 @@ impl Window {
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+            // 文件拖放随后被翻译成 MouseMove/MouseUp，须按鼠标模态计；否则键盘
+            // 输入后拖入文件时 is_hovered 仍被抑制，根节点的 drop 监听不会触发。
+            PlatformInput::FileDrop(_) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
@@ -5351,7 +5958,7 @@ impl Window {
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
         for listener in &mut mouse_listeners {
-            let listener = listener.as_mut().unwrap();
+            let listener = invariant(listener.as_mut(), "mouse listener must exist");
             listener(event, DispatchPhase::Capture, self, cx);
             if !cx.propagate_event {
                 break;
@@ -5361,7 +5968,7 @@ impl Window {
         // Bubble phase, where most normal handlers do their work.
         if cx.propagate_event {
             for listener in mouse_listeners.iter_mut().rev() {
-                let listener = listener.as_mut().unwrap();
+                let listener = invariant(listener.as_mut(), "mouse listener must exist");
                 listener(event, DispatchPhase::Bubble, self, cx);
                 if !cx.propagate_event {
                     break;
@@ -5508,10 +6115,18 @@ impl Window {
                     accepts
                 });
 
-            currently_pending.needs_timeout |=
-                match_result.pending_has_binding || text_input_requires_timeout;
+            // 待定序列只有独立按下的修饰键时也必须超时：否则第一次 shift
+            // 会一直待定，IME 切换英文后再按一次 shift 会被当成 `shift shift`。
+            let standalone_modifier = matches!(
+                currently_pending.keystrokes.as_slice(),
+                [keystroke] if keystroke.is_modifier_key()
+            );
+            currently_pending.needs_timeout |= match_result.pending_has_binding
+                || text_input_requires_timeout
+                || standalone_modifier;
 
             if currently_pending.needs_timeout {
+                let window_id = self.handle.window_id();
                 currently_pending.timer = Some(self.spawn(cx, async move |cx| {
                     cx.background_executor.timer(Duration::from_secs(1)).await;
                     cx.update(move |window, cx| {
@@ -5534,6 +6149,9 @@ impl Window {
 
                         window.pending_input_changed(cx);
                         window.replay_pending_input(to_replay, cx)
+                    })
+                    .with_context(|| {
+                        format!("handling pending input timeout for window {:?}", window_id)
                     })
                     .log_err();
                 }));
@@ -5878,6 +6496,9 @@ impl Window {
     }
 
     /// 请求操作系统引起对此窗口的注意。
+    ///
+    /// 目前只有 X11 真正实现；Wayland / Windows / macOS 是空操作。需要跨端
+    /// 提示用户时请改用 `App::show_notification`。
     pub fn request_attention(&self) {
         self.platform_window.request_attention();
     }
@@ -5898,6 +6519,9 @@ impl Window {
     }
 
     /// 在屏幕坐标中设置窗口位置。
+    ///
+    /// X11 / Windows 会真正移动；Wayland 是「尽力而为」，合成器可忽略；macOS
+    /// 当前为空操作。需要精确定位时请检查平台是否支持。
     pub fn set_position(&mut self, position: Point<Pixels>) {
         self.platform_window.set_position(position);
     }
@@ -6178,7 +6802,8 @@ impl Window {
     }
 
     /// 读取支持此窗口的 GPU 的信息。
-    /// 目前在 Mac 和 Windows 上返回 None。
+    /// Windows 与三个 Linux 后端已实现，macOS 当前返回 `None`；
+    /// 未实现时返回 `None`，调用方不应把它等同于「没有 GPU」。
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
     }
@@ -6337,6 +6962,38 @@ impl Window {
                 );
             }
         }
+    }
+
+    /// 返回调试帧覆盖层的当前显示模式。
+    pub fn debug_overlay_mode(&self) -> crate::debug_overlay::DebugFrameOverlayMode {
+        self.debug_overlay.mode()
+    }
+
+    /// 设置调试帧覆盖层的显示模式，并请求重绘使改动立即生效。
+    pub fn set_debug_overlay_mode(&mut self, mode: crate::debug_overlay::DebugFrameOverlayMode) {
+        self.debug_overlay.set_mode(mode);
+        self.refresh();
+    }
+
+    /// 在「隐藏 → 最小 → 完整」之间循环切换调试帧覆盖层。
+    ///
+    /// 覆盖层把帧耗时直接画进场景（绕过布局、文本与失效机制），常驻显示也不会
+    /// 触发新的绘制请求，因此不会自我驱动成死循环。开启后立即请求一次重绘。
+    pub fn cycle_debug_overlay(&mut self) {
+        let next = self.debug_overlay.mode().next();
+        self.debug_overlay.set_mode(next);
+        self.refresh();
+    }
+
+    /// 清空调试帧覆盖层的耗时样本（累计帧数保留），并请求重绘。
+    pub fn reset_debug_overlay_stats(&mut self) {
+        self.debug_overlay.reset_stats();
+        self.refresh();
+    }
+
+    /// 调试帧覆盖层当前是否可见（非隐藏模式）。
+    pub fn is_debug_overlay_enabled(&self) -> bool {
+        self.debug_overlay.is_enabled()
     }
 
     /// 切换此窗口的检查器模式。
@@ -6899,14 +7556,49 @@ impl Window {
         _cx: &App,
     ) {
         self.invalidator.debug_assert_paint_or_prepaint();
-        if self.inspector.is_none() {
+        #[cfg(any(test, feature = "test-support"))]
+        let recording_bounds = self.tooling_element_bounds.is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let recording_bounds = false;
+        if self.inspector.is_none() && !recording_bounds {
             return;
         }
         if let Some(inspector_id) = inspector_id {
-            self.next_frame
-                .inspector_hitboxes
-                .insert(hitbox_id, inspector_id.clone());
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(recording) = self.tooling_element_bounds.as_mut() {
+                if let Some(bounds) = self
+                    .next_frame
+                    .hitboxes
+                    .iter()
+                    .rev()
+                    .find(|hitbox| hitbox.id == hitbox_id)
+                    .map(|hitbox| hitbox.bounds)
+                {
+                    recording.insert(inspector_id.short_label(), bounds);
+                }
+            }
+            if self.inspector.is_some() {
+                self.next_frame
+                    .inspector_hitboxes
+                    .insert(hitbox_id, inspector_id.clone());
+            }
         }
+    }
+
+    /// 开始按元素 id 记录当帧边界（工具链 `click_key` 用）。
+    ///
+    /// 只记录带 `ElementId` 的元素；每帧 prepaint 当场取 hitbox bounds，
+    /// 不依赖 inspector 的树映射。关闭时零开销。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_element_bounds_recording(&mut self) {
+        self.tooling_element_bounds = Some(FxHashMap::default());
+        self.refresh();
+    }
+
+    /// 结束并取出按元素 id 记录的边界。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_element_bounds(&mut self) -> Option<FxHashMap<String, Bounds<Pixels>>> {
+        self.tooling_element_bounds.take()
     }
 
     /// 已渲染帧中指定检查器元素的边界（I1 双向映射的包含消歧用）。
@@ -7069,6 +7761,13 @@ impl Window {
         self.modifiers = modifiers;
     }
 
+    /// 用于测试：强制无障碍在本帧活跃，使 `debug_a11y_tree_json`
+    /// 能捕获树结构（测试平台不会触发系统无障碍激活）。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn force_a11y_active_for_test(&mut self) {
+        self.a11y.force_active_for_test();
+    }
+
     /// 用于测试：模拟鼠标移动事件到给定位置。
     /// 这通过正常的事件处理路径分发事件，
     /// 这将触发悬停状态和工具提示。
@@ -7150,6 +7849,7 @@ impl<V: 'static + Render> WindowHandle<V> {
     /// 更新此窗口的根视图。
     ///
     /// 如果窗口已关闭或根视图的类型不匹配，这将失败
+    #[track_caller]
     pub fn update<C, R>(
         &self,
         cx: &mut C,
@@ -7272,6 +7972,7 @@ impl AnyWindowHandle {
     /// 更新此窗口根视图的状态。
     ///
     /// 如果窗口已关闭，这将失败。
+    #[track_caller]
     pub fn update<C, R>(
         self,
         cx: &mut C,
@@ -7581,12 +8282,16 @@ pub fn outline(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     use crate::{
-        AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
-        ParentElement, Pixels, Render, Styled, TestAppContext, Window, WindowOptions, canvas, div,
-        px, size,
+        AppContext as _, BackgroundTag, BorderStyle, Bounds, BoxShadow, Context, Corners, Edges,
+        FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement, Pixels, Quad,
+        Render, Shadow, Styled, TestAppContext, Window, WindowOptions, canvas, div, fill, outline,
+        point, px, quad, size, transparent_black,
     };
 
     struct EmptyView;
@@ -7769,5 +8474,258 @@ mod tests {
             })
             .unwrap();
         assert_eq!(b_focus_count.get(), 1);
+    }
+
+    /// 不透明的纯红色。
+    fn opaque_red() -> Hsla {
+        Hsla {
+            h: 0.0,
+            s: 1.0,
+            l: 0.5,
+            a: 1.0,
+        }
+    }
+
+    struct PaintHolder {
+        paint: Rc<dyn Fn(&mut Window)>,
+        sink: Rc<RefCell<Vec<Quad>>>,
+    }
+
+    impl Render for PaintHolder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (paint, sink) = (self.paint.clone(), self.sink.clone());
+            div().size_full().child(canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    // 只取本次 paint 新增的图元（窗口背景等基础图元在此之前的阶段落下）。
+                    let base = window.next_frame.scene.quads.len();
+                    paint(window);
+                    *sink.borrow_mut() = window.next_frame.scene.quads[base..].to_vec();
+                },
+            ))
+        }
+    }
+
+    struct ShadowPaintHolder {
+        paint: Rc<dyn Fn(&mut Window)>,
+        sink: Rc<RefCell<Vec<Shadow>>>,
+    }
+
+    impl Render for ShadowPaintHolder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (paint, sink) = (self.paint.clone(), self.sink.clone());
+            div().size_full().child(canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let base = window.next_frame.scene.shadows.len();
+                    paint(window);
+                    *sink.borrow_mut() = window.next_frame.scene.shadows[base..].to_vec();
+                },
+            ))
+        }
+    }
+
+    /// 在画布元素的绘制阶段调用 `paint_quad`，并把场景里落下的四边形取回来。
+    fn painted_quads(cx: &mut TestAppContext, paint: impl 'static + Fn(&mut Window)) -> Vec<Quad> {
+        let paint: Rc<dyn Fn(&mut Window)> = Rc::new(paint);
+        let sink = Rc::new(RefCell::new(Vec::<Quad>::new()));
+        let window = cx.add_window({
+            let (paint, sink) = (paint.clone(), sink.clone());
+            move |_, _| PaintHolder { paint, sink }
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        sink.take()
+    }
+
+    /// 在画布元素的绘制阶段调用阴影绘制，并取回本次新增的阴影图元。
+    fn painted_shadows(
+        cx: &mut TestAppContext,
+        paint: impl 'static + Fn(&mut Window),
+    ) -> Vec<Shadow> {
+        let paint: Rc<dyn Fn(&mut Window)> = Rc::new(paint);
+        let sink = Rc::new(RefCell::new(Vec::<Shadow>::new()));
+        let window = cx.add_window({
+            let (paint, sink) = (paint.clone(), sink.clone());
+            move |_, _| ShadowPaintHolder { paint, sink }
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        sink.take()
+    }
+
+    /// 外阴影的场景边界必须包含着色器实际绘制的 3σ 尾部，形状边界保持不变。
+    #[test]
+    fn test_paint_drop_shadow_includes_gaussian_tail_in_scene_bounds() {
+        let mut cx = TestAppContext::single();
+        let shadows = painted_shadows(&mut cx, |window| {
+            window.paint_drop_shadows(
+                Bounds {
+                    origin: point(px(10.), px(10.)),
+                    size: size(px(100.), px(60.)),
+                },
+                Corners::all(px(8.)),
+                &[BoxShadow {
+                    color: opaque_red(),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(8.),
+                    spread_radius: px(2.),
+                    inset: false,
+                }],
+            );
+        });
+
+        assert_eq!(shadows.len(), 1);
+        let shadow = shadows[0];
+        assert_eq!(
+            shadow.bounds,
+            shadow.shape_bounds.dilate(shadow.blur_radius * 3.)
+        );
+        assert!(shadow.shape_bounds.size.width.0 > 0. && shadow.shape_bounds.size.height.0 > 0.);
+    }
+
+    /// 内阴影按元素边界光栅化，SDF 仍使用内缩后的孔洞边界。
+    #[test]
+    fn test_paint_inset_shadow_separates_rasterization_and_shape_bounds() {
+        let mut cx = TestAppContext::single();
+        let element_bounds = Bounds {
+            origin: point(px(10.), px(10.)),
+            size: size(px(100.), px(60.)),
+        };
+        let shadows = painted_shadows(&mut cx, move |window| {
+            window.paint_inset_shadows(
+                element_bounds,
+                Corners::all(px(8.)),
+                &[BoxShadow {
+                    color: opaque_red(),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(8.),
+                    spread_radius: px(2.),
+                    inset: true,
+                }],
+            );
+        });
+
+        assert_eq!(shadows.len(), 1);
+        let shadow = shadows[0];
+        let scale = shadow.bounds.size.width.0 / element_bounds.size.width.0;
+        assert_eq!(shadow.inset, 1);
+        assert_eq!(
+            shadow.bounds.size.width.0,
+            element_bounds.size.width.0 * scale
+        );
+        assert_eq!(
+            shadow.bounds.size.height.0,
+            element_bounds.size.height.0 * scale
+        );
+        assert_eq!(
+            shadow.shape_bounds.origin.x.0,
+            shadow.bounds.origin.x.0 + 2. * scale
+        );
+        assert_eq!(
+            shadow.shape_bounds.origin.y.0,
+            shadow.bounds.origin.y.0 + 6. * scale
+        );
+        assert_eq!(shadow.shape_bounds.size.width.0, 96. * scale);
+        assert_eq!(shadow.shape_bounds.size.height.0, 56. * scale);
+    }
+
+    /// 实心无圆角的矩形直通为单个图元（本身就是不透明深度通道的候选）。
+    #[test]
+    fn test_paint_quad_opaque_rectangle_passthrough() {
+        let mut cx = TestAppContext::single();
+        let quads = painted_quads(&mut cx, |window| {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(100.), px(50.)),
+                },
+                opaque_red(),
+            ));
+        });
+        assert_eq!(quads.len(), 1, "实心直角矩形不应拆分");
+    }
+
+    /// 圆角矩形拆成「实心内部 + 四条边带」：内部无圆角无边框（进不透明通道），
+    /// 边带保留原圆角、按边带裁剪。
+    #[test]
+    fn test_paint_quad_splits_rounded_rectangle_into_interior_and_strips() {
+        let mut cx = TestAppContext::single();
+        let quads = painted_quads(&mut cx, |window| {
+            window.paint_quad(quad(
+                Bounds {
+                    origin: point(px(10.), px(10.)),
+                    size: size(px(100.), px(60.)),
+                },
+                px(8.),
+                opaque_red(),
+                px(0.),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
+        });
+        assert_eq!(quads.len(), 5, "一个内部 + 四条边带");
+        assert_eq!(quads[0].corner_radii, Corners::default(), "内部不应带圆角");
+        assert_eq!(quads[0].border_widths, Edges::default(), "内部不应带边框");
+        assert!(
+            quads[1..]
+                .iter()
+                .all(|q| q.corner_radii != Corners::default()),
+            "边带应保留原圆角"
+        );
+        let interior_mask = quads[0].content_mask.bounds;
+        let outer = quads[1].bounds;
+        assert!(
+            interior_mask.origin.x > outer.origin.x
+                && interior_mask.origin.y > outer.origin.y
+                && interior_mask.right() < outer.right()
+                && interior_mask.bottom() < outer.bottom(),
+            "内部图元的蒙版应严格落在原矩形之内（边界仍属原矩形）"
+        );
+    }
+
+    /// 无填充的纯直角不透明边框：边带退化为边框色的实心矩形（不继承边框宽度）。
+    #[test]
+    fn test_paint_quad_plain_border_strips_become_border_colored() {
+        let mut cx = TestAppContext::single();
+        let quads = painted_quads(&mut cx, |window| {
+            window.paint_quad(outline(
+                Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(100.), px(60.)),
+                },
+                opaque_red(),
+                BorderStyle::Solid,
+            ));
+        });
+        assert_eq!(quads.len(), 4, "四条边框边带");
+        for quad in &quads {
+            assert_eq!(quad.border_widths, Edges::default(), "边带不应再带边框宽度");
+            assert!(
+                matches!(quad.background.tag, BackgroundTag::Solid)
+                    && quad.background.solid == opaque_red(),
+                "边带应是不透明的边框色"
+            );
+        }
+    }
+
+    /// 无填充无边框的完全透明四边形不落任何图元。
+    #[test]
+    fn test_paint_quad_fully_transparent_is_noop() {
+        let mut cx = TestAppContext::single();
+        let quads = painted_quads(&mut cx, |window| {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(100.), px(50.)),
+                },
+                transparent_black(),
+            ));
+        });
+        assert!(quads.is_empty(), "完全透明不应提交任何四边形");
     }
 }

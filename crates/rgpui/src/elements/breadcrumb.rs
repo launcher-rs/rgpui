@@ -61,7 +61,6 @@ impl Styled for Breadcrumb {
 impl RenderOnce for Breadcrumb {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
-        let accent = theme.tokens.accent.color;
         let muted_foreground = theme.tokens.muted_foreground.color;
         let user_style = self.style;
         let last = self.items.len().saturating_sub(1);
@@ -76,7 +75,11 @@ impl RenderOnce for Breadcrumb {
                 let label = div()
                     .id(ix)
                     .text_sm()
-                    .text_color(if is_current { accent } else { muted_foreground })
+                    .text_color(if is_current {
+                        theme.foreground
+                    } else {
+                        muted_foreground
+                    })
                     .child(item.label.clone());
                 let label = match item.on_click {
                     Some(cb) if !is_current => label

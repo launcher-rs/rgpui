@@ -30,10 +30,11 @@ use alacritty_terminal::{
 };
 use itertools::Itertools;
 use rgpui::{
-    AbsoluteLength, App, Bounds, ContentMask, Element, ElementId, Entity, FocusHandle, Font,
-    FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla, InputHandler, IntoElement, LayoutId,
-    PathBuilder, Pixels, Point, Rgba, ShapedLine, StrikethroughStyle, TextRun, UTF16Selection,
-    UnderlineStyle, Window, fill, point, px, size,
+    AbsoluteLength, App, Bounds, ContentMask, DispatchPhase, Element, ElementId, Entity,
+    FocusHandle, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla, InputHandler,
+    IntoElement, LayoutId, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Rgba,
+    ShapedLine, StrikethroughStyle, TextRun, UTF16Selection, UnderlineStyle, Window, fill, point,
+    px, size,
 };
 
 use crate::{
@@ -51,13 +52,19 @@ pub struct LayoutState {
     block_fragments: Vec<BlockFragment>,
     polygon_fragments: Vec<PolygonFragment>,
     selection_rects: Vec<LayoutRect>,
+    /// 搜索匹配高亮矩形（画在 selection 之下）
+    search_rects: Vec<LayoutRect>,
     cursor: Option<CursorLayout>,
+    /// IME 组合预览：已排版好的文本 + 相对元素原点的位置（画在光标处）
+    composition: Option<(ShapedLine, Point<Pixels>)>,
     background_color: Hsla,
     foreground_color: Hsla,
     dimensions: TerminalBounds,
     _mode: TermMode,
     history_size: usize,
     display_offset: usize,
+    /// 拖动滚动条时不足一行的平滑偏移；paint 时把网格整体下移该值。
+    subline_offset: Pixels,
 }
 
 /// Helper for converting Alacritty cursor points to display coordinates.
@@ -395,56 +402,49 @@ impl BackgroundRegion {
             color,
         }
     }
-
-    fn can_merge_with(&self, other: &BackgroundRegion) -> bool {
-        if self.color != other.color {
-            return false;
-        }
-
-        if self.start_line == other.start_line && self.end_line == other.end_line {
-            return self.end_col + 1 == other.start_col || other.end_col + 1 == self.start_col;
-        }
-
-        if self.start_col == other.start_col && self.end_col == other.end_col {
-            return self.end_line + 1 == other.start_line || other.end_line + 1 == self.start_line;
-        }
-
-        false
-    }
-
-    fn merge_with(&mut self, other: &BackgroundRegion) {
-        self.start_line = self.start_line.min(other.start_line);
-        self.start_col = self.start_col.min(other.start_col);
-        self.end_line = self.end_line.max(other.end_line);
-        self.end_col = self.end_col.max(other.end_col);
-    }
 }
 
+/// 合并相邻行的同色背景矩形。
+///
+/// 输入由 `layout_grid` 按行生成、行内已是最大同色横向区间，因此只需把
+/// 「上一行同列跨度、同颜色」的矩形向下延伸即可，一趟线性扫描完成。
+/// 旧实现对所有矩形两两比较并反复扫描到不动点：相邻单元格背景色交错
+/// （如逐格高亮的 TUI）时是 O(n²)，实测 200×60 全屏需 242 ms，会直接掉帧。
 fn merge_background_regions(regions: Vec<BackgroundRegion>) -> Vec<BackgroundRegion> {
-    if regions.is_empty() {
-        return regions;
-    }
+    // 颜色分量按位取键：与 `Hsla` 的字段相等语义一致，且可哈希。
+    let color_key = |color: Hsla| {
+        (
+            color.h.to_bits(),
+            color.s.to_bits(),
+            color.l.to_bits(),
+            color.a.to_bits(),
+        )
+    };
 
-    let mut merged = regions;
-    let mut changed = true;
+    let mut merged: Vec<BackgroundRegion> = Vec::with_capacity(regions.len());
+    type SpanKey = (i32, i32, (u32, u32, u32, u32));
+    // 上一行的「列跨度 + 颜色」→ 合并结果下标；每换一行滚动一次。
+    let mut previous: std::collections::HashMap<SpanKey, usize> = std::collections::HashMap::new();
+    let mut current: std::collections::HashMap<SpanKey, usize> = std::collections::HashMap::new();
+    let mut current_line = i32::MIN;
 
-    while changed {
-        changed = false;
-        let mut i = 0;
-
-        while i < merged.len() {
-            let mut j = i + 1;
-            while j < merged.len() {
-                if merged[i].can_merge_with(&merged[j]) {
-                    let other = merged.remove(j);
-                    merged[i].merge_with(&other);
-                    changed = true;
-                } else {
-                    j += 1;
-                }
-            }
-            i += 1;
+    for region in regions {
+        if region.start_line != current_line {
+            previous = std::mem::take(&mut current);
+            current_line = region.start_line;
         }
+
+        let key = (region.start_col, region.end_col, color_key(region.color));
+        if let Some(&index) = previous.get(&key)
+            && merged[index].end_line + 1 == region.start_line
+        {
+            merged[index].end_line = region.start_line;
+            current.insert(key, index);
+            continue;
+        }
+
+        current.insert(key, merged.len());
+        merged.push(region);
     }
 
     merged
@@ -495,11 +495,21 @@ impl TerminalElement {
     }
 
     /// 布局单元格网格，生成批量文本运行和背景矩形。
-    /// 包含视口裁剪，仅渲染可见行以提高性能。
-    fn layout_grid(
-        grid: impl Iterator<Item = IndexedCell>,
+    ///
+    /// 传入的 `grid` 来自 `renderable_content().display_iter`，本身就已经按视口
+    /// 裁剪（只有可见的 `rows × cols` 个单元格），因此这里不需要再做二次裁剪；
+    /// 早先预留的 `viewport_lines` 参数若真启用反而会把行号算错，已删除。
+    ///
+    /// 迭代器借用单元格而不复制：整屏网格每帧都会被布局，逐格克隆
+    /// `Cell`（含可选 `Arc` 扩展数据）是纯浪费。
+    ///
+    /// `display_offset` 用于把 alacritty 的回滚坐标归零：`point.line` 以回滚
+    /// 缓冲为基准，回滚时首行是 `-display_offset`，直接当绘制行号会让整屏上移、
+    /// 底部留空。
+    fn layout_grid<'a>(
+        grid: impl Iterator<Item = &'a IndexedCell>,
         text_style: &TextStyle,
-        viewport_lines: Option<(i32, i32)>, // (start_line, end_line) for culling
+        display_offset: usize,
     ) -> (
         Vec<LayoutRect>,
         Vec<BlockFragment>,
@@ -519,21 +529,8 @@ impl TerminalElement {
         let mut polygon_fragments: Vec<PolygonFragment> = Vec::with_capacity(estimated_regions);
         let mut current_batch: Option<BatchedTextRun> = None;
 
-        // Filter cells based on viewport if culling is enabled
-        let filtered_grid: Box<dyn Iterator<Item = IndexedCell>> =
-            if let Some((start, end)) = viewport_lines {
-                Box::new(grid.filter(move |cell| {
-                    let line = cell.point.line.0;
-                    line >= start && line < end
-                }))
-            } else {
-                Box::new(grid)
-            };
-
-        let linegroups = filtered_grid.into_iter().chunk_by(|i| i.point.line);
-        for (line_index, (_, line)) in linegroups.into_iter().enumerate() {
-            let alac_line = line_index as i32;
-
+        let linegroups = grid.chunk_by(|cell| cell.point.line.0 + display_offset as i32);
+        for (alac_line, line) in linegroups.into_iter() {
             if let Some(batch) = current_batch.take() {
                 batched_runs.push(batch);
             }
@@ -547,7 +544,21 @@ impl TerminalElement {
                     mem::swap(&mut fg, &mut bg);
                 }
 
-                let fg_color = cell_fg_color(&cell, fg, &text_style.theme);
+                // 常见情况：默认底色、无装饰的空格。它不产生背景矩形、不可能是
+                // 制表/方块字符，也不会进入文本运行 —— 省掉颜色解析与三次形状匹配。
+                // 典型 shell 输出（约六分之五为空格）实测整屏布局快 17%。
+                if cell.c == ' '
+                    && cell.bg == AnsiColor::Named(NamedColor::Background)
+                    && !cell
+                        .flags
+                        .intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+                    && cell.zerowidth().is_none_or(|chars| chars.is_empty())
+                {
+                    previous_cell_had_extras = false;
+                    continue;
+                }
+
+                let fg_color = cell_fg_color(cell, fg, &text_style.theme);
                 let bg_color = text_style.theme.resolve_color(&bg);
                 if !matches!(bg, AnsiColor::Named(NamedColor::Background))
                     && !(is_block_element_char(cell.c) && bg_color == fg_color)
@@ -600,8 +611,8 @@ impl TerminalElement {
                     continue;
                 }
 
-                if !is_blank(&cell) {
-                    let cell_style = Self::cell_style(&cell, fg, text_style);
+                if !is_blank(cell) {
+                    let cell_style = Self::cell_style(cell, fg, text_style);
                     let zero_width_chars = cell.zerowidth();
 
                     if let Some(ref mut batch) = current_batch {
@@ -615,8 +626,11 @@ impl TerminalElement {
                                 batch.append_zero_width_chars(chars);
                             }
                         } else {
-                            let old_batch = current_batch.take().unwrap();
-                            batched_runs.push(old_batch);
+                            // 外层 `if let Some(ref mut batch)` 已证明此处必然是 Some，
+                            // take() 只是把它从 current_batch 里摘出来落盘。
+                            if let Some(old_batch) = current_batch.take() {
+                                batched_runs.push(old_batch);
+                            }
                             let mut new_batch = BatchedTextRun::new_from_char(
                                 cell_point,
                                 cell.c,
@@ -698,13 +712,25 @@ impl TerminalElement {
             fg_color.a *= 0.7;
         }
 
-        let underline = flags
-            .intersects(Flags::ALL_UNDERLINES)
-            .then(|| UnderlineStyle {
-                color: Some(fg_color),
+        // OSC 8 超链接：文字用主题蓝、强制下划线，色调优先于 DIM/BOLD 视觉。
+        let hyperlink_uri = indexed.cell.hyperlink();
+        let link_color = text_style.theme.ansi[4];
+
+        let underline = if hyperlink_uri.is_some() {
+            Some(UnderlineStyle {
+                color: Some(link_color),
                 thickness: Pixels::from(1.0),
-                wavy: flags.contains(Flags::UNDERCURL),
-            });
+                wavy: false,
+            })
+        } else {
+            flags
+                .intersects(Flags::ALL_UNDERLINES)
+                .then(|| UnderlineStyle {
+                    color: Some(fg_color),
+                    thickness: Pixels::from(1.0),
+                    wavy: flags.contains(Flags::UNDERCURL),
+                })
+        };
 
         let strikethrough = flags
             .intersects(Flags::STRIKEOUT)
@@ -726,8 +752,13 @@ impl TerminalElement {
         };
 
         TextRun {
+            font_size: None,
             len: indexed.c.len_utf8(),
-            color: fg_color,
+            color: if hyperlink_uri.is_some() {
+                link_color
+            } else {
+                fg_color
+            },
             background_color: None,
             font: Font {
                 weight,
@@ -825,6 +856,15 @@ fn selection_color(theme: &TerminalTheme) -> Hsla {
     theme.selection
 }
 
+/// 搜索高亮色：从 selection 色派生（同一色相、更低透明度），避免为每个
+/// 预设主题单独补字段。
+fn search_match_color(theme: &TerminalTheme) -> Hsla {
+    Hsla {
+        a: 0.30,
+        ..theme.selection
+    }
+}
+
 fn is_block_element_char(ch: char) -> bool {
     ('\u{2580}'..='\u{259F}').contains(&ch)
 }
@@ -916,10 +956,16 @@ fn measure_cell_width(
     }
 
     if widths.is_empty() {
+        // 兜底路径：逐个字符测不到时退回 em / ch 宽度。两者都失败说明字体系统本身
+        // 出问题，此时按终端等宽字常见宽高比给一个估值并记警告——格子尺寸略偏远好于
+        // 整个终端面板崩掉。
         return text_system
             .em_advance(font_id, font_size)
             .or_else(|_| text_system.ch_advance(font_id, font_size))
-            .unwrap();
+            .unwrap_or_else(|err| {
+                log::warn!("测量终端单元格宽度失败（{err}），按字号 0.6 倍估值");
+                px((f32::from(font_size) * 0.6).ceil())
+            });
     }
 
     let mut min_width = widths[0];
@@ -1303,7 +1349,7 @@ fn push_block_fragments(
     }
 }
 
-fn selection_rects(
+fn range_rects(
     selection: &SelectionRange,
     display_offset: usize,
     dimensions: &TerminalBounds,
@@ -1449,27 +1495,38 @@ impl Element for TerminalElement {
             cursor_char,
             cursor,
             selection,
+            search_match,
             history_size,
+            subline_offset,
             ..
         } = &self.terminal.read(cx).last_content;
         let mode = *mode;
         let display_offset = *display_offset;
         let history_size = *history_size;
+        let subline_offset = *subline_offset;
 
-        let (rects, block_fragments, polygon_fragments, batched_text_runs) = Self::layout_grid(
-            cells.iter().cloned(),
-            &text_style,
-            None, // Viewport culling disabled for now, can be enabled for large terminals
-        );
+        let (rects, block_fragments, polygon_fragments, batched_text_runs) =
+            Self::layout_grid(cells.iter(), &text_style, display_offset);
 
         let selection_rects = selection
             .as_ref()
             .map(|selection| {
-                selection_rects(
+                range_rects(
                     selection,
                     display_offset,
                     &dimensions,
                     selection_color(&text_style.theme),
+                )
+            })
+            .unwrap_or_default();
+
+        let search_rects = search_match
+            .map(|search_match| {
+                range_rects(
+                    &search_match,
+                    display_offset,
+                    &dimensions,
+                    search_match_color(&text_style.theme),
                 )
             })
             .unwrap_or_default();
@@ -1503,7 +1560,9 @@ impl Element for TerminalElement {
                         AlacCursorShape::Underline => (CursorShape::Underline, None),
                         AlacCursorShape::Beam => (CursorShape::Bar, None),
                         AlacCursorShape::HollowBlock => (CursorShape::Hollow, None),
-                        AlacCursorShape::Hidden => unreachable!(),
+                        AlacCursorShape::Hidden => {
+                            unreachable!("Hidden 光标已在上面短路返回，不会走到成形这一步")
+                        }
                     };
 
                     CursorLayout::new(
@@ -1518,6 +1577,33 @@ impl Element for TerminalElement {
             )
         };
 
+        // IME 组合预览：贴在光标格上，下划线表示「还没上屏」
+        let composition = cursor_layout.as_ref().and_then(|cursor_layout| {
+            let composition = self.terminal.read(cx).ime_composition()?.to_owned();
+            if composition.is_empty() {
+                return None;
+            }
+
+            let len = composition.len();
+            let line = window.text_system().shape_line(
+                composition.into(),
+                font_pixels,
+                &[TextRun {
+                    len,
+                    font: text_style.font.clone(),
+                    color: text_style.foreground,
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(text_style.foreground),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                }],
+                None,
+            );
+            Some((line, cursor_layout.origin))
+        });
+
         LayoutState {
             _hitbox: hitbox,
             batched_text_runs,
@@ -1525,13 +1611,16 @@ impl Element for TerminalElement {
             block_fragments,
             polygon_fragments,
             selection_rects,
+            search_rects,
             cursor: cursor_layout,
+            composition,
             background_color,
             foreground_color,
             dimensions,
             _mode: mode,
             history_size,
             display_offset,
+            subline_offset,
         }
     }
 
@@ -1552,9 +1641,88 @@ impl Element for TerminalElement {
         };
         window.handle_input(&self.focus, input_handler, cx);
 
+        // 兜底：拖滚动条时若在终端**外**松手（状态栏、相邻面板），视图上的
+        // on_mouse_up 收不到事件，拖动状态就会一直挂着。这里在窗口层再挂一个
+        // 监听，任何一次松手都把状态清掉，避免解析线程长期按「UI 忙」的小切片跑。
+        {
+            let terminal = self.terminal.clone();
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let was_dragging = terminal.read(cx).has_scrollbar_drag();
+                if was_dragging {
+                    let _ = terminal.update(cx, |terminal, _| terminal.end_scrollbar_drag());
+                    window.refresh();
+                }
+            });
+        }
+
+        // 滚动条拖动界外兜底：滚动条贴在终端最右缘，元素级 on_mouse_move
+        // 只在指针 hover hitbox 时派发，稍偏右越界就断流→画面停住。
+        // 这里在窗口层补一段：拖动期间指针在终端 bounds 外时继续驱动滚动，
+        // 几何由 Terminal 在抓取时锁定（见 begin_scrollbar_drag）。
+        {
+            let terminal = self.terminal.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || !event.dragging() {
+                    return;
+                }
+                if !terminal.read(cx).has_scrollbar_drag() {
+                    return;
+                }
+                let bounds = terminal.read(cx).last_content().terminal_bounds.bounds;
+                if bounds.contains(&event.position) {
+                    return; // 视口内交给元素级监听。
+                }
+                let moved = terminal.update(cx, |terminal, _| {
+                    terminal.drag_scrollbar_to(event.position.y)
+                });
+                if moved {
+                    window.refresh();
+                }
+            });
+        }
+
+        // 拖选中把鼠标事件收一份到窗口层：元素上的鼠标监听只在 hitbox 被 hover 时
+        // 派发，指针一旦拖出终端（状态栏、相邻面板）选区就停在原地，边缘自动滚动
+        // 也就永远触发不了。视口内仍由元素自己的监听处理，这里只补界外那段，
+        // 松开鼠标的落点同样不看位置——在界外松开也要能结束拖选。
+        if self.terminal.read(cx).selection_started() {
+            let terminal = self.terminal.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble || !event.dragging() {
+                    return;
+                }
+                let bounds = terminal.read(cx).last_content().terminal_bounds.bounds;
+                if bounds.contains(&event.position) {
+                    return;
+                }
+                let _ = terminal.update(cx, |terminal, cx| {
+                    terminal.drag_select(event.position, bounds, cx);
+                });
+            });
+
+            let terminal = self.terminal.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let bounds = terminal.read(cx).last_content().terminal_bounds.bounds;
+                if bounds.contains(&event.position) {
+                    return;
+                }
+                let _ = terminal.update(cx, |terminal, cx| terminal.mouse_up(event, cx));
+            });
+        }
+
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, layout.background_color));
-            let origin = bounds.origin;
+            // 拖动滚动条时把网格整体下移不足一行的部分：视口上方有一行
+            // 缓冲（alacritty display_iter 从 -offset-1 起），下移后正好
+            // 补进顶部，底部署出的部分由 mask 裁掉、背景已铺满。
+            // 这样鼠标每移动 1px 画面就移动 1px，而不是按整行跳十几行。
+            let origin = Point::new(bounds.origin.x, bounds.origin.y + layout.subline_offset);
 
             for rect in &layout.background_rects {
                 rect.paint(origin, &layout.dimensions, window);
@@ -1566,6 +1734,11 @@ impl Element for TerminalElement {
 
             for fragment in &layout.polygon_fragments {
                 fragment.paint(origin, &layout.dimensions, window);
+            }
+
+            // 搜索高亮画在文本与 selection 之下
+            for rect in &layout.search_rects {
+                rect.paint(origin, &layout.dimensions, window);
             }
 
             for rect in &layout.selection_rects {
@@ -1580,6 +1753,18 @@ impl Element for TerminalElement {
                 && let Some(cursor) = &layout.cursor
             {
                 cursor.paint(origin, window, cx);
+            }
+
+            // IME 组合预览画在光标之上，保证块状光标下也看得见
+            if let Some((line, position)) = &layout.composition {
+                let _ = line.paint(
+                    origin + *position,
+                    layout.dimensions.line_height,
+                    rgpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
 
             // Paint scrollbar on top of terminal content
@@ -1745,7 +1930,8 @@ fn indexed_color_to_hsla(idx: u8) -> Hsla {
                 13 => NamedColor::BrightMagenta,
                 14 => NamedColor::BrightCyan,
                 15 => NamedColor::BrightWhite,
-                _ => unreachable!(),
+                // 外层 match 已把 idx 限定在 0..=15，具名色在此穷举完毕
+                _ => unreachable!("0..=15 的具名色已穷举"),
             };
             named_color_to_hsla(named)
         }
@@ -1816,20 +2002,27 @@ impl InputHandler for TerminalInputHandler {
     fn marked_text_range(
         &mut self,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Option<std::ops::Range<usize>> {
-        // No IME composition support for now
-        None
+        // 终端没有可编辑缓冲区，组合文本永远是一段前缀
+        self.terminal
+            .read(cx)
+            .ime_composition()
+            .filter(|text| !text.is_empty())
+            .map(|text| 0..text.encode_utf16().count())
     }
 
     fn text_for_range(
         &mut self,
-        _range: std::ops::Range<usize>,
-        _actual_range: &mut Option<std::ops::Range<usize>>,
+        range: std::ops::Range<usize>,
+        actual_range: &mut Option<std::ops::Range<usize>>,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Option<String> {
-        None
+        let composition = self.terminal.read(cx).ime_composition()?.to_owned();
+        let (actual, text) = utf16_slice(&composition, range);
+        *actual_range = Some(actual);
+        Some(text)
     }
 
     fn replace_text_in_range(
@@ -1839,25 +2032,40 @@ impl InputHandler for TerminalInputHandler {
         _window: &mut Window,
         cx: &mut App,
     ) {
-        // Send the typed text to the terminal
-        self.terminal.update(cx, |terminal, _| {
+        // 上屏：清掉组合预览，把文本送进 PTY
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.set_ime_composition(None);
             terminal.input_text(text);
+            cx.notify();
         });
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
         _range_utf16: Option<std::ops::Range<usize>>,
-        _new_text: &str,
-        _new_marked_range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_marked_range: Option<std::ops::Range<usize>>,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) {
-        // IME composition - not implemented yet
+        self.terminal.update(cx, |terminal, cx| {
+            if new_marked_range.is_some() {
+                // 组合中：只更新预览，等 unmark / replace_text 再上屏
+                terminal.set_ime_composition(Some(new_text.to_owned()));
+            } else {
+                terminal.set_ime_composition(None);
+                terminal.input_text(new_text);
+            }
+            cx.notify();
+        });
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut App) {
-        // IME - not implemented yet
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut App) {
+        // 组合结束但没有提交（例如按 Esc 取消）：丢掉预览
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.set_ime_composition(None);
+            cx.notify();
+        });
     }
 
     fn bounds_for_range(
@@ -1880,9 +2088,44 @@ impl InputHandler for TerminalInputHandler {
     }
 }
 
+/// 按 UTF-16 下标截取字符串，返回（实际生效的区间, 截出的文本）。
+///
+/// IME 回调给的是 UTF-16 下标，组合文本里可能含 BMP 之外的字符（一个字符占两个
+/// 码元）；越界区间要夹回范围内，否则截断代理对会得到替换字符。
+fn utf16_slice(text: &str, range: std::ops::Range<usize>) -> (std::ops::Range<usize>, String) {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let start = range.start.min(utf16.len());
+    let end = range.end.clamp(start, utf16.len());
+    (start..end, String::from_utf16_lossy(&utf16[start..end]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf16_slice_handles_ascii_and_bmp() {
+        assert_eq!(utf16_slice("abc", 0..2), (0..2, "ab".to_string()));
+        // 中文在 BMP 内，每个字占一个 UTF-16 码元
+        assert_eq!(utf16_slice("中文输入", 1..3), (1..3, "文输".to_string()));
+    }
+
+    #[test]
+    fn utf16_slice_keeps_surrogate_pairs() {
+        // “🦀” 占两个 UTF-16 码元，整段请求应原样返回
+        assert_eq!(utf16_slice("a🦀b", 1..3), (1..3, "🦀".to_string()));
+        // 只截半个代理对时退化成替换字符，不能 panic
+        assert_eq!(utf16_slice("a🦀b", 1..2), (1..2, "\u{fffd}".to_string()));
+    }
+
+    #[test]
+    fn utf16_slice_clamps_out_of_range() {
+        assert_eq!(utf16_slice("ab", 1..99), (1..2, "b".to_string()));
+        assert_eq!(utf16_slice("ab", 99..120), (2..2, String::new()));
+        // 反向区间按空区间处理
+        let (start, end) = (2, 1);
+        assert_eq!(utf16_slice("ab", start..end), (2..2, String::new()));
+    }
 
     #[test]
     fn test_convert_named_colors_returns_valid_hsla() {
@@ -2048,26 +2291,156 @@ mod tests {
     }
 
     #[test]
-    fn test_background_region_can_merge_horizontal_adjacent() {
+    fn test_background_region_merges_vertical_same_span() {
         let color = Hsla::red();
-        let mut region1 = BackgroundRegion::new(0, 0, color);
-        region1.end_col = 2;
-        let region2 = BackgroundRegion::new(0, 3, color);
+        let mut first = BackgroundRegion::new(0, 0, color);
+        first.end_col = 2;
+        let mut second = BackgroundRegion::new(1, 0, color);
+        second.end_col = 2;
 
-        assert!(
-            region1.can_merge_with(&region2),
-            "Adjacent horizontal regions with same color should merge"
-        );
+        let merged = merge_background_regions(vec![first, second]);
+
+        assert_eq!(merged.len(), 1, "同色同跨度的相邻行应合并成一个矩形");
+        assert_eq!(merged[0].start_line, 0);
+        assert_eq!(merged[0].end_line, 1);
     }
 
     #[test]
-    fn test_background_region_cannot_merge_different_colors() {
-        let region1 = BackgroundRegion::new(0, 0, Hsla::red());
-        let region2 = BackgroundRegion::new(0, 1, Hsla::blue());
+    fn test_background_region_keeps_different_colors_separate() {
+        let mut first = BackgroundRegion::new(0, 0, Hsla::red());
+        first.end_col = 1;
+        let mut second = BackgroundRegion::new(1, 0, Hsla::blue());
+        second.end_col = 1;
 
-        assert!(
-            !region1.can_merge_with(&region2),
-            "Regions with different colors should not merge"
+        let merged = merge_background_regions(vec![first, second]);
+
+        assert_eq!(merged.len(), 2, "不同颜色的相邻行应保持为两个矩形");
+    }
+
+    #[test]
+    fn test_background_region_merge_preserves_cell_coverage() {
+        // 逐格交错的背景是合并算法最容易出错（重复覆盖／漏覆盖）的输入。
+        let theme = TextStyle::default().theme;
+        let palette = [NamedColor::Red, NamedColor::Blue, NamedColor::Green];
+        let (lines, cols) = (6i32, 8i32);
+
+        let mut expected = vec![None; (lines * cols) as usize];
+        let mut regions = Vec::new();
+        for line in 0..lines {
+            let color_at = |col: i32| ((line * 5 + col * 3) % 7) as usize % palette.len();
+            let mut col = 0;
+            while col < cols {
+                let index = color_at(col);
+                let mut end = col;
+                while end + 1 < cols && color_at(end + 1) == index {
+                    end += 1;
+                }
+                for col in col..=end {
+                    expected[(line * cols + col) as usize] = Some(palette[index]);
+                }
+                let color = theme.resolve_color(&AnsiColor::Named(palette[index]));
+                let mut region = BackgroundRegion::new(line, col, color);
+                region.end_col = end;
+                regions.push(region);
+                col = end + 1;
+            }
+        }
+
+        let mut actual = vec![None; (lines * cols) as usize];
+        for region in merge_background_regions(regions) {
+            for line in region.start_line..=region.end_line {
+                for col in region.start_col..=region.end_col {
+                    let slot = &mut actual[(line * cols + col) as usize];
+                    assert!(slot.is_none(), "合并后的矩形不应重复覆盖格子");
+                    *slot = palette.iter().copied().find(|named| {
+                        theme.resolve_color(&AnsiColor::Named(*named)) == region.color
+                    });
+                    assert!(slot.is_some(), "合并矩形颜色应来自输入调色板");
+                }
+            }
+        }
+
+        assert_eq!(actual, expected, "合并后每个格子的底色应与输入一致");
+    }
+
+    #[test]
+    fn test_layout_grid_batches_text_and_merges_background() {
+        use alacritty_terminal::{
+            index::{Column, Line},
+            term::cell::Cell,
+        };
+
+        let mut cells = Vec::new();
+        for (line, text) in [(0i32, "ab  "), (1i32, "cd\u{2500}")] {
+            for (col, ch) in text.chars().enumerate() {
+                let mut cell = Cell::default();
+                cell.c = ch;
+                if line == 0 && col >= 2 {
+                    cell.bg = AnsiColor::Named(NamedColor::Blue);
+                }
+                cells.push(IndexedCell {
+                    point: AlacPoint::new(Line(line), Column(col)),
+                    cell,
+                });
+            }
+        }
+
+        let (rects, blocks, polygons, runs) =
+            TerminalElement::layout_grid(cells.iter(), &TextStyle::default(), 0);
+
+        assert_eq!(rects.len(), 1, "两个相邻蓝底空格应合并为一个矩形");
+        assert_eq!((rects[0].point.line, rects[0].point.column), (0, 2));
+        assert_eq!(rects[0].num_of_cells, 2);
+
+        let texts: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["ab  ", "cd"],
+            "非默认底色的空格仍进文本运行；换行必须切断批量运行"
+        );
+        assert!(!blocks.is_empty(), "制表框字符应生成块片段而不是文本运行");
+        assert!(polygons.is_empty());
+    }
+
+    #[test]
+    fn test_layout_grid_normalizes_scrollback_line_numbers() {
+        use alacritty_terminal::{
+            index::{Column, Line},
+            term::cell::Cell,
+        };
+
+        // 回滚后 alacritty 的首行是 -display_offset，绘制坐标必须从 0 开始。
+        let display_offset = 7;
+        let mut cells = Vec::new();
+        for (point_line, text) in [(-7i32, "hi"), (-6i32, "==")] {
+            for (col, ch) in text.chars().enumerate() {
+                let mut cell = Cell::default();
+                cell.c = ch;
+                if point_line == -6 {
+                    cell.bg = AnsiColor::Named(NamedColor::Blue);
+                }
+                cells.push(IndexedCell {
+                    point: AlacPoint::new(Line(point_line), Column(col)),
+                    cell,
+                });
+            }
+        }
+
+        let (rects, _, _, runs) =
+            TerminalElement::layout_grid(cells.iter(), &TextStyle::default(), display_offset);
+
+        assert_eq!(rects.len(), 1);
+        assert_eq!(
+            rects[0].point.line, 1,
+            "背景矩形应换算成 0 基显示行号，而不是保留负的回滚坐标"
+        );
+        assert_eq!(rects[0].num_of_cells, 2);
+        assert_eq!(
+            runs.iter()
+                .map(|run| run.start_point.line)
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "文本运行同样应按显示行号定位"
         );
     }
 

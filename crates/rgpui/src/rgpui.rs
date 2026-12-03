@@ -26,7 +26,13 @@
 #![warn(missing_docs)]
 #![allow(clippy::type_complexity)] // 回调在 RGPUI 中大量使用，类型复杂度检查不适用
 #![allow(clippy::collapsible_else_if)] // 平台特定代码中可能产生误报
-#![allow(unused_mut)] // 平台特定代码中可能产生误报
+#![allow(unused_mut)]
+// 平台特定代码中可能产生误报
+// 生产代码全量封死 `unwrap` / `expect` / `panic!`（第十六批完成的终态）：
+// 可恢复错误显式处理，内部不变量收敛到 `invariant` / `invariant_result` 助手，
+// 契约要求 panic 的位置就近写 `#[allow(clippy::panic)]` + reason。
+// 测试代码由根目录 `clippy.toml` 的 `allow-*-in-tests` 放行，不受此属性影响。
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 /// 将自身 crate 重导出为 `rgpui`，使得宏展开时能正确引用
 extern crate self as rgpui;
@@ -40,6 +46,10 @@ pub static GPUI_MANIFEST_DIR: &'static str = env!("CARGO_MANIFEST_DIR");
 /// Action 系统 - 定义用户交互动作的序列化与分发机制
 #[macro_use]
 mod action;
+
+/// 命令注册表 - 在 Action 之上附加 UI 元数据，供功能区/命令面板/CLI/MCP 按 id 统一分发
+/// （核心，无 feature 门控：它是 UI 与外部自动化的共同底座）
+pub mod commands;
 
 /// 应用核心模块 - 包含 App 主结构体、Context、EntityMap 等
 mod app;
@@ -75,6 +85,8 @@ pub mod theme;
 
 /// 组件文本类型 - 轻量文本封装，供组件库使用
 pub mod component_text;
+/// 重导出命令注册表类型（核心 API）
+pub use commands::{CommandDescriptor, CommandRegistry};
 /// 重导出组件文本类型
 pub use component_text::{ComponentText, ComponentTextViewStyle};
 
@@ -135,6 +147,9 @@ mod keymap;
 /// 路径构建器 - 链式调用构建路径字符串的工具
 mod path_builder;
 
+/// 路径环绕数分桶 - Slug 式逐像素覆盖的 CPU 预处理（分桶成瓦片 + backdrop）
+mod path_winding;
+
 /// 性能基准测试工具 - 提供帧率和渲染性能的基准测试支持
 pub mod perf;
 
@@ -147,9 +162,17 @@ pub mod prelude;
 /// 性能分析工具 - 任务计时和线程性能追踪
 pub mod profiler;
 
-/// 优先级队列 - Windows/Linux/WASM 平台下的异步消息队列
-#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
+/// 优先级队列 - Windows/Linux/macOS/WASM 平台下的异步消息队列
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "macos",
+    target_family = "wasm"
+))]
 pub mod queue;
+
+/// 显式状态机原语：`Attempt` 栅栏令牌
+pub mod machine;
 
 mod rgpui_util;
 
@@ -187,7 +210,9 @@ pub mod runtime_stats;
 mod taffy;
 
 /// 测试支持模块 - 提供测试用的 mock 上下文和工具
+// 测试支撑模块：断言失败就该炸（同 clippy.toml 测试放行口径）
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub mod test;
 
 /// 文本系统 - 文本排版、字体管理和 GPU 文本渲染管线
@@ -220,6 +245,10 @@ pub mod input_ui;
 mod init;
 pub use init::init_all;
 
+/// 日志模块 - 提供 stderr 日志输出器的初始化入口
+mod logging;
+pub use logging::init_logging;
+
 /// 索引路径 - 列表/表格中用于定位节、行、列的索引
 pub mod index_path;
 
@@ -234,6 +263,73 @@ pub mod tabs;
 
 /// 标题栏子系统 - 自定义标题栏、窗口控制按钮与客户端装饰边框
 pub mod title_bar;
+
+#[cfg(feature = "ribbon")]
+pub mod backstage;
+#[cfg(feature = "ribbon")]
+pub mod keytips;
+#[cfg(feature = "ribbon")]
+pub mod mini_toolbar;
+#[cfg(feature = "ribbon")]
+pub mod qat;
+/// Ribbon 套件基座：Ribbon + 按键提示 + 快速访问工具栏 + 迷你工具栏 + 应用菜单，
+/// 由 `ribbon` feature 门控（普通应用不开启时不参与编译）。
+#[cfg(feature = "ribbon")]
+pub mod ribbon;
+
+#[cfg(feature = "viewport")]
+pub mod guides;
+/// 画布对象工具：选区手柄 / 缩放 / 旋转 / 对齐分布，由 `viewport` feature 门控。
+#[cfg(feature = "viewport")]
+pub mod object_toolkit;
+/// 视口与标尺基座：画布视口 + 刻度/对齐参考线，由 `viewport` feature 门控。
+#[cfg(feature = "viewport")]
+pub mod viewport;
+
+/// 电子表格基座：公式栏（名称框 + fx + 公式输入），由 `spreadsheet` feature 门控。
+#[cfg(feature = "spreadsheet")]
+pub mod formula_bar;
+/// 电子表格基座：二维网格（行列头 + 虚拟化单元格 + 矩形选区 + 填充柄），
+/// 由 `spreadsheet` feature 门控。
+#[cfg(feature = "spreadsheet")]
+pub mod sheet_grid;
+
+/// 文档套件基座：分页画布（页尺寸/页边距/页眉页脚 + 屏幕映射），
+/// 由 `document` feature 门控（蕴含 `viewport`）。
+#[cfg(feature = "document")]
+pub mod page_view;
+
+/// 富文本文档模型（段落 + 行内运行）与只读渲染元素（核心，无 feature 门控）。
+pub mod rich_text;
+
+/// Ink 笔迹层：墨迹笔画模型 / 编辑操作（擦除 / 套索 / 抽稀）与绘制元素（核心，无 feature 门控）。
+pub mod ink;
+
+/// 缩略图排序器：可拖拽重排的缩略图网格（幻灯片 / 页面 / 图片），核心，无 feature 门控。
+pub mod sorter;
+
+/// 动画时间线：多轨关键帧编辑器（标尺 + 轨道 + 关键帧 + 播放头），核心，无 feature 门控。
+pub mod anim_timeline;
+
+/// 多文档界面（MDI）：MDI 区域 + 子文档窗口（标题栏 / 最小化 / 最大化 / 缩放 / 排布），核心，无 feature 门控。
+pub mod mdi;
+
+/// 任务窗格：可停靠 / 可浮动的侧边面板（标题栏拖拽 / 内缘改宽 / 关闭），核心，无 feature 门控。
+pub mod task_pane;
+
+/// 画布语义：把自绘对象（单元格 / 页元素 / 笔迹…）发布给辅助技术，核心，无 feature 门控。
+pub mod canvas_a11y;
+
+/// 屏幕取色（吸管）：抓主屏首帧全屏冻结，十字线 / 放大镜采样并回传颜色，
+/// 由 `screen-capture` feature 门控。
+#[cfg(feature = "screen-capture")]
+pub mod eyedropper;
+
+/// 双向文字（bidi）：段落基准方向解析（HTML `dir=auto` 口径）与 `start` / `end` 对齐规则，核心，无 feature 门控。
+pub mod bidi;
+
+/// 东亚断行（禁则 / kinsoku）：CJK 换行点的行首 / 行末禁则与胶连字符规则，核心，无 feature 门控。
+pub mod line_break;
 
 /// 动画子模块 - 值驱动（弹簧）原语 + 上层动画 DSL + 核心动画桥接
 pub mod animation;
@@ -270,6 +366,9 @@ pub mod config_store;
 /// Chat UI 组件 - 聊天消息展示
 pub mod chat;
 
+/// 调试帧覆盖层 - 把帧耗时直接画进场景（绕过布局/文本/失效机制）
+pub mod debug_overlay;
+
 /// FPS 监控 HUD - 实时帧率/CPU/内存监控
 pub mod fps_hud;
 
@@ -295,14 +394,32 @@ pub mod markdown_ext;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 
+/// 控制通道 - 本机 JSON-RPC over TCP（密钥鉴权），把命令注册表暴露给 CLI / 脚本
+/// 与外部自动化（feature `control-channel` 门控，隐含 `tokio`）
+#[cfg(all(feature = "control-channel", not(target_family = "wasm")))]
+pub mod control_channel;
+
+/// MCP 服务端 - 把命令注册表暴露成 MCP 工具，供 AI 客户端调用
+/// （随 `control-channel` 一起开启）
+#[cfg(all(feature = "control-channel", not(target_family = "wasm")))]
+pub mod mcp;
+
 /// 工具函数 - 异步超时、延迟执行等通用辅助工具
 #[allow(missing_docs)]
 pub mod util;
 
 // ==================== 第三部分：视图与窗口 ====================
 
+/// Retained Mode 实验区 - 增量帧渲染统一收敛于此，管线文件仅保留 hook（见 `fast/mod.rs`）
+pub(crate) mod fast;
+
+pub use fast::FrameStatsSnapshot;
+
 /// 视图系统 - 定义 View trait 和窗口视图的生命周期管理
 mod view;
+
+/// 帧率节流 - 失焦 / 温控两档省电帧间隔的判定（窗口内部使用）
+mod frame_throttle;
 
 /// 窗口系统 - 窗口创建、管理、渲染管线和事件处理
 mod window;
@@ -464,6 +581,8 @@ pub use shared_string::*;
 // rgpui_util::Deferred 与 elements 中的 Deferred 冲突，因此不直接导出 rgpui_util 中的 Deferred
 /// 重导出精化类型（Refined、Incomplete 等部分初始化类型）
 pub use crate::refineable::*;
+/// 重导出性能分析工具
+pub use debug_overlay::DebugFrameOverlayMode;
 /// 重导出输入事件相关类型
 pub use input::*;
 /// 重导出检查器相关类型
@@ -483,10 +602,14 @@ pub use keymap::*;
 pub use path_builder::*;
 /// 重导出平台抽象层相关类型
 pub use platform::*;
-/// 重导出性能分析工具
 pub use profiler::*;
-/// 重导出优先级队列类型（仅 Windows/Linux/WASM）
-#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
+/// 重导出优先级队列类型（仅 Windows/Linux/macOS/WASM）
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "macos",
+    target_family = "wasm"
+))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 /// 重导出 rgpui_util 中的常用工具（defer、log_err、measure 等）
 pub use rgpui_util::{
@@ -633,6 +756,7 @@ pub trait AppContext {
     ///
     /// 闭包接收三个参数：窗口的 AnyView、可变 Window 引用、可变 App 引用。
     /// 通过此方法可以修改窗口内容、替换根视图等。
+    #[track_caller]
     fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
     where
         F: FnOnce(AnyView, &mut Window, &mut App) -> T;

@@ -1,3 +1,4 @@
+use super::invariant;
 use super::*;
 use heapless::Vec as ArrayVec;
 use std::{cmp::Ordering, mem, sync::Arc};
@@ -107,7 +108,7 @@ where
                         Some(&items[entry.index()])
                     }
                 }
-                _ => unreachable!(),
+                _ => unreachable!("栈顶条目必然指向叶子节点"),
             }
         } else {
             None
@@ -128,7 +129,7 @@ where
                         Some(&item_summaries[entry.index()])
                     }
                 }
-                _ => unreachable!(),
+                _ => unreachable!("栈顶条目必然指向叶子节点"),
             }
         } else {
             None
@@ -141,14 +142,17 @@ where
         if let Some(entry) = self.stack.last() {
             if entry.index() == entry.tree.0.items().len() - 1 {
                 if let Some(next_leaf) = self.next_leaf() {
-                    Some(next_leaf.0.items().first().unwrap())
+                    Some(invariant(
+                        next_leaf.0.items().first(),
+                        "leaf must hold at least one item",
+                    ))
                 } else {
                     None
                 }
             } else {
                 match *entry.tree.0 {
                     Node::Leaf { ref items, .. } => Some(&items[entry.index() + 1]),
-                    _ => unreachable!(),
+                    _ => unreachable!("取下一项时栈顶条目必然指向叶子节点"),
                 }
             }
         } else if self.at_end {
@@ -166,7 +170,7 @@ where
                     Node::Internal {
                         ref child_trees, ..
                     } => return Some(child_trees[entry.index() + 1].leftmost_leaf()),
-                    Node::Leaf { .. } => unreachable!(),
+                    Node::Leaf { .. } => unreachable!("叶子节点没有子树，栈中条目必然指向内部节点"),
                 };
             }
         }
@@ -179,14 +183,17 @@ where
         if let Some(entry) = self.stack.last() {
             if entry.index() == 0 {
                 if let Some(prev_leaf) = self.prev_leaf() {
-                    Some(prev_leaf.0.items().last().unwrap())
+                    Some(invariant(
+                        prev_leaf.0.items().last(),
+                        "leaf must hold at least one item",
+                    ))
                 } else {
                     None
                 }
             } else {
                 match *entry.tree.0 {
                     Node::Leaf { ref items, .. } => Some(&items[entry.index() - 1]),
-                    _ => unreachable!(),
+                    _ => unreachable!("取上一项时栈顶条目必然指向叶子节点"),
                 }
             }
         } else if self.at_end {
@@ -204,7 +211,7 @@ where
                     Node::Internal {
                         ref child_trees, ..
                     } => return Some(child_trees[entry.index() - 1].rightmost_leaf()),
-                    Node::Leaf { .. } => unreachable!(),
+                    Node::Leaf { .. } => unreachable!("叶子节点没有子树，栈中条目必然指向内部节点"),
                 };
             }
         }
@@ -249,7 +256,7 @@ where
                 self.position = D::zero(self.cx);
             }
 
-            let entry = self.stack.last_mut().unwrap();
+            let entry = invariant(self.stack.last_mut(), "cursor stack must not be empty");
             if !descending {
                 if entry.index() == 0 {
                     self.stack.pop();
@@ -315,7 +322,7 @@ where
 
         while !self.stack.is_empty() {
             let new_subtree = {
-                let entry = self.stack.last_mut().unwrap();
+                let entry = invariant(self.stack.last_mut(), "cursor stack must not be empty");
                 match entry.tree.0.as_ref() {
                     Node::Internal {
                         child_trees,
@@ -381,7 +388,13 @@ where
         }
 
         self.at_end = self.stack.is_empty();
-        debug_assert!(self.stack.is_empty() || self.stack.last().unwrap().tree.0.is_leaf());
+        debug_assert!(
+            self.stack.is_empty()
+                || invariant(self.stack.last(), "cursor stack must not be empty")
+                    .tree
+                    .0
+                    .is_leaf()
+        );
     }
 
     #[track_caller]
@@ -561,7 +574,13 @@ where
         }
 
         self.at_end = self.stack.is_empty();
-        debug_assert!(self.stack.is_empty() || self.stack.last().unwrap().tree.0.is_leaf());
+        debug_assert!(
+            self.stack.is_empty()
+                || invariant(self.stack.last(), "cursor stack must not be empty")
+                    .tree
+                    .0
+                    .is_leaf()
+        );
 
         let mut end = self.position.clone();
         if bias == Bias::Left

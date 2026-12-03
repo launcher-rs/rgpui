@@ -22,6 +22,8 @@ pub mod aurora;
 pub mod bottom_sheet;
 pub mod canvas_component;
 pub mod carousel;
+pub mod clipboard;
+pub mod color_palette;
 pub mod color_picker;
 pub mod combobox;
 pub mod command_palette;
@@ -29,13 +31,17 @@ pub mod command_palette;
 pub mod confetti;
 pub mod countdown;
 pub mod date_picker;
+pub mod description_list;
+#[cfg(feature = "diff")]
+pub mod diff;
 pub mod dock;
 #[cfg(feature = "dom-backend")]
-mod dom_svg;
+pub(crate) mod dom_svg;
 pub mod drag_drop;
 pub mod drawer_navigation;
 pub mod empty_state;
 pub mod expandable_card;
+pub mod group_box;
 pub mod hotkey_input;
 pub mod hotkey_list_input;
 pub mod image_viewer;
@@ -55,6 +61,7 @@ pub mod particle_emitter;
 pub mod pulse_indicator;
 #[cfg(feature = "qr-code")]
 pub mod qr_code;
+pub mod questionnaire;
 pub mod rate;
 pub mod resizable;
 #[cfg(feature = "effects")]
@@ -96,6 +103,8 @@ pub use aurora::*;
 pub use bottom_sheet::*;
 pub use canvas_component::*;
 pub use carousel::*;
+pub use clipboard::*;
+pub use color_palette::*;
 pub use color_picker::*;
 pub use combobox::*;
 pub use command_palette::*;
@@ -103,11 +112,15 @@ pub use command_palette::*;
 pub use confetti::*;
 pub use countdown::*;
 pub use date_picker::*;
+pub use description_list::*;
+#[cfg(feature = "diff")]
+pub use diff::*;
 pub use dock::*;
 pub use drag_drop::*;
 pub use drawer_navigation::*;
 pub use empty_state::*;
 pub use expandable_card::*;
+pub use group_box::*;
 pub use hotkey_input::*;
 pub use hotkey_list_input::*;
 pub use image_viewer::*;
@@ -133,6 +146,7 @@ pub use particle_emitter::*;
 pub use pulse_indicator::*;
 #[cfg(feature = "qr-code")]
 pub use qr_code::*;
+pub use questionnaire::*;
 pub use rate::*;
 pub use resizable::*;
 #[cfg(feature = "effects")]

@@ -7,13 +7,14 @@ use rgpui::{
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
     Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowKind, WindowParams, px,
+    WindowControls, WindowDecorations, WindowKind, WindowParams, px,
 };
 use rgpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
 use raw_window_handle as rwh;
 use rgpui::ResultExt;
 use rgpui::collections::FxHashSet;
+use rgpui::layer_shell::Anchor;
 use rgpui::maybe;
 use x11rb::{
     connection::Connection,
@@ -21,6 +22,7 @@ use x11rb::{
     errors::ConnectionError,
     properties::WmSizeHints,
     protocol::{
+        shape::{self, ConnectionExt as _},
         sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
@@ -73,6 +75,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE_SYNC,
         _NET_ACTIVE_WINDOW,
         _NET_WM_SYNC_REQUEST,
+        _NET_WM_SYNC_REQUEST_PROTOCOL,
         _NET_WM_SYNC_REQUEST_COUNTER,
         _NET_WM_BYPASS_COMPOSITOR,
         _NET_WM_MOVERESIZE,
@@ -80,6 +83,8 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
         _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_WINDOW_TYPE_DOCK,
+        _NET_WM_STRUT,
+        _NET_WM_STRUT_PARTIAL,
         _NET_WM_WINDOW_OPACITY,
         _NET_WM_SYNC,
         _NET_SUPPORTED,
@@ -141,6 +146,113 @@ fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
         ResizeEdge::BottomLeft => 6,
         ResizeEdge::Left => 7,
     }
+}
+
+/// strut 只能保留一条边，而 `Anchor` 允许任意组合（例如左右都锚定的横向面板），
+/// 组合起来就无从判断保留哪条，此时返回 `None`
+fn single_edge(edge: Anchor) -> Option<Anchor> {
+    (edge.bits().count_ones() == 1).then_some(edge)
+}
+
+/// 算出 EWMH `_NET_WM_STRUT_PARTIAL` 的 12 个值，顺序为 left、right、top、bottom、
+/// left_start_y、left_end_y、right_start_y、right_end_y、top_start_x、top_end_x、
+/// bottom_start_x、bottom_end_x，全部物理像素。
+///
+/// 口径与 Wayland layer-shell 一致：`zone` 是从指定的屏幕边缘起保留的条带宽度（含窗口
+/// 自身），所以贴边面板直接传面板尺寸。`zone` 非正、或边缘不是单一边缘时返回 `None`
+/// —— 由调用方删除属性。四个跨度（start/end）取窗口在垂直轴上的闭区间，多屏时
+/// 只有窗口所在的那块屏幕会被让出空间。
+fn strut_partial(
+    edge: Anchor,
+    origin: Point<i32>,
+    size: Size<u32>,
+    zone: u32,
+) -> Option<[u32; 12]> {
+    if zone == 0 {
+        return None;
+    }
+
+    let x = u32::try_from(origin.x).unwrap_or(0);
+    let y = u32::try_from(origin.y).unwrap_or(0);
+    // 规范里跨度是闭区间的像素序号，所以末端要减 1
+    let far_x = x.saturating_add(size.width).saturating_sub(1);
+    let far_y = y.saturating_add(size.height).saturating_sub(1);
+
+    let mut strut = [0; 12];
+    if edge == Anchor::LEFT {
+        strut[0] = zone;
+        strut[4] = y;
+        strut[5] = far_y;
+    } else if edge == Anchor::RIGHT {
+        strut[1] = zone;
+        strut[6] = y;
+        strut[7] = far_y;
+    } else if edge == Anchor::TOP {
+        strut[2] = zone;
+        strut[8] = x;
+        strut[9] = far_x;
+    } else if edge == Anchor::BOTTOM {
+        strut[3] = zone;
+        strut[10] = x;
+        strut[11] = far_x;
+    } else {
+        return None;
+    }
+
+    Some(strut)
+}
+
+/// `_MOTIF_WM_HINTS` 第一个值（hints mask）：声明本属性要改装饰
+const MWM_HINTS_DECORATIONS: u32 = 1 << 1;
+/// Motif functions 位对应的 mask，声明要改 WM 功能位。
+const MWM_HINTS_FUNCTIONS: u32 = 1 << 0;
+const MWM_FUNC_RESIZE: u32 = 1 << 1;
+const MWM_FUNC_MOVE: u32 = 1 << 2;
+const MWM_FUNC_MINIMIZE: u32 = 1 << 3;
+const MWM_FUNC_MAXIMIZE: u32 = 1 << 4;
+const MWM_FUNC_CLOSE: u32 = 1 << 5;
+/// Motif 的装饰位：`MWM_DECOR_ALL` 是「其余位没置 1 的项全都要」的简写。
+/// 单个装饰项（如 `MWM_DECOR_TITLE`）在这里用不上 —— mutter 只判断「decorations
+/// 为 0 就完全不加框架」，个别位它不理，所以隐藏时清零整个字段，效果是去掉原生框架，
+/// 与 Windows 实现（`WS_POPUP`，无 caption 无 thickframe）口径一致
+const MWM_DECOR_ALL: u32 = 1 << 0;
+
+/// 合成 `_MOTIF_WM_HINTS` 的 5 个值：hints、functions、decorations、input_mode、status。
+///
+/// functions 位让 `WindowOptions::{is_movable,is_resizable,is_minimizable}` 在尊重
+/// Motif 的窗口管理器上真正生效（Windows 侧靠 WS 位，语义对齐）；客户端装饰下
+/// 服务端本来什么都不画，装饰位保持 0，标题栏可见性对它没有意义。
+fn motif_hints(
+    decorations: WindowDecorations,
+    titlebar_visible: bool,
+    is_movable: bool,
+    is_resizable: bool,
+    is_minimizable: bool,
+) -> [u32; 5] {
+    let bits = match decorations {
+        WindowDecorations::Client => 0,
+        WindowDecorations::Server if titlebar_visible => MWM_DECOR_ALL,
+        WindowDecorations::Server => 0,
+    };
+
+    let mut functions = MWM_FUNC_CLOSE;
+    if is_movable {
+        functions |= MWM_FUNC_MOVE;
+    }
+    if is_resizable {
+        functions |= MWM_FUNC_RESIZE | MWM_FUNC_MAXIMIZE;
+    }
+    if is_minimizable {
+        functions |= MWM_FUNC_MINIMIZE;
+    }
+
+    [
+        MWM_HINTS_DECORATIONS | MWM_HINTS_FUNCTIONS,
+        functions,
+        bits,
+        0,
+        0,
+    ]
 }
 
 #[derive(Debug)]
@@ -244,6 +356,52 @@ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
     set
 }
 
+/// 这台 X 服务器上是否真的有合成管理器在跑。
+///
+/// 判据是 EWMH 约定的 `_NET_WM_CM_S<screen>` 这个 selection 是否被某个客户端持有：合成器
+/// 启动时会 claim 它。没有合成器时 32 位 ARGB visual 的 alpha 通道不会被混合，透明窗口
+/// 会画成"什么都看不见"，因此这类环境必须退回不透明 visual。
+///
+/// # 参数
+/// - `xcb`: XCB 连接
+/// - `screen_index`: 屏幕序号
+///
+/// # 返回
+/// 查询链路任何一步失败都按"没有合成器"处理，宁可画成不透明也不让窗口消失。
+fn compositing_manager_running(xcb: &XCBConnection, screen_index: usize) -> bool {
+    let name = format!("_NET_WM_CM_S{screen_index}");
+    let atom = match xcb.intern_atom(false, name.as_bytes()) {
+        Ok(cookie) => match cookie.reply() {
+            Ok(reply) => reply.atom,
+            Err(err) => {
+                log::warn!("查询 {name} atom 失败: {err}");
+                return false;
+            }
+        },
+        Err(err) => {
+            log::warn!("intern {name} 失败: {err}");
+            return false;
+        }
+    };
+    // 名字都不存在，说明这台服务器上没有合成管理器注册
+    if atom == 0 {
+        return false;
+    }
+    match xcb.get_selection_owner(atom) {
+        Ok(cookie) => match cookie.reply() {
+            Ok(owner) => owner.owner != 0,
+            Err(err) => {
+                log::warn!("查询 {name} owner 失败: {err}");
+                false
+            }
+        },
+        Err(err) => {
+            log::warn!("get_selection_owner({name}) 失败: {err}");
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RawWindow {
     connection: *mut c_void,
@@ -290,16 +448,31 @@ pub struct X11WindowState {
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
+    /// 本次创建是否用上了带 alpha 的 32 位 visual；false 表示窗口已降级为不透明渲染
+    alpha_visual_active: bool,
     maximized_vertical: bool,
     maximized_horizontal: bool,
     hidden: bool,
+    /// 创建时 `WindowParams::show == false`：核心会无条件调用一次 `map_window()`，
+    /// 用它吞掉这首次映射，实现与 Windows 后端一致的隐藏启动。
+    starts_hidden: bool,
     active: bool,
     hovered: bool,
     pub(crate) force_render_after_recovery: bool,
     fullscreen: bool,
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
+    /// 原生标题栏是否可见；只影响服务端装饰下的 Motif 装饰位
+    titlebar_visible: bool,
+    /// 应用请求的窗口能力：写入 Motif functions 位，并反映在 window_controls() 上
+    is_movable: bool,
+    is_resizable: bool,
+    is_minimizable: bool,
     edge_constraints: Option<EdgeConstraints>,
+    /// 独占区域宽度（逻辑像素），非正值表示不保留
+    exclusive_zone: Pixels,
+    /// 独占区域作用于哪条屏幕边缘；X11 strut 必须知道边，`None` 时不写属性
+    exclusive_edge: Option<Anchor>,
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
@@ -455,14 +628,28 @@ impl X11WindowState {
 
         let visual_set = find_visuals(xcb, x_screen_index);
 
-        let visual = match visual_set.transparent {
-            Some(visual) => visual,
-            None => {
-                log::warn!("Unable to find a transparent visual",);
-                visual_set.inherit
-            }
+        // 逐像素 alpha 只有在「应用确实要求透明」且「这台 X 服务器能把 alpha 合成出来」
+        // 时才可用，其余情况一律退回 24 位 visual 按不透明渲染：
+        // - 不透明窗口（包括 Overlay 这类只要悬浮、不要半透明的窗口）用 ARGB visual 时，
+        //   交换链写入的 alpha 恒为 0，合成器会把整扇窗口判成全透明，屏幕上什么都不显示；
+        // - 没有合成管理器在跑时，ARGB 的 alpha 根本不会被混合，透明窗口同样画不出来。
+        let needs_alpha = params.window_background != WindowBackgroundAppearance::Opaque
+            && visual_set.transparent.is_some()
+            && compositing_manager_running(xcb, x_screen_index);
+        let visual = if needs_alpha {
+            visual_set.transparent.unwrap_or(visual_set.inherit)
+        } else {
+            visual_set.opaque.unwrap_or(visual_set.inherit)
         };
         log::info!("Using {:?}", visual);
+        // visual 决定了窗口能不能带 alpha，据此把"背景外观"降级：核心（Root）与渲染器都
+        // 以 background_appearance 判断要不要绘制底色，必须与实际 visual 保持一致，
+        // 否则透明请求落在 24 位 visual 上会得到一片黑底
+        let effective_background = if needs_alpha {
+            params.window_background
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
 
         let colormap = if visual.colormap != 0 {
             visual.colormap
@@ -476,9 +663,26 @@ impl X11WindowState {
             id
         };
 
+        // 首帧提交之前，X server 用 background_pixel 填充暴露区域；不给就是默认黑，
+        // 于是窗口"已经可见"到"画出内容"之间会插入一段肉眼可见的纯黑（审计 §2.5）。
+        // 按外观挑一个贴近底色的初始值，把黑闪变成"底色一闪"；带 alpha 的窗口必须
+        // 保持全透明初始像素，否则会先闪出一块不透明底色。
+        let background_pixel = if needs_alpha {
+            0
+        } else if matches!(
+            appearance,
+            WindowAppearance::Light | WindowAppearance::VibrantLight
+        ) {
+            // 本 visual 固定 R=0xFF0000 / G=0xFF00 / B=0xFF，白色即 0x00FFFFFF
+            0x00FF_FFFF
+        } else {
+            visual_set.black_pixel
+        };
+
         let win_aux = xproto::CreateWindowAux::new()
             // https://stackoverflow.com/questions/43218127/x11-xlib-xcb-creating-a-window-requires-border-pixel-if-specifying-colormap-wh
             .border_pixel(visual_set.black_pixel)
+            .background_pixel(background_pixel)
             .colormap(colormap)
             .override_redirect(
                 matches!(params.kind, WindowKind::PopUp | WindowKind::Overlay) as u32,
@@ -654,8 +858,10 @@ impl X11WindowState {
                 )?;
             }
 
-            // 处理 Overlay 窗口
-            if let WindowKind::Overlay = &params.kind {
+            // 处理 Overlay 与 LayerShell 窗口：X11 上面板类窗口的对应形态是 DOCK ——
+            // 不进任务栏、常驻最上层。注意 DOCK 必须保持被 WM 接管（不能
+            // override_redirect），否则 WM 收不到这个窗口，strut 也就无人执行
+            if matches!(params.kind, WindowKind::Overlay | WindowKind::LayerShell(_)) {
                 // 设置窗口类型为 DOCK（覆盖层）
                 check_reply(
                     || "X11 ChangeProperty32 setting window type for overlay failed.",
@@ -688,7 +894,14 @@ impl X11WindowState {
                     x_window,
                     atoms.WM_PROTOCOLS,
                     xproto::AtomEnum::ATOM,
-                    &[atoms.WM_DELETE_WINDOW, atoms._NET_WM_SYNC_REQUEST],
+                    // 帧同步协议按 EWMH 要用 `_NET_WM_SYNC_REQUEST_PROTOCOL` 申报；只挂
+                    // `_NET_WM_SYNC_REQUEST` 的话合成器不会发 request，我们也就永远等不到
+                    // 该回写 counter 的时机（保留旧项以兼容按它判定的 WM）
+                    &[
+                        atoms.WM_DELETE_WINDOW,
+                        atoms._NET_WM_SYNC_REQUEST,
+                        atoms._NET_WM_SYNC_REQUEST_PROTOCOL,
+                    ],
                 ),
             )?;
 
@@ -765,10 +978,10 @@ impl X11WindowState {
                     // 注意：这必须在 GPU 初始化之后完成，否则
                     // 尺寸会立即失效
                     size: query_render_extent(xcb, x_window)?,
-                    // 我们将其设置为透明，即使我们有客户端装饰，
-                    // 因为这些似乎在 X11 上即使没有 `true` 也能工作
-                    // 如果窗口外观改变，那么渲染器也会更新
-                    transparent: false,
+                    // 首次配置就按窗口实际外观选定 alpha 模式：透明窗口若先按不透明
+                    // 配置，头几帧写进 ARGB visual 的 alpha 是 0，合成器判为全透明，
+                    // 上屏瞬间会闪一下空白
+                    transparent: needs_alpha,
                     preferred_present_mode: None,
                 };
                 WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
@@ -780,11 +993,20 @@ impl X11WindowState {
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size();
             let mut size_hints = WmSizeHints::new();
-            if let Some(size) = params.window_min_size {
-                size_hints.min_size =
-                    Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
+            if params.is_resizable {
+                if let Some(size) = params.window_min_size {
+                    size_hints.min_size =
+                        Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
+                }
+                size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+            } else {
+                // is_resizable:false：min=max=初始尺寸，让窗口管理器真正禁止缩放，
+                // 而不只是 Motif functions 位（很多 WM 不理那个位）
+                let size = params.bounds.size;
+                let wh = (f32::from(size.width) as i32, f32::from(size.height) as i32);
+                size_hints.min_size = Some(wh);
+                size_hints.max_size = Some(wh);
             }
-            size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
             check_reply(
                 || {
                     format!(
@@ -820,6 +1042,20 @@ impl X11WindowState {
 
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
 
+            // layer-shell 选项里的独占区域在 X11 上就是 strut；边缘没显式给出时
+            // 从锚点推断（只有单 bit 锚点才推断得出来）。首次 ConfigureNotify
+            // 会应用它，这里不必额外发请求
+            let (exclusive_zone, exclusive_edge) = match &params.kind {
+                WindowKind::LayerShell(options) => (
+                    options.exclusive_zone.unwrap_or(px(0.)),
+                    options
+                        .exclusive_edge
+                        .and_then(single_edge)
+                        .or_else(|| single_edge(options.anchor)),
+                ),
+                _ => (px(0.), None),
+            };
+
             Ok(Self {
                 parent,
                 children: FxHashSet::default(),
@@ -841,14 +1077,24 @@ impl X11WindowState {
                 maximized_vertical: false,
                 maximized_horizontal: false,
                 hidden: false,
+                // show=false 的窗口不该在创建时被映射，等应用后续 activate/show 再上屏
+                starts_hidden: !params.show,
                 appearance,
                 handle,
-                background_appearance: WindowBackgroundAppearance::Opaque,
+                background_appearance: effective_background,
+                // 记下实际用上的 visual 是否带 alpha，后续外观请求据此降级
+                alpha_visual_active: needs_alpha,
                 destroyed: false,
                 client_side_decorations_supported,
                 decorations: WindowDecorations::Server,
+                titlebar_visible: true,
+                is_movable: params.is_movable,
+                is_resizable: params.is_resizable,
+                is_minimizable: params.is_minimizable,
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
+                exclusive_zone,
+                exclusive_edge,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
                 accesskit_adapter: None,
@@ -940,6 +1186,9 @@ impl X11Window {
         supports_xinput_gestures: bool,
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
+        // X11 没有「创建时即穿透」的窗口属性，只能建完窗立刻清空输入区域，
+        // 所以这个意图要在 params 被移交给 X11WindowState 之前先取出来
+        let mouse_passthrough = params.mouse_passthrough;
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
                 handle,
@@ -967,7 +1216,12 @@ impl X11Window {
         let state = ptr.state.borrow_mut();
         ptr.set_wm_properties(state)?;
 
-        Ok(Self(ptr))
+        let window = Self(ptr);
+        if mouse_passthrough {
+            window.set_mouse_passthrough(true);
+        }
+
+        Ok(window)
     }
 
     fn set_wm_hints<C: Display + Send + Sync + 'static, F: FnOnce() -> C>(
@@ -1049,6 +1303,34 @@ impl X11Window {
 
         xcb_flush(&self.0.xcb);
         Ok(())
+    }
+
+    /// 读取窗口的一个字符串型原子属性，属性不存在或不是合法 UTF-8 时返回 `None`
+    fn get_string_property(&self, property: u32, kind: u32) -> Option<String> {
+        let reply = get_reply(
+            || "X11 GetProperty for window title failed.",
+            self.0
+                .xcb
+                .get_property(false, self.0.x_window, property, kind, 0, u32::MAX),
+        )
+        .log_err()?;
+
+        if reply.value_len == 0 {
+            return None;
+        }
+
+        String::from_utf8(reply.value).ok()
+    }
+
+    /// Shape 扩展在精简的 X server 上可能不存在；缺了就只能放弃穿透，
+    /// 因为 ShapeReq 会被服务端以 BadMatch 拒绝
+    fn has_shape_extension(&self) -> bool {
+        self.0
+            .xcb
+            .extension_information(shape::X11_EXTENSION_NAME)
+            .ok()
+            .flatten()
+            .is_some()
     }
 }
 
@@ -1283,6 +1565,129 @@ impl X11WindowStatePtr {
         bounds.map(|b| b.scale(scale_factor))
     }
 
+    /// 窗口左上角在 root 坐标系中的物理像素位置。WM 可能 reparent 窗口（加装饰框架），
+    /// 此时 configure 事件里的 origin 是相对父窗口的，而 strut 按 root 坐标解释
+    fn origin_in_root(&self) -> Option<Point<i32>> {
+        let root = self.state.borrow().x_root_window;
+        get_reply(
+            || "X11 TranslateCoordinates for strut failed.",
+            self.xcb.translate_coordinates(self.x_window, root, 0, 0),
+        )
+        .log_err()
+        .map(|reply| Point {
+            x: reply.dst_x.into(),
+            y: reply.dst_y.into(),
+        })
+    }
+
+    /// 写入或清除 strut 属性。两个都写：`_NET_WM_STRUT_PARTIAL` 带跨度（多屏才准），
+    /// `_NET_WM_STRUT` 留给只认 4 个值的老 WM 兜底
+    fn set_strut(&self, strut: Option<[u32; 12]>) {
+        let state = self.state.borrow();
+        match strut {
+            Some(strut) => {
+                check_reply(
+                    || "X11 ChangeProperty32 for _NET_WM_STRUT failed.",
+                    self.xcb.change_property32(
+                        xproto::PropMode::REPLACE,
+                        self.x_window,
+                        state.atoms._NET_WM_STRUT,
+                        xproto::AtomEnum::CARDINAL,
+                        &strut[..4],
+                    ),
+                )
+                .log_err();
+                check_reply(
+                    || "X11 ChangeProperty32 for _NET_WM_STRUT_PARTIAL failed.",
+                    self.xcb.change_property32(
+                        xproto::PropMode::REPLACE,
+                        self.x_window,
+                        state.atoms._NET_WM_STRUT_PARTIAL,
+                        xproto::AtomEnum::CARDINAL,
+                        &strut,
+                    ),
+                )
+                .log_err();
+            }
+            None => {
+                for (name, atom) in [
+                    ("_NET_WM_STRUT", state.atoms._NET_WM_STRUT),
+                    ("_NET_WM_STRUT_PARTIAL", state.atoms._NET_WM_STRUT_PARTIAL),
+                ] {
+                    check_reply(
+                        || format!("X11 DeleteProperty for {name} failed."),
+                        self.xcb.delete_property(self.x_window, atom),
+                    )
+                    .log_err();
+                }
+            }
+        }
+
+        xcb_flush(&self.xcb);
+    }
+
+    /// 按当前 `exclusive_zone` / `exclusive_edge` 刷新 strut。窗口移动或改变大小后
+    /// 跨度就变了，必须重算，否则屏幕上会留下与窗口不对齐的保留区域
+    fn apply_strut(&self) {
+        let (zone, edge, scale_factor, size) = {
+            let state = self.state.borrow();
+            // 没确定边缘的窗口本来就没有 strut，不必发请求
+            let Some(edge) = state.exclusive_edge else {
+                return;
+            };
+            (
+                state.exclusive_zone,
+                edge,
+                state.scale_factor,
+                state.bounds.size,
+            )
+        };
+
+        let Some(origin) = self.origin_in_root() else {
+            return;
+        };
+        let zone = (f32::from(zone) * scale_factor).round().max(0.0) as u32;
+        let size = Size {
+            width: (f32::from(size.width) * scale_factor).round().max(0.0) as u32,
+            height: (f32::from(size.height) * scale_factor).round().max(0.0) as u32,
+        };
+
+        self.set_strut(strut_partial(edge, origin, size, zone));
+    }
+
+    /// 把当前的装饰模式与标题栏可见性合成后写入 `_MOTIF_WM_HINTS`。
+    /// Motif 只认这一份属性，`request_decorations` 与 `set_titlebar_visible`
+    /// 改的是同一个字段，所以两边都必须走这里重新合成，否则后写的会覆盖先写的
+    fn apply_motif_hints(&self, state: &X11WindowState) -> bool {
+        let hints_data = motif_hints(
+            state.decorations,
+            state.titlebar_visible,
+            state.is_movable,
+            state.is_resizable,
+            state.is_minimizable,
+        );
+
+        let Some(()) = check_reply(
+            || "X11 ChangeProperty for _MOTIF_WM_HINTS failed.",
+            self.xcb.change_property(
+                xproto::PropMode::REPLACE,
+                self.x_window,
+                state.atoms._MOTIF_WM_HINTS,
+                state.atoms._MOTIF_WM_HINTS,
+                size_of::<u32>() as u8 * 8,
+                5,
+                bytemuck::cast_slice::<u32, u8>(&hints_data),
+            ),
+        )
+        .log_err() else {
+            return false;
+        };
+
+        // 运行时改装饰靠属性变更通知驱动 WM 重新摆框，得让请求真的发出去
+        xcb_flush(&self.xcb);
+        true
+    }
+
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
         let (is_resize, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
@@ -1319,6 +1724,10 @@ impl X11WindowStatePtr {
         if !is_resize && let Some(ref mut fun) = callbacks.moved {
             fun();
         }
+        drop(callbacks);
+
+        // 面板类的 strut 依赖窗口位置与尺寸，configure 一到就要跟着刷新
+        self.apply_strut();
 
         Ok(())
     }
@@ -1349,6 +1758,16 @@ impl X11WindowStatePtr {
         state.renderer.update_transparency(is_transparent);
         state.appearance = appearance;
         drop(state);
+        let callback = self.callbacks.borrow_mut().appearance_changed.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().appearance_changed = Some(fun);
+        }
+    }
+
+    /// 只触发 appearance_changed 回调，不改主题明暗。
+    /// 用于滚动条自动隐藏等设置变更时让已开窗口重读。
+    pub fn notify_appearance_changed(&self) {
         let callback = self.callbacks.borrow_mut().appearance_changed.take();
         if let Some(mut fun) = callback {
             fun();
@@ -1525,6 +1944,15 @@ impl PlatformWindow for X11Window {
     }
 
     fn activate(&self) {
+        // hide() 撤下的窗口 WM_STATE 会变成 Withdrawn，合成器不再管理它，
+        // 单发 _NET_ACTIVE_WINDOW 会被忽略；先重新 map 才能恢复。窗口已可见时
+        // MapWindow 是空操作。
+        check_reply(
+            || "X11 MapWindow on activate failed.",
+            self.0.xcb.map_window(self.0.x_window),
+        )
+        .log_err();
+
         let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
@@ -1587,6 +2015,44 @@ impl PlatformWindow for X11Window {
         xcb_flush(&self.0.xcb);
     }
 
+    fn get_title(&self) -> String {
+        // _NET_WM_NAME 是 EWMH 规定的 UTF-8 标题，优先读它；
+        // 没有再回退到 ICCCM 的 WM_NAME（STRING）。
+        let (net_wm_name, utf8_string) = {
+            let state = self.0.state.borrow();
+            (state.atoms._NET_WM_NAME, state.atoms.UTF8_STRING)
+        };
+
+        self.get_string_property(net_wm_name, utf8_string)
+            .or_else(|| {
+                self.get_string_property(
+                    u32::from(xproto::AtomEnum::WM_NAME),
+                    u32::from(xproto::AtomEnum::STRING),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn request_attention(&self) {
+        // ICCCM 的 WM_HINTS urgency 位是 X11 上「请求用户注意」的正规入口，
+        // 行为与 `xdotool set_window --urgency 1` 一致（本机实测两者都能让
+        // xprop 出现 "The urgency hint bit is set"）。
+        // EWMH 的 _NET_WM_STATE_DEMANDS_ATTENTION 是「WM 设置、客户端只读」的状态，
+        // 客户端自发 _NET_WM_STATE 客户端消息去要这个原子时 mutter 会直接忽略
+        // （本机实测：_NET_WM_STATE 始终不出现该原子）。
+        let mut hints = x11rb::properties::WmHints::new();
+        hints.input = Some(true);
+        hints.initial_state = Some(x11rb::properties::WmHintsState::Normal);
+        hints.urgent = true;
+
+        check_reply(
+            || "X11 ChangeProperty on WM_HINTS for urgency failed.",
+            hints.set(&self.0.xcb, self.0.x_window),
+        )
+        .log_err();
+        xcb_flush(&self.0.xcb);
+    }
+
     fn set_app_id(&mut self, app_id: &str) {
         let mut data = Vec::with_capacity(app_id.len() * 2 + 1);
         data.extend(app_id.bytes()); // instance https://unix.stackexchange.com/a/494170
@@ -1607,6 +2073,14 @@ impl PlatformWindow for X11Window {
     }
 
     fn map_window(&mut self) -> anyhow::Result<()> {
+        // show=false 的窗口：核心创建流程会无条件调用一次 map_window()，这里把它拦下，
+        // 否则"启动即隐藏到托盘"在 X11 上失效（首帧会闪出窗口）。后续 activate() 与
+        // 显式显示路径仍会真正映射。
+        let starts_hidden = std::mem::take(&mut self.0.state.borrow_mut().starts_hidden);
+        if starts_hidden {
+            return Ok(());
+        }
+
         check_reply(
             || "X11 MapWindow failed.",
             self.0.xcb.map_window(self.0.x_window),
@@ -1616,6 +2090,13 @@ impl PlatformWindow for X11Window {
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let mut state = self.0.state.borrow_mut();
+        // 窗口创建时若没拿到带 alpha 的 visual，就一直是按不透明渲染的；此时必须把
+        // 后续的"透明"请求一并降级，否则 root 不绘底色、渲染器与实际 visual 不一致
+        let background_appearance = if state.alpha_visual_active {
+            background_appearance
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
         state.background_appearance = background_appearance;
         let transparent = state.is_transparent();
         state.renderer.update_transparency(transparent);
@@ -1672,6 +2153,97 @@ impl PlatformWindow for X11Window {
         .log_err();
     }
 
+    /// 鼠标穿透：把 Shape 的输入区域设为空，窗口照常显示但事件落到下层窗口
+    fn set_mouse_passthrough(&self, passthrough: bool) {
+        if passthrough {
+            self.set_input_region(Some(&[]));
+        } else {
+            self.set_input_region(None);
+        }
+    }
+
+    /// `None` 恢复「整个窗口接收输入」（把输入区域重设为窗口外形），
+    /// `Some(rects)` 只让这些矩形接收输入、其余区域穿透
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        if !self.has_shape_extension() {
+            log::debug!("X server 未提供 Shape 扩展，鼠标穿透与输入区域不可用");
+            return;
+        }
+
+        match region {
+            // 用 BOUNDING（窗口外形）重设，省掉一次 GetGeometry 往返去问窗口尺寸
+            None => {
+                check_reply(
+                    || "X11 ShapeCombine on input region failed.",
+                    self.0.xcb.shape_combine(
+                        shape::SO::SET,
+                        shape::SK::INPUT,
+                        shape::SK::BOUNDING,
+                        self.0.x_window,
+                        0,
+                        0,
+                        self.0.x_window,
+                    ),
+                )
+                .log_err();
+            }
+            Some(rects) => {
+                let rects = rects
+                    .iter()
+                    .map(|item| {
+                        let origin = item.origin;
+                        let size = item.size;
+                        xproto::Rectangle {
+                            x: f32::from(origin.x)
+                                .round()
+                                .clamp(i16::MIN as f32, i16::MAX as f32)
+                                as i16,
+                            y: f32::from(origin.y)
+                                .round()
+                                .clamp(i16::MIN as f32, i16::MAX as f32)
+                                as i16,
+                            width: f32::from(size.width).round().clamp(0.0, u16::MAX as f32) as u16,
+                            height: f32::from(size.height).round().clamp(0.0, u16::MAX as f32)
+                                as u16,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+
+                check_reply(
+                    || "X11 ShapeRectangles on input region failed.",
+                    self.0.xcb.shape_rectangles(
+                        shape::SO::SET,
+                        shape::SK::INPUT,
+                        xproto::ClipOrdering::UNSORTED,
+                        self.0.x_window,
+                        0,
+                        0,
+                        &rects,
+                    ),
+                )
+                .log_err();
+            }
+        }
+
+        xcb_flush(&self.0.xcb);
+    }
+
+    /// X11 上没有 layer-shell 协议，独占区域用 EWMH strut 表达（见 `apply_strut`）
+    fn set_exclusive_zone(&self, zone: Pixels) {
+        self.0.state.borrow_mut().exclusive_zone = zone;
+        self.0.apply_strut();
+    }
+
+    /// 边缘必须先于宽度确定：strut 得知道保留哪一条边。给的是组合锚点时不改动已有边缘
+    fn set_exclusive_edge(&self, edge: Anchor) {
+        let Some(single) = single_edge(edge) else {
+            log::warn!("独占区域只能作用于单一边缘，{edge:?} 无法确定边，已忽略");
+            return;
+        };
+        self.0.state.borrow_mut().exclusive_edge = Some(single);
+        self.0.apply_strut();
+    }
+
     fn zoom(&self) {
         let state = self.0.state.borrow();
         self.set_wm_hints(
@@ -1696,6 +2268,16 @@ impl PlatformWindow for X11Window {
 
     fn is_fullscreen(&self) -> bool {
         self.0.state.borrow().fullscreen
+    }
+
+    // X11 有周期刷新循环兜底（x11/client.rs 的 start_refresh_loop），但核心的
+    // request_frame() 此前走 trait 默认空实现，纯定时动画只能等下一次周期刷新。
+    // 这里把请求转成一次强制刷新，让动画按请求的节奏推进，与 Wayland 对齐。
+    fn request_frame(&self) {
+        self.0.refresh(RequestFrameOptions {
+            require_presentation: false,
+            force_render: false,
+        });
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -1731,6 +2313,9 @@ impl PlatformWindow for X11Window {
     }
 
     fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+        // 核心只在 Windows / Web 注册该回调（见 rgpui/src/window.rs 的注册处）。
+        // X11 的对应能力由窗口管理器处理（服务端装饰）或由 TitleBar 的显式
+        // 鼠标事件接管（客户端装饰），这里保留 trait 契约的空实现。
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
@@ -1769,11 +2354,38 @@ impl PlatformWindow for X11Window {
         if inner.renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
         }
+
+        // 启用帧同步的合成器（发过 _NET_WM_SYNC_REQUEST 的）会一直沿用它上次取到的缓冲，
+        // 直到我们把该 request 值写回 counter 才认这一帧。此前只在 set_bounds() 里补写，
+        // 窗口不发生 resize 就永远不 flush，新帧被判为未完成、屏幕上留着旧的空白缓冲。
+        // 这里跟着实际出帧节奏回写，握手不再依赖偶然的 configure 事件。
+        if let Some(value) = inner.last_sync_counter.take() {
+            // ignore_error 只登记不回等，避免每帧多一次同步往返
+            if let Err(err) =
+                sync::set_counter(&self.0.xcb, inner.counter_id, value).map(|r| r.ignore_error())
+            {
+                log::warn!("X11 sync SetCounter failed: {err}");
+            }
+            // 这批请求必须立刻送出去，否则合成器收不到完成信号，本帧依旧不被采用
+            xcb_flush(&self.0.xcb);
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         let inner = self.0.state.borrow();
         inner.renderer.sprite_atlas().clone()
+    }
+
+    /// 把当前帧的场景离屏渲染并回读像素（仅测试用途，不呈现）。
+    ///
+    /// 与屏幕共用同一套 wgpu 编码路径，尺寸取窗口当前的 surface 配置；窗口必须已经映射
+    /// 且尺寸非 0，否则拿不到可写的 surface。
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        let mut inner = self.0.state.borrow_mut();
+        let (width, height, pixels) = inner.renderer.render_scene_to_pixels(scene)?;
+        image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow!("回读像素与 {width}x{height} 尺寸不符"))
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {
@@ -1898,59 +2510,63 @@ impl PlatformWindow for X11Window {
         }
     }
 
+    /// 让框架 `TitleBar` 按应用请求收敛按钮：设了 `is_minimizable: false` 就不画
+    /// 最小化按钮，而不是画出点击无效（或被 WM 拒绝）的按钮。
+    fn window_controls(&self) -> WindowControls {
+        let state = self.0.state.borrow();
+        WindowControls {
+            fullscreen: true,
+            maximize: state.is_resizable,
+            minimize: state.is_minimizable,
+            window_menu: true,
+        }
+    }
+
     fn request_decorations(&self, mut decorations: rgpui::WindowDecorations) {
         let mut state = self.0.state.borrow_mut();
 
         if matches!(decorations, rgpui::WindowDecorations::Client)
             && !state.client_side_decorations_supported
         {
-            log::info!(
+            // 默认日志级别是 error，info 对最终用户不可见；回退会改变窗口外观
+            log::warn!(
                 "x11: no compositor present, falling back to server-side window decorations"
             );
             decorations = rgpui::WindowDecorations::Server;
         }
 
         // https://github.com/rust-windowing/winit/blob/master/src/platform_impl/linux/x11/util/hint.rs#L53-L87
-        let hints_data: [u32; 5] = match decorations {
-            WindowDecorations::Server => [1 << 1, 0, 1, 0, 0],
-            WindowDecorations::Client => [1 << 1, 0, 0, 0, 0],
-        };
+        // 装饰模式与标题栏可见性共用同一份 Motif 属性，先落到状态里再整体合成
+        let previous = state.decorations;
+        state.decorations = decorations;
 
-        let success = check_reply(
-            || "X11 ChangeProperty for _MOTIF_WM_HINTS failed.",
-            self.0.xcb.change_property(
-                xproto::PropMode::REPLACE,
-                self.0.x_window,
-                state.atoms._MOTIF_WM_HINTS,
-                state.atoms._MOTIF_WM_HINTS,
-                size_of::<u32>() as u8 * 8,
-                5,
-                bytemuck::cast_slice::<u32, u8>(&hints_data),
-            ),
-        )
-        .log_err();
-
-        let Some(()) = success else {
+        if !self.0.apply_motif_hints(&state) {
+            state.decorations = previous;
             return;
-        };
-
-        match decorations {
-            WindowDecorations::Server => {
-                state.decorations = WindowDecorations::Server;
-                let is_transparent = state.is_transparent();
-                state.renderer.update_transparency(is_transparent);
-            }
-            WindowDecorations::Client => {
-                state.decorations = WindowDecorations::Client;
-                let is_transparent = state.is_transparent();
-                state.renderer.update_transparency(is_transparent);
-            }
         }
+
+        let is_transparent = state.is_transparent();
+        state.renderer.update_transparency(is_transparent);
 
         drop(state);
         let mut callbacks = self.0.callbacks.borrow_mut();
         if let Some(appearance_changed) = callbacks.appearance_changed.as_mut() {
             appearance_changed();
+        }
+    }
+
+    /// X11 上用 Motif 的装饰位隐藏/恢复原生框架：装饰位清零，窗口仍是 WM 管理的
+    /// 普通窗口，随时可以再写回 `MWM_DECOR_ALL` 恢复。
+    /// 客户端装饰下服务端本来就不画标题栏，这个请求没有可改的东西
+    fn set_titlebar_visible(&self, visible: bool) {
+        let mut state = self.0.state.borrow_mut();
+        if state.titlebar_visible == visible {
+            return;
+        }
+
+        state.titlebar_visible = visible;
+        if !self.0.apply_motif_hints(&state) {
+            state.titlebar_visible = !visible;
         }
     }
 
@@ -1991,34 +2607,137 @@ impl PlatformWindow for X11Window {
             adapter.update_if_active(|| tree_update);
         }
     }
+}
 
-    fn a11y_update_window_bounds(&self) {
-        let mut state = self.0.state.borrow_mut();
-        let scale = state.scale_factor;
-        let bounds = state.bounds;
-        let [left, right, top, bottom] = state.last_insets;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let x = f32::from(bounds.origin.x);
-        let y = f32::from(bounds.origin.y);
-        let width = f32::from(bounds.size.width);
-        let height = f32::from(bounds.size.height);
+    fn size(width: u32, height: u32) -> Size<u32> {
+        Size { width, height }
+    }
 
-        let outer = accesskit::Rect {
-            x0: (x * scale) as f64,
-            y0: (y * scale) as f64,
-            x1: ((x + width) * scale) as f64,
-            y1: ((y + height) * scale) as f64,
-        };
+    #[test]
+    fn bottom_strut_reserves_zone_and_spans_window_width() {
+        let strut =
+            strut_partial(Anchor::BOTTOM, Point { x: 0, y: 800 }, size(1024, 100), 100).unwrap();
 
-        let inner = accesskit::Rect {
-            x0: (x * scale) as f64 + left as f64,
-            y0: (y * scale) as f64 + top as f64,
-            x1: ((x + width) * scale) as f64 - right as f64,
-            y1: ((y + height) * scale) as f64 - bottom as f64,
-        };
+        // left、right、top 不该被碰到；bottom 从屏幕下边缘起算
+        assert_eq!(&strut[..3], &[0, 0, 0]);
+        assert_eq!(strut[3], 100);
+        // 跨度是闭区间的像素序号
+        assert_eq!(&strut[4..10], &[0; 6]);
+        assert_eq!(&strut[10..], &[0, 1023]);
+    }
 
-        if let Some(adapter) = state.accesskit_adapter.as_mut() {
-            adapter.set_root_window_bounds(outer, inner);
+    #[test]
+    fn left_strut_spans_window_height() {
+        let strut = strut_partial(Anchor::LEFT, Point { x: 0, y: 100 }, size(60, 400), 60).unwrap();
+
+        assert_eq!(strut[0], 60);
+        assert_eq!(&strut[4..6], &[100, 499]);
+    }
+
+    #[test]
+    fn negative_or_multi_edge_yields_no_strut() {
+        // zone 非正：调用方据此删除属性
+        assert!(strut_partial(Anchor::TOP, Point { x: 0, y: 0 }, size(10, 10), 0).is_none());
+        // 左右都锚定时判断不出保留哪条边
+        assert!(
+            strut_partial(
+                Anchor::LEFT | Anchor::RIGHT,
+                Point { x: 0, y: 0 },
+                size(10, 10),
+                10
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn strut_edge_must_be_single_bit() {
+        assert_eq!(single_edge(Anchor::TOP), Some(Anchor::TOP));
+        assert_eq!(single_edge(Anchor::TOP | Anchor::LEFT), None);
+        assert_eq!(single_edge(Anchor::empty()), None);
+    }
+
+    #[test]
+    fn motif_hints_keep_all_decorations_while_titlebar_visible() {
+        // 没主动隐藏标题栏时，装饰位仍为 MWM_DECOR_ALL；functions 位新增了
+        // 应用请求的 move/resize/min/max，关闭位恒开。
+        assert_eq!(
+            motif_hints(WindowDecorations::Server, true, true, true, true),
+            [
+                MWM_HINTS_DECORATIONS | MWM_HINTS_FUNCTIONS,
+                MWM_FUNC_CLOSE
+                    | MWM_FUNC_MOVE
+                    | MWM_FUNC_RESIZE
+                    | MWM_FUNC_MAXIMIZE
+                    | MWM_FUNC_MINIMIZE,
+                MWM_DECOR_ALL,
+                0,
+                0
+            ]
+        );
+    }
+
+    #[test]
+    fn motif_hints_clear_decoration_bits_when_titlebar_hidden() {
+        // 隐藏标题栏 = 清空装饰位：mutter 只判断装饰位是否为 0，个别装饰位它不理
+        assert_eq!(
+            motif_hints(WindowDecorations::Server, false, true, true, true),
+            [
+                MWM_HINTS_DECORATIONS | MWM_HINTS_FUNCTIONS,
+                MWM_FUNC_CLOSE
+                    | MWM_FUNC_MOVE
+                    | MWM_FUNC_RESIZE
+                    | MWM_FUNC_MAXIMIZE
+                    | MWM_FUNC_MINIMIZE,
+                0,
+                0,
+                0
+            ]
+        );
+    }
+
+    #[test]
+    fn motif_hints_ask_for_no_decorations_under_csd() {
+        for titlebar_visible in [true, false] {
+            assert_eq!(
+                motif_hints(
+                    WindowDecorations::Client,
+                    titlebar_visible,
+                    true,
+                    true,
+                    true
+                ),
+                [
+                    MWM_HINTS_DECORATIONS | MWM_HINTS_FUNCTIONS,
+                    MWM_FUNC_CLOSE
+                        | MWM_FUNC_MOVE
+                        | MWM_FUNC_RESIZE
+                        | MWM_FUNC_MAXIMIZE
+                        | MWM_FUNC_MINIMIZE,
+                    0,
+                    0,
+                    0
+                ]
+            );
         }
+    }
+
+    #[test]
+    fn motif_hints_drop_functions_when_app_disallows_them() {
+        let hints = motif_hints(WindowDecorations::Server, true, false, false, false);
+        assert_eq!(
+            hints,
+            [
+                MWM_HINTS_DECORATIONS | MWM_HINTS_FUNCTIONS,
+                MWM_FUNC_CLOSE,
+                MWM_DECOR_ALL,
+                0,
+                0
+            ]
+        );
     }
 }

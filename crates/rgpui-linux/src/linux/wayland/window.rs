@@ -11,7 +11,7 @@ use rgpui::collections::{FxHashMap, HashMap};
 
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
-use wayland_client::WEnum;
+use wayland_client::{Connection, WEnum};
 use wayland_client::{
     Proxy,
     protocol::{wl_output, wl_seat, wl_surface},
@@ -29,6 +29,7 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
+use super::mapping::WindowMapping;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, WaylandClientStatePtr, get_window};
 use rgpui::{
@@ -36,8 +37,8 @@ use rgpui::{
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
-    WindowDecorations, WindowKind, WindowParams, layer_shell::LayerShellNotSupportedError,
-    popup::PopupOptions, px, size,
+    WindowDecorations, WindowKind, WindowParams, layer_shell::Anchor,
+    layer_shell::LayerShellNotSupportedError, popup::PopupOptions, px, size,
 };
 use rgpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
@@ -93,12 +94,22 @@ struct InProgressConfigure {
 pub struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     acknowledged_first_configure: bool,
+    mapping: WindowMapping,
+    /// 取消映射会清除服务端属性，恢复时需重发最小尺寸和窗口状态。
+    window_min_size: Option<Size<Pixels>>,
+    restore_activation_token: Option<String>,
+    /// 只恢复随父窗口一起隐藏的子窗口，不改变原本就隐藏的子窗口。
+    hidden_children: Vec<ObjectId>,
+    frame_callback_pending: bool,
+    remap_retry_scheduled: bool,
     parent: Option<WaylandWindowStatePtr>,
     /// Child surfaces mapped to whether they block this window's input (dialogs
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
+    /// 客户端侧保存的窗口标题；Wayland 协议不提供读取，只能自己记
+    title: String,
     appearance: WindowAppearance,
     blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     viewport: Option<wp_viewport::WpViewport>,
@@ -124,7 +135,11 @@ pub struct WaylandWindowState {
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
+    /// 合成器上报的能力（WmCapabilities）
     window_controls: WindowControls,
+    /// 应用请求的能力：与合成器能力取交集后对外报告，避免画出点了没反应的按钮
+    is_resizable: bool,
+    is_minimizable: bool,
     client_inset: Option<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
@@ -521,9 +536,12 @@ impl WaylandWindowState {
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
+        // Wayland 没有读取标题的请求，标题只能由客户端自己留着，get_title 才拿得到
+        let mut title = String::new();
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
             if let Some(titlebar) = options.titlebar.and_then(|titlebar| titlebar.title) {
-                xdg_state.toplevel.set_title(titlebar.to_string());
+                title = titlebar.to_string();
+                xdg_state.toplevel.set_title(title.clone());
             }
             // 根据 GPU 的最大纹理尺寸设置最大窗口大小
             // 这可以防止窗口被调整为大于 GPU 可渲染的尺寸
@@ -536,10 +554,17 @@ impl WaylandWindowState {
         Ok(Self {
             surface_state,
             acknowledged_first_configure: false,
+            mapping: WindowMapping::default(),
+            window_min_size: options.window_min_size,
+            restore_activation_token: None,
+            hidden_children: Vec::new(),
+            frame_callback_pending: false,
+            remap_retry_scheduled: false,
             parent,
             children: FxHashMap::default(),
             surface,
             app_id: None,
+            title,
             blur: None,
             viewport,
             globals,
@@ -566,6 +591,8 @@ impl WaylandWindowState {
             renderer_presented: false,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
+            is_resizable: options.is_resizable,
+            is_minimizable: options.is_minimizable,
             client_inset: None,
             accesskit_adapter: None,
         })
@@ -612,6 +639,18 @@ impl WaylandWindowState {
 }
 
 pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
+
+/// 同步屏障和帧回调都带窗口代数，防止隐藏前的回调启动新的绘制循环。
+pub(crate) struct SurfaceCallback {
+    pub surface_id: ObjectId,
+    pub generation: u64,
+    pub kind: SurfaceCallbackKind,
+}
+
+pub(crate) enum SurfaceCallbackKind {
+    Frame,
+    Remap,
+}
 pub enum ImeInput {
     InsertText(String),
     SetMarkedText(String),
@@ -622,6 +661,7 @@ pub enum ImeInput {
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
         let mut state = self.0.state.borrow_mut();
+        state.mapping.hide();
         let surface_id = state.surface.id();
         if let Some(parent) = state.parent.as_ref() {
             parent.state.borrow_mut().children.remove(&surface_id);
@@ -708,6 +748,8 @@ impl WaylandWindow {
             .as_ref()
             .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
 
+        // params 随后会被移交进窗口状态，先取出穿透意图
+        let mouse_passthrough = params.mouse_passthrough;
         let this = Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
@@ -727,6 +769,10 @@ impl WaylandWindow {
 
         // Kick things off
         surface.commit();
+
+        if mouse_passthrough {
+            this.set_mouse_passthrough(true);
+        }
 
         Ok((this, surface.id()))
     }
@@ -769,6 +815,186 @@ impl WaylandWindowStatePtr {
         )
     }
 
+    /// 请求合成器激活本窗口（xdg-activation 令牌）。
+    ///
+    /// 合成器有权拒绝（比如没有可用的用户输入序列号）；即使被拒，KWin / Mutter
+    /// 也会用 app_id 在任务栏上提示「有应用想抢焦点」。
+    pub(crate) fn request_activation(&self) {
+        let mut state = self.state.borrow_mut();
+        let client = state.client.get_client();
+        let supplied_token = client.borrow_mut().common.tray_activation_token.take();
+        if !state.mapping.is_visible() {
+            if supplied_token.is_some() {
+                state.restore_activation_token = supplied_token;
+            }
+            if let Some(generation) = state.mapping.show() {
+                // 同步回复之前丢弃旧 configure；之后再发送空提交，确保新旧配置不串轮。
+                if let Some(backend) = state.surface.backend().upgrade() {
+                    Connection::from_backend(backend).display().sync(
+                        &state.globals.qh,
+                        SurfaceCallback {
+                            surface_id: state.surface.id(),
+                            generation,
+                            kind: SurfaceCallbackKind::Remap,
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        if let Some(activation) = &state.globals.activation {
+            // 托盘点击发生在桌面外壳，不能用本窗口的旧鼠标序列号重新申请令牌。
+            // 优先消费宿主传来的令牌；它无需本窗口已设置 app_id。
+            if let Some(token) = supplied_token {
+                log::debug!("Activate a Wayland window using a token provided by the tray host");
+                activation.activate(token, &state.surface);
+                return;
+            }
+            state.client.set_pending_activation(state.surface.id());
+            let token = activation.get_activation_token(&state.globals.qh, ());
+            let serial = state.client.get_serial(SerialKind::MousePress);
+            // app_id 是协议的可选信息，缺失时仍应发送激活请求。
+            if let Some(app_id) = state.app_id.clone() {
+                token.set_app_id(app_id);
+            }
+            token.set_serial(serial, &state.globals.seat);
+            token.set_surface(&state.surface);
+            token.commit();
+        }
+    }
+
+    /// 处理异步申请的令牌；恢复未完成时延期，已隐藏时丢弃。
+    pub(crate) fn activate_with_token(&self, token: String) {
+        let mut state = self.state.borrow_mut();
+        if state.mapping.is_hidden() {
+            return;
+        }
+        if !state.mapping.is_visible() {
+            // 不覆盖恢复期间已收到的托盘宿主令牌。
+            state.restore_activation_token.get_or_insert(token);
+        } else if let Some(activation) = &state.globals.activation {
+            activation.activate(token, &state.surface);
+        }
+    }
+
+    /// 取消普通窗口映射；保留实体、后台任务及 GPU 缓存，任务栏中不再保留窗口。
+    pub(crate) fn hide_window(&self) -> bool {
+        let (client, children) = {
+            let mut state = self.state.borrow_mut();
+            if !matches!(state.surface_state, WaylandSurfaceState::Xdg(_)) {
+                return false;
+            }
+            if !state.mapping.hide() {
+                return false;
+            }
+            state.acknowledged_first_configure = false;
+            state.restore_activation_token = None;
+            state.renderer_presented = false;
+            state.in_progress_configure = None;
+            state.in_progress_window_controls = None;
+            state.resize_throttle = false;
+            state.frame_callback_pending = false;
+            state.remap_retry_scheduled = false;
+            state.active = false;
+            state.hovered = false;
+            (
+                state.client.get_client(),
+                state.children.keys().cloned().collect::<Vec<_>>(),
+            )
+        };
+        // 先隐藏子窗口，避免父窗口取消映射时留下独立的对话框；短生命周期弹窗直接关闭。
+        for id in children {
+            let child = get_window(&mut client.borrow_mut(), &id);
+            if let Some(child) = child {
+                let popup = matches!(
+                    child.state.borrow().surface_state,
+                    WaylandSurfaceState::Popup(_)
+                );
+                if popup {
+                    // 当前调用可能位于应用的关闭回调中，推迟销毁以免重入 App 借用。
+                    let executor = self.state.borrow().globals.executor.clone();
+                    executor
+                        .spawn(async move {
+                            child.close();
+                        })
+                        .detach();
+                } else if child.hide_window() {
+                    self.state.borrow_mut().hidden_children.push(id);
+                }
+            }
+        }
+        let state = self.state.borrow();
+        state.surface.attach(None, 0, 0);
+        state.surface.commit();
+        log::debug!("Unmapped Wayland window; background state retained");
+        true
+    }
+
+    /// 同步屏障后重发取消映射时丢失的属性，再请求新一轮 configure。
+    fn remap_after_sync(&self, generation: u64) {
+        let mut state = self.state.borrow_mut();
+        if !state.mapping.synced(generation) {
+            return;
+        }
+        state.in_progress_configure = None;
+        state.in_progress_window_controls = None;
+        if let Some(toplevel) = state.surface_state.toplevel() {
+            toplevel.set_title(state.title.clone());
+            if let Some(app_id) = &state.app_id {
+                toplevel.set_app_id(app_id.clone());
+            }
+            if let Some(min) = state.window_min_size {
+                toplevel.set_min_size(f32::from(min.width) as i32, f32::from(min.height) as i32);
+            }
+            let max = state.renderer.max_texture_size() as i32;
+            toplevel.set_max_size(max, max);
+            if let Some(parent) = &state.parent {
+                toplevel.set_parent(parent.toplevel().as_ref());
+            }
+            if state.maximized {
+                toplevel.set_maximized();
+            }
+            if state.fullscreen {
+                toplevel.set_fullscreen(None);
+            }
+        }
+        if let Some(decoration) = state.surface_state.decoration() {
+            decoration.set_mode(state.decorations.to_xdg());
+        }
+        if let WaylandSurfaceState::Xdg(xdg) = &state.surface_state {
+            if let Some(dialog) = &xdg.dialog {
+                dialog.set_modal();
+            }
+        }
+        state.force_render_after_recovery = true;
+        // 重置首次 configure 标志：configure 处理仅在该标志为 false 时请求帧回调，
+        // 不重置则恢复后永不绘制首帧，窗口卡在 WaitingForFrame 无法重现。
+        state.acknowledged_first_configure = false;
+        state.surface.commit();
+        log::debug!("Remapping Wayland window; waiting for configure");
+    }
+
+    /// 只执行当前一轮映射的回调，忽略隐藏前残留的帧回调。
+    pub(crate) fn handle_surface_callback(&self, callback: &SurfaceCallback) {
+        if callback.generation != self.state.borrow().mapping.generation() {
+            return;
+        }
+        match callback.kind {
+            SurfaceCallbackKind::Frame => {
+                self.state.borrow_mut().frame_callback_pending = false;
+                self.frame();
+            }
+            SurfaceCallbackKind::Remap => self.remap_after_sync(callback.generation),
+        }
+    }
+
+    /// 最小化保留任务栏入口，与隐藏到托盘分开处理。
+    pub(crate) fn minimize_window(&self) {
+        if let Some(toplevel) = self.state.borrow().surface_state.toplevel() {
+            toplevel.set_minimized();
+        }
+    }
+
     /// 检查两个指针是否指向同一状态
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.state, &other.state)
@@ -788,7 +1014,20 @@ impl WaylandWindowStatePtr {
 
     pub fn frame(&self) {
         let mut state = self.state.borrow_mut();
-        state.surface.frame(&state.globals.qh, state.surface.id());
+        if !state.mapping.can_render() || !state.acknowledged_first_configure {
+            return;
+        }
+        if !state.frame_callback_pending {
+            state.surface.frame(
+                &state.globals.qh,
+                SurfaceCallback {
+                    surface_id: state.surface.id(),
+                    generation: state.mapping.generation(),
+                    kind: SurfaceCallbackKind::Frame,
+                },
+            );
+            state.frame_callback_pending = true;
+        }
         state.resize_throttle = false;
         let force_render = state.force_render_after_recovery;
         state.force_render_after_recovery = false;
@@ -804,6 +1043,9 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
+        if !self.state.borrow().mapping.accepts_configure() {
+            return;
+        }
         if let xdg_surface::Event::Configure { serial } = event {
             {
                 let mut state = self.state.borrow_mut();
@@ -854,6 +1096,8 @@ impl WaylandWindowStatePtr {
             let mut state = self.state.borrow_mut();
             state.surface_state.ack_configure(serial);
 
+            state.mapping.configured();
+
             let window_geometry = inset_by_tiling(
                 state.bounds.map_origin(|_| px(0.0)),
                 state.inset(),
@@ -879,6 +1123,9 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_toplevel_decoration_event(&self, event: zxdg_toplevel_decoration_v1::Event) {
+        if !self.state.borrow().mapping.accepts_configure() {
+            return;
+        }
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
             match mode {
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
@@ -915,6 +1162,9 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_toplevel_event(&self, event: xdg_toplevel::Event) -> bool {
+        if !self.state.borrow().mapping.accepts_configure() {
+            return false;
+        }
         match event {
             xdg_toplevel::Event::Configure {
                 width,
@@ -1141,7 +1391,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_ime(&self, ime: ImeInput) {
-        if self.is_blocked() {
+        if !self.state.borrow().mapping.can_render() || self.is_blocked() {
             return;
         }
         let mut state = self.state.borrow_mut();
@@ -1242,7 +1492,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
+        if !self.state.borrow().mapping.can_render() || self.is_blocked() {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();
@@ -1289,6 +1539,15 @@ impl WaylandWindowStatePtr {
     pub fn set_appearance(&mut self, appearance: WindowAppearance) {
         self.state.borrow_mut().appearance = appearance;
 
+        let callback = self.callbacks.borrow_mut().appearance_changed.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().appearance_changed = Some(fun);
+        }
+    }
+
+    /// 只触发 appearance_changed 回调，不改主题明暗（用于滚动条策略变更）。
+    pub fn notify_appearance_changed(&self) {
         let callback = self.callbacks.borrow_mut().appearance_changed.take();
         if let Some(mut fun) = callback {
             fun();
@@ -1517,18 +1776,7 @@ impl PlatformWindow for WaylandWindow {
     fn activate(&self) {
         // 尝试请求激活令牌。即使激活很可能被拒绝，
         // KWin 和 Mutter 也可以使用 app_id 以视觉方式指示我们正在请求关注
-        let state = self.borrow();
-        if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
-        {
-            state.client.set_pending_activation(state.surface.id());
-            let token = activation.get_activation_token(&state.globals.qh, ());
-            // 序列号在这里并不真正重要，因为激活很可能被拒绝
-            let serial = state.client.get_serial(SerialKind::MousePress);
-            token.set_app_id(app_id);
-            token.set_serial(serial, &state.globals.seat);
-            token.set_surface(&state.surface);
-            token.commit();
-        }
+        self.0.request_activation();
     }
 
     fn is_active(&self) -> bool {
@@ -1540,9 +1788,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_title(&mut self, title: &str) {
+        self.borrow_mut().title = title.to_owned();
         if let Some(toplevel) = self.borrow().surface_state.toplevel() {
             toplevel.set_title(title.to_string());
         }
+    }
+
+    fn get_title(&self) -> String {
+        self.borrow().title.clone()
     }
 
     fn set_app_id(&mut self, app_id: &str) {
@@ -1574,15 +1827,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn minimize(&self) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
-            toplevel.set_minimized();
-        }
+        self.0.minimize_window();
     }
 
     fn hide(&self) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
-            toplevel.set_minimized();
-        }
+        self.0.hide_window();
     }
 
     fn zoom(&self) {
@@ -1644,6 +1893,9 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+        // 核心只在 Windows / Web 注册该回调（见 rgpui/src/window.rs 的注册处）。
+        // Wayland 是客户端装饰，拖拽与窗口按钮由 TitleBar 的显式鼠标事件 +
+        // start_window_move / zoom_window 接管，这里保留 trait 契约的空实现。
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
@@ -1656,6 +1908,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
+        if !state.mapping.can_render() || !state.acknowledged_first_configure {
+            return;
+        }
 
         if state.renderer.device_lost() {
             let raw_window = RawWindow {
@@ -1688,6 +1943,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn completed_frame(&self) {
         let mut state = self.borrow_mut();
+        if !state.mapping.can_render() || !state.acknowledged_first_configure {
+            return;
+        }
 
         // 解决旧版本 wlroots 中的一个问题：在未附加缓冲区的情况下提交
         // 可能导致无效同步，从而导致图形损坏
@@ -1695,12 +1953,75 @@ impl PlatformWindow for WaylandWindow {
             state.surface.commit();
         }
 
+        let restored = state.renderer_presented && state.mapping.presented();
         state.renderer_presented = false;
+        if !restored && !state.mapping.is_visible() && !state.remap_retry_scheduled {
+            // 尚未映射的窗口可能收不到 frame 回调；首帧获取缓冲区失败时主动重试。
+            state.remap_retry_scheduled = true;
+            let generation = state.mapping.generation();
+            let weak_state = Rc::downgrade(&self.0.state);
+            let weak_callbacks = Rc::downgrade(&self.0.callbacks);
+            state
+                .globals
+                .executor
+                .spawn(async move {
+                    smol::Timer::after(std::time::Duration::from_millis(16)).await;
+                    let (Some(state), Some(callbacks)) =
+                        (weak_state.upgrade(), weak_callbacks.upgrade())
+                    else {
+                        return;
+                    };
+                    {
+                        let mut state = state.borrow_mut();
+                        if state.mapping.generation() != generation {
+                            return;
+                        }
+                        state.remap_retry_scheduled = false;
+                        if state.mapping.is_visible() || !state.mapping.can_render() {
+                            return;
+                        }
+                        state.force_render_after_recovery = true;
+                    }
+                    WaylandWindowStatePtr { state, callbacks }.frame();
+                })
+                .detach();
+        }
+        if restored {
+            let token = state.restore_activation_token.take();
+            let children = std::mem::take(&mut state.hidden_children);
+            let client = state.client.get_client();
+            drop(state);
+            // 缓冲区已经提交，合成器才有可激活的窗口；此前不得消费单次令牌。
+            if let Some(token) = token {
+                self.0.activate_with_token(token);
+            } else {
+                self.0.request_activation();
+            }
+            for id in children {
+                let child = get_window(&mut client.borrow_mut(), &id);
+                if let Some(child) = child {
+                    child.request_activation();
+                }
+            }
+            log::debug!("Wayland window remapped and first frame presented");
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         let state = self.borrow();
         state.renderer.sprite_atlas().clone()
+    }
+
+    /// 把当前帧的场景离屏渲染并回读像素（仅测试用途，不呈现）。
+    ///
+    /// 与 X11 走的是 `WgpuRenderer` 里同一条编码路径；尺寸取当前 surface 配置，
+    /// 所以 surface 尚未配置（窗口还没拿到首帧尺寸）时会直接返回错误。
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        let mut state = self.borrow_mut();
+        let (width, height, pixels) = state.renderer.render_scene_to_pixels(scene)?;
+        image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow::anyhow!("回读像素与 {width}x{height} 尺寸不符"))
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {
@@ -1735,6 +2056,16 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    /// 鼠标穿透：Wayland 没有 X Shape 那样的独立扩展，
+    /// 「空输入区域」就是通用做法 —— 窗口照常合成显示，事件落到下层
+    fn set_mouse_passthrough(&self, passthrough: bool) {
+        if passthrough {
+            self.set_input_region(Some(&[]));
+        } else {
+            self.set_input_region(None);
+        }
+    }
+
     fn set_input_region(&self, region: Option<&[rgpui::Bounds<rgpui::Pixels>]>) {
         let state = self.borrow();
         match region {
@@ -1760,6 +2091,31 @@ impl PlatformWindow for WaylandWindow {
         state.surface.commit();
     }
 
+    /// 运行时改 layer-shell 的 `exclusive_zone`：只对 layer-shell 窗口有意义，
+    /// 其他窗口类型没有该协议对象，直接跳过
+    fn set_exclusive_zone(&self, zone: Pixels) {
+        let state = self.borrow();
+        let Some(layer_surface) = state.surface_state.layer_surface() else {
+            // 请求了保留区域却完全无效，默认日志级别必须看得见
+            log::warn!("独占区域只对 layer-shell 窗口有效，当前窗口不是该类型，请求已忽略");
+            return;
+        };
+        layer_surface.set_exclusive_zone(f32::from(zone) as i32);
+        state.surface.commit();
+    }
+
+    /// 独占区域作用的边缘。合成器自己校验「必须是单一边缘」，
+    /// 非法值由合成器忽略，这里只负责把请求发出去并提交
+    fn set_exclusive_edge(&self, edge: Anchor) {
+        let state = self.borrow();
+        let Some(layer_surface) = state.surface_state.layer_surface() else {
+            log::warn!("独占边缘只对 layer-shell 窗口有效，当前窗口不是该类型，请求已忽略");
+            return;
+        };
+        layer_surface.set_exclusive_edge(super::layer_shell::wayland_anchor(edge));
+        state.surface.commit();
+    }
+
     fn window_decorations(&self) -> Decorations {
         let state = self.borrow();
         match state.decorations {
@@ -1780,7 +2136,9 @@ impl PlatformWindow for WaylandWindow {
             }
             None => {
                 if matches!(decorations, WindowDecorations::Server) {
-                    log::info!(
+                    // 默认日志级别是 error，info 对最终用户不可见；装饰模式回退会
+                    // 直接改变窗口外观（自绘标题栏 vs 系统框架），必须能看见。
+                    log::warn!(
                         "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
                     );
                 }
@@ -1791,7 +2149,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn window_controls(&self) -> WindowControls {
-        self.borrow().window_controls
+        let state = self.borrow();
+        WindowControls {
+            maximize: state.window_controls.maximize && state.is_resizable,
+            minimize: state.window_controls.minimize && state.is_minimizable,
+            ..state.window_controls
+        }
     }
 
     fn set_client_inset(&self, inset: Pixels) {
@@ -1847,10 +2210,6 @@ impl PlatformWindow for WaylandWindow {
         if let Some(adapter) = state.accesskit_adapter.as_mut() {
             adapter.update_if_active(|| tree_update);
         }
-    }
-
-    fn a11y_update_window_bounds(&self) {
-        // Wayland doesn't expose window position, so this is a no-op
     }
 }
 

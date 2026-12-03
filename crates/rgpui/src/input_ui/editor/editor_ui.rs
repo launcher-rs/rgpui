@@ -16,9 +16,11 @@ use crate::{
 
 use super::super::blink_cursor::CURSOR_WIDTH;
 use super::super::input::{FOLD_ICON_HITBOX_WIDTH, LINE_NUMBER_RIGHT_MARGIN};
-use super::super::layout::LastLayout;
+use super::super::layout::{LastLayout, RowTopY};
 use super::super::rope_ext::RopeExt as _;
 use super::super::{Input, InputState};
+use super::ToggleCodeActions;
+use super::code_actions::render_code_action_menu;
 use super::inlay_hints::InlayHint;
 use super::state::EditorState;
 use crate::input_ui::InputContextMenuBuilder;
@@ -72,7 +74,8 @@ pub(crate) fn layout_fold_icons(
         }
 
         let mut infos = Vec::with_capacity(last_layout.visible_buffer_lines.len());
-        let mut offset_y = last_layout.visible_top;
+        // 行顶 f64 累加（与文本绘制同口径，防超长文档漂移）。
+        let mut offset_y = RowTopY::new(last_layout.visible_top);
 
         for (line, &buffer_line) in last_layout
             .lines
@@ -85,11 +88,11 @@ pub(crate) fn layout_fold_icons(
                     buffer_line,
                     is_folded,
                     display_row: buffer_line,
-                    offset_y,
+                    offset_y: offset_y.pixels(),
                 });
             }
 
-            offset_y += line.wrapped_lines.len() * last_layout.line_height;
+            offset_y.advance_rows(line.wrapped_lines.len(), last_layout.line_height);
         }
 
         infos
@@ -245,8 +248,8 @@ pub(crate) fn paint_inlay_hints(
     let style = window.text_style();
     let font_size = style.font_size.to_pixels(window.rem_size());
     let color = cx.theme().muted_foreground;
-    // 与文本绘制同循环（行高累加口径一致，见 element paint）。
-    let mut y = px(0.);
+    // 与文本绘制同循环（行高累加口径一致，f64 累加，见 element paint）。
+    let mut y = RowTopY::new(px(0.));
     for ((line_layout, &buffer_row), &row_start) in last_layout
         .lines
         .iter()
@@ -268,6 +271,7 @@ pub(crate) fn paint_inlay_hints(
                     first_line.to_string().into(),
                     font_size,
                     &[TextRun {
+                        font_size: None,
                         len: first_line.len(),
                         font: style.font(),
                         color,
@@ -278,7 +282,7 @@ pub(crate) fn paint_inlay_hints(
                     None,
                 );
                 let _ = shaped.paint(
-                    point(text_origin.x + pos.x, text_origin.y + y + pos.y),
+                    point(text_origin.x + pos.x, text_origin.y + y.pixels() + pos.y),
                     line_height,
                     TextAlign::Left,
                     None,
@@ -287,7 +291,7 @@ pub(crate) fn paint_inlay_hints(
                 );
             }
         }
-        y += line_layout.size(line_height).height;
+        y.advance(line_layout.size(line_height).height);
     }
 }
 
@@ -403,7 +407,7 @@ fn crumb_elements(
 }
 
 impl RenderOnce for Editor {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // 状态行：Ln 行， Col 列（字节列，CJK 以字节计，演示够用）。
         let (input, stack, sticky_position) = self.editor.read_with(cx, |state, cx| {
             let stack = if state.sticky_scroll_enabled() {
@@ -416,7 +420,7 @@ impl RenderOnce for Editor {
         // 编辑器字号覆盖：builder 设置优先，否则清除。
         let effective_font_size = self.font_size;
         input.update(cx, |state, cx| {
-            state.set_font_size_override(effective_font_size, cx);
+            state.set_font_size_override(window, effective_font_size, cx);
         });
         // 粘性顶栏：面包屑（点击跳转符号头；`Status` 位置时顶栏永不出现，
         // 面包屑改由状态行渲染，空栈非空栈高度一致，编辑区不跳动）。
@@ -467,6 +471,7 @@ impl RenderOnce for Editor {
         // 主回车确认、Esc 收起，并 `stop_propagation` 吞掉 `Input` 的默认行为
         //（光标移动/换行/清空选区）；`Shift`/`secondary` 回车保持换行语义。
         let editor_for_keys = self.editor.clone();
+        let editor_for_menu = self.editor.clone();
         crate::v_flex()
             .size_full()
             .children(sticky)
@@ -478,13 +483,19 @@ impl RenderOnce for Editor {
                     .child(input_el)
                     .when(minimap, |this| {
                         this.child(super::minimap::render_minimap(&editor_for_minimap, cx))
-                    }),
+                    })
+                    // 快速修复菜单（`Editor` 自带浮层，不可见时无元素）。
+                    .children(render_code_action_menu(&editor_for_menu, cx)),
             )
             .capture_action({
                 let editor = editor_for_keys.clone();
                 move |_: &MoveUp, _: &mut Window, cx: &mut App| {
+                    // 补全菜单优先（同时只会开一个，防御性排序）。
                     if editor.read(cx).completion_menu_active() {
                         editor.update(cx, |state, cx| state.select_previous_completion(cx));
+                        cx.stop_propagation();
+                    } else if editor.read(cx).code_action_menu_active() {
+                        editor.update(cx, |state, cx| state.select_previous_code_action(cx));
                         cx.stop_propagation();
                     }
                 }
@@ -495,30 +506,49 @@ impl RenderOnce for Editor {
                     if editor.read(cx).completion_menu_active() {
                         editor.update(cx, |state, cx| state.select_next_completion(cx));
                         cx.stop_propagation();
+                    } else if editor.read(cx).code_action_menu_active() {
+                        editor.update(cx, |state, cx| state.select_next_code_action(cx));
+                        cx.stop_propagation();
                     }
                 }
             })
             .capture_action({
                 let editor = editor_for_keys.clone();
                 move |action: &Enter, window: &mut Window, cx: &mut App| {
-                    if !action.secondary
-                        && !action.shift
-                        && editor.read(cx).completion_menu_active()
-                    {
+                    if action.secondary || action.shift {
+                        return;
+                    }
+                    if editor.read(cx).completion_menu_active() {
                         editor.update(cx, |state, cx| {
                             state.accept_completion(None, window, cx);
+                        });
+                        cx.stop_propagation();
+                    } else if editor.read(cx).code_action_menu_active() {
+                        editor.update(cx, |state, cx| {
+                            state.accept_code_action(None, window, cx);
                         });
                         cx.stop_propagation();
                     }
                 }
             })
             .capture_action({
-                let editor = editor_for_keys;
+                let editor = editor_for_keys.clone();
                 move |_: &Escape, _: &mut Window, cx: &mut App| {
                     if editor.read(cx).completion_menu_active() {
                         editor.update(cx, |state, cx| state.dismiss_completion(cx));
                         cx.stop_propagation();
+                    } else if editor.read(cx).code_action_menu_active() {
+                        editor.update(cx, |state, cx| state.dismiss_code_actions(cx));
+                        cx.stop_propagation();
                     }
+                }
+            })
+            // 快速修复开关（`Alt+Enter`：开着收起，关着按选区请求）。
+            .capture_action({
+                let editor = editor_for_keys;
+                move |_: &ToggleCodeActions, window: &mut Window, cx: &mut App| {
+                    editor.update(cx, |state, cx| state.toggle_code_actions(window, cx));
+                    cx.stop_propagation();
                 }
             })
             // Vim 按键分发（O3；绑定命中即激活态，无条件吞传播）。

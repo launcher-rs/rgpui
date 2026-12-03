@@ -26,6 +26,19 @@ use crate::{
 };
 use smallvec::SmallVec;
 
+/// 内部不变量：值为 `None` 说明前提被破坏（元素 id 缺失等），必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
+/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
+
 struct VirtualListScrollHandleState {
     axis: Axis,
     items_count: usize,
@@ -109,6 +122,8 @@ impl VirtualListScrollHandle {
             offset,
             scroll_strict: false,
         });
+        // Retained P1b：延迟滚动意图即递增（应用发生在 prepaint，不另递增）。
+        self.base_handle.version().bump();
     }
 
     /// 滚动到列表底部。
@@ -382,7 +397,8 @@ impl Element for VirtualList {
             cx,
             |style, window, cx| {
                 size_layout = window.with_element_state(
-                    global_id.unwrap(),
+                    // id() 恒返回 Some，框架必带元素 id
+                    invariant(global_id, "虚拟列表：元素必有 id"),
                     |state: Option<ItemSizeLayout>, _window| {
                         let mut state = state.unwrap_or(ItemSizeLayout::default());
 
@@ -447,65 +463,72 @@ impl Element for VirtualList {
                 );
 
                 let axis = self.axis;
-                let layout_id =
-                    match self.sizing_behavior {
-                        ListSizingBehavior::Infer => {
-                            window.with_text_style(style.text_style().cloned(), |window| {
-                                let size_layout = size_layout.clone();
+                let layout_id = match self.sizing_behavior {
+                    ListSizingBehavior::Infer => {
+                        window.with_text_style(style.text_style().cloned(), |window| {
+                            let size_layout = size_layout.clone();
 
-                                window.request_measured_layout(style, {
-                                    move |known_dimensions, available_space, _, _| {
-                                        let mut size = Size::default();
-                                        if axis.is_horizontal() {
-                                            size.width = known_dimensions.width.unwrap_or(
-                                                match available_space.width {
-                                                    AvailableSpace::Definite(x) => x,
-                                                    AvailableSpace::MinContent
-                                                    | AvailableSpace::MaxContent => {
-                                                        size_layout.content_size.width
-                                                    }
-                                                },
-                                            );
-                                            size.height = known_dimensions.width.unwrap_or(
-                                                match available_space.height {
-                                                    AvailableSpace::Definite(x) => x,
-                                                    AvailableSpace::MinContent
-                                                    | AvailableSpace::MaxContent => {
-                                                        size_layout.content_size.height
-                                                    }
-                                                },
-                                            );
-                                        } else {
-                                            size.width = known_dimensions.width.unwrap_or(
-                                                match available_space.width {
-                                                    AvailableSpace::Definite(x) => x,
-                                                    AvailableSpace::MinContent
-                                                    | AvailableSpace::MaxContent => {
-                                                        size_layout.content_size.width
-                                                    }
-                                                },
-                                            );
-                                            size.height = known_dimensions.height.unwrap_or(
-                                                match available_space.height {
-                                                    AvailableSpace::Definite(x) => x,
-                                                    AvailableSpace::MinContent
-                                                    | AvailableSpace::MaxContent => {
-                                                        size_layout.content_size.height
-                                                    }
-                                                },
-                                            );
+                            window
+                                .request_measured_layout(
+                                    style,
+                                    // 非文本测量：输入不可指纹化，永不 carry（仅复用节点壳）。
+                                    None,
+                                    None,
+                                    {
+                                        move |known_dimensions, available_space, _, _| {
+                                            let mut size = Size::default();
+                                            if axis.is_horizontal() {
+                                                size.width = known_dimensions.width.unwrap_or(
+                                                    match available_space.width {
+                                                        AvailableSpace::Definite(x) => x,
+                                                        AvailableSpace::MinContent
+                                                        | AvailableSpace::MaxContent => {
+                                                            size_layout.content_size.width
+                                                        }
+                                                    },
+                                                );
+                                                size.height = known_dimensions.width.unwrap_or(
+                                                    match available_space.height {
+                                                        AvailableSpace::Definite(x) => x,
+                                                        AvailableSpace::MinContent
+                                                        | AvailableSpace::MaxContent => {
+                                                            size_layout.content_size.height
+                                                        }
+                                                    },
+                                                );
+                                            } else {
+                                                size.width = known_dimensions.width.unwrap_or(
+                                                    match available_space.width {
+                                                        AvailableSpace::Definite(x) => x,
+                                                        AvailableSpace::MinContent
+                                                        | AvailableSpace::MaxContent => {
+                                                            size_layout.content_size.width
+                                                        }
+                                                    },
+                                                );
+                                                size.height = known_dimensions.height.unwrap_or(
+                                                    match available_space.height {
+                                                        AvailableSpace::Definite(x) => x,
+                                                        AvailableSpace::MinContent
+                                                        | AvailableSpace::MaxContent => {
+                                                            size_layout.content_size.height
+                                                        }
+                                                    },
+                                                );
+                                            }
+
+                                            size
                                         }
-
-                                        size
-                                    }
-                                })
-                            })
-                        }
-                        ListSizingBehavior::Auto => window
-                            .with_text_style(style.text_style().cloned(), |window| {
-                                window.request_layout(style, None, cx)
-                            }),
-                    };
+                                    },
+                                )
+                                .0
+                        })
+                    }
+                    ListSizingBehavior::Auto => window
+                        .with_text_style(style.text_style().cloned(), |window| {
+                            window.request_layout(style, None, cx)
+                        }),
+                };
 
                 layout_id
             },

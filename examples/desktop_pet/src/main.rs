@@ -982,7 +982,7 @@ fn rand_f32() -> f32 {
 /// 程序入口点。
 fn main() {
     // 尝试获取单例实例（防止重复启动）
-    let _instance = match SingleInstance::acquire(APP_ID) {
+    let instance = match SingleInstance::acquire(APP_ID) {
         Ok(instance) => instance, // 首次运行，获取成功
         Err(_) => {
             // 已有实例在运行
@@ -1034,7 +1034,11 @@ fn main() {
                         window_background: WindowBackgroundAppearance::Transparent, // 透明背景
                         mouse_passthrough: true, // 初始鼠标穿透（由 NCHITTEST 动态控制）
                         kind: WindowKind::Overlay, // 覆盖窗口类型（置顶、无装饰）
-                        ..Default::default()     // 其他选项使用默认值
+                        // 桌宠是永不获得焦点的覆盖窗（穿透 + Overlay），若沿用失焦
+                        // 节流会被压到 30fps，与下方 60fps 的动画循环对不上。
+                        // 这里显式关闭失焦档；温控档保持默认，过热时仍会自动降频。
+                        inactive_frame_interval: None,
+                        ..Default::default() // 其他选项使用默认值
                     },
                     // 视图创建回调
                     |window, cx| {
@@ -1065,6 +1069,14 @@ fn main() {
                     },
                 )
                 .expect("failed to open desktop pet window");
+
+            // 第二个实例启动时把桌宠窗口带回前台（与托盘「显示窗口」一致）
+            let activation_visible = window_visible.clone();
+            instance.on_activate(cx, move |cx| {
+                activation_visible.store(true, std::sync::atomic::Ordering::Release);
+                let _ = window_handle.update(cx, |_, window, _| window.activate_window());
+                cx.activate(true);
+            });
 
             // 设置托盘回调
             setup_tray_callbacks(cx, window_handle, window_visible);

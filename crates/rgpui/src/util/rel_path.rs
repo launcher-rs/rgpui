@@ -128,11 +128,11 @@ impl RelPath {
     }
 
     pub fn file_stem(&self) -> Option<&str> {
-        Some(self.as_std_path().file_stem()?.to_str().unwrap())
+        self.as_std_path().file_stem()?.to_str()
     }
 
     pub fn extension(&self) -> Option<&str> {
-        Some(self.as_std_path().extension()?.to_str().unwrap())
+        self.as_std_path().extension()?.to_str()
     }
 
     pub fn parent(&self) -> Option<&Self> {
@@ -326,7 +326,10 @@ impl RelPathBuf {
             let mut filename = PathBuf::from(filename);
             filename.set_extension(extension);
             self.pop();
-            self.0.push_str(filename.to_str().unwrap());
+            let Some(name) = filename.to_str() else {
+                return false;
+            };
+            self.0.push_str(name);
             true
         } else {
             false
@@ -397,13 +400,17 @@ impl From<&RelPath> for Arc<RelPath> {
     }
 }
 
+// 测试支撑辅助：路径写错是测试作者的错误，构造时 panic 便于定位
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used, clippy::panic)]
 #[track_caller]
 pub fn rel_path(path: &str) -> &RelPath {
     RelPath::unix(path).unwrap()
 }
 
+// 测试支撑辅助：路径写错是测试作者的错误，构造时 panic 便于定位
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used, clippy::panic)]
 #[track_caller]
 pub fn rel_path_buf(path: &str) -> RelPathBuf {
     RelPath::unix(path).unwrap().to_rel_path_buf()

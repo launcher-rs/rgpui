@@ -1,0 +1,12 @@
+[build]
+# 本地预览用根路径；部署到 GitHub Pages 子路径时改成 /rgpui/docs/ 之类。
+public_url = "/"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8081
+open = true
+
+[tools]
+# 固定 Binaryen 版本，确保 release 构建能复现 wasm-opt 的体积优化。
+wasm_opt = "version_131"

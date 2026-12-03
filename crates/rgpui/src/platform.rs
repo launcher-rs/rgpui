@@ -9,18 +9,28 @@ pub mod popup;
 
 #[cfg(all(
     any(test, feature = "test-support"),
-    any(target_os = "windows", target_os = "linux", target_family = "wasm")
+    any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_family = "wasm"
+    )
 ))]
 mod threaded_dispatcher;
 
-/// Wayland Layer Shell 支持 — 允许窗口作为覆盖层、面板或桌面背景渲染。
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+/// Linux 面板窗口的参数 —— Wayland 直接映射成 layer-shell 请求，
+/// X11 映射成 DOCK 窗口 + EWMH strut，所以两个后端都要能用这些类型。
+#[cfg(target_os = "linux")]
 pub mod layer_shell;
 
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// 测试支撑模块：断言失败就该炸（同 clippy.toml 的 allow-*-in-tests 口径）
 mod test;
 
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// 测试支撑模块：断言失败就该炸（同 clippy.toml 的 allow-*-in-tests 口径）
 mod visual_test;
 
 #[cfg(all(
@@ -39,6 +49,7 @@ pub(crate) type PlatformScreenCaptureFrame = ();
 #[cfg(all(target_os = "macos", feature = "screen-capture"))]
 pub(crate) type PlatformScreenCaptureFrame = core_video::image_buffer::CVImageBuffer;
 
+use crate::menu::NativeMenu;
 use crate::rgpui_util;
 use crate::scheduler::Instant;
 pub use crate::scheduler::RunnableMeta;
@@ -80,6 +91,29 @@ use std::{
 use strum::EnumIter;
 use uuid::Uuid;
 
+/// 内部不变量：值为 `None` 说明前提被破坏（类型不符、状态缺失等），必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
+/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
+
+/// 内部不变量：结果为 `Err` 说明前提被破坏（恒成功的调用失败等），必须立刻暴露。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant_result<T, E>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => panic!("{message}"),
+    }
+}
+
 pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
@@ -92,7 +126,12 @@ pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream}
 
 #[cfg(all(
     any(test, feature = "test-support"),
-    any(target_os = "windows", target_os = "linux", target_family = "wasm")
+    any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_family = "wasm"
+    )
 ))]
 pub use threaded_dispatcher::ThreadedDispatcher;
 
@@ -153,6 +192,12 @@ pub enum PowerSaveBlockerKind {
     PreventDisplaySleep,
 }
 
+/// 电源阻止器句柄：由平台实现，内部持有系统资源，`Drop` 即取消抑制。
+///
+/// 见 [`Platform::start_power_save_blocker`]：留着返回值抑制就在，丢弃它立刻恢复
+/// 系统的省电策略。刻意不给 `stop()` / 阻止器 ID —— 平台按 ID 保存句柄正是泄漏的源头。
+pub trait PowerSaveBlocker: Send {}
+
 /// 操作系统信息
 #[derive(Debug, Clone)]
 pub struct OsInfo {
@@ -205,59 +250,6 @@ pub enum NetworkStatus {
     ConnectedBelowRequired,
     /// 已连接且满足服务要求
     Connected,
-}
-
-/// 媒体键事件
-#[derive(Debug, Clone)]
-pub struct MediaKeyEvent {
-    /// 键码
-    pub key_code: u16,
-}
-
-/// 生物识别状态
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BiometricStatus {
-    /// 不可用
-    Unavailable,
-    /// 已解锁
-    Unlocked,
-    /// 已锁定
-    Locked,
-}
-
-/// 用户注意力请求类型
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttentionType {
-    /// 请求非关键性注意（如弹跳 Dock 图标一次）
-    Informational,
-    /// 请求关键性注意（如弹跳 Dock 图标直到被激活）
-    Critical,
-}
-
-/// 对话框选项
-#[derive(Debug, Clone)]
-pub struct DialogOptions {
-    /// 对话框类型
-    pub dialog_type: DialogType,
-    /// 对话框标题
-    pub title: String,
-    /// 对话框消息
-    pub message: String,
-    /// 确认按钮文本
-    pub confirm_label: Option<String>,
-    /// 取消按钮文本
-    pub cancel_label: Option<String>,
-}
-
-/// 对话框类型
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DialogType {
-    /// 信息提示
-    Info,
-    /// 警告
-    Warning,
-    /// 错误
-    Error,
 }
 
 /// 聚焦窗口信息
@@ -370,18 +362,33 @@ pub trait Platform: 'static {
     /// 返回应用窗口的外观模式（亮色/暗色）。
     fn window_appearance(&self) -> WindowAppearance;
 
+    /// 返回系统是否开启了「减少动态效果」无障碍设置。
+    ///
+    /// 默认 `false`，即未覆写的平台保持动画开启；核心层由
+    /// [`App::reduce_motion`](crate::App::reduce_motion) 消费此值。
+    fn reduce_motion_enabled(&self) -> bool {
+        false
+    }
+
     /// 返回窗口按钮布局配置（如 macOS 红绿灯位置、Windows 按钮顺序）。
     fn button_layout(&self) -> Option<WindowButtonLayout> {
         None
     }
 
     /// 在系统默认浏览器中打开 URL。
+    ///
+    /// 这是 fire-and-forget 调用：各平台异步启动外部程序，失败只记日志，
+    /// 调用方无法从此方法得知是否成功（部分平台会回退到门户 API）。
     fn open_url(&self, url: &str);
     /// 触发一次短振动（移动端触觉反馈；桌面端无操作）。
     fn vibrate(&self, duration_ms: u64);
     /// 读取电池状态（移动端实装；桌面端恒为未知）。
     fn battery_status(&self) -> BatteryStatus;
     /// 注册 URL scheme 回调，当应用通过自定义 URL scheme 打开时触发。
+    ///
+    /// 各平台从各自的系统入口派发：macOS 由 AppKit 的 `application:openURLs:` 调用；
+    /// Linux 在回调注册时重放本次启动命令行里由桌面入口 `%u` 传入的 URL；
+    /// Windows 当前只保存回调、没有派发点。
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>);
     /// 注册自定义 URL scheme（如 `myapp://`），使系统将该 scheme 的 URL 分发到本应用。
     fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
@@ -400,6 +407,8 @@ pub trait Platform: 'static {
     /// 文件选择对话框是否支持同时选择文件和目录。
     fn can_select_mixed_files_and_dirs(&self) -> bool;
     /// 在系统文件管理器中显示（reveal）指定路径。
+    ///
+    /// 同 `open_url`：fire-and-forget，失败只记日志，调用方无从判断结果。
     fn reveal_path(&self, path: &Path);
     /// 使用系统默认应用打开指定路径。
     fn open_with_system(&self, path: &Path);
@@ -515,10 +524,10 @@ pub trait Platform: 'static {
     /// 注册托盘菜单项操作回调。
     fn on_tray_menu_action(&self, _callback: Box<dyn FnMut(SharedString)>) {}
 
-    /// 设置是否在所有窗口关闭后保持应用运行（仅显示托盘图标）。
-    fn set_keep_alive_without_windows(&self, _keep_alive: bool) {}
-
     /// 注册全局系统快捷键，`id` 用于标识快捷键，`keystroke` 定义按键组合。
+    ///
+    /// 注意：trait 默认实现返回 `Ok(())` 但什么都不做。未覆盖此方法的后端会
+    /// 「注册成功」却永远收不到按键；Wayland 会如实返回不支持的错误。
     fn register_global_hotkey(&self, _id: u32, _keystroke: &Keystroke) -> Result<()> {
         Ok(())
     }
@@ -528,11 +537,17 @@ pub trait Platform: 'static {
     fn on_global_hotkey(&self, _callback: Box<dyn FnMut(u32)>) {}
 
     /// 显示系统通知，返回 `Ok(())` 表示通知已发送。
+    ///
+    /// trait 默认实现返回 `Ok(())` 但什么都不做（1.4.1 批量修过一批这类
+    /// 「假实现」）。Linux 无头构建会如实报错；调用方不能只看 `Ok` 判断送达。
     fn show_notification(&self, _title: &str, _body: &str) -> Result<()> {
         Ok(())
     }
 
     /// 设置开机自启动，`app_id` 为应用唯一标识。
+    ///
+    /// trait 默认实现返回 `Ok(())` 但什么都不做；`is_auto_launch_enabled` 同理
+    /// 恒返回 `false`。未覆盖的后端上不要据此判断自启已生效。
     fn set_auto_launch(&self, _app_id: &str, _enabled: bool) -> Result<()> {
         Ok(())
     }
@@ -542,36 +557,46 @@ pub trait Platform: 'static {
     }
 
     /// 返回当前系统中获得焦点的窗口信息（标题、进程名等）。
+    ///
+    /// Wayland 原生会话恒为 `None`（没有读取其它客户端窗口信息的协议），
+    /// 调用方无法区分「不支持」与「当前没有焦点窗口」。macOS 当前只提供
+    /// app_name / bundle_id / pid，`window_title` 为空。
     fn focused_window_info(&self) -> Option<FocusedWindowInfo> {
         None
     }
 
-    /// 返回辅助功能（Accessibility）权限状态。
-    fn accessibility_status(&self) -> PermissionStatus {
+    /// 查询指定类别的系统权限状态。
+    ///
+    /// 这是权限类别的统一入口：`PermissionType` 里的每一项都要能问，
+    /// 不要再为单个类别增设 `xxx_status` 特例方法 —— 特例只会让某一平台
+    /// 已经做好的判定逻辑在应用层根本没有调用点。
+    /// 无法判定（系统没有这个概念、或总线/服务不可达）时返回
+    /// [`PermissionStatus::Unavailable`]，不要返回 `Granted` 假装可用。
+    fn check_permission(&self, _kind: PermissionType) -> PermissionStatus {
         PermissionStatus::Unavailable
     }
-    /// 请求辅助功能权限（macOS 需要用户授权）。
-    fn request_accessibility_permission(&self) {}
+    /// 请求指定类别的系统权限：有系统授权弹窗的就弹窗，没有的会输出可操作的引导日志。
+    fn request_permission(&self, _kind: PermissionType) {}
 
-    /// 返回麦克风权限状态。
-    fn microphone_status(&self) -> PermissionStatus {
-        PermissionStatus::Unavailable
-    }
-    /// 请求麦克风权限，`callback` 收到授权结果。
-    fn request_microphone_permission(&self, _callback: Box<dyn FnOnce(bool)>) {}
-
-    /// 注册系统电源事件回调（电池状态变化、电源插拔等）。
+    /// 注册系统电源事件回调（系统即将睡眠 / 已从睡眠唤醒）。
     fn on_system_power_event(&self, _callback: Box<dyn FnMut(SystemPowerEvent)>) {}
 
     /// 注册系统唤醒时的回调函数。
     fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
 
-    /// 启动电源节省阻止器（阻止系统进入睡眠），返回阻止器 ID。
-    fn start_power_save_blocker(&self, _kind: PowerSaveBlockerKind) -> Option<u32> {
+    /// 启动电源阻止器：阻止系统休眠或息屏。
+    ///
+    /// 返回的句柄**持有即生效、`Drop` 即释放**，所以没有配套的
+    /// `stop_power_save_blocker(id)` —— 「返回 ID、再按 ID 停止」的形状会把底层
+    /// 资源（Linux 上是 logind `Inhibit` 返回的 fifo fd）泄漏在平台内部，
+    /// 进程退出前抑制一直挂着，应用忘没忘停都无人知晓。
+    /// 平台不支持或判定通道不可达时返回 `None`，不要假装阻止成功。
+    fn start_power_save_blocker(
+        &self,
+        _kind: PowerSaveBlockerKind,
+    ) -> Option<Box<dyn PowerSaveBlocker>> {
         None
     }
-    /// 停止指定的电源节省阻止器。
-    fn stop_power_save_blocker(&self, _id: u32) {}
 
     /// 返回系统空闲时间（自上次用户输入以来的时长）。
     fn system_idle_time(&self) -> Option<Duration> {
@@ -582,35 +607,6 @@ pub trait Platform: 'static {
     fn network_status(&self) -> NetworkStatus {
         NetworkStatus::Connected
     }
-    /// 注册网络状态变化回调（在线/离线/连接变化）。
-    fn on_network_status_change(&self, _callback: Box<dyn FnMut(NetworkStatus)>) {}
-
-    /// 注册媒体键事件回调（播放/暂停/音量等）。
-    fn on_media_key_event(&self, _callback: Box<dyn FnMut(MediaKeyEvent)>) {}
-
-    /// 请求用户注意力（macOS Dock 图标弹跳、Windows 任务栏闪烁）。
-    fn request_user_attention(&self, _attention_type: AttentionType) {}
-    /// 取消用户注意力请求。
-    fn cancel_user_attention(&self) {}
-
-    /// 设置 macOS Dock 标签徽章文本（如未读消息数）。
-    fn set_dock_badge(&self, _label: Option<&str>) {}
-
-    /// 在指定位置显示右键上下文菜单。
-    fn show_context_menu(
-        &self,
-        _position: Point<Pixels>,
-        _items: Vec<TrayMenuItem>,
-        _callback: Box<dyn FnMut(SharedString)>,
-    ) {
-    }
-
-    /// 显示系统原生对话框（如确认、警告等），返回用户选择的按钮索引。
-    fn show_dialog(&self, _options: DialogOptions) -> oneshot::Receiver<usize> {
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(0);
-        rx
-    }
 
     /// 返回操作系统信息（名称、版本号）。
     fn os_info(&self) -> OsInfo {
@@ -619,13 +615,6 @@ pub trait Platform: 'static {
             version: String::new(),
         }
     }
-
-    /// 返回生物识别（指纹/面容 ID）硬件状态。
-    fn biometric_status(&self) -> BiometricStatus {
-        BiometricStatus::Unavailable
-    }
-    /// 触发生物识别认证，`reason` 为提示文本，`callback` 收到认证结果。
-    fn authenticate_biometric(&self, _reason: &str, _callback: Box<dyn FnOnce(bool)>) {}
 }
 
 /// 平台显示器句柄，代表一个物理显示器或笔记本屏幕。
@@ -1212,6 +1201,20 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         detail: Option<&str>,
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
+    /// 在窗口的指定位置弹出 OS 原生菜单（Windows `TrackPopupMenuEx`、macOS `NSMenu`）。
+    ///
+    /// 菜单模态地跑在自己的事件循环里，所以选中结果只能异步回传：返回的通道在用户
+    /// 点中某项时送出该项的 `id`，用户直接关掉菜单则通道被丢弃。
+    ///
+    /// 默认实现返回 `None` —— 表示该平台没有原生弹出菜单能力（Linux 的窗口菜单只能由
+    /// 窗管自己画，装不下应用提供的项），调用方据此回退到框架自绘的菜单。
+    fn show_native_menu(
+        &self,
+        _position: Point<Pixels>,
+        _menu: NativeMenu,
+    ) -> Option<oneshot::Receiver<SharedString>> {
+        None
+    }
     /// 将窗口置于前台并获得焦点。
     fn activate(&self);
     /// 窗口是否当前处于活动（获得焦点）状态。
@@ -1247,6 +1250,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// 注册窗口关闭请求回调，返回 `false` 可阻止关闭。
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     /// 注册窗口控件区域命中测试回调（用于自定义标题栏拖拽区域）。
+    ///
+    /// 只有 Windows / Web 后端会在命中测试时调用该回调；Linux 与 macOS 后端当前
+    /// 不读取它。跨平台标题栏应改用显式鼠标事件 + `Window::start_window_move` /
+    /// `zoom_window` / `minimize_window`，或直接使用 [`crate::title_bar::TitleBar`]。
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
     /// 注册窗口关闭回调，窗口关闭时调用。
     fn on_close(&self, callback: Box<dyn FnOnce()>);
@@ -1339,7 +1346,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// 设置窗口的 tabbing identifier（控制标签页分组）。
     fn set_tabbing_identifier(&self, _identifier: Option<String>) {}
 
-    /// 返回窗口的原始 HWND 句柄（仅 Windows）。
+    /// 返回窗口的原始 HWND 句柄（仅 Windows；后端 `open_window` 登记用）。
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
 
@@ -1364,6 +1371,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// 设置 Wayland app_id（用于窗口标识和桌面集成）。
     fn set_app_id(&mut self, _app_id: &str) {}
     /// 映射窗口（X11 下将窗口显示到屏幕）。
+    ///
+    /// Wayland 没有对应的显式操作：窗口在建窗时 `surface.commit()` 即隐式映射，
+    /// 走此默认实现返回 `Ok(())` 并非失败，而是「平台隐式完成」。
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1388,9 +1398,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// 向辅助功能适配器提供无障碍树更新数据（accesskit）。
     fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {}
 
-    /// 通知辅助功能适配器窗口边界已更新。
-    fn a11y_update_window_bounds(&self) {}
-
     /// 使用指定场景渲染到 RGBA 图像纹理（仅测试用途）。
     #[cfg(any(test, feature = "test-support"))]
     fn as_test(&mut self) -> Option<&mut TestWindow> {
@@ -1404,16 +1411,45 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
 
-    /// 设置 Wayland layer-shell 独占区域大小（像素）。
+    /// 为窗口保留多少屏幕空间（逻辑像素），使其他窗口不遮挡它。
+    ///
+    /// Wayland 走 layer-shell 的 `set_exclusive_zone`，X11 走 EWMH strut
+    /// （`_NET_WM_STRUT_PARTIAL`）；两边口径一致：从 `set_exclusive_edge` 指定的
+    /// 屏幕边缘起，往外保留这么宽的一条区域，贴边面板取面板自身高度即可。
+    /// 非正值表示不保留。只有面板类窗口（layer-shell / DOCK）设置才有意义。
     fn set_exclusive_zone(&self, _zone: Pixels) {}
-    /// 设置 Wayland layer-shell 独占边缘（顶部/底部/左侧/右侧）。
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    /// 指定 [`Self::set_exclusive_zone`] 作用于哪条屏幕边缘，必须是单一边缘
+    /// （`TOP` / `BOTTOM` / `LEFT` / `RIGHT` 之一），多bit会被忽略。
+    ///
+    /// Wayland 只在角锚定表面上需要它，其余情况边缘由锚点推断；X11 的 strut
+    /// 没有「保留哪条边」的默认推断，必须先确定边缘才会写入。
+    #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
 
     /// 请求用户注意力（任务栏闪烁/弹跳，提示用户查看窗口）。
+    ///
+    /// 只有 X11 真正实现（ICCM `WM_HINTS` urgency 位）；Wayland 无对应协议、
+    /// Windows 与 macOS 也未实现，走默认空操作。需要跨端提示时请改用
+    /// `App::show_notification`。
     fn request_attention(&self) {}
 
+    /// 请求再出一帧（即使窗口当前没有失效区域）。
+    ///
+    /// 场景里有定时变换动画时由帧循环调用：动画只推进场景里的精灵、不重绘视图，
+    /// 但仍然需要平台再交付一次帧回调。
+    ///
+    /// **默认实现为空**。各平台的实际情况：
+    /// - Windows：`RedrawWindow(RDW_INVALIDATE|RDW_NOERASE|RDW_NOFRAME)`；
+    /// - macOS：CVDisplayLink 以屏幕刷新率持续驱动帧回调，无需显式请求；
+    /// - Wayland：`complete_frame` 的 `surface.commit()` 会触发合成器的帧回调；
+    /// - X11：尚未实现（需要在 xcb 连接上异步投递重绘请求；同步调 `refresh`
+    ///   会在帧回调里递归，不能照抄）。X11 上动画目前只在其它事件引起出帧时推进。
+    fn request_frame(&self) {}
+
     /// 设置窗口在屏幕上的位置。
+    ///
+    /// X11 / Windows 会真正设置；Wayland 只改内部 geometry，合成器可不尊重该请求；
+    /// macOS 当前为空操作。调用方不应假定位置一定生效。
     fn set_position(&mut self, _position: Point<Pixels>) {}
 
     /// 隐藏窗口（从任务栏移除，托盘模式下使用）。
@@ -1422,14 +1458,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// 设置鼠标事件是否穿透窗口（桌面宠物/覆盖层场景）。
     fn set_mouse_passthrough(&self, _passthrough: bool) {}
 
-    /// 返回 Windows 窗口扩展样式（WS_EX_* 标志位）。
-    fn window_extended_style(&self) -> u32 {
-        0
-    }
-    /// 设置 Windows 窗口扩展样式。
-    fn set_window_extended_style(&self, _style: u32) {}
-
     /// 设置标题栏是否可见（控制自定义标题栏/原生标题栏切换）。
+    ///
+    /// Windows 切换标准窗口样式，X11 清零 Motif `_MOTIF_WM_HINTS` 的装饰位（整个原生
+    /// 框架消失）；Wayland 没有对应协议，macOS 侧未实现，两者都是空操作。
     fn set_titlebar_visible(&self, _visible: bool) {}
 
     /// 设置输入框的语义内容类型（如 `password`、`email`），
@@ -1496,7 +1528,12 @@ pub trait PlatformDispatcher: Send + Sync {
     // 此 cfg 必须与 `threaded_dispatcher` 模块的匹配，该模块在编译时实现此方法
     #[cfg(all(
         any(test, feature = "test-support"),
-        any(target_os = "windows", target_os = "linux", target_family = "wasm")
+        any(
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "macos",
+            target_family = "wasm"
+        )
     ))]
     fn as_threaded(&self) -> Option<&ThreadedDispatcher> {
         None
@@ -1614,12 +1651,16 @@ impl PlatformTextSystem for NoopTextSystem {
     fn layout_line(&self, text: &str, font_size: Pixels, _runs: &[FontRun]) -> LineLayout {
         let mut position = px(0.);
         let metrics = self.font_metrics(FontId(0));
-        let em_width = font_size
-            * self
-                .advance(FontId(0), self.glyph_for_char(FontId(0), 'm').unwrap())
-                .unwrap()
-                .width
-            / metrics.units_per_em as f32;
+        // NoopTextSystem 自身的 glyph_for_char 恒返回 Some、advance 恒返回 Ok
+        let glyph = invariant(
+            self.glyph_for_char(FontId(0), 'm'),
+            "NoopTextSystem：字符 'm' 必有字形",
+        );
+        let advance = invariant_result(
+            self.advance(FontId(0), glyph),
+            "NoopTextSystem：advance 必成功",
+        );
+        let em_width = font_size * advance.width / metrics.units_per_em as f32;
         let mut glyphs = Vec::new();
         for (ix, c) in text.char_indices() {
             if let Some(glyph) = self.glyph_for_char(FontId(0), c) {
@@ -1641,6 +1682,7 @@ impl PlatformTextSystem for NoopTextSystem {
         let mut runs = Vec::default();
         if !glyphs.is_empty() {
             runs.push(ShapedRun {
+                font_size: px(16.0),
                 font_id: FontId(0),
                 glyphs,
             });
@@ -2282,13 +2324,18 @@ pub struct WindowOptions {
     /// 要创建的窗口类型
     pub kind: WindowKind,
 
-    /// 窗口是否可被用户拖拽移动
+    /// 窗口是否可被用户拖拽移动。
+    /// Windows 用窗口样式落地；X11 写入 Motif functions 位（尊重它的 WM 生效）；
+    /// Wayland 没有禁止移动的协议，`false` 仅用于让框架收敛标题栏交互。
     pub is_movable: bool,
 
-    /// 窗口是否可被用户调整大小
+    /// 窗口是否可被用户调整大小。
+    /// Windows / X11 会真正阻止缩放，Wayland 尽力而为（协议不提供强制禁用）。
     pub is_resizable: bool,
 
-    /// 窗口是否可被用户最小化
+    /// 窗口是否可被用户最小化。
+    /// Windows / X11 会真正阻止最小化，Wayland 尽力而为。
+    /// 三个平台都会让 `window_controls()` 收敛对应按钮，不画出点不动的按钮。
     pub is_minimizable: bool,
 
     /// 在哪个显示器上创建窗口，若为 None，
@@ -2304,8 +2351,16 @@ pub struct WindowOptions {
     /// 窗口最小尺寸
     pub window_min_size: Option<Size<Pixels>>,
 
-    /// 使用客户端还是服务端装饰。仅 Wayland。
-    /// 注意此设置可能被忽略。
+    /// 使用客户端还是服务端装饰（Wayland 与 X11）。
+    ///
+    /// 这只是**请求**：Wayland 无 xdg-decoration 支持时服务端装饰会回退为客户端
+    /// 装饰，X11 无合成器时客户端装饰会回退为服务端装饰。回退记 `warn` 日志，
+    /// 实际生效值用 `Window::window_decorations()` 查询。
+    ///
+    /// 保持 `None`（期望系统装饰）的普通顶层窗口在回退为客户端装饰时，框架会
+    /// 自动补画一个默认标题栏，以避免 Wayland 上「系统不画、应用也不画」的
+    /// 无标题栏窗口；显式设为 [`WindowDecorations::Client`] 表示应用自行渲染
+    /// `TitleBar`，框架不会重复补画。
     pub window_decorations: Option<WindowDecorations>,
 
     /// 图标图片（仅 X11）
@@ -2321,6 +2376,24 @@ pub struct WindowOptions {
     /// Windows/Linux：是否启用鼠标事件穿透（点击穿透到后面的窗口）。
     /// 用于桌面宠物、覆盖层等需要让鼠标点击穿透到下层窗口的场景。
     pub mouse_passthrough: bool,
+
+    /// 窗口失焦时的最小帧间隔，默认约 30fps（`33_333µs`）。
+    ///
+    /// - `None`：失焦时不限帧（动画窗口、需要后台持续刷新的窗口可这么设）。
+    /// - `Some(Duration::ZERO)`：等价于不限帧。
+    ///
+    /// 高速率输入（≥60fps 的鼠标移动等）期间本档自动暂停，避免输入延迟抖动；
+    /// 强制呈现（如拖动窗口、连续滚动）也不受本档限制。与温控档同时命中时
+    /// **取较长的那条间隔**。
+    pub inactive_frame_interval: Option<Duration>,
+
+    /// 系统温控进入 `Serious` / `Critical` 时的最小帧间隔，默认约 60fps（`16_667µs`）。
+    ///
+    /// `None` 表示温控降频时也不限帧。`Nominal` / `Fair` 不触发本档——
+    /// `Fair` 只是「减少非必要工作」的提示，不构成限帧依据。
+    ///
+    /// 强制呈现同样不受本档限制；与失焦档同时命中时取较长的那条间隔。
+    pub thermal_frame_interval: Option<Duration>,
 }
 
 /// 创建窗口时的配置参数。
@@ -2372,6 +2445,10 @@ pub struct WindowParams {
     /// Windows/Linux: 是否启用鼠标事件穿透（点击穿透到后面的窗口）。
     /// 覆盖层窗口需要此选项让鼠标事件穿透到底层窗口。
     pub mouse_passthrough: bool,
+
+    /// 窗口背景外观。X11 需要在创建窗口时据此选择 24 位不透明 visual 还是
+    /// 32 位 ARGB visual，窗口创建之后无法再更换 visual。
+    pub window_background: WindowBackgroundAppearance,
 }
 
 /// 表示窗口打开时应处于的状态
@@ -2433,6 +2510,8 @@ impl Default for WindowOptions {
             tabbing_identifier: None,
             app_owns_titlebar_drag: false,
             mouse_passthrough: false,
+            inactive_frame_interval: Some(crate::frame_throttle::DEFAULT_INACTIVE_FRAME_INTERVAL),
+            thermal_frame_interval: Some(crate::frame_throttle::DEFAULT_THERMAL_FRAME_INTERVAL),
         }
     }
 }
@@ -2472,9 +2551,9 @@ pub enum WindowKind {
     /// 出现在父窗口上方的浮动窗口
     Floating,
 
-    /// Wayland LayerShell 窗口，用于为应用绘制覆盖层或背景，
-    /// 如 Dock、通知或壁纸。
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    /// Linux 面板窗口：Wayland 上是 layer-shell 表面，X11 上是 DOCK 窗口 + strut，
+    /// 用于覆盖层、面板、桌面背景一类不跟普通窗口抢位置的场景。
+    #[cfg(target_os = "linux")]
     LayerShell(layer_shell::LayerShellOptions),
 
     /// 出现在父窗口上方的模态窗口，阻止与父窗口的交互，
@@ -2713,6 +2792,54 @@ pub enum CursorStyle {
     ContextualMenu,
 }
 
+/// 一份带 MIME 类型的剪贴板原始负载。
+///
+/// 用于 HTML / RTF / CSV / 应用自定义格式等 [`ClipboardEntry::String`] 无法表达的富负载。
+/// 平台层负责把它映射到原生剪贴板格式（Windows 注册格式、macOS UTType、Linux MIME atom）。
+/// 一份 [`ClipboardItem`] 通常同时携带纯文本条目与富负载条目，供不同目标程序择一取用。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClipboardFormat {
+    /// 负载的 MIME 类型（参见同名常量，如 [`ClipboardFormat::HTML`]）。
+    pub mime_type: String,
+    /// 与 MIME 类型对应的原始字节。
+    pub bytes: Vec<u8>,
+}
+
+impl ClipboardFormat {
+    /// 纯文本（UTF-8）。
+    pub const PLAIN_TEXT: &'static str = "text/plain";
+    /// HTML 片段。平台层写盘时按需补全 `CF_HTML` / 完整文档外壳。
+    pub const HTML: &'static str = "text/html";
+    /// RTF 富文本。
+    pub const RTF: &'static str = "text/rtf";
+    /// Markdown。
+    pub const MARKDOWN: &'static str = "text/markdown";
+    /// 逗号分隔值。
+    pub const CSV: &'static str = "text/csv";
+    /// 制表符分隔值。
+    pub const TSV: &'static str = "text/tab-separated-values";
+    /// URI 列表（每行一个）。
+    pub const URI_LIST: &'static str = "text/uri-list";
+
+    /// 以 MIME 类型与原始字节创建。
+    pub fn new(mime_type: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            mime_type: mime_type.into(),
+            bytes,
+        }
+    }
+
+    /// 以 MIME 类型与 UTF-8 文本创建。
+    pub fn new_text(mime_type: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::new(mime_type, text.into().into_bytes())
+    }
+
+    /// 负载是否为合法 UTF-8；是则返回其文本。
+    pub fn text(&self) -> Option<&str> {
+        std::str::from_utf8(&self.bytes).ok()
+    }
+}
+
 /// 应复制到剪贴板的剪贴板项目
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardItem {
@@ -2729,6 +2856,8 @@ pub enum ClipboardEntry {
     Image(Image),
     /// 文件条目
     ExternalPaths(crate::ExternalPaths),
+    /// 带 MIME 类型的富负载条目（HTML / RTF / CSV / 自定义格式）。
+    Format(ClipboardFormat),
 }
 
 impl ClipboardItem {
@@ -2763,6 +2892,55 @@ impl ClipboardItem {
         Self {
             entries: vec![ClipboardEntry::Image(image.clone())],
         }
+    }
+
+    /// 创建一个「纯文本 + HTML」项目。
+    ///
+    /// `plain_text` 为 `Some` 时作为降级表示排在前面，不支持 HTML 的目标程序取到纯文本；
+    /// HTML 片段本身不含 `CF_HTML` 头，由平台层在写入时补全。
+    pub fn new_html(html: impl Into<String>, plain_text: Option<String>) -> Self {
+        let mut entries = Vec::with_capacity(2);
+        if let Some(text) = plain_text {
+            entries.push(ClipboardEntry::String(ClipboardString::new(text)));
+        }
+        entries.push(ClipboardEntry::Format(ClipboardFormat::new_text(
+            ClipboardFormat::HTML,
+            html,
+        )));
+        Self { entries }
+    }
+
+    /// 创建一个「纯文本 + RTF」项目。语义同 [`ClipboardItem::new_html`]。
+    pub fn new_rtf(rtf: impl Into<String>, plain_text: Option<String>) -> Self {
+        let mut entries = Vec::with_capacity(2);
+        if let Some(text) = plain_text {
+            entries.push(ClipboardEntry::String(ClipboardString::new(text)));
+        }
+        entries.push(ClipboardEntry::Format(ClipboardFormat::new_text(
+            ClipboardFormat::RTF,
+            rtf,
+        )));
+        Self { entries }
+    }
+
+    /// 创建一个仅含单个富负载的项目。
+    pub fn new_with_format(format: ClipboardFormat) -> Self {
+        Self {
+            entries: vec![ClipboardEntry::Format(format)],
+        }
+    }
+
+    /// 追加一段纯文本条目并返回自身。
+    pub fn with_string(mut self, text: impl Into<String>) -> Self {
+        self.entries
+            .push(ClipboardEntry::String(ClipboardString::new(text.into())));
+        self
+    }
+
+    /// 追加一个富负载条目并返回自身。
+    pub fn with_format(mut self, format: ClipboardFormat) -> Self {
+        self.entries.push(ClipboardEntry::Format(format));
+        self
     }
 
     /// 连接项目中所有 ClipboardString 条目的文本。
@@ -2813,6 +2991,32 @@ impl ClipboardItem {
     pub fn into_entries(self) -> impl Iterator<Item = ClipboardEntry> {
         self.entries.into_iter()
     }
+
+    /// 查找指定 MIME 类型的富负载。
+    pub fn format(&self, mime_type: &str) -> Option<&ClipboardFormat> {
+        self.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::Format(format) if format.mime_type == mime_type => Some(format),
+            _ => None,
+        })
+    }
+
+    /// 遍历项目中的所有富负载条目。
+    pub fn formats(&self) -> impl Iterator<Item = &ClipboardFormat> {
+        self.entries.iter().filter_map(|entry| match entry {
+            ClipboardEntry::Format(format) => Some(format),
+            _ => None,
+        })
+    }
+
+    /// HTML 富负载（[`ClipboardFormat::HTML`]）的文本。
+    pub fn html(&self) -> Option<&str> {
+        self.format(ClipboardFormat::HTML)?.text()
+    }
+
+    /// RTF 富负载（[`ClipboardFormat::RTF`]）的文本。
+    pub fn rtf(&self) -> Option<&str> {
+        self.format(ClipboardFormat::RTF)?.text()
+    }
 }
 
 /// 电池状态（移动端 `BatteryManager` 读数；桌面端恒为未知）。
@@ -2852,6 +3056,12 @@ impl From<Image> for ClipboardEntry {
     }
 }
 
+impl From<ClipboardFormat> for ClipboardEntry {
+    fn from(value: ClipboardFormat) -> Self {
+        Self::Format(value)
+    }
+}
+
 impl From<ClipboardEntry> for ClipboardItem {
     fn from(value: ClipboardEntry) -> Self {
         Self {
@@ -2869,6 +3079,69 @@ impl From<String> for ClipboardItem {
 impl From<Image> for ClipboardItem {
     fn from(value: Image) -> Self {
         Self::from(ClipboardEntry::from(value))
+    }
+}
+
+impl From<ClipboardFormat> for ClipboardItem {
+    fn from(value: ClipboardFormat) -> Self {
+        Self::from(ClipboardEntry::from(value))
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    /// 纯文本 + HTML 项目同时暴露两种表示。
+    #[test]
+    fn html_item_exposes_text_and_html() {
+        let item = ClipboardItem::new_html("<b>Hi</b>", Some("Hi".to_string()));
+        assert_eq!(item.text().as_deref(), Some("Hi"));
+        assert_eq!(item.html(), Some("<b>Hi</b>"));
+        assert_eq!(item.rtf(), None);
+        assert_eq!(item.formats().count(), 1);
+    }
+
+    /// 纯文本 + RTF 项目。
+    #[test]
+    fn rtf_item_exposes_rtf() {
+        let item = ClipboardItem::new_rtf(r"{\rtf1 hi}", Some("hi".to_string()));
+        assert_eq!(item.text().as_deref(), Some("hi"));
+        assert_eq!(item.rtf(), Some(r"{\rtf1 hi}"));
+    }
+
+    /// 无纯文本时只保留富负载，`text()` 返回 None。
+    #[test]
+    fn format_only_item_has_no_plain_text() {
+        let item = ClipboardItem::new_with_format(ClipboardFormat::new_text(
+            ClipboardFormat::CSV,
+            "a,b\n1,2",
+        ));
+        assert_eq!(item.text(), None);
+        assert_eq!(
+            item.format(ClipboardFormat::CSV)
+                .and_then(ClipboardFormat::text),
+            Some("a,b\n1,2")
+        );
+    }
+
+    /// 二进制负载不是合法 UTF-8 时 `text()` 返回 None。
+    #[test]
+    fn non_utf8_format_has_no_text() {
+        let format = ClipboardFormat::new("application/octet-stream", vec![0xff, 0xfe]);
+        assert_eq!(format.text(), None);
+        assert_eq!(format.mime_type, "application/octet-stream");
+    }
+
+    /// 构建器按序追加条目。
+    #[test]
+    fn builder_appends_entries_in_order() {
+        let item = ClipboardItem::new_string("plain".to_string()).with_format(
+            ClipboardFormat::new_text(ClipboardFormat::HTML, "<i>plain</i>"),
+        );
+        assert_eq!(item.entries.len(), 2);
+        assert!(matches!(item.entries[0], ClipboardEntry::String(_)));
+        assert!(matches!(item.entries[1], ClipboardEntry::Format(_)));
     }
 }
 
@@ -3095,8 +3368,14 @@ impl ClipboardString {
     }
 
     /// 返回一个新的剪贴板项目，其元数据通过 JSON 序列化后替换为给定值。
+    ///
+    /// 序列化失败（自定义 `Serialize` 实现报错、非字符串键等）时保留原元数据并记警告，
+    /// 剪贴板文本本身不受影响。
     pub fn with_json_metadata<T: Serialize>(mut self, metadata: T) -> Self {
-        self.metadata = Some(serde_json::to_string(&metadata).unwrap());
+        match serde_json::to_string(&metadata) {
+            Ok(json) => self.metadata = Some(json),
+            Err(err) => log::warn!("[rgpui::platform] 剪贴板元数据 JSON 序列化失败，已忽略：{err}"),
+        }
         self
     }
 

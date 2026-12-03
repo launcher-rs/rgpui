@@ -6,6 +6,8 @@
 /// 子模块仅限 `input_ui` 内部经 `editor::` 路径引用（`pub(super)`），公开 API 走下方重导出。
 pub(super) mod auto_close;
 pub(super) mod bracket_match;
+/// 快速修复（provider + 请求 + 菜单浮层 + 编辑应用）。
+pub(super) mod code_actions;
 /// 行透镜（provider + 请求 + 浮层，O4）。
 pub(super) mod codelens;
 pub(super) mod current_line;
@@ -22,6 +24,8 @@ pub(super) mod lsp_attach;
 /// 缩略图（开关 + 浮层，O2）。
 pub(super) mod minimap;
 pub(super) mod multicursor;
+/// LSP 语义高亮（provider + 请求 + 高亮器接线）。
+pub(super) mod semantic;
 /// 代码片段最小版（占位解析 + 会话跳转 + 补全联动，M3）。
 pub(super) mod snippets;
 pub(super) mod state;
@@ -30,6 +34,7 @@ pub(super) mod sticky_scroll;
 /// Vim 模式最小可用（模式/键位/操作，O3）。
 pub(super) mod vim;
 
+pub use code_actions::CodeActionProvider;
 pub use codelens::{CodeLens, CodeLensOverlay, CodeLensProvider, ResolvedCodeLens};
 pub use editor_ui::Editor;
 pub use extensions::{
@@ -47,6 +52,6 @@ pub(super) use super::{
     Selection,
     input::{
         AddCursorAbove, AddCursorBelow, CopyLine, DeleteLine, JoinLines, MoveLineDown, MoveLineUp,
-        ToggleLineComment,
+        ToggleCodeActions, ToggleLineComment,
     },
 };

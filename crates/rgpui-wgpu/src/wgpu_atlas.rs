@@ -74,12 +74,16 @@ impl WgpuAtlas {
         lock.flush_uploads();
     }
 
-    pub fn get_texture_info(&self, id: AtlasTextureId) -> WgpuTextureInfo {
+    /// 返回 `id` 对应的纹理视图；该纹理的所有瓦片都被移除后返回 `None`。
+    ///
+    /// 缓存过的视图可能重放「图片被丢弃之前」的绘制，调用方必须跳过这批精灵，
+    /// 而不是让整帧失败。
+    pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
         let lock = self.0.lock();
-        let texture = &lock.storage[id];
-        WgpuTextureInfo {
+        let texture = lock.storage.get(id)?;
+        Some(WgpuTextureInfo {
             view: texture.view.clone(),
-        }
+        })
     }
 
     /// Clears all cached textures and tiles, forcing them to be recreated.
@@ -329,20 +333,6 @@ impl WgpuAtlasStorage {
     }
 }
 
-impl ops::Index<AtlasTextureId> for WgpuAtlasStorage {
-    type Output = WgpuAtlasTexture;
-    fn index(&self, id: AtlasTextureId) -> &Self::Output {
-        let textures = match id.kind {
-            AtlasTextureKind::Monochrome => &self.monochrome_textures,
-            AtlasTextureKind::Subpixel => &self.subpixel_textures,
-            AtlasTextureKind::Polychrome => &self.polychrome_textures,
-        };
-        textures[id.index as usize]
-            .as_ref()
-            .expect("texture must exist")
-    }
-}
-
 struct WgpuAtlasTexture {
     id: AtlasTextureId,
     allocator: BucketedAtlasAllocator,
@@ -405,10 +395,36 @@ mod tests {
     use rgpui::{ImageId, RenderImageParams};
     use std::sync::Arc;
 
+    /// 测试用后端选择（`RGPUI_TEST_BACKENDS=dx12|vulkan|gl` 可强制指定）。
+    ///
+    /// Windows 固定走 DX12：无头机上 Intel Vulkan 驱动在 `request_device` 里
+    /// 直接段错误（进程都保不住，失败重试也没用），而同块卡走 DX12（有独显
+    /// 直连、无头时 WARP 软光栅）正常；CI 的 Windows runner 同样靠 DX12/WARP。
+    /// Linux/macOS 保持 `all()`（CI 现状全绿，不动）。
+    fn test_backends() -> wgpu::Backends {
+        if let Some(backends) =
+            std::env::var("RGPUI_TEST_BACKENDS")
+                .ok()
+                .and_then(|s| match s.as_str() {
+                    "dx12" => Some(wgpu::Backends::DX12),
+                    "vulkan" => Some(wgpu::Backends::VULKAN),
+                    "gl" => Some(wgpu::Backends::GL),
+                    _ => None,
+                })
+        {
+            return backends;
+        }
+        if cfg!(target_os = "windows") {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::all()
+        }
+    }
+
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::all(),
+                backends: test_backends(),
                 flags: wgpu::InstanceFlags::default(),
                 backend_options: wgpu::BackendOptions::default(),
                 memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
@@ -524,5 +540,105 @@ mod tests {
             swizzle_upload_data(&input, wgpu::TextureFormat::Rgba8Unorm),
             vec![0x30, 0x20, 0x10, 0x40, 0xCC, 0xBB, 0xAA, 0xDD]
         );
+    }
+
+    /// 「纹理 → MAP_READ 缓冲 → 回读」在真实驱动上能否跑通的最小复现。
+    ///
+    /// 刻意不建 surface、不做渲染 pass：如果这里都卡住，问题出在回读写法本身，
+    /// 与窗口的交换链无关。需要 GPU，故 `#[ignore]`，本机用
+    /// `cargo test -p rgpui-wgpu --lib -- --ignored --nocapture readback` 跑。
+    #[test]
+    #[ignore = "需要可用 GPU"]
+    fn texture_readback_via_map_async_completes() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+
+        // bytes_per_row 必须是 COPY_BYTES_PER_ROW_ALIGNMENT(256) 的整数倍，取 64 像素宽
+        let width = 64u32;
+        let height = 2u32;
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("readback_src"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let src: Vec<u8> = (0..width * height)
+            .flat_map(|i| [i as u8, 0, 0, 255])
+            .collect();
+        queue.write_texture(
+            texture.as_image_copy(),
+            &src,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            extent,
+        );
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback_dst"),
+            size: (width * height * 4) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("readback_copy"),
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfoBase {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+            },
+            extent,
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        // 只用 `PollType::Poll` 自旋等回调：`Wait` 在软件渲染上可能立刻返回 `Timeout`
+        // 且不推进围栏（见 `WgpuContext::probe_offscreen_readback` 的说明）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    result.map_err(|error| anyhow::anyhow!("{error}"))?;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    anyhow::bail!("回读回调没有触发");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= deadline {
+                        anyhow::bail!("等待回读超时");
+                    }
+                    device.poll(wgpu::PollType::Poll)?;
+                }
+            }
+        }
+
+        let mapped = readback.slice(..).get_mapped_range()?;
+        let bytes = mapped.to_vec();
+        drop(mapped);
+        readback.unmap();
+        assert_eq!(bytes, src);
+        Ok(())
     }
 }

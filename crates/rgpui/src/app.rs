@@ -1,9 +1,31 @@
 //! 应用核心 —— 提供 App 上下文、实体生命周期管理及事件调度。
 
+/// 内部不变量：值为 `None` 说明前提被破坏（类型不符、状态缺失等），必须立刻暴露。
+///
+/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
+/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
+}
+
+/// 内部不变量：结果为 `Err` 说明前提被破坏（类型 downcast 失败等），必须立刻暴露。
+#[inline]
+#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+fn invariant_result<T, E>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => panic!("{message}"),
+    }
+}
 use crate::scheduler::Instant;
 use std::{
     any::{TypeId, type_name},
-    cell::{BorrowMutError, Cell, Ref, RefCell, RefMut},
+    cell::{Cell, Ref, RefCell, RefMut},
     marker::PhantomData,
     mem,
     ops::{Deref, DerefMut},
@@ -49,14 +71,16 @@ use crate::InspectorElementRegistry;
 use crate::{
     Action, ActionBuildError, ActionRegistry, Any, AnyView, AnyWindowHandle, AppContext, Arena,
     ArenaBox, Asset, AssetSource, BackgroundExecutor, BatteryStatus, Bounds, ClipboardItem,
-    CursorStyle, DispatchPhase, DisplayId, EventEmitter, FocusHandle, FocusMap, ForegroundExecutor,
-    Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, Menu, MenuItem, OwnedMenu,
-    PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, Point, Priority, PromptBuilder, PromptButton, PromptHandle,
-    PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation, ScreenCaptureSource,
-    SharedString, SubscriberSet, Subscription, SvgRenderer, Task, TextRenderingMode, TextSystem,
-    ThermalState, Tray, TrayIconEvent, TrayMenuItem, Window, WindowAppearance, WindowButtonLayout,
-    WindowHandle, WindowId, WindowInvalidator,
+    CursorStyle, DispatchPhase, DisplayId, EventEmitter, FocusHandle, FocusMap, FocusedWindowInfo,
+    ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, Menu,
+    MenuItem, NetworkStatus, OsInfo, OwnedMenu, PathPromptOptions, PermissionStatus,
+    PermissionType, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, Point, PowerSaveBlocker, PowerSaveBlockerKind, Priority, PromptBuilder,
+    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
+    Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
+    SystemPowerEvent, Task, TextRenderingMode, TextSystem, ThermalState, Tray, TrayIconEvent,
+    TrayMenuItem, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
+    WindowInvalidator,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
     root::Root,
@@ -64,16 +88,26 @@ use crate::{
 
 mod async_context;
 #[cfg(feature = "bench")]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// 测试支撑模块：断言失败就该炸（同 clippy.toml 的 allow-*-in-tests 口径）
 mod bench_context;
 mod context;
 mod entity_map;
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// 测试支撑模块：断言失败就该炸（同 clippy.toml 的 allow-*-in-tests 口径）
 mod headless_app_context;
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// 测试支撑模块：断言失败就该炸（同 clippy.toml 的 allow-*-in-tests 口径）
 mod test_app;
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// 测试支撑模块：断言失败就该炸（同 clippy.toml 的 allow-*-in-tests 口径）
 mod test_context;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// 测试支撑模块：断言失败就该炸（同 clippy.toml 的 allow-*-in-tests 口径）
 mod visual_test_context;
 
 /// 应用完全退出前，[Context::on_app_quit] 返回的 future 可运行的最大时长。
@@ -84,7 +118,52 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 #[doc(hidden)]
 pub struct AppCell {
     app: RefCell<App>,
+    /// 当前借用组的起点（尝试借用位置 + 共享/可变种类）。
+    ///
+    /// 重叠的共享借用只记第一个（`borrow` 先探测 `try_borrow_mut` 是否成功，
+    /// 成功说明这是一组新借用的第一个）；释放后旧值会残留，由下一个借用组
+    /// 覆盖。冲突诊断靠它给出「已借用的位置」。
+    borrow_origin: Cell<Option<(&'static std::panic::Location<'static>, &'static str)>>,
 }
+
+/// 借用冲突的可读诊断：尝试借用的位置、种类与已存在借用组的起点。
+///
+/// 有意的取舍（对齐上游 `c408f8efc4`）：诊断只在失败路径格式化，
+/// `try_borrow_mut` 以 anyhow 结果返回，不再夹带标准库的 `BorrowMutError`。
+pub(crate) struct AppBorrowError {
+    attempted: &'static std::panic::Location<'static>,
+    kind: &'static str,
+    origin: Option<(&'static std::panic::Location<'static>, &'static str)>,
+}
+
+impl std::fmt::Display for AppBorrowError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            attempted,
+            kind,
+            origin,
+        } = self;
+        write!(
+            formatter,
+            "RefCell already borrowed: attempted {kind} App borrow at {attempted}; "
+        )?;
+        match origin {
+            Some((origin, existing_kind)) => write!(
+                formatter,
+                "existing {existing_kind} borrow group began at {origin}"
+            ),
+            None => write!(formatter, "origin unavailable"),
+        }
+    }
+}
+
+impl std::fmt::Debug for AppBorrowError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl std::error::Error for AppBorrowError {}
 
 impl AppCell {
     #[doc(hidden)]
@@ -94,27 +173,63 @@ impl AppCell {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
         }
-        AppRef(self.app.borrow())
+        // 重叠的共享借用保留第一个起点：先探测 `try_borrow_mut` 是否成功，
+        // 成功说明这是新借用组的第一个共享借用。
+        let starts_borrow_group = self.app.try_borrow_mut().is_ok();
+        let attempted = std::panic::Location::caller();
+        let borrow = match self.app.try_borrow() {
+            Ok(borrow) => borrow,
+            Err(_) => self.borrow_failed(AppBorrowError {
+                attempted,
+                kind: "shared",
+                origin: self.borrow_origin.get(),
+            }),
+        };
+        if starts_borrow_group {
+            self.borrow_origin
+                .set(Some((std::panic::Location::caller(), "shared")));
+        }
+        AppRef(borrow)
     }
 
     #[doc(hidden)]
     #[track_caller]
     pub fn borrow_mut(&self) -> AppRefMut<'_> {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = std::thread::current().id();
-            eprintln!("borrowed {thread_id:?}");
+        match self.try_borrow_mut() {
+            Ok(borrow) => borrow,
+            Err(error) => self.borrow_failed(error),
         }
-        AppRefMut(self.app.borrow_mut())
     }
 
     #[doc(hidden)]
     #[track_caller]
-    pub fn try_borrow_mut(&self) -> Result<AppRefMut<'_>, BorrowMutError> {
+    pub fn try_borrow_mut(&self) -> Result<AppRefMut<'_>> {
         if option_env!("TRACK_THREAD_BORROWS").is_some() {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
         }
-        Ok(AppRefMut(self.app.try_borrow_mut()?))
+        let borrow = match self.app.try_borrow_mut() {
+            Ok(borrow) => borrow,
+            Err(_error) => {
+                return Err(AppBorrowError {
+                    attempted: std::panic::Location::caller(),
+                    kind: "mutable",
+                    origin: self.borrow_origin.get(),
+                }
+                .into());
+            }
+        };
+        self.borrow_origin
+            .set(Some((std::panic::Location::caller(), "mutable")));
+        Ok(AppRefMut(borrow))
+    }
+
+    /// 借用冲突的统一 panic 出口：共享与可变借用共用同一份诊断格式。
+    #[cold]
+    #[track_caller]
+    #[allow(clippy::panic)] // 契约：借用冲突必须立刻炸，错误消息已携带双端位置
+    fn borrow_failed(&self, error: impl std::fmt::Display) -> ! {
+        panic!("{error}")
     }
 }
 
@@ -617,7 +732,10 @@ impl SystemWindowTabController {
             return;
         };
 
-        let current_index = tabs.iter().position(|tab| tab.id == id).unwrap();
+        let current_index = invariant(
+            tabs.iter().position(|tab| tab.id == id),
+            "tab id must exist in the tab list",
+        );
         let next_index = (current_index + 1) % tabs.len();
 
         let _ = &tabs[next_index].handle.update(cx, |_, window, _| {
@@ -632,7 +750,10 @@ impl SystemWindowTabController {
             return;
         };
 
-        let current_index = tabs.iter().position(|tab| tab.id == id).unwrap();
+        let current_index = invariant(
+            tabs.iter().position(|tab| tab.id == id),
+            "tab id must exist in the tab list",
+        );
         let previous_index = if current_index == 0 {
             tabs.len() - 1
         } else {
@@ -709,7 +830,12 @@ pub struct App {
 
     /// 每个 App 的元素 arena。在不同 App 实例间隔离元素分配
     /// （对多个 App 并发运行的测试很重要）。
-    pub(crate) element_arena: RefCell<Arena>,
+    ///
+    /// 单独放在 `Rc` 分配里：绘制期间通过线程局部的裸指针
+    /// （`CURRENT_ELEMENT_ARENA`）访问它，而那时 `&mut App` 仍然存活。
+    /// 若内联在 `App` 结构体内，这些访问会与 `&mut App` 独占的内存别名，
+    /// 属于未定义行为。
+    pub(crate) element_arena: Rc<RefCell<Arena>>,
     /// 每个 App 的事件 arena。
     pub(crate) event_arena: Arena,
 
@@ -718,7 +844,11 @@ pub struct App {
     // the tokio runtime. As any task attempting to spawn a blocking tokio task,
     // might panic.
     pub(crate) globals_by_type: TypeIdHashMap<Box<dyn Any>>,
-
+    /// 全局版本号（Retained 依赖追踪 P1）：任何写路径递增，读路径按当前记录器打戳。
+    pub(crate) global_generations: TypeIdHashMap<crate::fast::dependencies::Generation>,
+    /// 当前全局依赖记录器栈（`&self` 读路径打戳用 interior mutability；平时为空）。
+    /// 与实体记录器同步压栈／弹栈，嵌套视图各自独立记录。
+    pub(crate) global_recorders: RefCell<Vec<crate::fast::dependencies::DependencyRecorder>>,
     // assets
     pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
@@ -757,6 +887,9 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    /// 应用是否已通过 [`App::set_reduce_motion`] 显式指定过减少动态效果。
+    /// 置位后不再被平台（系统无障碍设置）的值改写。
+    pub(crate) reduce_motion_override: bool,
     /// 共享时钟的原点，用于相位锁定同步的重复动画。
     pub(crate) synced_animation_epoch: Instant,
     /// 应用是否由 [`Application::new_inaccessible`] 创建。
@@ -765,6 +898,11 @@ pub struct App {
     flushing_effects: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
+    /// 没有窗口时是否保持运行，由 [`App::set_keep_alive_without_windows`] 设置。
+    ///
+    /// 判据必须在核心层读得到：窗口全部关闭后的自动退出发生在 `App` 里，
+    /// 只把这个意图交给平台（平台侧存了却没人读）等于没生效。
+    keep_alive_without_windows: Cell<bool>,
     quitting: bool,
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
@@ -814,6 +952,8 @@ impl App {
                 asset_source,
                 http_client,
                 globals_by_type: Default::default(),
+                global_generations: Default::default(),
+                global_recorders: RefCell::new(Vec::new()),
                 entities,
                 new_entity_observers: SubscriberSet::new(),
                 windows: SlotMap::with_key(),
@@ -854,20 +994,23 @@ impl App {
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode: QuitMode::default(),
+                keep_alive_without_windows: Cell::new(false),
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                reduce_motion_override: false,
                 synced_animation_epoch,
                 accessibility_force_disabled: false,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
-                element_arena: RefCell::new(Arena::new(1024 * 1024)),
+                element_arena: Rc::new(RefCell::new(Arena::new(1024 * 1024))),
                 event_arena: Arena::new(1024 * 1024),
 
                 #[cfg(any(test, feature = "leak-detection"))]
                 _ref_counts,
             }),
+            borrow_origin: Cell::new(None),
         });
 
         init_app_menus(platform.as_ref(), &app.borrow());
@@ -1022,7 +1165,28 @@ impl App {
     }
 
     /// 设置非必要动画（如加载旋转器）是否应以静态状态渲染而非动画播放。
+    ///
+    /// 一旦调用过，本值即视为应用的显式决定，后续创建窗口不会再被系统
+    /// 「减少动态效果」设置改写；若想让应用跟随系统，改用
+    /// [`App::reduce_motion`] 读取即可，平台值会在每次创建窗口时同步进来。
+    /// Linux 上系统在运行时切换「减少动态效果」不会热更新到已开窗口，需重启应用。
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        self.reduce_motion_override = true;
+        if self.reduce_motion != reduce_motion {
+            self.reduce_motion = reduce_motion;
+            self.refresh_windows();
+        }
+    }
+
+    /// 从平台读取系统「减少动态效果」设置并同步进来。
+    ///
+    /// 应用已显式指定过（见 [`App::set_reduce_motion`]）时不做任何事。
+    /// 由窗口创建流程调用，这是平台值进入核心层的唯一路径。
+    fn sync_reduce_motion_from_platform(&mut self) {
+        if self.reduce_motion_override {
+            return;
+        }
+        let reduce_motion = self.platform.reduce_motion_enabled();
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
             self.refresh_windows();
@@ -1185,7 +1349,7 @@ impl App {
             (
                 TypeId::of::<Evt>(),
                 Box::new(move |event, cx| {
-                    let event: &Evt = event.downcast_ref().expect("invalid event type");
+                    let event: &Evt = invariant(event.downcast_ref(), "invalid event type");
                     if let Some(entity) = handle.upgrade() {
                         on_event(entity, event, cx)
                     } else {
@@ -1247,6 +1411,9 @@ impl App {
                         cx.new(|cx| Root::new(root_view, cx)).into()
                     };
                     window.root.replace(root_view);
+                    // 系统「减少动态效果」设置的写入点：装饰性动画元素在绘制期读
+                    // `App::reduce_motion`，此前无人赋值，故在每次创建窗口时同步一次平台值。
+                    cx.sync_reduce_motion_from_platform();
                     window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
                     // allow a window to draw at least once before returning
@@ -1257,7 +1424,8 @@ impl App {
                     clear.clear(cx);
 
                     cx.window_handles.insert(id, window.handle);
-                    cx.windows.get_mut(id).unwrap().replace(Box::new(window));
+                    invariant(cx.windows.get_mut(id), "window id must be registered")
+                        .replace(Box::new(window));
                     Ok(handle)
                 }
                 Err(e) => {
@@ -1626,8 +1794,12 @@ impl App {
                     })
                     .collect::<Vec<_>>()
                 {
-                    self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                        .unwrap();
+                    if let Err(err) =
+                        self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    {
+                        // 窗口已不在栈上（可能已被关闭）：跳过重绘，不中断整帧处理。
+                        log::debug!("[rgpui::app] 重绘窗口失败：{err}");
+                    }
                 }
 
                 if self.pending_effects.is_empty() {
@@ -1667,13 +1839,14 @@ impl App {
             .retain(|handle_id, focus| {
                 if focus.ref_count.load(SeqCst) == 0 {
                     for window_handle in self.windows() {
-                        window_handle
-                            .update(self, |_, window, _| {
-                                if window.focus == Some(handle_id) {
-                                    window.blur();
-                                }
-                            })
-                            .unwrap();
+                        if let Err(err) = window_handle.update(self, |_, window, _| {
+                            if window.focus == Some(handle_id) {
+                                window.blur();
+                            }
+                        }) {
+                            // 窗口已关闭：无需再取消焦点。
+                            log::debug!("[rgpui::app] 取消焦点失败：{err}");
+                        }
                     }
                     false
                 } else {
@@ -1722,6 +1895,7 @@ impl App {
         callback(self);
     }
 
+    #[allow(clippy::panic)] // 契约违规：调用前提被破坏，必须立刻暴露
     fn apply_entity_created_effect(
         &mut self,
         entity: AnyEntity,
@@ -1741,7 +1915,9 @@ impl App {
                     let entity = entity.clone();
                     |_, window, cx| (observer)(entity, &mut Some(window), cx)
                 })
-                .expect("All windows should be off the stack when flushing effects");
+                .unwrap_or_else(|err| {
+                    panic!("All windows should be off the stack when flushing effects: {err}")
+                });
             } else {
                 (observer)(entity.clone(), &mut None, self)
             }
@@ -1768,6 +1944,7 @@ impl App {
             .or_insert(window);
     }
 
+    #[track_caller]
     pub(crate) fn update_window_id<T, F>(&mut self, id: WindowId, update: F) -> Result<T>
     where
         F: FnOnce(AnyView, &mut Window, &mut App) -> T,
@@ -1775,7 +1952,7 @@ impl App {
         self.update(|cx| {
             let mut window = cx.windows.get_mut(id)?.take()?;
 
-            let root_view = window.root.clone().unwrap();
+            let root_view = invariant(window.root.clone(), "window must have a root view");
 
             cx.window_update_stack.push(window.handle.id);
             let result = update(root_view, &mut window, cx);
@@ -1803,11 +1980,14 @@ impl App {
                         true
                     });
 
-                    let quit_on_empty = match cx.quit_mode {
-                        QuitMode::Explicit => false,
-                        QuitMode::LastWindowClosed => true,
-                        QuitMode::Default => cfg!(not(target_os = "macos")),
-                    };
+                    // 「没有窗口也要活着」优先于任何自动退出模式，
+                    // 这是驻留托盘 / 后台服务型应用的典型诉求。
+                    let quit_on_empty = !cx.keep_alive_without_windows.get()
+                        && match cx.quit_mode {
+                            QuitMode::Explicit => false,
+                            QuitMode::LastWindowClosed => true,
+                            QuitMode::Default => cfg!(not(target_os = "macos")),
+                        };
 
                     if quit_on_empty && cx.windows.is_empty() {
                         cx.quit();
@@ -1840,6 +2020,7 @@ impl App {
     }
 
     /// 获取执行器的引用，可用于生成 future。
+    #[allow(clippy::panic)] // 契约违规：调用前提被破坏，必须立刻暴露
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
         if self.quitting {
             panic!("Can't spawn on main thread after on_app_quit")
@@ -1849,6 +2030,7 @@ impl App {
 
     /// 在主线程上生成给定函数返回的 future。闭包将使用 [AsyncApp] 调用，
     /// 允许跨 await 点访问应用状态。
+    #[allow(clippy::panic)] // 契约违规：调用前提被破坏，必须立刻暴露
     #[track_caller]
     pub fn spawn<AsyncFn, R>(&self, f: AsyncFn) -> Task<R>
     where
@@ -1867,6 +2049,7 @@ impl App {
 
     /// 在主线程上以给定优先级生成给定函数返回的 future。
     /// 闭包将使用 [AsyncApp] 调用，允许跨 await 点访问应用状态。
+    #[allow(clippy::panic)] // 契约违规：调用前提被破坏，必须立刻暴露
     pub fn spawn_with_priority<AsyncFn, R>(&self, priority: Priority, f: AsyncFn) -> Task<R>
     where
         AsyncFn: AsyncFnOnce(&mut AsyncApp) -> R + 'static,
@@ -1902,30 +2085,52 @@ impl App {
 
     /// 检查是否已分配给定类型的全局变量。
     pub fn has_global<G: Global>(&self) -> bool {
-        self.globals_by_type.contains_key(&TypeId::of::<G>())
+        let present = self.globals_by_type.contains_key(&TypeId::of::<G>());
+        // Retained 依赖追踪 P1 读 hook：只记录存在性，值写入不影响此记录。
+        if let Some(recorder) = self.global_recorders.borrow_mut().last_mut() {
+            recorder.record_global_presence(TypeId::of::<G>(), present);
+        }
+        present
     }
 
     /// 访问给定类型的全局变量。如果未分配该类型的全局变量则 panic。
+    #[allow(clippy::panic)] // 契约违规：调用前提被破坏，必须立刻暴露
     #[track_caller]
     pub fn global<G: Global>(&self) -> &G {
+        // Retained 依赖追踪 P1 读 hook：记录值读取时的版本号。
+        if let Some(recorder) = self.global_recorders.borrow_mut().last_mut() {
+            recorder.record_global(TypeId::of::<G>(), self.global_generation_or_initial::<G>());
+        }
         self.globals_by_type
             .get(&TypeId::of::<G>())
-            .map(|any_state| any_state.downcast_ref::<G>().unwrap())
+            .map(|any_state| invariant(any_state.downcast_ref::<G>(), "global type must match"))
             .unwrap_or_else(|| panic!("no state of type {} exists", type_name::<G>()))
     }
 
     /// 如果已分配值，则访问给定类型的全局变量。
     pub fn try_global<G: Global>(&self) -> Option<&G> {
-        self.globals_by_type
+        let global = self
+            .globals_by_type
             .get(&TypeId::of::<G>())
-            .map(|any_state| any_state.downcast_ref::<G>().unwrap())
+            .map(|any_state| invariant(any_state.downcast_ref::<G>(), "global type must match"));
+        // Retained 依赖追踪 P1 读 hook：有值记版本号，无值记不存在。
+        if let Some(recorder) = self.global_recorders.borrow_mut().last_mut() {
+            if global.is_some() {
+                recorder.record_global(TypeId::of::<G>(), self.global_generation_or_initial::<G>());
+            } else {
+                recorder.record_global_presence(TypeId::of::<G>(), false);
+            }
+        }
+        global
     }
 
     /// 可变访问给定类型的全局变量。如果未分配该类型的全局变量则 panic。
+    #[allow(clippy::panic)] // 契约违规：调用前提被破坏，必须立刻暴露
     #[track_caller]
     pub fn global_mut<G: Global>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
+        self.bump_global_generation(global_type);
         self.globals_by_type
             .get_mut(&global_type)
             .and_then(|any_state| any_state.downcast_mut::<G>())
@@ -1936,17 +2141,21 @@ impl App {
     pub fn default_global<G: Global + Default>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
-        self.globals_by_type
-            .entry(global_type)
-            .or_insert_with(|| Box::<G>::default())
-            .downcast_mut::<G>()
-            .unwrap()
+        self.bump_global_generation(global_type);
+        invariant(
+            self.globals_by_type
+                .entry(global_type)
+                .or_insert_with(|| Box::<G>::default())
+                .downcast_mut::<G>(),
+            "global type must match",
+        )
     }
 
     /// 设置给定类型全局变量的值。
     pub fn set_global<G: Global>(&mut self, global: G) {
         let global_type = TypeId::of::<G>();
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
+        self.bump_global_generation(global_type);
         self.globals_by_type.insert(global_type, Box::new(global));
     }
 
@@ -1954,18 +2163,23 @@ impl App {
     #[cfg(any(test, feature = "test-support"))]
     pub fn clear_globals(&mut self) {
         self.globals_by_type.drain();
+        // 版本号一并清空：存量快照查不到版本号即按过期处理。
+        self.global_generations.clear();
     }
 
     /// 从应用上下文中移除给定类型的全局变量。不通知全局观察者。
+    #[allow(clippy::panic)] // 契约违规：调用前提被破坏，必须立刻暴露
     pub fn remove_global<G: Global>(&mut self) -> G {
         let global_type = TypeId::of::<G>();
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
-        *self
-            .globals_by_type
-            .remove(&global_type)
-            .unwrap_or_else(|| panic!("no global added for {}", type_name::<G>()))
-            .downcast()
-            .unwrap()
+        self.bump_global_generation(global_type);
+        *invariant_result(
+            self.globals_by_type
+                .remove(&global_type)
+                .unwrap_or_else(|| panic!("no global added for {}", type_name::<G>()))
+                .downcast(),
+            "global type must match",
+        )
     }
 
     /// 注册一个回调，当给定类型的全局变量被更新时调用。
@@ -1987,12 +2201,12 @@ impl App {
     /// 将给定类型的全局变量移动到栈上。
     #[track_caller]
     pub(crate) fn lease_global<G: Global>(&mut self) -> GlobalLease<G> {
-        GlobalLease::new(
+        GlobalLease::new(invariant_result(
             self.globals_by_type
                 .remove(&TypeId::of::<G>())
-                .with_context(|| format!("no global registered of type {}", type_name::<G>()))
-                .unwrap(),
-        )
+                .with_context(|| format!("no global registered of type {}", type_name::<G>())),
+            "global type must match",
+        ))
     }
 
     /// 将全局变量移动到栈后恢复该类型的全局变量。
@@ -2000,7 +2214,79 @@ impl App {
         let global_type = TypeId::of::<G>();
 
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
+        self.bump_global_generation(global_type);
         self.globals_by_type.insert(global_type, lease.global);
+    }
+
+    /// 递增指定全局的版本号（Retained 依赖追踪 P1 写路径 hook）。
+    fn bump_global_generation(&mut self, global_type: TypeId) {
+        let bumped = self
+            .global_generations
+            .get(&global_type)
+            .copied()
+            .unwrap_or_else(crate::fast::dependencies::Generation::initial)
+            .bumped();
+        self.global_generations.insert(global_type, bumped);
+    }
+
+    /// 查询全局当前版本号（从未写入返回初始版本；依赖记录打戳用）。
+    fn global_generation_or_initial<G: Global>(&self) -> crate::fast::dependencies::Generation {
+        self.global_generation::<G>()
+            .unwrap_or_else(crate::fast::dependencies::Generation::initial)
+    }
+
+    /// 查询全局当前版本号（从未写入或已移除返回 `None`；快照过期判定用）。
+    pub(crate) fn global_generation<G: Global>(
+        &self,
+    ) -> Option<crate::fast::dependencies::Generation> {
+        self.global_generations.get(&TypeId::of::<G>()).copied()
+    }
+
+    /// 按类型擦除查询全局版本号（依赖快照过期判定闭包用）。
+    pub(crate) fn global_generation_by_type(
+        &self,
+        global_type: TypeId,
+    ) -> Option<crate::fast::dependencies::Generation> {
+        self.global_generations.get(&global_type).copied()
+    }
+
+    /// 查询实体当前版本号（依赖快照过期判定闭包用）。
+    pub(crate) fn entity_generation(
+        &self,
+        id: EntityId,
+    ) -> Option<crate::fast::dependencies::Generation> {
+        self.entities.entity_generation(id)
+    }
+
+    /// 开始一次依赖记录（实体 + 全局同步压栈；P2 绘制包装调用）。
+    pub(crate) fn begin_dependency_recording(&self) {
+        self.entities.begin_dependency_recording();
+        self.global_recorders
+            .borrow_mut()
+            .push(crate::fast::dependencies::DependencyRecorder::new());
+    }
+
+    /// 结束依赖记录并返回合并快照；栈空时返回空快照。
+    ///
+    /// 结束时把子快照并入父记录器：父视图复用判定须包含嵌套视图的读取，
+    /// 否则后代变化而父复用会吞掉子树更新（P2a 保守重建；splice 优化是 P2b 的事）。
+    pub(crate) fn end_dependency_recording(&self) -> crate::fast::dependencies::DependencySet {
+        let mut set = self.entities.end_dependency_recording();
+        if let Some(recorder) = self.global_recorders.borrow_mut().pop() {
+            set.merge(recorder.finish());
+        }
+        if let Some(parent) = self.global_recorders.borrow_mut().last_mut() {
+            parent.absorb_shared(&set);
+        }
+        self.entities.absorb_entities_into_parent(&set);
+        set
+    }
+
+    /// 记录一次实体外共享状态读取（滚动句柄、列表状态；打戳到栈顶记录器）。
+    pub(crate) fn note_state_read(&self, version: &crate::fast::dependencies::StateVersion) {
+        if let Some(recorder) = self.global_recorders.borrow_mut().last_mut() {
+            recorder.record_state(version);
+        }
     }
 
     pub(crate) fn new_entity_observer(
@@ -2023,9 +2309,7 @@ impl App {
             TypeId::of::<T>(),
             Box::new(
                 move |any_entity: AnyEntity, window: &mut Option<&mut Window>, cx: &mut App| {
-                    any_entity
-                        .downcast::<T>()
-                        .unwrap()
+                    invariant_result(any_entity.downcast::<T>(), "entity type must match")
                         .update(cx, |entity_state, cx| {
                             on_new(entity_state, window.as_deref_mut(), cx)
                         })
@@ -2046,7 +2330,7 @@ impl App {
         let (subscription, activate) = self.release_listeners.insert(
             handle.entity_id(),
             Box::new(move |entity, cx| {
-                let entity = entity.downcast_mut().expect("invalid entity type");
+                let entity = invariant(entity.downcast_mut(), "invalid entity type");
                 on_release(entity, cx)
             }),
         );
@@ -2150,7 +2434,7 @@ impl App {
             .or_default()
             .push(Rc::new(move |action, phase, cx| {
                 if phase == DispatchPhase::Bubble {
-                    let action = action.downcast_ref().unwrap();
+                    let action = invariant(action.downcast_ref(), "action type must match");
                     listener(action, cx)
                 }
             }));
@@ -2337,6 +2621,11 @@ impl App {
     }
 
     /// 设置此应用的菜单栏。这将替换任何现有的菜单栏。
+    ///
+    /// 注意：macOS 会把它显示为系统菜单栏；Windows 与 Linux 只保存菜单数据，
+    /// 不会显示原生菜单栏。Linux 上若要用自绘的 `AppMenuBar`，还需通过
+    /// `GlobalState::set_app_menus` 同步同一份数据（平台层的存储与自绘组件
+    /// 的数据源当前互不连通）。
     pub fn set_menus(&self, menus: impl IntoIterator<Item = Menu>) {
         let menus: Vec<Menu> = menus.into_iter().collect();
         self.platform.set_menus(menus, &self.keymap.borrow());
@@ -2345,6 +2634,48 @@ impl App {
     /// 获取此应用的菜单栏。
     pub fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
         self.platform.get_menus()
+    }
+
+    /// 注册菜单项动作的执行回调。
+    ///
+    /// 回调由平台在原生命令到达时调用：macOS 是全局菜单项被选中，Windows 是托盘菜单
+    /// 与任务栏跳转列表项被选中，Linux 是用 `set_tray`（旧 API）随菜单项带过去的动作被点击。
+    /// 需要「菜单项 → 动作」这条路走通的场景都注册这里；框架自身的
+    /// `menu::MenuBar` 组件走常规 action 派发，不经过本回调。
+    pub fn on_app_menu_action(&self, mut callback: impl FnMut(&dyn Action, &mut App) + 'static) {
+        let this = self.this.clone();
+        self.platform.on_app_menu_action(Box::new(move |action| {
+            if let Some(app) = this.upgrade() {
+                callback(action, &mut app.borrow_mut());
+            }
+        }));
+    }
+
+    /// 注册「菜单即将打开」回调，可据此重建菜单内容再让主机取用。
+    ///
+    /// 目前只有 macOS 会触发（Windows/Linux 没有对应的原生事件源）。
+    pub fn on_will_open_app_menu(&self, mut callback: impl FnMut(&mut App) + 'static) {
+        let this = self.this.clone();
+        self.platform.on_will_open_app_menu(Box::new(move || {
+            if let Some(app) = this.upgrade() {
+                callback(&mut app.borrow_mut());
+            }
+        }));
+    }
+
+    /// 注册菜单项可用性校验回调，返回 `false` 会禁用对应菜单项。
+    ///
+    /// 目前只有 macOS 会触发（Windows/Linux 没有对应的原生事件源）。
+    pub fn on_validate_app_menu_command(
+        &self,
+        mut callback: impl FnMut(&dyn Action, &mut App) -> bool + 'static,
+    ) {
+        let this = self.this.clone();
+        self.platform
+            .on_validate_app_menu_command(Box::new(move |action| match this.upgrade() {
+                Some(app) => callback(action, &mut app.borrow_mut()),
+                None => true,
+            }));
     }
 
     /// 设置 Dock 中应用图标的右键菜单
@@ -2439,8 +2770,82 @@ impl App {
     }
 
     /// 设置应用程序是否应在没有窗口时保持运行
+    ///
+    /// 状态存在核心层：窗口全部关闭后的自动退出判据就在 `App` 里，
+    /// 交给平台保存只会变成一个没人读的标志。
     pub fn set_keep_alive_without_windows(&self, keep_alive: bool) {
-        self.platform.set_keep_alive_without_windows(keep_alive);
+        self.keep_alive_without_windows.set(keep_alive);
+    }
+
+    /// 查询系统权限状态（辅助功能 / 屏幕录制 / 输入监控）。
+    ///
+    /// 返回 [`PermissionStatus::Unavailable`] 表示系统根本没有这一类别的授权概念，
+    /// 或判定通道不可达 —— 与 `Granted` 是两回事，调用方不要按「拿不到就当有」处理。
+    pub fn check_permission(&self, kind: PermissionType) -> PermissionStatus {
+        self.platform.check_permission(kind)
+    }
+
+    /// 请求系统权限：有授权弹窗的类别会触发弹窗，其余类别输出可操作的引导日志。
+    pub fn request_permission(&self, kind: PermissionType) {
+        self.platform.request_permission(kind);
+    }
+
+    /// 返回操作系统名称与版本号。
+    pub fn os_info(&self) -> OsInfo {
+        self.platform.os_info()
+    }
+
+    /// 返回系统空闲时长（自上次用户输入以来），无法判定时为 `None`。
+    pub fn system_idle_time(&self) -> Option<Duration> {
+        self.platform.system_idle_time()
+    }
+
+    /// 返回当前网络连接状态。
+    pub fn network_status(&self) -> NetworkStatus {
+        self.platform.network_status()
+    }
+
+    /// 注册系统电源事件回调（即将睡眠 / 已唤醒）。
+    ///
+    /// 「即将睡眠」是平台给应用的收尾窗口：此刻还在事件循环里，可以落盘或释放资源；
+    /// 「已唤醒」用来恢复那些在睡眠期间失效的状态（例如计时器、连接）。
+    /// 与 [`App::on_system_wake`] 的区别是本回调两种事件都能收到。
+    pub fn on_system_power_event(
+        &self,
+        mut callback: impl FnMut(SystemPowerEvent, &mut App) + 'static,
+    ) {
+        let this = self.this.clone();
+        self.platform.on_system_power_event(Box::new(move |event| {
+            if let Some(app) = this.upgrade() {
+                callback(event, &mut app.borrow_mut());
+            }
+        }));
+    }
+
+    /// 阻止系统休眠或息屏；返回的句柄**持有即生效、`Drop` 即恢复**。
+    ///
+    /// 平台不支持或系统服务不可达时返回 `None`。句柄要放在应用能控制生命周期的地方
+    /// （字段、`Cell<Option<..>>`），不要靠「按 ID 停止」——那样底层资源会一直泄漏。
+    pub fn start_power_save_blocker(
+        &self,
+        kind: PowerSaveBlockerKind,
+    ) -> Option<Box<dyn PowerSaveBlocker>> {
+        self.platform.start_power_save_blocker(kind)
+    }
+
+    /// 设置开机自启动，`app_id` 为应用标识。
+    pub fn set_auto_launch(&self, app_id: &str, enabled: bool) -> Result<()> {
+        self.platform.set_auto_launch(app_id, enabled)
+    }
+
+    /// 查询开机自启动是否已启用。
+    pub fn is_auto_launch_enabled(&self, app_id: &str) -> bool {
+        self.platform.is_auto_launch_enabled(app_id)
+    }
+
+    /// 返回当前系统中获得焦点的窗口信息（跨进程，需系统辅助功能授权）。
+    pub fn focused_window_info(&self) -> Option<FocusedWindowInfo> {
+        self.platform.focused_window_info()
     }
 
     /// 最小化到托盘 —— 隐藏所有窗口（从任务栏移除）。
@@ -2522,15 +2927,47 @@ impl App {
     /// 将动作分发到当前活动窗口或全局动作处理程序
     /// 参见 [`crate::Action`] 了解动作如何工作的更多信息
     pub fn dispatch_action(&mut self, action: &dyn Action) {
-        if let Some(active_window) = self.active_window() {
-            active_window
-                .update(self, |_, window, cx| {
-                    window.dispatch_action(action.boxed_clone(), cx)
-                })
-                .log_err();
+        // 平台上报的“活动窗口”偶尔为空（窗口刚创建、尚未激活等），
+        // 此时退回到任意一个仍存活的窗口，避免命令被静默丢弃。
+        let window = self.active_window().or_else(|| self.first_window_handle());
+
+        if let Some(window) = window {
+            let dispatched = window
+                .update(self, |_, window, cx| window.dispatch_action_now(action, cx))
+                .is_ok();
+
+            if dispatched {
+                return;
+            }
+
+            // 同步更新失败通常意味着调用发生在窗口事件/渲染回调内部：
+            // 该窗口正被借用（`windows` 槽位暂时为空），立即派发必然失败。
+            // 推迟到本次更新结束后再派发，命令才不会“点了没反应”。
+            let action = action.boxed_clone();
+            self.defer(move |cx| {
+                let window = cx.active_window().or_else(|| cx.first_window_handle());
+                if let Some(window) = window {
+                    window
+                        .update(cx, |_, window, cx| {
+                            window.dispatch_action_now(action.as_ref(), cx)
+                        })
+                        .log_err();
+                } else {
+                    cx.dispatch_global_action(action.as_ref());
+                }
+            });
         } else {
             self.dispatch_global_action(action);
         }
+    }
+
+    /// 返回任意一个存活窗口的句柄；没有窗口时为 `None`。
+    fn first_window_handle(&self) -> Option<AnyWindowHandle> {
+        self.windows
+            .values()
+            .flatten()
+            .next()
+            .map(|window| window.handle)
     }
 
     fn dispatch_global_action(&mut self, action: &dyn Action) {
@@ -2659,7 +3096,12 @@ impl App {
         let task = self
             .loading_assets
             .remove(&asset_id)
-            .map(|boxed_task| *boxed_task.downcast::<Shared<Task<A::Output>>>().unwrap())
+            .map(|boxed_task| {
+                *invariant_result(
+                    boxed_task.downcast::<Shared<Task<A::Output>>>(),
+                    "asset task type must match",
+                )
+            })
             .unwrap_or_else(|| {
                 is_first = true;
                 let future = A::load(source.clone(), self);
@@ -2888,6 +3330,7 @@ impl AppContext for App {
         read(entity, self)
     }
 
+    #[track_caller]
     fn update_window<T, F>(&mut self, handle: AnyWindowHandle, update: F) -> Result<T>
     where
         F: FnOnce(AnyView, &mut Window, &mut App) -> T,
@@ -2915,10 +3358,13 @@ impl AppContext for App {
             .windows
             .get(window.id)
             .context("window not found")?
-            .as_deref()
-            .expect("attempted to read a window that is already on the stack");
+            .as_deref();
+        let window = invariant(
+            window,
+            "attempted to read a window that is already on the stack",
+        );
 
-        let root_view = window.root.clone().unwrap();
+        let root_view = invariant(window.root.clone(), "window must have a root view");
         let view = Root::root_view_downcast::<T>(root_view, self)
             .map_err(|_| anyhow!("root view's type has changed"))?;
 
@@ -2999,13 +3445,13 @@ impl<G: Global> Deref for GlobalLease<G> {
     type Target = G;
 
     fn deref(&self) -> &Self::Target {
-        self.global.downcast_ref().unwrap()
+        invariant(self.global.downcast_ref(), "global type must match")
     }
 }
 
 impl<G: Global> DerefMut for GlobalLease<G> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.global.downcast_mut().unwrap()
+        invariant(self.global.downcast_mut(), "global type must match")
     }
 }
 
@@ -3098,13 +3544,17 @@ impl<'a, T: 'static> GpuiBorrow<'a, T> {
 
 impl<'a, T: 'static> std::borrow::Borrow<T> for GpuiBorrow<'a, T> {
     fn borrow(&self) -> &T {
-        self.inner.as_ref().unwrap().borrow()
+        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        let lease: &Lease<T> = invariant(self.inner.as_ref(), "borrow must be alive");
+        lease
     }
 }
 
 impl<'a, T: 'static> std::borrow::BorrowMut<T> for GpuiBorrow<'a, T> {
     fn borrow_mut(&mut self) -> &mut T {
-        self.inner.as_mut().unwrap().borrow_mut()
+        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        let lease: &mut Lease<T> = invariant(self.inner.as_mut(), "borrow must be alive");
+        lease
     }
 }
 
@@ -3112,19 +3562,23 @@ impl<'a, T: 'static> std::ops::Deref for GpuiBorrow<'a, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.inner.as_ref().unwrap()
+        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        let lease: &Lease<T> = invariant(self.inner.as_ref(), "borrow must be alive");
+        lease
     }
 }
 
 impl<'a, T: 'static> std::ops::DerefMut for GpuiBorrow<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.inner.as_mut().unwrap()
+        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        let lease: &mut Lease<T> = invariant(self.inner.as_mut(), "borrow must be alive");
+        lease
     }
 }
 
 impl<'a, T> Drop for GpuiBorrow<'a, T> {
     fn drop(&mut self) {
-        let lease = self.inner.take().unwrap();
+        let lease = invariant(self.inner.take(), "borrow must be alive");
         self.app.notify(lease.id);
         self.app.entities.end_lease(lease);
         self.app.finish_update();

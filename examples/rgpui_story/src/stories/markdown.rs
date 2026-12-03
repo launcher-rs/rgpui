@@ -22,6 +22,22 @@ pub fn stories() -> Vec<StoryItem> {
             build: |_, cx| cx.new(|cx| MarkdownShowcaseStory::new(cx)).into(),
         },
         StoryItem {
+            title: "LaTeX 公式",
+            build: |_, cx| cx.new(|cx| MarkdownMathStory::new(cx)).into(),
+        },
+        StoryItem {
+            title: "Mermaid 图表",
+            build: |_, cx| cx.new(|cx| MarkdownMermaidStory::new(cx)).into(),
+        },
+        StoryItem {
+            title: "多语言代码高亮",
+            build: |_, cx| cx.new(|cx| MarkdownCodeHighlightStory::new(cx)).into(),
+        },
+        StoryItem {
+            title: "文档大纲",
+            build: |_, cx| cx.new(|cx| MarkdownTocStory::new(cx)).into(),
+        },
+        StoryItem {
             title: "综合文档",
             build: |_, cx| cx.new(|cx| MarkdownFullStory::new(cx)).into(),
         },
@@ -62,6 +78,12 @@ impl rgpui::Render for MarkdownBasicStory {
 1. 打开文件
 2. 编辑内容
 3. 保存退出
+
+### 任务列表
+
+- [x] 已完成的事项
+- [ ] 待办事项
+- [x] 另一件已完成的事
 
 ## 引用
 
@@ -251,6 +273,13 @@ def greet(name: str) -> str:
 
 ---
 
+## 脚注
+
+脚注引用[^1] 与脚注定义都能渲染[^2]。
+
+[^1]: 这是第一条脚注。
+[^2]: 这是第二条脚注。
+
 ## 综合段落
 
 本段包含 **粗体**、*斜体*、~~删除线~~、行内代码 `cargo build` 以及
@@ -269,6 +298,254 @@ def greet(name: str) -> str:
                     .border_1()
                     .border_color(cx.theme().border)
                     .child(Markdown::new(source)),
+            )
+    }
+}
+
+/// LaTeX 公式示例：行内公式与展示公式。
+struct MarkdownMathStory;
+
+impl MarkdownMathStory {
+    fn new(_cx: &mut Context<Self>) -> Self {
+        Self
+    }
+}
+
+impl rgpui::Render for MarkdownMathStory {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source = r#"# LaTeX 公式
+
+公式由 `rgpui-markdown` 的 `latex` feature 支持：纯 Rust 解析 → 排版 → SVG → 光栅化，
+不依赖系统字体与外部服务。
+
+## 行内公式
+
+勾股定理写作 $a^2 + b^2 = c^2$，欧拉恒等式则是 $e^{i\pi} + 1 = 0$。
+行内公式与正文同基线排布。
+
+## 展示公式
+
+$$
+\int_{-\infty}^{\infty} e^{-x^2} \, dx = \sqrt{\pi}
+$$
+
+$$
+\frac{\partial \mathcal{L}}{\partial w} = \sum_{i=1}^{n} \left(y_i - \hat{y}_i\right) x_i
+$$
+
+## 降级显示
+
+无法解析的公式（如 $\frac{a}$）会退回为等宽源码文本，不会中断整篇渲染。"#;
+
+        v_flex()
+            .id("markdown-math-story")
+            .gap(px(12.0))
+            .p(px(16.0))
+            .child(section_title("LaTeX 公式"))
+            .child(
+                v_flex()
+                    .p(px(16.0))
+                    .rounded(px(8.0))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Markdown::new(source)),
+            )
+    }
+}
+
+/// Mermaid 图表示例：围栏代码块渲染成图表。
+struct MarkdownMermaidStory;
+
+impl MarkdownMermaidStory {
+    fn new(_cx: &mut Context<Self>) -> Self {
+        Self
+    }
+}
+
+impl rgpui::Render for MarkdownMermaidStory {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source = r#"# Mermaid 图表
+
+````markdown
+```mermaid
+flowchart TD
+    A[开始] --> B{判断}
+    B -->|是| C[执行]
+    B -->|否| D[结束]
+```
+````
+
+围栏信息串为 `mermaid`（或 `mmd`）时，代码块会被渲染成图表；
+语法不合法时自动退回普通代码块，不中断整篇渲染。"#;
+
+        v_flex()
+            .id("markdown-mermaid-story")
+            .gap(px(12.0))
+            .p(px(16.0))
+            .child(section_title("Mermaid 图表"))
+            .child(
+                v_flex()
+                    .p(px(16.0))
+                    .rounded(px(8.0))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Markdown::new(source)),
+            )
+    }
+}
+
+/// 多语言代码高亮示例：按围栏信息串选择语言。
+struct MarkdownCodeHighlightStory;
+
+impl MarkdownCodeHighlightStory {
+    fn new(_cx: &mut Context<Self>) -> Self {
+        Self
+    }
+}
+
+impl rgpui::Render for MarkdownCodeHighlightStory {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source = r#"# 多语言代码高亮
+
+代码块的语言由围栏信息串决定，命中已注册的语言包时使用真实语法高亮，
+否则回退到简易分词高亮。
+
+## Rust
+
+```rust
+pub fn add(a: i32, b: i32) -> i32 {
+    // 注释
+    let sum = a + b;
+    sum
+}
+```
+
+## Python
+
+```python
+def add(a, b):
+    # 注释
+    return a + b
+```
+
+## JavaScript
+
+```javascript
+function add(a, b) {
+  // 注释
+  return a + b;
+}
+```
+
+## JSON
+
+```json
+{
+  "name": "rgpui",
+  "version": 1
+}
+```
+
+## 未注册语言
+
+```text
+plain text stays plain
+```
+"#;
+
+        v_flex()
+            .id("markdown-code-highlight-story")
+            .gap(px(12.0))
+            .p(px(16.0))
+            .child(section_title("多语言代码高亮"))
+            .child(
+                v_flex()
+                    .p(px(16.0))
+                    .rounded(px(8.0))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Markdown::new(source)),
+            )
+    }
+}
+
+/// 文档大纲示例：提取标题并按层级缩进展示。
+struct MarkdownTocStory;
+
+impl MarkdownTocStory {
+    fn new(_cx: &mut Context<Self>) -> Self {
+        Self
+    }
+}
+
+impl rgpui::Render for MarkdownTocStory {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source = r#"# rgpui 文档
+
+## 快速开始
+
+添加依赖并创建窗口。
+
+### 平台后端
+
+Windows / macOS / Linux 各自实现。
+
+## 组件
+
+- 基础元素
+- 输入与表单
+- 菜单与通知
+
+### 图表
+
+按 feature 门控。
+
+## 主题
+
+内置浅色 / 深色两套主题。
+"#;
+
+        let headings = rgpui_markdown::extract_headings(source);
+        let mut toc = v_flex().gap(px(4.0));
+        for heading in &headings {
+            toc = toc.child(
+                div()
+                    .pl(px(f32::from(heading.level.saturating_sub(1)) * 16.0))
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("H{}", heading.level)),
+                    )
+                    .child(div().text_sm().child(heading.text.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("#{}", heading.anchor)),
+                    ),
+            );
+        }
+
+        v_flex()
+            .id("markdown-toc-story")
+            .gap(px(12.0))
+            .p(px(16.0))
+            .child(section_title("文档大纲（extract_headings）"))
+            .child(
+                v_flex()
+                    .p(px(16.0))
+                    .rounded(px(8.0))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(toc),
             )
     }
 }

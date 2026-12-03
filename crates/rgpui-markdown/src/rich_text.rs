@@ -1,8 +1,50 @@
 //! 富文本渲染：将结构化的富文本块模型渲染为 rgpui 元素。
 
 use crate::code_block::CodeBlock;
+use crate::selection::{SelectableText, SelectionRender};
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::*;
+use std::ops::Range;
+use std::rc::Rc;
+
+/// 把选区高亮叠加到文本片段上：按区间切分 `TextRun` 并替换背景色。
+///
+/// 文本片段与原文按字节一一对应，切分点落在字符边界（由选区模型保证）。
+fn apply_selection_highlight(
+    runs: Vec<TextRun>,
+    range: &Range<usize>,
+    highlight: Hsla,
+) -> Vec<TextRun> {
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut offset = 0;
+    for run in runs {
+        let start = offset;
+        let end = start + run.len;
+        offset = end;
+
+        let from = start.max(range.start);
+        let to = end.min(range.end);
+        if from >= to {
+            out.push(run);
+            continue;
+        }
+        if start < from {
+            let mut head = run.clone();
+            head.len = from - start;
+            out.push(head);
+        }
+        let mut middle = run.clone();
+        middle.len = to - from;
+        middle.background_color = Some(highlight);
+        out.push(middle);
+        if to < end {
+            let mut tail = run;
+            tail.len = end - to;
+            out.push(tail);
+        }
+    }
+    out
+}
 
 /// 表格单元格对齐方式。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +125,10 @@ pub enum RichInline {
     Strikethrough(Vec<RichInline>),
     /// 行内代码。
     Code(String),
+    /// 行内公式（LaTeX 源码，不含 `$` 分隔符）。
+    ///
+    /// `latex` feature 下渲染为公式图片，否则降级显示源码文本。
+    Math(String),
     /// 链接。
     Link {
         /// 链接文本。
@@ -99,6 +145,8 @@ pub enum RichInline {
     },
     /// 换行。
     LineBreak,
+    /// 脚注引用标记（`[^label]`；标签对应文末脚注定义）。
+    FootnoteRef(String),
     /// 原始 HTML（渲染时忽略）。
     Html(String),
     /// 带样式包裹的行内内容。
@@ -173,6 +221,10 @@ pub enum RichBlock {
     },
     /// 水平分割线。
     HorizontalRule,
+    /// 展示公式（LaTeX 源码，不含 `$$` 分隔符）。
+    ///
+    /// `latex` feature 下渲染为公式图片，否则降级显示源码文本。
+    Math(String),
     /// 图片。
     Image {
         /// 替代文本。
@@ -232,12 +284,16 @@ struct InlineFlattener {
     text_color: Hsla,
     link_color: Hsla,
     code_bg: Hsla,
+    /// 已勾选任务项的文本色（变暗）。
+    muted_color: Hsla,
     bold: bool,
     italic: bool,
     strikethrough: bool,
     in_link: Option<String>,
     color_override: Option<Hsla>,
     bg_override: Option<Hsla>,
+    /// 任务列表已勾选：文本加删除线并变暗。
+    done: bool,
 }
 
 impl InlineFlattener {
@@ -258,13 +314,22 @@ impl InlineFlattener {
             text_color,
             link_color,
             code_bg,
+            muted_color: text_color,
             bold: false,
             italic: false,
             strikethrough: false,
             in_link: None,
             color_override: None,
             bg_override: None,
+            done: false,
         }
+    }
+
+    /// 标记为已勾选的任务项（文本加删除线并变暗）。
+    fn with_done(mut self, done: bool, muted_color: Hsla) -> Self {
+        self.done = done;
+        self.muted_color = muted_color;
+        self
     }
 
     /// 执行展平。
@@ -301,6 +366,8 @@ impl InlineFlattener {
                     self.strikethrough = prev;
                 }
                 RichInline::Code(code) => self.push_text(code, true),
+                // 公式降级为源码文本（图片路径在渲染层单独处理）。
+                RichInline::Math(source) => self.push_text(source, false),
                 RichInline::Link { text, url } => {
                     let prev = self.in_link.take();
                     self.in_link = Some(url.clone());
@@ -313,6 +380,13 @@ impl InlineFlattener {
                     }
                 }
                 RichInline::LineBreak => self.push_text("\n", false),
+                // 脚注引用：按链接色渲染 `[^label]` 标记。
+                RichInline::FootnoteRef(label) => {
+                    let prev = self.color_override;
+                    self.color_override = Some(self.link_color);
+                    self.push_text(&format!("[^{label}]"), false);
+                    self.color_override = prev;
+                }
                 RichInline::Html(_) => {}
                 RichInline::Styled {
                     children,
@@ -390,6 +464,9 @@ impl InlineFlattener {
             self.link_color
         } else if let Some(c) = self.color_override {
             c
+        } else if self.done {
+            // 已勾选的任务项文本变暗。
+            self.muted_color
         } else {
             self.text_color
         };
@@ -404,10 +481,14 @@ impl InlineFlattener {
             None
         };
 
-        let strikethrough = if self.strikethrough {
+        let strikethrough = if self.strikethrough || self.done {
             Some(StrikethroughStyle {
                 thickness: px(1.0),
-                color: Some(self.text_color),
+                color: Some(if self.done {
+                    self.muted_color
+                } else {
+                    self.text_color
+                }),
             })
         } else {
             None
@@ -420,6 +501,7 @@ impl InlineFlattener {
         };
 
         self.runs.push(TextRun {
+            font_size: None,
             len,
             font,
             color,
@@ -437,6 +519,147 @@ impl InlineFlattener {
     }
 }
 
+/// 行内公式的字号倍率（相对正文）。
+const INLINE_MATH_SCALE: f32 = 1.12;
+/// 展示公式的字号倍率（相对正文）。
+const DISPLAY_MATH_SCALE: f32 = 1.25;
+
+/// 行内内容分段：文本段与公式段交替。
+enum InlineSegment {
+    /// 文本段（保持原有链接等语义）。
+    Text(Vec<RichInline>),
+    /// 公式段（LaTeX 源码）。
+    Math(String),
+}
+
+/// 行内内容含顶层公式时返回分段结果，否则返回 `None`。
+fn split_math_segments_if_any(inlines: &[RichInline]) -> Option<Vec<InlineSegment>> {
+    if !inlines
+        .iter()
+        .any(|inline| matches!(inline, RichInline::Math(_)))
+    {
+        return None;
+    }
+    Some(split_math_segments(inlines))
+}
+
+/// 按公式切分行内内容。
+///
+/// 只处理顶层公式；嵌套在加粗 / 样式里的公式按源码文本处理（展平器降级路径）。
+fn split_math_segments(inlines: &[RichInline]) -> Vec<InlineSegment> {
+    let mut segments = Vec::new();
+    let mut current: Vec<RichInline> = Vec::new();
+    for inline in inlines {
+        match inline {
+            RichInline::Math(source) => {
+                if !current.is_empty() {
+                    segments.push(InlineSegment::Text(std::mem::take(&mut current)));
+                }
+                segments.push(InlineSegment::Math(source.clone()));
+            }
+            other => current.push(other.clone()),
+        }
+    }
+    if !current.is_empty() {
+        segments.push(InlineSegment::Text(current));
+    }
+    segments
+}
+
+/// 渲染含公式的行内内容：文本段与公式图片段按序排布（整段可换行）。
+fn render_math_segments(
+    segments: Vec<InlineSegment>,
+    base_size: Pixels,
+    link_handler: Option<&LinkClickHandler>,
+    element_id: Option<ElementId>,
+    theme: &Theme,
+    svg: Option<&SvgRenderer>,
+    done: bool,
+    leaf_prefix: &str,
+    selection: Option<SelectionRender>,
+) -> AnyElement {
+    // 段落内多段文本需要各自唯一的元素 id（否则无障碍树出现重名节点）。
+    let base_name = match &element_id {
+        Some(ElementId::Name(name)) => name.to_string(),
+        _ => "rich-inline".to_string(),
+    };
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.0))
+        .text_size(base_size)
+        .line_height(relative(1.5));
+    // 列表标记前缀只挂到第一段文本叶子上。
+    let mut prefix_pending = true;
+    for (index, segment) in segments.into_iter().enumerate() {
+        match segment {
+            InlineSegment::Text(text) => {
+                let id = if index == 0 {
+                    element_id.clone()
+                } else {
+                    Some(ElementId::Name(format!("{base_name}-s{index}").into()))
+                };
+                let prefix = if prefix_pending { leaf_prefix } else { "" };
+                prefix_pending = false;
+                row = row.child(render_inline_element(
+                    &text,
+                    base_size,
+                    link_handler,
+                    id,
+                    theme,
+                    svg,
+                    done,
+                    prefix,
+                    selection.clone(),
+                ));
+            }
+            InlineSegment::Math(source) => {
+                row = row.child(render_math_element(
+                    &source,
+                    px(base_size.as_f32() * INLINE_MATH_SCALE),
+                    theme,
+                    svg,
+                ));
+            }
+        }
+    }
+    row.into_any_element()
+}
+
+/// 渲染公式元素：命中 `latex` feature 且光栅化成功时返回图片，否则降级为源码文本。
+fn render_math_element(
+    source: &str,
+    font_size: Pixels,
+    theme: &Theme,
+    svg: Option<&SvgRenderer>,
+) -> AnyElement {
+    #[cfg(feature = "latex")]
+    if let Some(renderer) = svg
+        && let Some(image) = crate::latex::latex_image(
+            source,
+            theme.tokens.foreground.color,
+            font_size.as_f32(),
+            renderer,
+        )
+    {
+        return img(image.image.clone())
+            .w(image.width)
+            .h(image.height)
+            .into_any_element();
+    }
+    #[cfg(not(feature = "latex"))]
+    let _ = svg;
+    // 降级：等宽显示源码文本。
+    div()
+        .text_size(font_size)
+        .font_family(theme.mono_font_family.clone())
+        .text_color(theme.tokens.muted_foreground)
+        .child(source.to_string())
+        .into_any_element()
+}
+
 /// 渲染行内元素为可点击链接或纯文本。
 pub fn render_inlines(
     inlines: &[RichInline],
@@ -445,6 +668,34 @@ pub fn render_inlines(
     element_id: Option<ElementId>,
     theme: &Theme,
 ) -> AnyElement {
+    render_inlines_with_svg(inlines, base_size, link_handler, element_id, theme, None)
+}
+
+/// 渲染行内元素（可传入 SVG 渲染器，使公式渲染为图片）。
+///
+/// `svg` 为 `None` 时公式降级为源码文本。
+pub fn render_inlines_with_svg(
+    inlines: &[RichInline],
+    base_size: Pixels,
+    link_handler: Option<&LinkClickHandler>,
+    element_id: Option<ElementId>,
+    theme: &Theme,
+    svg: Option<&SvgRenderer>,
+) -> AnyElement {
+    // 含公式时按段渲染：文本段沿用原路径，公式段渲染成图片。
+    if let Some(segments) = split_math_segments_if_any(inlines) {
+        return render_math_segments(
+            segments,
+            base_size,
+            link_handler,
+            element_id,
+            theme,
+            svg,
+            false,
+            "",
+            None,
+        );
+    }
     let font_family = theme.font_family.clone();
     let font_mono = theme.mono_font_family.clone();
     let text_color = theme.tokens.foreground.color;
@@ -574,6 +825,75 @@ pub fn render_blocks_with(
     theme: &Theme,
     code_block_renderer: &Option<CodeBlockRenderer>,
 ) -> Vec<AnyElement> {
+    render_blocks_inner(
+        blocks,
+        base_size,
+        on_link_click,
+        id_prefix,
+        theme,
+        code_block_renderer,
+        None,
+        None,
+    )
+}
+
+/// 渲染块列表（可指定代码块自定义渲染器与 SVG 渲染器）。
+///
+/// 传入 SVG 渲染器后，`latex` feature 下公式会渲染成公式图片，否则显示源码文本。
+pub fn render_blocks_with_svg(
+    blocks: &[RichBlock],
+    base_size: Pixels,
+    on_link_click: &Option<LinkClickHandler>,
+    id_prefix: &str,
+    theme: &Theme,
+    code_block_renderer: &Option<CodeBlockRenderer>,
+    svg: &SvgRenderer,
+) -> Vec<AnyElement> {
+    render_blocks_inner(
+        blocks,
+        base_size,
+        on_link_click,
+        id_prefix,
+        theme,
+        code_block_renderer,
+        Some(svg),
+        None,
+    )
+}
+
+/// 渲染块列表（选区模式；`selection` 为 `Some` 时登记叶子并绘制高亮）。
+pub(crate) fn render_blocks_selected(
+    blocks: &[RichBlock],
+    base_size: Pixels,
+    on_link_click: &Option<LinkClickHandler>,
+    id_prefix: &str,
+    theme: &Theme,
+    svg: Option<&SvgRenderer>,
+    selection: Option<SelectionRender>,
+) -> Vec<AnyElement> {
+    render_blocks_inner(
+        blocks,
+        base_size,
+        on_link_click,
+        id_prefix,
+        theme,
+        &None,
+        svg,
+        selection,
+    )
+}
+
+/// 渲染块列表（内部实现）。
+fn render_blocks_inner(
+    blocks: &[RichBlock],
+    base_size: Pixels,
+    on_link_click: &Option<LinkClickHandler>,
+    id_prefix: &str,
+    theme: &Theme,
+    code_block_renderer: &Option<CodeBlockRenderer>,
+    svg: Option<&SvgRenderer>,
+    selection: Option<SelectionRender>,
+) -> Vec<AnyElement> {
     let mut elements = Vec::new();
     let mut block_idx = 0u32;
 
@@ -586,6 +906,8 @@ pub fn render_blocks_with(
             &mut block_idx,
             theme,
             code_block_renderer,
+            svg,
+            selection.clone(),
         );
         elements.push(el);
     }
@@ -602,6 +924,8 @@ fn render_block(
     block_idx: &mut u32,
     theme: &Theme,
     code_block_renderer: &Option<CodeBlockRenderer>,
+    svg: Option<&SvgRenderer>,
+    mut selection: Option<SelectionRender>,
 ) -> AnyElement {
     *block_idx += 1;
     let idx = *block_idx;
@@ -609,7 +933,17 @@ fn render_block(
     match block {
         RichBlock::Paragraph(inlines) => {
             let id = ElementId::Name(format!("{}-p-{}", id_prefix, idx).into());
-            let el = render_inline_element(inlines, base_size, on_link_click, Some(id), theme);
+            let el = render_inline_element(
+                inlines,
+                base_size,
+                on_link_click.as_ref(),
+                Some(id),
+                theme,
+                svg,
+                false,
+                "",
+                selection.clone(),
+            );
             div().mb(px(12.0)).child(el).into_any_element()
         }
 
@@ -624,7 +958,17 @@ fn render_block(
                 _ => px(12.0),
             };
 
-            let el = render_inline_element(content, size, on_link_click, Some(id), theme);
+            let el = render_inline_element(
+                content,
+                size,
+                on_link_click.as_ref(),
+                Some(id),
+                theme,
+                svg,
+                false,
+                "",
+                selection.clone(),
+            );
             div()
                 .mt(top_margin)
                 .mb(px(8.0))
@@ -641,23 +985,62 @@ fn render_block(
                     }
                 }
             }
+            // Mermaid 围栏：渲染成图表（`mermaid` feature；失败则退回代码块）。
+            #[cfg(feature = "mermaid")]
+            if crate::mermaid::is_mermaid_language(language.as_deref())
+                && let Some(el) = render_mermaid_element(code, theme, svg)
+            {
+                return el;
+            }
             let mut cb = CodeBlock::new(code.clone())
                 .show_line_numbers(true)
                 .show_copy_button(true);
             if let Some(lang) = language {
                 cb = cb.language(lang.clone());
             }
-            div().mb(px(12.0)).child(cb).into_any_element()
+            let mut wrapper = div().mb(px(12.0)).child(cb);
+            // 代码块整块作为叶子：按下放置锚点，拖过时按方向扩到块首/块尾。
+            if let Some(sel) = selection.as_mut() {
+                let leaf = sel.register("", code);
+                let code_len = code.len();
+                if sel
+                    .range_for(leaf, code)
+                    .is_some_and(|range| range == (0..code_len))
+                {
+                    wrapper = wrapper.bg(sel.highlight);
+                }
+                let state = sel.state.clone();
+                let move_state = state.clone();
+                wrapper = wrapper
+                    .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+                        state.update(cx, |state, cx| state.begin(leaf, 0, cx));
+                    })
+                    .on_mouse_move(move |_event, _window, cx| {
+                        if !move_state.read(cx).is_pressed() {
+                            return;
+                        }
+                        let from_above = move_state
+                            .read(cx)
+                            .selection()
+                            .map(|selection| selection.ordered().0.leaf < leaf)
+                            .unwrap_or(true);
+                        let byte = if from_above { code_len } else { 0 };
+                        move_state.update(cx, |state, cx| state.extend(leaf, byte, cx));
+                    });
+            }
+            wrapper.into_any_element()
         }
 
         RichBlock::BlockQuote(inner_blocks) => {
-            let children = render_blocks_with(
+            let children = render_blocks_inner(
                 inner_blocks,
                 base_size,
                 on_link_click,
                 id_prefix,
                 theme,
                 code_block_renderer,
+                svg,
+                selection.clone(),
             );
             div()
                 .mb(px(12.0))
@@ -681,6 +1064,8 @@ fn render_block(
                 false,
                 1,
                 theme,
+                svg,
+                selection.clone(),
             );
             div().mb(px(12.0)).children(children).into_any_element()
         }
@@ -695,6 +1080,8 @@ fn render_block(
                 true,
                 *start,
                 theme,
+                svg,
+                selection.clone(),
             );
             div().mb(px(12.0)).children(children).into_any_element()
         }
@@ -712,6 +1099,8 @@ fn render_block(
             id_prefix,
             block_idx,
             theme,
+            svg,
+            selection.clone(),
         ),
 
         RichBlock::HorizontalRule => div()
@@ -724,6 +1113,19 @@ fn render_block(
             .child(img(SharedString::from(url.clone())).max_w(px(600.0)))
             .into_any_element(),
 
+        // 展示公式：居中排布，命中 `latex` feature 且光栅化成功时显示公式图片。
+        RichBlock::Math(source) => div()
+            .mb(px(12.0))
+            .flex()
+            .justify_center()
+            .child(render_math_element(
+                source,
+                px(base_size.as_f32() * DISPLAY_MATH_SCALE),
+                theme,
+                svg,
+            ))
+            .into_any_element(),
+
         RichBlock::Callout {
             kind,
             title,
@@ -731,13 +1133,15 @@ fn render_block(
         } => {
             let label = title.as_deref().unwrap_or(kind.label());
             let header_text = format!("{} {}", kind.icon(), label);
-            let children = render_blocks_with(
+            let children = render_blocks_inner(
                 blocks,
                 base_size,
                 on_link_click,
                 id_prefix,
                 theme,
                 code_block_renderer,
+                svg,
+                selection.clone(),
             );
             let bg = match kind {
                 CalloutKind::Note => theme.tokens.info,
@@ -767,13 +1171,15 @@ fn render_block(
         }
 
         RichBlock::FootnoteDefinition { label, blocks } => {
-            let children = render_blocks_with(
+            let children = render_blocks_inner(
                 blocks,
                 base_size,
                 on_link_click,
                 id_prefix,
                 theme,
                 code_block_renderer,
+                svg,
+                selection.clone(),
             );
             div()
                 .mb(px(8.0))
@@ -801,13 +1207,34 @@ fn heading_style(level: u8) -> (Pixels, FontWeight) {
 }
 
 /// 渲染行内元素为单个元素。
+///
+/// `leaf_prefix` 是复制时加在叶子文本前的标记（列表项用，其余为空）；
+/// `selection` 为 `Some` 时走可拖选路径，登记叶子并叠加选区高亮。
 fn render_inline_element(
     inlines: &[RichInline],
     base_size: Pixels,
-    on_link_click: &Option<LinkClickHandler>,
+    link_handler: Option<&LinkClickHandler>,
     element_id: Option<ElementId>,
     theme: &Theme,
+    svg: Option<&SvgRenderer>,
+    done: bool,
+    leaf_prefix: &str,
+    mut selection: Option<SelectionRender>,
 ) -> AnyElement {
+    // 含公式时按段渲染：文本段沿用原路径，公式段渲染成图片。
+    if let Some(segments) = split_math_segments_if_any(inlines) {
+        return render_math_segments(
+            segments,
+            base_size,
+            link_handler,
+            element_id,
+            theme,
+            svg,
+            done,
+            leaf_prefix,
+            selection.clone(),
+        );
+    }
     let font_family = theme.font_family.clone();
     let font_mono = theme.mono_font_family.clone();
     let text_color = theme.tokens.foreground.color;
@@ -815,55 +1242,108 @@ fn render_inline_element(
     let code_bg = theme.tokens.muted.opacity(0.3);
 
     let flattened = InlineFlattener::new(font_family, font_mono, text_color, link_color, code_bg)
+        .with_done(done, theme.tokens.muted_foreground.color)
         .flatten(inlines);
 
     if flattened.text.is_empty() {
         return div().into_any_element();
     }
 
-    let styled = StyledText::new(SharedString::from(flattened.text)).with_runs(flattened.runs);
+    let text = flattened.text;
+    let mut runs = flattened.runs;
+    let flattened_links = flattened.links;
 
-    if !flattened.links.is_empty() {
-        let id = element_id.unwrap_or_else(|| ElementId::Name("rich-inline".into()));
-        let click_ranges: Vec<std::ops::Range<usize>> =
-            flattened.links.iter().map(|l| l.range.clone()).collect();
-
-        if on_link_click.is_some() {
-            let urls: Vec<String> = flattened.links.iter().map(|l| l.url.clone()).collect();
-            return div()
-                .text_size(base_size)
-                .line_height(relative(1.5))
-                .child(InteractiveText::new(id, styled).on_change(
-                    click_ranges,
-                    move |idx, _window, cx| {
-                        if let Some(url) = urls.get(idx) {
-                            cx.open_url(url);
-                        }
-                    },
-                ))
-                .into_any_element();
-        } else {
-            let urls: Vec<String> = flattened.links.iter().map(|l| l.url.clone()).collect();
-            return div()
-                .text_size(base_size)
-                .line_height(relative(1.5))
-                .child(InteractiveText::new(id, styled).on_change(
-                    click_ranges,
-                    move |idx, _window, cx| {
-                        if let Some(url) = urls.get(idx) {
-                            cx.open_url(url);
-                        }
-                    },
-                ))
-                .into_any_element();
+    // 选区模式：登记叶子、叠加高亮，并交给可拖选元素渲染。
+    if let Some(selection) = selection.as_mut() {
+        let leaf = selection.register(leaf_prefix, &text);
+        if let Some(range) = selection.range_for(leaf, &text) {
+            runs = apply_selection_highlight(runs, &range, selection.highlight);
         }
+        let state = selection.state.clone();
+        let styled = StyledText::new(SharedString::from(text.clone())).with_runs(runs);
+        let links: Vec<(Range<usize>, String)> = flattened_links
+            .into_iter()
+            .map(|link| (link.range, link.url))
+            .collect();
+        let on_link: Option<Rc<dyn Fn(&str, &mut Window, &mut App)>> = if links.is_empty() {
+            None
+        } else {
+            Some(Rc::new(|url, _window, cx| cx.open_url(url)))
+        };
+        let id = element_id.unwrap_or_else(|| ElementId::Name("rich-inline".into()));
+        return div()
+            .text_size(base_size)
+            .line_height(relative(1.5))
+            .child(SelectableText::new(
+                id,
+                styled,
+                SharedString::from(text),
+                leaf,
+                state,
+                links,
+                on_link,
+            ))
+            .into_any_element();
     }
 
+    let styled = StyledText::new(SharedString::from(text)).with_runs(runs);
+
+    if !flattened_links.is_empty() {
+        let id = element_id.unwrap_or_else(|| ElementId::Name("rich-inline".into()));
+        let click_ranges: Vec<Range<usize>> =
+            flattened_links.iter().map(|l| l.range.clone()).collect();
+        let urls: Vec<String> = flattened_links.iter().map(|l| l.url.clone()).collect();
+        return div()
+            .text_size(base_size)
+            .line_height(relative(1.5))
+            .child(InteractiveText::new(id, styled).on_change(
+                click_ranges,
+                move |idx, _window, cx| {
+                    if let Some(url) = urls.get(idx) {
+                        cx.open_url(url);
+                    }
+                },
+            ))
+            .into_any_element();
+    }
+
+    let _ = link_handler;
     div()
         .text_size(base_size)
         .line_height(relative(1.5))
         .child(styled)
         .into_any_element()
+}
+
+/// 渲染 Mermaid 图表元素（渲染失败时返回 `None`，由调用方降级为代码块）。
+#[cfg(feature = "mermaid")]
+fn render_mermaid_element(
+    source: &str,
+    theme: &Theme,
+    svg: Option<&SvgRenderer>,
+) -> Option<AnyElement> {
+    let renderer = svg?;
+    // 图表配色跟随主题深浅（背景亮度低于阈值按深色主题）。
+    let background = Rgba::from(theme.background);
+    let luminance = 0.299 * background.r + 0.587 * background.g + 0.114 * background.b;
+    let dark = luminance < 0.5;
+    let image = crate::mermaid::mermaid_image(source, renderer, dark)?;
+    // 超出最大宽度时按比例缩放（图片是 2 倍超采样，缩放后仍清晰）。
+    const MAX_WIDTH: f32 = 600.0;
+    let (width, height) = if image.width.as_f32() > MAX_WIDTH {
+        let scale = MAX_WIDTH / image.width.as_f32();
+        (px(MAX_WIDTH), px(image.height.as_f32() * scale))
+    } else {
+        (image.width, image.height)
+    };
+    Some(
+        div()
+            .mb(px(12.0))
+            .flex()
+            .justify_center()
+            .child(img(image.image).w(width).h(height))
+            .into_any_element(),
+    )
 }
 
 /// 渲染列表项（支持嵌套）。
@@ -876,6 +1356,8 @@ fn render_list_items(
     ordered: bool,
     start: u64,
     theme: &Theme,
+    svg: Option<&SvgRenderer>,
+    selection: Option<SelectionRender>,
 ) -> Vec<AnyElement> {
     let mut elements = Vec::new();
 
@@ -883,35 +1365,85 @@ fn render_list_items(
         *block_idx += 1;
         let idx = *block_idx;
 
-        let bullet = if let Some(checked) = item.checked {
-            if checked {
-                SharedString::from("[x] ")
-            } else {
-                SharedString::from("[ ] ")
-            }
-        } else if ordered {
-            SharedString::from(format!("{}. ", start + i as u64))
+        // 任务列表项用真复选框，其余用文本标记（• / 1.）。
+        let marker_text = if ordered {
+            format!("{}. ", start + i as u64)
         } else {
-            SharedString::from("\u{2022} ")
+            "\u{2022} ".to_string()
+        };
+        let marker: Option<AnyElement> = match item.checked {
+            Some(checked) => Some(
+                div()
+                    .flex_shrink_0()
+                    .w(px(24.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(if checked {
+                                theme.tokens.primary.color
+                            } else {
+                                theme.tokens.border.color
+                            })
+                            .bg(if checked {
+                                theme.tokens.primary.color
+                            } else {
+                                theme.tokens.background.color
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(theme.tokens.background.color)
+                            .child(if checked { "✓" } else { "" }),
+                    )
+                    .into_any_element(),
+            ),
+            None => {
+                let text = marker_text.clone();
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(24.0))
+                        .text_size(base_size)
+                        .text_color(theme.tokens.muted_foreground.color)
+                        .child(text)
+                        .into_any_element(),
+                )
+            }
+        };
+        // 复制时任务项不带复选框标记，其余保留列表标记。
+        let leaf_prefix = if item.checked.is_some() {
+            ""
+        } else {
+            marker_text.as_str()
         };
 
         let id = ElementId::Name(format!("{}-li-{}", id_prefix, idx).into());
-        let content_el =
-            render_inline_element(&item.content, base_size, on_link_click, Some(id), theme);
+        // 已勾选的任务项文本加删除线 + 变暗。
+        let done = item.checked.unwrap_or(false);
+        let content_el = render_inline_element(
+            &item.content,
+            base_size,
+            on_link_click.as_ref(),
+            Some(id),
+            theme,
+            svg,
+            done,
+            leaf_prefix,
+            selection.clone(),
+        );
 
         let row = div()
             .flex()
             .flex_row()
             .pl(px(20.0))
             .mb(px(4.0))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(px(24.0))
-                    .text_size(base_size)
-                    .text_color(theme.tokens.muted_foreground)
-                    .child(bullet),
-            )
+            .child(marker.unwrap_or_else(|| div().flex_shrink_0().w(px(24.0)).into_any_element()))
             .child(div().flex_1().child(content_el));
 
         elements.push(row.into_any_element());
@@ -926,6 +1458,8 @@ fn render_list_items(
                 false,
                 1,
                 theme,
+                svg,
+                selection.clone(),
             );
             elements.push(div().pl(px(20.0)).children(children).into_any_element());
         }
@@ -944,6 +1478,8 @@ fn render_table(
     id_prefix: &str,
     block_idx: &mut u32,
     theme: &Theme,
+    svg: Option<&SvgRenderer>,
+    selection: Option<SelectionRender>,
 ) -> AnyElement {
     let col_count = headers.len();
     if col_count == 0 {
@@ -970,7 +1506,17 @@ fn render_table(
         for (ci, header) in headers.iter().enumerate() {
             *block_idx += 1;
             let id = ElementId::Name(format!("{}-th-{}", id_prefix, *block_idx).into());
-            let el = render_inline_element(header, base_size, on_link_click, Some(id), theme);
+            let el = render_inline_element(
+                header,
+                base_size,
+                on_link_click.as_ref(),
+                Some(id),
+                theme,
+                svg,
+                false,
+                "",
+                selection.clone(),
+            );
             let mut cell = div()
                 .flex_1()
                 .px(px(12.0))
@@ -1006,7 +1552,17 @@ fn render_table(
         for (ci, cell_data) in row_data.iter().enumerate() {
             *block_idx += 1;
             let id = ElementId::Name(format!("{}-td-{}", id_prefix, *block_idx).into());
-            let el = render_inline_element(cell_data, base_size, on_link_click, Some(id), theme);
+            let el = render_inline_element(
+                cell_data,
+                base_size,
+                on_link_click.as_ref(),
+                Some(id),
+                theme,
+                svg,
+                false,
+                "",
+                selection.clone(),
+            );
             let mut cell = div()
                 .flex_1()
                 .px(px(12.0))
@@ -1028,4 +1584,41 @@ fn render_table(
     }
 
     table.into_any_element()
+}
+#[cfg(test)]
+mod tests {
+    // 注：不能 `use super::*`——本模块的 glob 会把 `crate::test` 带进来遮蔽内置 `#[test]`。
+    use super::{InlineFlattener, RichInline};
+    use rgpui::{SharedString, hsla};
+
+    /// 任务列表已勾选：文本加删除线并变暗；未勾选时保持原样。
+    #[test]
+    fn done_items_are_struck_through_and_muted() {
+        let muted = hsla(0.0, 0.0, 0.5, 1.0);
+        let text = hsla(0.0, 0.0, 0.9, 1.0);
+        let inlines = [RichInline::Text("已完成".to_string())];
+
+        let done = InlineFlattener::new(
+            SharedString::from("mono"),
+            SharedString::from("mono"),
+            text,
+            text,
+            hsla(0.0, 0.0, 0.2, 0.3),
+        )
+        .with_done(true, muted)
+        .flatten(&inlines);
+        assert!(done.runs[0].strikethrough.is_some());
+        assert_eq!(done.runs[0].color, muted);
+
+        let plain = InlineFlattener::new(
+            SharedString::from("mono"),
+            SharedString::from("mono"),
+            text,
+            text,
+            hsla(0.0, 0.0, 0.2, 0.3),
+        )
+        .flatten(&inlines);
+        assert!(plain.runs[0].strikethrough.is_none());
+        assert_eq!(plain.runs[0].color, text);
+    }
 }
