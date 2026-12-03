@@ -2,6 +2,60 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+dev 分支自 1.8.5 以来的累计变更；版本号待定版时再确定，暂不发布。
+
+### 新增
+
+- **WASM 交互文档站 `rgpui-docs`**：桌面与浏览器共用同一 crate，左侧目录 + 正文 +
+  实时组件预览 + 可复制代码片段；默认启用 DOM 覆盖层让正文可选中，`?canvas=1`
+  切回纯 canvas。71 页示例覆盖基础 / 扩展组件、常用功能、框架指南与技能索引。
+- **rgpui-book mdBook + GitHub Pages 双版本发布**：main 稳定版 / dev 预览版，
+  同时发布 WASM 画廊；新增按意图找组件的「组件速查」章节（写 UI 前先查已有组件）。
+- **EditorInput**：统一 Word / Markdown / Excel 的内联编辑输入框度量
+  （`EditorMetrics`：字号、行高、光标宽度、折行、内边距），带去重避免 notify 循环；
+  修 Markdown 漏设字号导致的点击抖动与 Excel 编辑态下沉。
+- **输入增强**：`InputEvent::SelectionChanged`（仅选区跨非空边界通知）；
+  `MiniToolbar` 支持多行、任意元素与窗口坐标锚点，表格提供选区矩形；
+  `InputState::set_cursor_width_override`、`set_wrap_width`、行高 / 折行右侧内边距
+  与外部行数覆盖接口；`ScrollHandle::request_offset` 在 prepaint 阶段落地偏移，
+  键盘跟随光标 / 程序化翻页当帧可见。
+- **逐片段字号**：文本 run / 高亮 / DirectWrite / CoreText 全链路支持按 span 指定字号，
+  草稿与折行按最大字号留空间。
+- **sheet-grid**：左上角交叉方块全选工作表，整行 / 整列选中反馈（`table_active`
+  背景 + 强调色文字），单元格右键按下处理（选区外单选、选区内保留多选）。
+- **Ribbon**：下拉项支持 JSON 参数与勾选态，小控件紧凑排列。
+- **Slider**：`focusable(false)` 让辅助滑杆不进焦点链，`is_dragging()` 区分真实拖动与
+  程序同步。
+
+### 修复
+
+- **文档站中文字体子集残缺**：原子集仅 120 个字形 / 8 个汉字，导致标题里部分汉字
+  回退系统字体、字形不一致，且 canvas 测宽与浏览器实际绘制宽度不符、按钮文字被裁切；
+  重新生成覆盖源码中全部 1477 个汉字，新增 `tools/gen_font_subset.py` 与
+  `tests/font_coverage.rs` 守卫并接入 Pages CI。
+- **图片查看器按钮无反应**：浮层实体原先在 `render()` 里每次新建，切图 `notify()`
+  触发整页重绘后状态回到第 1 张；实体改为在 `DocsApp::new()` 创建一次并跨帧复用，
+  左右切换、缩略图、缩放与关闭全部恢复。
+- **Spotlight 光斑不可见**：`event.position` 是窗口绝对坐标，被当作容器内的
+  `left/top` 后落到容器外并被 `overflow_hidden` 裁掉；改为 `on_prepaint` 记住容器
+  边界，鼠标事件里换算成容器内坐标。
+- **外部排版场景行高 / 行数跳变**：行高对齐设备像素网格（`Window::pixel_snap`），
+  字体与折行变化后同帧 auto-grow，`request_layout` 优先使用外部行数。
+- **CI / 构建**：GPU-less runner 处理；dom-backend 编译与格式检查修复；TextRun
+  补齐 `font_size` 字段；Pages 过渡页脚本缩进与 tooling 输入边界、部署安全加固。
+- 依赖：wry 0.57.3 → 0.58.2、muda 0.21.2 → 0.22.0（解决 GTK 链接冲突）。
+
+### 性能
+
+- WASM 画廊：页面视图改为首次打开时创建 + `wasm` profile（`opt-level="z"` / LTO /
+  单 codegen unit）+ 固定 wasm-opt 版本，降低启动开销与包体积。
+
+### 其他
+
+- 文档：组件速查、Input / EditorInput 使用指南、showcase 侧栏与布局示例扩充。
+
 ## [1.8.5] - 2026-11-27
 
 本版为维护版，所有发布 crate 统一到 1.8.5。核心公开 API 未新增或删除，主线是
