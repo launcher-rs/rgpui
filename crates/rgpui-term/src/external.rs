@@ -567,32 +567,32 @@ mod tests {
             }
         });
 
-        // 模拟 UI：每 16ms 一帧，进门记 attempts，取到锁记 successes 并短暂持有。
-        // stats / terminal 之后不再使用，直接移入线程，不做冗余 clone。
-        let ui = std::thread::spawn(move || {
-            let mut successes = 0u64;
-            for _ in 0..12 {
-                std::thread::sleep(Duration::from_millis(16));
-                stats.attempts.fetch_add(1, Ordering::Relaxed);
-                if terminal.try_lock_unfair().is_some() {
-                    stats.successes.fetch_add(1, Ordering::Relaxed);
-                    successes += 1;
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+        // 模拟 UI 帧：先用 attempts 报告「想画却没拿到」，给解析线程一个批次
+        // 的时间观察到饥饿、进入让锁窗口，再尝试取锁。不能由独立 UI 线程按
+        // 16ms 盲试：CI 上它的唤醒时刻完全由调度器决定，原模拟曾量到 0/12，
+        // 测到的是调度运气而不是让锁机制本身。
+        let mut successes = 0u64;
+        for _ in 0..12 {
+            stats.attempts.fetch_add(1, Ordering::Relaxed);
+            sleep(Duration::from_millis(10));
+            let mut guard = terminal.try_lock_unfair();
+            if guard.is_none() {
+                sleep(Duration::from_millis(2));
+                guard = terminal.try_lock_unfair();
             }
-            successes
-        });
-
-        let successes = ui.join().expect("UI 模拟线程 panic");
+            if guard.is_some() {
+                stats.successes.fetch_add(1, Ordering::Relaxed);
+                successes += 1;
+                drop(guard);
+            }
+            sleep(Duration::from_millis(4));
+        }
         drop(feed);
-        // 这里刻意让 UI 每帧只 try 一次（不自旋），专门检验解析线程的让锁：
-        // 旧实现整段刷屏期一次都拿不到（0/12）。阈值取 1 而非更高，是因为
-        // macOS CI 调度粒度粗、实测在 1~3/12 之间波动；只要能抢到一次即证明
-        // 让锁生效，而旧实现的 0 仍会被捕获。真实 UI 的 sync() 还有 2ms 自旋
-        // 重试，实际帧成功率远高于这个保守模拟。
+        // 检测到 UI 饥饿后解析线程必须在让锁窗口内交出数据锁；
+        // 无让锁的旧实现整段刷屏期几乎抢不到。
         assert!(
-            successes >= 1,
-            "持续刷屏 200ms 内 UI 只抢到 {successes}/12 帧的数据锁，让锁失效"
+            successes >= 10,
+            "持续刷屏时 UI 只抢到 {successes}/12 帧的数据锁，让锁失效"
         );
     }
 
@@ -715,7 +715,10 @@ mod tests {
         let stats = fresh_stats();
         let (feed, _writer, _rx) = spawn_feed_loop(terminal.clone(), proxy, stats.clone());
 
-        // 一次性灌 100MB：无论解析快慢，整个观察窗口里解析线程都满载有活干。
+        // 先置拖动标志，再开灌：解析线程从第一批起就在解析片边界停住并归还
+        // data/next 两把锁。旧顺序（先喂后置位）下 UI 开始采样时解析线程可能
+        // 仍持有一片的数据锁，macOS CI 实测偶发丢掉首帧（29/30）。
+        stats.ui_dragging.store(true, Ordering::Relaxed);
         let feeder = std::thread::spawn(move || {
             let chunk = vec![b'a'; 64 * 1024];
             for _ in 0..1_600 {
@@ -725,9 +728,8 @@ mod tests {
             }
         });
 
-        // 模拟「正在拖滚动条」并等待解析线程检查到标志。
-        stats.ui_dragging.store(true, Ordering::Relaxed);
-        sleep(Duration::from_millis(10));
+        // 等解析线程确实进入拖动暂停、把数据锁交还 UI。
+        sleep(Duration::from_millis(20));
 
         // 模拟 UI：60Hz 一帧，进门记 attempts，取到锁记 successes 并按帧重绘持锁
         // ~2ms。同时记录最长连续丢帧段，量化「卡」的成段程度。
@@ -758,8 +760,11 @@ mod tests {
         let (successes, frames, max_miss) = ui.join().expect("UI 模拟线程 panic");
         feeder.join().expect("feed 线程 panic");
         stats.ui_dragging.store(false, Ordering::Relaxed);
+        // 拖动期间解析线程不持锁，UI 应当逐帧拿到。允许 1 帧线程唤醒抖动
+        // （CI 上调度粒度粗），但不允许成段丢帧——旧实现「停摆 2s + 整批
+        // 解析」会连续丢十几帧，max_miss 远大于 1。
         assert!(
-            successes == frames,
+            successes >= frames - 1 && max_miss <= 1,
             "拖动刷屏时 UI 只抢到 {successes}/{frames} 帧（最长连丢 {max_miss} 帧），拖动仍会成段卡顿"
         );
     }
