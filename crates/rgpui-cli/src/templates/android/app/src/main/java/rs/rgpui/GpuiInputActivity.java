@@ -5,8 +5,12 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Rect;
 import android.os.BatteryManager;
+import android.os.Bundle;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.inputmethod.InputMethodManager;
 
 /**
@@ -25,6 +29,34 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     private GpuiInputView inputView;
+    private ViewTreeObserver.OnGlobalLayoutListener keyboardLayoutListener;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        // 软键盘显隐没有直接回调；用可见区域高度差估算，回传 Rust 供返回键判断。
+        View decor = getWindow().getDecorView();
+        keyboardLayoutListener =
+                () -> {
+                    Rect frame = new Rect();
+                    decor.getWindowVisibleDisplayFrame(frame);
+                    int heightDiff = decor.getHeight() - frame.height();
+                    float density = getResources().getDisplayMetrics().density;
+                    float heightDp = heightDiff > 100 ? heightDiff / density : 0f;
+                    nativeKeyboardHeight(heightDp);
+                };
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(keyboardLayoutListener);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (keyboardLayoutListener != null) {
+            View decor = getWindow().getDecorView();
+            decor.getViewTreeObserver().removeOnGlobalLayoutListener(keyboardLayoutListener);
+            keyboardLayoutListener = null;
+        }
+        super.onDestroy();
+    }
 
     /** 电池广播接收器：电量/充电状态一变就推 Rust（界面实时刷新）。 */
     private final BroadcastReceiver batteryReceiver =
@@ -98,8 +130,12 @@ public class GpuiInputActivity extends NativeActivity {
                         imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
                     }
                     view.clearFocus();
+                    nativeKeyboardHeight(0f);
                 });
     }
 
     private static native void nativeBatteryChanged(int level, int scale, int status);
+
+    /** 软键盘高度（逻辑 dp，0 表示收起）。 */
+    private static native void nativeKeyboardHeight(float heightDp);
 }

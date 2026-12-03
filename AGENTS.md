@@ -268,7 +268,7 @@ DComp 内容之上——改回 `true` 会遮挡 WebView。
     示例 bin、文档示例或平台 trait 后必须跑。
 15. 移动端：`rgpui-android` / `rgpui-ios` 在，`rgpui-platform::mobile`
     的 `TargetPlatform` 分支齐全，`hello_mobile` 可 check；
-    扩展新平台照 `docs/1.4.0/1.4.0-dev-plan.md` §7.3 加 crate（不塞单 crate）
+    扩展新平台照 `docs/mobile/mobile-dev-plan.md` §7.3 加 crate（不塞单 crate）
 
 ## Web/WASM 开发
 

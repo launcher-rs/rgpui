@@ -3,7 +3,7 @@
 //! M2 在 `android-activity` 单路径上打通真机：`bridge`（入口 + 事件循环）、
 //! `window`（`ANativeWindow` + wgpu 三态）、输入（触摸扇出 + 按键）、
 //! 字体（系统字体 + CBDT Emoji）、显示（安全区 + 深浅色）。
-//! 详见 `docs/1.4.0/1.4.0-dev-plan.md` 的 M2 节。
+//! 详见 `docs/mobile/mobile-dev-plan.md` 的 M2 节。
 //! Android 特有依赖一律 `cfg(target_os = "android")` 门控，主机可测。
 
 pub mod dispatcher;
@@ -212,6 +212,61 @@ pub fn set_keyboard_height(height: f32) {
     }
 }
 
+// ── BACK 键：软键盘优先 ───────────────────────────────────────────────────────
+
+/// 一次 BACK 键事件的处理决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackKeyAction {
+    /// 是否吞掉事件（`true` 为 `Handled`，`false` 为放行系统退出）。
+    pub handled: bool,
+    /// 是否顺手收起软键盘。
+    pub hide_keyboard: bool,
+    /// 更新后的「本次 BACK 已处理」锁存，供配对 UP 沿用。
+    pub latch: bool,
+}
+
+/// 判断 BACK 键事件怎么处理（纯函数，主机可单测）。
+///
+/// 键盘展开且应用未消费时，收键盘并吞掉这次 BACK；配对的 UP 沿用 DOWN 的
+/// 决定——Java 侧 `hideKeyboard()` 会异步把高度同步成 0，若 UP 只看当时高度
+/// 就会误判成「键盘已收起」而放行系统退出。应用自己消费的 BACK 保持吞掉，
+/// 并让配对 UP 也吞掉，避免「按下吃了、抬起退出」。
+pub fn back_key_action(
+    action_down: bool,
+    consumed: bool,
+    keyboard_height: f32,
+    latched: bool,
+) -> BackKeyAction {
+    if consumed {
+        return BackKeyAction {
+            handled: true,
+            hide_keyboard: false,
+            latch: action_down,
+        };
+    }
+    if action_down {
+        // 新一次按下：忽略上一次没配对 UP 的残留锁存，按当前高度重新决定。
+        if keyboard_height > 0.0 {
+            return BackKeyAction {
+                handled: true,
+                hide_keyboard: true,
+                latch: true,
+            };
+        }
+        return BackKeyAction {
+            handled: false,
+            hide_keyboard: false,
+            latch: false,
+        };
+    }
+    // 抬起：沿用按下的决定，即便高度已被异步清零也不误退出。
+    BackKeyAction {
+        handled: latched,
+        hide_keyboard: false,
+        latch: false,
+    }
+}
+
 // ── 系统 chrome（状态栏/导航栏） ──────────────────────────────────────────────
 
 /// 状态栏内容（文字/图标）深浅。
@@ -255,5 +310,82 @@ pub fn set_system_chrome(style: &SystemChromeStyle) {
     #[cfg(not(target_os = "android"))]
     {
         let _ = style;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_height_round_trip() {
+        set_keyboard_height(0.0);
+        assert_eq!(keyboard_height(), 0.0);
+        set_keyboard_height(280.5);
+        assert_eq!(keyboard_height(), 280.5);
+        // 变化小于 0.5pt 视为抖动，忽略。
+        set_keyboard_height(280.8);
+        assert_eq!(keyboard_height(), 280.5);
+        set_keyboard_height(0.0);
+        assert_eq!(keyboard_height(), 0.0);
+    }
+
+    #[test]
+    fn back_hides_keyboard_then_paired_up_stays_handled() {
+        // 键盘展开：DOWN 收键盘并吞掉。
+        let down = back_key_action(true, false, 280.0, false);
+        assert_eq!(
+            down,
+            BackKeyAction {
+                handled: true,
+                hide_keyboard: true,
+                latch: true
+            }
+        );
+        // Java 侧异步把高度清零后，配对的 UP 仍吞掉（不误退出）。
+        let up = back_key_action(false, false, 0.0, down.latch);
+        assert_eq!(
+            up,
+            BackKeyAction {
+                handled: true,
+                hide_keyboard: false,
+                latch: false
+            }
+        );
+    }
+
+    #[test]
+    fn back_exits_when_keyboard_closed_and_unconsumed() {
+        let down = back_key_action(true, false, 0.0, false);
+        assert_eq!(
+            down,
+            BackKeyAction {
+                handled: false,
+                hide_keyboard: false,
+                latch: false
+            }
+        );
+        let up = back_key_action(false, false, 0.0, down.latch);
+        assert!(!up.handled);
+        assert!(!up.hide_keyboard);
+    }
+
+    #[test]
+    fn back_consumed_by_app_keeps_pair_handled() {
+        let down = back_key_action(true, true, 0.0, false);
+        assert!(down.handled);
+        assert!(!down.hide_keyboard);
+        let up = back_key_action(false, false, 0.0, down.latch);
+        assert!(up.handled);
+        assert!(!up.hide_keyboard);
+    }
+
+    #[test]
+    fn stale_latch_does_not_block_next_press() {
+        // 上一次 DOWN 没有配对的 UP 留了残留锁存；新 DOWN 按当前高度重新判断。
+        let down = back_key_action(true, false, 0.0, true);
+        assert!(!down.handled);
+        assert!(!down.hide_keyboard);
+        assert!(!down.latch);
     }
 }

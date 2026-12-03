@@ -1,4 +1,4 @@
-# Android 接入指南（1.4.0，M1）
+# Android 接入指南（M1 起）
 
 > 面向：第一次把 rgpui 应用装到 Android 真机的开发者。
 > 前置：Windows + PowerShell 7（`AGENTS.md` 编码约定：中文命令先切 UTF-8）。
@@ -205,6 +205,19 @@ apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
 
 ## 8. 编译（debug / release）
 
+> `rgpui-platform` 按**编译目标**（`target_os`）选平台，不按宿主 OS 选。在 Windows 上直接
+> `cargo build`，目标默认是 Windows host，会编译 Windows 后端；编译 Android 必须显式指定
+> Android target。
+
+前置（一次性）：
+
+```powershell
+rustup target add aarch64-linux-android
+cargo install cargo-ndk
+```
+
+确保已设置 `ANDROID_HOME` / `ANDROID_NDK_HOME`（见 §1）。
+
 ```powershell
 # Rust .so（debug，真机 arm64；cargo-ndk 4.x 平台 flag 是大写 -P，
 # 小写 -p 会被当成 cargo 包名而报 unknown package）
@@ -219,6 +232,16 @@ cd android; ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb logcat -s hello_mobile
 ```
+
+只做 Rust 编译检查（不打包 APK）时，可用：
+
+```powershell
+cargo check --target aarch64-linux-android -p hello_mobile
+```
+
+不建议裸用 `cargo build --target aarch64-linux-android` 产出 APK：Android NDK 的 linker/sysroot
+需要正确配置，`cargo ndk` 会代为处理；裸 `cargo build/check --target ...` 仅适合在 NDK 工具链
+已配置好时做编译检查。
 
 - `-P 31` 是 NDK 平台 API（链接基线），不是 `minSdk`：参考实现血泪教训——
   直接链高版本符号（如 `ANativeWindow_setFrameRate`）会导致低版本系统

@@ -285,6 +285,27 @@ pub fn hide_keyboard_android() {
     }
 }
 
+/// 软键盘高度回传（Java `GpuiInputActivity` 的 layout 回调；UI 线程轻活）。
+///
+/// 只写原子量 + 唤醒主循环，不拿窗口锁、不等 native，避免 UI 线程 ANR。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputActivity_nativeKeyboardHeight(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jobject,
+    height_dp: jni::sys::jfloat,
+) {
+    // 负值/NaN 视为收起。
+    let height = if height_dp > 0.0 && height_dp.is_finite() {
+        height_dp
+    } else {
+        0.0
+    };
+    super::set_keyboard_height(height);
+}
+
+/// BACK 键 DOWN 已处理标记（配对的 UP 沿用决定，防收键盘顺带退出）。
+static BACK_KEY_LATCH: AtomicBool = AtomicBool::new(false);
+
 // ── 初始化 ───────────────────────────────────────────────────────────────────
 
 /// panic 进 `logcat`（`android_main` 第一行调）。
@@ -723,10 +744,26 @@ fn process_input_events(app: &AndroidApp) {
                         meta_state: meta as i32,
                         unicode_char: unicode,
                     });
-                    // 返回键未被应用消费时放行系统默认处理（退出到桌面）；
-                    // 其余按键恒视为已消费，保持既有文本输入行为。
-                    if code as i32 == super::keyboard::AKEYCODE_BACK && !consumed {
-                        android_activity::InputStatus::Unhandled
+                    // 返回键：键盘展开且应用未消费时先收键盘（不退出）；
+                    // 键盘收起时才放行系统默认处理。其余按键恒视为已消费。
+                    if code as i32 == super::keyboard::AKEYCODE_BACK {
+                        let latched = BACK_KEY_LATCH.swap(false, Ordering::AcqRel);
+                        let decision = super::back_key_action(
+                            action == 0,
+                            consumed,
+                            super::keyboard_height(),
+                            latched,
+                        );
+                        BACK_KEY_LATCH.store(decision.latch, Ordering::Release);
+                        if decision.hide_keyboard {
+                            log::info!("BACK：软键盘展开，先收键盘不退出");
+                            hide_keyboard_android();
+                        }
+                        if decision.handled {
+                            android_activity::InputStatus::Handled
+                        } else {
+                            android_activity::InputStatus::Unhandled
+                        }
                     } else {
                         android_activity::InputStatus::Handled
                     }

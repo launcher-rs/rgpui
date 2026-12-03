@@ -135,7 +135,7 @@ fn show_keyboard() {
 ///
 /// 全流程：日志 → panic hook → `init_platform`（存 `AndroidApp` + 建全局平台）→
 /// `Application::with_platform`（共享同一平台实例）→ `run`（阻塞跑事件循环，
-/// 首窗 surface 就绪后调启动回调挂视图）。详见 `docs/1.4.0/android-guide.md`。
+/// 首窗 surface 就绪后调启动回调挂视图）。详见 `docs/mobile/android-guide.md`。
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {

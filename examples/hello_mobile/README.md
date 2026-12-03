@@ -4,7 +4,7 @@ rgpui 1.4.0 移动端最小示例：三端共用同一套视图（`src/lib.rs`�
 平台差异只收敛在入口函数。Android 真机优先，iOS 预留。
 
 完整指南（含环境准备、打包、签名、图标、底层 API 调用）见
-`docs/1.4.0/android-guide.md`（Android）与 `docs/1.4.0/ios-guide.md`（iOS）。
+`docs/mobile/android-guide.md`（Android）与 `docs/mobile/ios-guide.md`（iOS）。
 
 ## 桌面预览（开发期调 UI）
 
@@ -49,4 +49,4 @@ rustup target add aarch64-apple-ios
 cargo check -p hello_mobile --target aarch64-apple-ios
 ```
 
-真机接线（Xcode 工程、签名、图标）见 `docs/1.4.0/ios-guide.md`。
+真机接线（Xcode 工程、签名、图标）见 `docs/mobile/ios-guide.md`。

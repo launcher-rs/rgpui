@@ -2,7 +2,7 @@
 //!
 //! 本模块是“分 crate”架构的共享层：`TargetPlatform` 等与具体 OS 无关的类型
 //! 放在这里，桌面端零开销；`rgpui-android` / `rgpui-ios` 只实现各自平台。
-//! 扩展新平台时照 `docs/1.4.0/1.4.0-dev-plan.md` §7.3 加变体 + 分支即可。
+//! 扩展新平台时照 `docs/mobile/mobile-dev-plan.md` §7.3 加变体 + 分支即可。
 
 /// 应用当前运行的目标平台（编译期解析，运行时无开销）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

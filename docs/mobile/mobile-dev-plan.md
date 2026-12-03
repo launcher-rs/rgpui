@@ -1,4 +1,4 @@
-# 1.4.0 开发文档（移动端：Android 优先，iOS 预留）
+# 移动端开发文档（Android 优先，iOS 预留）
 
 > 实现依据本文档；每项完成后勾选。顺序：文档 → 骨架 → 真机点亮 → 体验对齐 → 发布。
 > 库改动统一约定：中文文档注释、零 `#[allow(dead_code)]`、
@@ -10,7 +10,7 @@
 
 - `rgpui` 目前只有桌面四后端（Windows / macOS / Linux / Web），
   统一入口是 `rgpui-platform::application()` / `current_platform()`。
-- 用户只有 Android 设备，1.4.0 目标是在**不破坏桌面端**的前提下，
+- 用户只有 Android 设备，本项目的目标是在**不破坏桌面端**的前提下，
   让同一套 `rgpui` 应用能跑到 Android 真机上；iOS 结构同步预留。
 - 参考实现为 `temp/gpui-mobile`（上游 `gpui-pre 0.3.5` + `wgpu 29` 的
   独立分支，不可直接合入；只借鉴架构）。
@@ -19,7 +19,7 @@
 
 ### 本版本目标（DoD）
 
-1. `docs/1.4.0/` 有完整开发文档（本文档 + README）。
+1. `docs/mobile/` 有完整开发文档（本文档 + README）。
 2. 新增 `crates/rgpui-android`（Android 真机实现）与
    `crates/rgpui-ios`（结构预留，iOS 真机以后再验），
    均经 `rgpui-platform::current_platform()` 分发。
@@ -42,7 +42,7 @@
 
 ## 1. 参考实现调研结论（`temp/gpui-mobile`）
 
-| 主题 | 参考实现做法 | 1.4.0 取舍 |
+| 主题 | 参考实现做法 | 本项目取舍 |
 |------|--------------|------------|
 | 总入口 | `gpui_mobile::current_platform(headless)` 按 `target_os` 分发；iOS / Android 各一模块 | 照搬：`rgpui-platform::current_platform()` 增加 `android` / `ios` 分支 |
 | Android 入口 | 双路径：`android-activity`（`android_main` 独占线程）+ `host`（Java Activity + `SurfaceView`，自有 render 线程，常驻跨重建） | M1 先 `android-activity` 单路径（简单）；`host` 路径记入 M3 候选 |
@@ -105,7 +105,7 @@ rgpui-ios（新 crate，M1 仅桩）
 
 ### M1. 骨架可编译 + CI 可验证（本 PR 第一刀）
 
-- [x] M1-1. 本开发文档 + `docs/1.4.0/README.md`。
+- [x] M1-1. 本开发文档 + `docs/mobile/README.md`。
 - [x] M1-2. `TargetPlatform`（`Android/IOS/MacOS/Linux/Windows/Web` +
       `is_mobile/is_desktop/is_android/is_ios` + `target_platform()` +
       `DEFAULT_PLATFORM`）落 `rgpui-platform::mobile`，中文文档注释，
@@ -194,9 +194,18 @@ rgpui-ios（新 crate，M1 仅桩）
       真机实测（Note8 + 百度输入法）：弹键盘、拉丁提交可见、
       候选栏正常、电量广播实时刷新（`dumpsys battery set` 模拟拔线
       即变，关掉了用户报的“拔线不更新”）。
-      M3-2b（查询快照：`getTextBefore/AfterCursor` 等）与退格键行为
-      （BACK 当前直接退出，键盘展开时应先收键盘）记后续。
-      （需自定义 Activity + `host` 双入口，真机联调后做。）
+- [x] M3-2b. IME 查询快照 + 软键盘优先返回键：
+      native 单向推送 `ImeSnapshot`（文本/选区/组合区）到 Java
+      `GpuiInputConnection` 本地 volatile 缓存，`getTextBefore/AfterCursor`、
+      `getSelectedText`、`getExtractedText` 同步查缓存，绝不阻塞 UI 线程等 native；
+      `setSelection` 经 `nativeSetSelection` → `ImeEvent::SetSelection` 回核心；
+      `deleteSurroundingTextInCodePoints` 按 UTF-16 字符边界换算删除范围
+      （不劈 emoji 代理对）；非 IME 路径改文本也经 `SNAPSHOT_DIRTY` 刷新快照。
+      软键盘高度经 `ViewTreeObserver.OnGlobalLayoutListener` 回传 Rust
+      `keyboard_height()`（dp，超 100px 才算展开），BACK 键在键盘展开时
+      先收键盘并吞掉配对 DOWN/UP（`back_key_action` 纯函数 + 主机单测锁定），
+      键盘收起且应用未消费才放行系统退出。主机单测 + 双 Android target
+      check 已过；中文输入法/删除边界的真机联调待设备。
 - [x] M3-3. 系统集成最小集（设备无关部分）：`SystemChromeStyle`
       （状态栏/导航栏底色 + 文字深浅，`dlsym` 式兼容写法，同值跳过 JNI）+
       剪贴板 JNI 实装（`ClipboardManager`，失败回退进程内缓存）+
@@ -243,7 +252,7 @@ rgpui-ios（新 crate，M1 仅桩）
       CoreText/系统字体），`--target aarch64-apple-ios(-sim)` check + 冒烟。
 - [ ] M4-2. 双端 `hello_mobile` 一致 + `migration-guide-1.3-to-1.4.md`
       （新增平台分支、Android 打包、触摸优先约束）。
-- [ ] M4-3. CHANGELOG `1.4.0` 节 + `cargo publish --dry-run`（新增两 crate）+
+- [ ] M4-3. CHANGELOG 移动端节 + `cargo publish --dry-run`（新增两 crate）+
       AGENTS.md 索引/清单收尾 + single PR 合入 main（Squash）。
 
 ## 4. 触摸优先约束（应用层 cookbook，M3 前写入 `rgpui-book`）
@@ -271,7 +280,7 @@ rgpui-ios（新 crate，M1 仅桩）
 - `cargo check -p rgpui-android --target aarch64-linux-android`（CI；本机有 NDK 可同跑）
 - `cargo check -p rgpui-ios --target aarch64-apple-ios`（CI）
 - Android 真机（M2 起）：`hello_mobile` 首帧 + 触摸 + 键盘 + 深浅色
-- AGENTS.md 完整性清单全过；CHANGELOG 追加 `1.4.0` 节（M4）
+- AGENTS.md 完整性清单全过；CHANGELOG 追加移动端节（M4）
 
 ## 7. 架构决策：一平台一 crate + 平台扩展指南
 
@@ -289,7 +298,7 @@ rgpui-ios（新 crate，M1 仅桩）
 | `ios/` | ~4.2k 行 | 平台实现 |
 | 根共享（`target_platform` / `momentum` / `frame_pacer` / `platform_view`） | ~2k 行 | 移动端公共 infra → 归 `rgpui-platform::mobile` |
 | `components/`（glass / material UI 组件） | ~17k 行 | UI 组件 → 归 `rgpui` core，不进 platform 层 |
-| `packages/`（url_launcher / sensors / …） | 30 个目录 | 插件生态 → 按需 feature 门控，1.4.0 之后再议 |
+| `packages/`（url_launcher / sensors / …） | 30 个目录 | 插件生态 → 按需 feature 门控，后续再议 |
 
 对照本仓现状：`rgpui-windows` 13k 行 / `rgpui-macos` 12.7k 行 /
 `rgpui-linux` 13.3k 行 / `rgpui-web` 2.7k 行，`rgpui-platform` 仅 157 行纯分发。
@@ -305,7 +314,7 @@ rgpui-ios（新 crate，M1 仅桩）
 3. **独立演进**：本机只有 Android 设备，android 会高频迭代而 ios 基本不动。
    分开后 `rgpui-android` 发版不用带上 `rgpui-ios`；单 crate 则版本号耦合。
 4. **增量编译小**：改 Android 不重编 iOS（反之亦然）；CI 可按 target 独立 check。
-5. **1.4.0 背不动它的 `components/` + `packages/`**：17k 行 UI 组件与 30 个插件
+5. **本版本背不动它的 `components/` + `packages/`**：17k 行 UI 组件与 30 个插件
    本来就不属于 platform 层，不随本次合入。
 
 ### 7.2 本版本范围：只做 Android + iOS
@@ -313,7 +322,7 @@ rgpui-ios（新 crate，M1 仅桩）
 - Android：M1 骨架 → M2 真机点亮 → M3 体验对齐（本机可验，全量投入）。
 - iOS：M1 结构桩（保证 `--target aarch64-apple-ios check` 通过）→ M4 真实现
   （无真机，只保 CI + 文档，不承诺真机验收）。
-- 其他平台（鸿蒙等）：1.4.0 不建 crate、不写实现，只按 §7.3 留好扩展位。
+- 其他平台（鸿蒙等）：本版本不建 crate、不写实现，只按 §7.3 留好扩展位。
 
 ### 7.3 扩展新平台时照此办理（以鸿蒙为例）
 
