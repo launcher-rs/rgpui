@@ -326,6 +326,7 @@ fn external_loop(
         let attempts = sync_stats.attempts.load(Ordering::Relaxed);
         let successes = sync_stats.successes.load(Ordering::Relaxed);
         if !dragging && attempts > last_attempts && successes == last_successes {
+            sync_stats.yields.fetch_add(1, Ordering::Relaxed);
             let deadline = Instant::now() + UI_YIELD_TIMEOUT;
             while sync_stats.successes.load(Ordering::Relaxed) == successes
                 && Instant::now() < deadline
@@ -378,7 +379,11 @@ pub(crate) fn spawn_feed_loop(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, thread::sleep, time::Duration};
+    use std::{
+        sync::Arc,
+        thread::sleep,
+        time::{Duration, Instant},
+    };
 
     use alacritty_terminal::{
         event::Event as AlacTermEvent,
@@ -567,32 +572,44 @@ mod tests {
             }
         });
 
-        // 模拟 UI 帧：先用 attempts 报告「想画却没拿到」，给解析线程一个批次
-        // 的时间观察到饥饿、进入让锁窗口，再尝试取锁。不能由独立 UI 线程按
-        // 16ms 盲试：CI 上它的唤醒时刻完全由调度器决定，原模拟曾量到 0/12，
-        // 测到的是调度运气而不是让锁机制本身。
-        let mut successes = 0u64;
+        // 模拟 UI 帧：每帧先用 attempts 报告「想画却没拿到」，再等解析线程
+        // 实际进入让锁窗口（yields 计数器握手），此时取锁必定成功。
+        // 不能靠 sleep 盲试：macOS CI 的 sleep(16ms) 实测会 overshoot 到
+        // 70ms+，整段错过 25ms 的让锁窗口，测到的是调度运气而非让锁机制。
+        let mut lock_wins = 0u64;
         for _ in 0..12 {
+            let base = stats.yields.load(Ordering::Relaxed);
             stats.attempts.fetch_add(1, Ordering::Relaxed);
-            sleep(Duration::from_millis(10));
-            let mut guard = terminal.try_lock_unfair();
-            if guard.is_none() {
-                sleep(Duration::from_millis(2));
-                guard = terminal.try_lock_unfair();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while stats.yields.load(Ordering::Relaxed) == base && Instant::now() < deadline {
+                // 解析线程在「读 attempts」与「推进基线」之间到达的饥饿信号
+                // 会被吞掉；持续重发等价于 UI 每帧都在画。不能按自旋次数
+                // 节流：CI 重载下 yield_now 单次可达数毫秒，64 次就超时了。
+                stats.attempts.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
             }
-            if guard.is_some() {
-                stats.successes.fetch_add(1, Ordering::Relaxed);
-                successes += 1;
-                drop(guard);
+            if stats.yields.load(Ordering::Relaxed) > base {
+                // 让锁窗口内数据锁必须可取。这里刻意不增加 successes：
+                // 一旦写入，解析线程会提前结束窗口并推进基线，后续帧的
+                // `successes == last_successes` 条件会错拍成隔帧失败。
+                let lock_deadline = Instant::now() + Duration::from_millis(100);
+                let mut guard = terminal.try_lock_unfair();
+                while guard.is_none() && Instant::now() < lock_deadline {
+                    std::thread::yield_now();
+                    guard = terminal.try_lock_unfair();
+                }
+                if guard.is_some() {
+                    lock_wins += 1;
+                    drop(guard);
+                }
             }
-            sleep(Duration::from_millis(4));
         }
         drop(feed);
-        // 检测到 UI 饥饿后解析线程必须在让锁窗口内交出数据锁；
-        // 无让锁的旧实现整段刷屏期几乎抢不到。
+        // 解析线程检测到饥饿后必须真的进入让锁窗口，且窗口内数据锁可获取；
+        // 无让锁的旧实现 yields 始终为 0，这里必然失败。
         assert!(
-            successes >= 10,
-            "持续刷屏时 UI 只抢到 {successes}/12 帧的数据锁，让锁失效"
+            lock_wins >= 10,
+            "持续刷屏时 UI 只抢到 {lock_wins}/12 帧的数据锁，让锁失效"
         );
     }
 
