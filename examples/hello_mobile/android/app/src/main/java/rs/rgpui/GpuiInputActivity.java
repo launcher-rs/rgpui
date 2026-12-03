@@ -25,7 +25,7 @@ public class GpuiInputActivity extends NativeActivity {
     static {
         // framework 经 loadNativeCode 直载 .so，不走 ClassLoader 登记，
         // JNI 按名解析看不见符号；这里再 load 一次（已加载只做登记，不重复映射）。
-        System.loadLibrary("__RGPUI_LIB_NAME__");
+        System.loadLibrary("hello_mobile");
     }
 
     private GpuiInputView inputView;

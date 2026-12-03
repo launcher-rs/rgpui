@@ -536,6 +536,8 @@ fn android_manifest(lib_name: &str, display_name: &str) -> String {
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- 振动器（普通权限，声明即授）：cx.vibrate 用 -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Android 13+ 通知权限（cx.show_notification 触发） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
         android:label="{display_name}"
         android:icon="@mipmap/ic_launcher"

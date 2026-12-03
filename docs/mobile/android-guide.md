@@ -11,7 +11,7 @@
 |------|------|
 | 出包 + 安装 + 启动不崩 + `logcat` 日志 | ✅ M1 已有 |
 | 首帧渲染 / 触摸 / 按键明文 / 安全区 / 深浅色 | ✅ M2 代码已落地，✅ 已真机验证（Samsung Note8 API 28，返回键修复见 commit `58077ab`） |
-| 状态栏样式 / 剪贴板 JNI / 通知 / 文件选择 | 部分落地：`SystemChromeStyle` + 剪贴板 + `open_url` ✅（M3 前半，见 §10.1）；通知/文件选择待办 |
+| 状态栏样式 / 剪贴板 JNI / 通知 / 文件选框 | 部分就绪：`SystemChromeStyle` + 剪贴板 + `open_url` ✅；`show_notification` 已接入 JNI+Java 桥接（待设备验收）；文件选框已实现打开（SAF）与目录选择（ACTION_OPEN_DOCUMENT_TREE，primary 映射为路径；待设备验收），保存为应用导出目录兜底（`getExternalFilesDir/Documents/exports`，非系统另存为对话框；待完善 ACTION_CREATE_DOCUMENT，见 §10.1） |
 | IME 组合串（预编辑/上屏回调） | 未接（M3 后半，随自定义 Activity；M2 只有按键明文） |
 | `cargo check --target aarch64-linux-android`（CI） | ✅ |
 | `cargo check --target ... --tests`（含真机模块单测编译检查） | ✅ 本地可跑，CI `mobile-android` 已接 |

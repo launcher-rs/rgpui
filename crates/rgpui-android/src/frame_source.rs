@@ -22,6 +22,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
 
 #[cfg(target_os = "android")]
 mod real {
+    #![allow(clippy::missing_const_for_thread_local)]
     use super::{IDLE_POLL_CAP, REFRESH_INTERVAL};
     use crate::frame_pacer::FramePacer;
     use std::{

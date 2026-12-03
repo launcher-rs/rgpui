@@ -209,9 +209,9 @@ rgpui-ios（新 crate，M1 仅桩）
 - [x] M3-3. 系统集成最小集（设备无关部分）：`SystemChromeStyle`
       （状态栏/导航栏底色 + 文字深浅，`dlsym` 式兼容写法，同值跳过 JNI）+
       剪贴板 JNI 实装（`ClipboardManager`，失败回退进程内缓存）+
-      `open_url`（`ACTION_VIEW` Intent）。通知/文件选择仍待办
-      （通知要 `NotificationManager` channel，文件选择要自定义 Activity，
-      均记 M3 后半，真机联调）。
+      `open_url`（`ACTION_VIEW` Intent）；通知已接入基础 JNI 桥接（`GpuiNotifications` + `show_notification`，待设备验收）；文件选择打开已实现（SAF），目录选择已桥接（OPEN_DOCUMENT_TREE，primary 路径映射，待设备验收），保存占位
+      （`prompt_for_new_path` 仍返回 None，需 ACTION_CREATE_DOCUMENT 语义适配）；
+      验收待做：通知权限/渠道在真机上的表现、保存文件流程。
 - [x] M3-4. `PlatformView` 预留：`PlatformViewId/Bounds/Params/View/Factory/`
       `Registry/Handle` 全量落地（`platform_view.rs`，注册/命中/销毁 4 单测，
       命中测试串行化防全局单例串扰）。真机合成（`FrameLayout` 挂载）

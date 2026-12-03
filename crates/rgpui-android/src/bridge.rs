@@ -1144,6 +1144,189 @@ pub fn open_url_android(url: &str) {
     }
 }
 
+/// 用系统默认应用打开本地文件。
+pub fn open_with_system_android(path: &str) {
+    let result = with_env(|env| {
+        let activity_obj = activity(env)?;
+        let path_jstr = env.new_string(path).map_err(|e| e.to_string())?;
+        let file = env
+            .new_object(
+                jni::jni_str!("java/io/File"),
+                jni::jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&path_jstr.into())],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+
+        // 优先尝试 FileProvider（避免 Android 7+ FileUriExposedException）
+        let uri = match file_provider_uri(env, &activity_obj, &file) {
+            Ok(u) => u,
+            Err(_) => env
+                .call_static_method(
+                    jni::jni_str!("android/net/Uri"),
+                    jni::jni_str!("fromFile"),
+                    jni::jni_sig!("(Ljava/io/File;)Landroid/net/Uri;"),
+                    &[JValue::Object(&file)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    e.to_string()
+                })?,
+        };
+
+        let mime = guess_mime_from_path(env, path)
+            .unwrap_or_else(|_| env.new_string("*/*").expect("mime fallback").into());
+        let action = env
+            .new_string("android.intent.action.VIEW")
+            .map_err(|e| e.to_string())?;
+        let intent = env
+            .new_object(
+                jni::jni_str!("android/content/Intent"),
+                jni::jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&action)],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+        let _ = env.call_method(
+            &intent,
+            jni::jni_str!("setDataAndType"),
+            jni::jni_sig!("(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;"),
+            &[JValue::Object(&uri), JValue::Object(&mime)],
+        );
+        env.exception_clear();
+        // FLAG_ACTIVITY_NEW_TASK | FLAG_GRANT_READ_URI_PERMISSION
+        let _ = env.call_method(
+            &intent,
+            jni::jni_str!("addFlags"),
+            jni::jni_sig!("(I)Landroid/content/Intent;"),
+            &[JValue::Int(0x1000_0001i32)],
+        );
+        env.exception_clear();
+        let _ = env.call_method(
+            &activity_obj,
+            jni::jni_str!("startActivity"),
+            jni::jni_sig!("(Landroid/content/Intent;)V"),
+            &[JValue::Object(&intent)],
+        );
+        env.exception_clear();
+        Ok(())
+    });
+    if let Err(error) = result {
+        log::warn!("open_with_system({path}) 失败：{error}");
+    }
+}
+
+/// 在系统文件管理器中显示路径（尽力而为：打开父目录）。
+pub fn reveal_path_android(path: &str) {
+    let p = std::path::Path::new(path);
+    let target = if p.is_dir() {
+        p
+    } else {
+        p.parent().unwrap_or(p)
+    };
+    open_with_system_android(&target.to_string_lossy());
+}
+
+/// 通过 FileProvider 获取 content:// URI。
+fn file_provider_uri<'a>(
+    env: &mut jni::Env<'a>,
+    activity_obj: &JObject<'a>,
+    file: &JObject<'a>,
+) -> Result<JObject<'a>, String> {
+    let pkg = env
+        .call_method(
+            activity_obj,
+            jni::jni_str!("getPackageName"),
+            jni::jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )
+        .and_then(|v| v.l())
+        .map_err(|e| {
+            env.exception_clear();
+            e.to_string()
+        })?;
+    let pkg_str = get_string(env, &pkg);
+    let authority = env
+        .new_string(format!("{pkg_str}.fileprovider"))
+        .map_err(|e| e.to_string())?;
+    let uri = env
+        .call_static_method(
+            jni::jni_str!("androidx/core/content/FileProvider"),
+            jni::jni_str!("getUriForFile"),
+            jni::jni_sig!(
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;"
+            ),
+            &[
+                JValue::Object(activity_obj),
+                JValue::Object(&authority),
+                JValue::Object(file),
+            ],
+        )
+        .and_then(|v| v.l())
+        .map_err(|e| {
+            env.exception_clear();
+            e.to_string()
+        })?;
+    Ok(uri)
+}
+
+/// 根据文件名猜测 MIME 类型。
+fn guess_mime_from_path<'a>(env: &mut jni::Env<'a>, path: &str) -> Result<JObject<'a>, String> {
+    let name = env.new_string(path).map_err(|e| e.to_string())?;
+    let mime = env
+        .call_static_method(
+            jni::jni_str!("java/net/URLConnection"),
+            jni::jni_str!("guessContentTypeFromName"),
+            jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+            &[JValue::Object(&name)],
+        )
+        .and_then(|v| v.l())
+        .map_err(|e| {
+            env.exception_clear();
+            e.to_string()
+        })?;
+    if mime.is_null() {
+        return env
+            .new_string("*/*")
+            .map(|s| s.into())
+            .map_err(|e| e.to_string());
+    }
+    Ok(mime)
+}
+/// 显示系统通知（Android NotificationManager）。
+pub fn show_notification_android(title: &str, body: &str) {
+    let result = with_env(|env| {
+        let activity_obj = activity(env)?;
+        let class = find_app_class(env, "rs.rgpui.GpuiNotifications")?;
+        let title = env.new_string(title).map_err(|e| e.to_string())?;
+        let body = env.new_string(body).map_err(|e| e.to_string())?;
+        env.call_static_method(
+            &class,
+            jni::jni_str!("show"),
+            jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V"),
+            &[
+                JValue::Object(&activity_obj),
+                JValue::Object(&title),
+                JValue::Object(&body),
+            ],
+        )
+        .map_err(|e| {
+            env.exception_clear();
+            e.to_string()
+        })?;
+        env.exception_clear();
+        Ok(())
+    });
+    if let Err(error) = result {
+        log::warn!("show_notification 失败：{error}");
+    }
+}
+
 // ── 振动器（`Vibrator`） ───────────────────────────────────────────────────────
 // 需要 `android.permission.VIBRATE`（普通权限，声明即授，不用动态申请）。
 

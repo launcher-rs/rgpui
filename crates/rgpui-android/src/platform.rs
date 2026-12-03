@@ -431,6 +431,10 @@ impl Platform for SharedPlatform {
         self.inner.on_open_urls(callback)
     }
 
+    fn show_notification(&self, title: &str, body: &str) -> anyhow::Result<()> {
+        self.inner.show_notification(title, body)
+    }
+
     fn register_url_scheme(&self, url: &str) -> Task<anyhow::Result<()>> {
         self.inner.register_url_scheme(url)
     }
@@ -706,6 +710,18 @@ impl Platform for AndroidPlatform {
         }
     }
 
+    fn show_notification(&self, title: &str, body: &str) -> anyhow::Result<()> {
+        #[cfg(target_os = "android")]
+        {
+            super::bridge::show_notification_android(title, body);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            log::info!("show_notification({title}, {body})：桌面桩");
+        }
+        Ok(())
+    }
+
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
         // SAFETY：恒主线程，转 Send 存槽。
         *self.open_urls_callback.lock() = Some(unsafe {
@@ -764,21 +780,33 @@ impl Platform for AndroidPlatform {
 
     fn prompt_for_new_path(
         &self,
-        _directory: &Path,
-        _suggested_name: Option<&str>,
+        directory: &Path,
+        suggested_name: Option<&str>,
     ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
-        let (tx, rx) = futures::channel::oneshot::channel();
-        let _ = tx.send(Ok(None));
-        rx
+        super::document_picker::prompt_for_new_path(directory, suggested_name)
     }
 
     fn can_select_mixed_files_and_dirs(&self) -> bool {
         false
     }
 
-    fn reveal_path(&self, _path: &Path) {}
+    fn reveal_path(&self, path: &Path) {
+        #[cfg(target_os = "android")]
+        super::bridge::reveal_path_android(&path.to_string_lossy());
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = path;
+        }
+    }
 
-    fn open_with_system(&self, _path: &Path) {}
+    fn open_with_system(&self, path: &Path) {
+        #[cfg(target_os = "android")]
+        super::bridge::open_with_system_android(&path.to_string_lossy());
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = path;
+        }
+    }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         let mut callback = callback;

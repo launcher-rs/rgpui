@@ -6,6 +6,8 @@
     <!-- <uses-permission android:name="android.permission.INTERNET" /> -->
     <!-- 振动器（普通权限，声明即授）：cx.vibrate 用 -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Android 13+ 通知权限（cx.show_notification 触发） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:label="HelloMobile"
@@ -42,5 +44,15 @@
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
         />
+        <!-- FileProvider：open_with_system / reveal_path 分享本地文件时使用 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>
