@@ -78,6 +78,14 @@ jobs:
             cp -r src-dev/docs/rgpui-book/book/. site/dev/book/
           fi
 
+      # 字形守卫是原生 Linux 构建（cargo test 不带 --target），会编译到 font-kit 链路，
+      # 而 yeslogic-fontconfig-sys 的 build.rs 需要 fontconfig.pc；CI runner 默认没有，
+      # 漏装就会在这里 panic。
+      - name: Install native font system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev
+
       # 稳定版文字主站仍在根路径；dev 默认展示 WASM 画廊。
       # main 暂时没有 docs crate 时，稳定版画廊用 dev 构建兜底。
       # canvas 测量与 DOM 绘制共用同一份中文子集；漏字会让标题字形不一致并裁切按钮文字。
