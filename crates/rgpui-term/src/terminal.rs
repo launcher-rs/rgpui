@@ -85,6 +85,9 @@ const SYNC_SPIN_TIMEOUT: Duration = Duration::from_millis(2);
 pub(crate) struct SyncStats {
     pub(crate) attempts: AtomicU64,
     pub(crate) successes: AtomicU64,
+    /// 解析线程检测到 UI 饥饿、实际进入让锁窗口的次数。
+    /// 回归测试据此确定性握手，不再靠线程唤醒时机碰运气。
+    pub(crate) yields: AtomicU64,
     /// UI 正在拖滚动条：解析线程此时暂停，让 UI 独占数据锁。
     /// 否则拖动帧与刷屏解析反复抢锁，表现成「动一段、卡一段」。
     pub(crate) ui_dragging: AtomicBool,
