@@ -41,6 +41,9 @@ jobs:
           path: src-dev
           fetch-depth: 1
 
+      # 发布型工作流固定工具链版本：mdBook 带 SHA256 校验防止下载被篡改，
+      # nightly / trunk 锁定版本避免上游更新让文档站无预警构建失败或输出漂移。
+      # 升级时只需改下面三处版本（以及 mdBook 对应的校验和）。
       - name: Install mdBook
         run: |
           mkdir -p "$HOME/.local/bin"
@@ -78,13 +81,27 @@ jobs:
             cp -r src-dev/docs/rgpui-book/book/. site/dev/book/
           fi
 
-      # 字形守卫是原生 Linux 构建（cargo test 不带 --target），会编译到 font-kit 链路，
-      # 而 yeslogic-fontconfig-sys 的 build.rs 需要 fontconfig.pc；CI runner 默认没有，
-      # 漏装就会在这里 panic。
+      # 字形守卫是原生 Linux 构建（cargo test 不带 --target），既要编译 font-kit
+      # 链路（yeslogic-fontconfig-sys 的 build.rs 需要 fontconfig.pc），最终链接
+      # 还会带上 winit / x11-dl 的 XCB、xkbcommon 符号；只装 fontconfig 会在
+      # `rust-lld: unable to find library -lxkbcommon/-lxkbcommon-x11/-lxcb` 失败。
+      # 库清单与 ci.yml 的 Linux 依赖保持一致（去掉 docs 用不到的 webkit/gtk）。
       - name: Install native font system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig1-dev \
+            libglib2.0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
 
       # 稳定版文字主站仍在根路径；dev 默认展示 WASM 画廊。
       # main 暂时没有 docs crate 时，稳定版画廊用 dev 构建兜底。
