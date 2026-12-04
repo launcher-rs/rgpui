@@ -72,6 +72,20 @@ impl MobileLab {
         cx.notify();
     }
 
+    /// 复制日志到剪贴板。
+    fn copy_logs(&mut self, cx: &mut Context<Self>) {
+        let text = self.logs.join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.log("日志已复制到剪贴板", cx);
+    }
+
+    /// 清空日志。
+    fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        self.logs.clear();
+        self.push_log("日志已清空".to_string());
+        cx.notify();
+    }
+
     /// 渲染顶部标题。
     fn render_header(&self) -> impl IntoElement {
         let platform = target_platform();
@@ -749,6 +763,24 @@ impl Render for MobileLab {
                     .p(px(12.0))
                     .gap(px(12.0))
                     .child(content)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(action_button(
+                                "logs-copy",
+                                "复制日志",
+                                rgb(0x2563eb),
+                                cx.listener(|this, _, _, cx| this.copy_logs(cx)),
+                            ))
+                            .child(action_button(
+                                "logs-clear",
+                                "清空日志",
+                                rgb(0x64748b),
+                                cx.listener(|this, _, _, cx| this.clear_logs(cx)),
+                            )),
+                    )
                     .child(self.render_logs()),
             )
             .child(
