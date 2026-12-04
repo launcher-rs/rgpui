@@ -8,10 +8,10 @@ use std::{
 
 use crate::ResultExt;
 use crate::{
-    App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
-    Interactivity, IntoElement, LayoutId, Pixels, Point, Radians, SharedString, Size,
-    SpriteAnimation, StyleRefinement, Styled, TransformationMatrix, Window, point, px, radians,
-    size,
+    App, Asset, Bounds, Element, GlobalElementId, Hitbox, Hsla, InspectorElementId,
+    InteractiveElement, Interactivity, IntoElement, LayoutId, Pixels, Point, Radians, SharedString,
+    Size, SpriteAnimation, StyleRefinement, Styled, TransformationMatrix, Window, point, px,
+    radians, size,
 };
 
 /// SVG 元素，用于渲染 SVG 矢量图形。
@@ -28,6 +28,14 @@ pub struct Svg {
     data: Option<Arc<[u8]>>,
     /// 基于数据哈希生成的确定性缓存路径
     data_path: Option<SharedString>,
+}
+
+/// 计算 SVG 实际绘制色：显式 `text_color` 优先，否则回退到默认色。
+///
+/// 正常绘制路径由调用方传入当前文本样式色，保证未设色的 SVG 也能显示，
+/// 与 `Icon` 和 DOM 后端的兜底行为一致。
+fn svg_paint_color(text_color: Option<Hsla>, fallback: Hsla, alpha: f32) -> Hsla {
+    text_color.unwrap_or(fallback).opacity(alpha)
 }
 
 /// 创建一个新的 SVG 元素。
@@ -249,23 +257,24 @@ impl Element for Svg {
                     Some(_) => 1.0,
                     None => pose.map_or(1.0, |pose| pose.alpha_factor()),
                 };
-                let color = style.text.color.map(|color| color.opacity(alpha));
+                // 未设置 text_color 时回退到窗口当前文本样式色，与 Icon 组件及
+                // DOM 后端的兜底行为保持一致；否则三个绘制分支都会因 color 为
+                // None 被 .zip(color) 整块跳过，元素占位正常却完全不显示。
+                let color = svg_paint_color(style.text.color, window.text_style().color, alpha);
 
                 if let Some((data, path)) = self.data.as_ref().zip(self.data_path.as_ref()) {
-                    if let Some(color) = color {
-                        window
-                            .paint_animated_svg(
-                                bounds,
-                                path.clone(),
-                                Some(&**data),
-                                transformation,
-                                animation,
-                                color,
-                                cx,
-                            )
-                            .log_err();
-                    }
-                } else if let Some((path, color)) = self.external_path.as_ref().zip(color) {
+                    window
+                        .paint_animated_svg(
+                            bounds,
+                            path.clone(),
+                            Some(&**data),
+                            transformation,
+                            animation,
+                            color,
+                            cx,
+                        )
+                        .log_err();
+                } else if let Some(path) = self.external_path.as_ref() {
                     let Some(bytes) = window
                         .use_asset::<SvgAsset>(path, cx)
                         .and_then(|asset| asset.log_err())
@@ -284,7 +293,7 @@ impl Element for Svg {
                             cx,
                         )
                         .log_err();
-                } else if let Some((path, color)) = self.path.as_ref().zip(color) {
+                } else if let Some(path) = self.path.as_ref() {
                     window
                         .paint_animated_svg(
                             bounds,
@@ -638,10 +647,31 @@ impl Asset for SvgAsset {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::size;
+    use crate::hsla;
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+
+    /// 显式 text_color 优先于兜底色，alpha 两者都生效。
+    #[test]
+    fn svg_paint_color_prefers_explicit_text_color() {
+        let explicit = hsla(0.1, 0.8, 0.5, 1.0);
+        let fallback = hsla(0.6, 0.7, 0.4, 1.0);
+        let resolved = svg_paint_color(Some(explicit), fallback, 0.5);
+        assert!(close(resolved.h, explicit.h));
+        assert!(close(resolved.s, explicit.s));
+        assert!(close(resolved.a, 0.5));
+    }
+
+    /// 未设 text_color 时用兜底色，而不是返回 None 让绘制整块跳过。
+    #[test]
+    fn svg_paint_color_falls_back_when_unset() {
+        let fallback = hsla(0.6, 0.7, 0.4, 1.0);
+        let resolved = svg_paint_color(None, fallback, 1.0);
+        assert!(close(resolved.h, fallback.h));
+        assert!(close(resolved.s, fallback.s));
+        assert!(close(resolved.a, 1.0));
     }
 
     /// 旋转：一圈 1s，四分之一时间转 90°；half-turn 与末帧回到起点。
