@@ -353,6 +353,16 @@ public final class RgpuiPathPicker extends Activity {
         }
     }
 
+    /** 将字节写入 content:// URI。 */
+    public static void writeUriBytes(Activity activity, String uriString, byte[] bytes) throws Exception {
+        Uri uri = Uri.parse(uriString);
+        try (java.io.OutputStream output = activity.getContentResolver().openOutputStream(uri, "wt")) {
+            if (output == null) throw new IOException("Could not open output stream for " + uriString);
+            output.write(bytes);
+            output.flush();
+        }
+    }
+
     /** 将本地文件内容写入 SAF content:// URI（用于 ACTION_CREATE_DOCUMENT 提交）。 */
     public static void writeUri(Activity activity, String uriString, String localPath) throws Exception {
         Uri uri = Uri.parse(uriString);

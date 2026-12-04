@@ -1022,6 +1022,19 @@ impl Platform for MacPlatform {
         rx
     }
 
+    fn write_file(&self, path: &Path, contents: Vec<u8>) -> oneshot::Receiver<anyhow::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.0
+            .lock()
+            .background_executor
+            .spawn(async move {
+                tx.send(rgpui::local_write_file(&path, &contents)).ok();
+            })
+            .detach();
+        rx
+    }
+
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().quit = Some(callback);
     }

@@ -191,6 +191,10 @@ impl Platform for VisualTestPlatform {
         self.platform.read_file(path)
     }
 
+    fn write_file(&self, path: &Path, contents: Vec<u8>) -> oneshot::Receiver<anyhow::Result<()>> {
+        self.platform.write_file(path, contents)
+    }
+
     fn on_quit(&self, _callback: Box<dyn FnMut()>) {}
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}

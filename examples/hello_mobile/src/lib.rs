@@ -165,6 +165,26 @@ impl Render for HelloMobile {
                                                     ),
                                                 }
                                             }
+                                            let probe =
+                                                std::env::temp_dir().join("rgpui-mobile-probe.txt");
+                                            match cx
+                                                .write_file(
+                                                    &probe,
+                                                    b"rgpui mobile write_file probe".to_vec(),
+                                                )
+                                                .await
+                                            {
+                                                Ok(Ok(())) => log::info!(
+                                                    "write_file 探针成功: {}",
+                                                    probe.display()
+                                                ),
+                                                Ok(Err(error)) => {
+                                                    log::warn!("write_file 探针失败: {error}")
+                                                }
+                                                Err(error) => {
+                                                    log::warn!("write_file 探针通道失败: {error}")
+                                                }
+                                            }
                                         }
                                         Ok(Err(error)) => {
                                             log::warn!("list_directory 失败: {error}")

@@ -292,6 +292,19 @@ impl Platform for WebPlatform {
         rx
     }
 
+    fn write_file(
+        &self,
+        _path: &Path,
+        _contents: Vec<u8>,
+    ) -> oneshot::Receiver<anyhow::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "write_file is not supported on the web"
+        )))
+        .ok();
+        rx
+    }
+
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.callbacks.borrow_mut().quit = Some(callback);
     }

@@ -180,6 +180,19 @@ impl Platform for IosPlatform {
         rx
     }
 
+    fn write_file(
+        &self,
+        _path: &Path,
+        _contents: Vec<u8>,
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<()>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "write_file is not supported on iOS yet"
+        )))
+        .ok();
+        rx
+    }
+
     fn on_quit(&self, _callback: Box<dyn FnMut()>) {}
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}

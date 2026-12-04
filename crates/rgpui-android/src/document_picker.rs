@@ -517,3 +517,56 @@ fn read_content_uri(uri: &str) -> std::result::Result<Vec<u8>, String> {
         env.convert_byte_array(&array).map_err(|e| e.to_string())
     })
 }
+
+/// 写入文件字节。支持本地路径；Android 上支持 content:// URI。
+pub fn write_file(path: &std::path::Path, contents: Vec<u8>) -> oneshot::Receiver<Result<()>> {
+    let (sender, receiver) = oneshot::channel();
+    let path_str = path.to_string_lossy().to_string();
+    let path = path.to_path_buf();
+    #[cfg(target_os = "android")]
+    std::thread::spawn(move || {
+        let result = if path_str.starts_with("content://") {
+            write_content_uri(&path_str, &contents).map_err(anyhow::Error::msg)
+        } else {
+            std::fs::write(&path, &contents).map_err(|e| e.to_string())
+        };
+        let _ = sender.send(result.map_err(anyhow::Error::msg));
+    });
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = path_str;
+        let _ = sender.send(std::fs::write(&path, &contents).map_err(anyhow::Error::msg));
+    }
+    receiver
+}
+
+#[cfg(target_os = "android")]
+fn write_content_uri(uri: &str, contents: &[u8]) -> std::result::Result<(), String> {
+    use jni::objects::JValue;
+
+    super::bridge::with_env(|env| {
+        let activity = super::bridge::activity(env)?;
+        let class = super::bridge::find_app_class(env, "launcher.rgpui.RgpuiPathPicker")?;
+        let uri_j = env.new_string(uri).map_err(|e| e.to_string())?;
+        let bytes = env
+            .byte_array_from_slice(contents)
+            .map_err(|e| e.to_string())?;
+        let bytes_obj = unsafe { jni::objects::JObject::from_raw(env, bytes.as_raw()) };
+        env.call_static_method(
+            &class,
+            jni::jni_str!("writeUriBytes"),
+            jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;[B)V"),
+            &[
+                JValue::Object(&activity),
+                JValue::Object(&uri_j),
+                JValue::Object(&bytes_obj),
+            ],
+        )
+        .map_err(|e| {
+            env.exception_describe();
+            env.exception_clear();
+            e.to_string()
+        })?;
+        Ok(())
+    })
+}

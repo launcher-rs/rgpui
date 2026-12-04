@@ -435,6 +435,9 @@ pub trait Platform: 'static {
     /// 读取文件字节。支持本地路径；Android 上也支持 `content://` URI。
     fn read_file(&self, path: &Path) -> oneshot::Receiver<Result<Vec<u8>>>;
 
+    /// 写入文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    fn write_file(&self, path: &Path, contents: Vec<u8>) -> oneshot::Receiver<Result<()>>;
+
     /// 注册应用退出时的回调。
     fn on_quit(&self, callback: Box<dyn FnMut()>);
     /// 注册应用从后台恢复（macOS Dock 图标点击）时的回调。
@@ -2916,6 +2919,17 @@ pub fn local_list_directory(path: &Path) -> Result<Vec<DirectoryEntry>> {
 /// 读取本地文件字节（桌面平台/回退实现）。
 pub fn local_read_file(path: &Path) -> Result<Vec<u8>> {
     Ok(std::fs::read(path)?)
+}
+
+/// 写入本地文件字节（桌面平台/回退实现）。
+pub fn local_write_file(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, contents)?;
+    Ok(())
 }
 
 /// 提示样式类型

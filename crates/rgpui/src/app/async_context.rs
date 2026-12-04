@@ -211,6 +211,15 @@ impl AsyncApp {
         self.app().borrow().read_file(path)
     }
 
+    /// 写入文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    pub fn write_file(
+        &self,
+        path: &std::path::Path,
+        contents: Vec<u8>,
+    ) -> oneshot::Receiver<anyhow::Result<()>> {
+        self.app().borrow().write_file(path, contents)
+    }
+
     /// 打开文件选择对话框，返回用户选择的路径列表。
     pub fn prompt_for_paths(
         &self,

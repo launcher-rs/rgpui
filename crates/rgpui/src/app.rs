@@ -1704,6 +1704,15 @@ impl App {
         self.platform.read_file(path)
     }
 
+    /// 写入文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    pub fn write_file(
+        &self,
+        path: &Path,
+        contents: Vec<u8>,
+    ) -> oneshot::Receiver<anyhow::Result<()>> {
+        self.platform.write_file(path, contents)
+    }
+
     /// 返回用户是否在平台级别配置了滚动条自动隐藏。
     pub fn should_auto_hide_scrollbars(&self) -> bool {
         self.platform.should_auto_hide_scrollbars()
