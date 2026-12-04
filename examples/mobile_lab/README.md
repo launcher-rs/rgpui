@@ -21,7 +21,11 @@ cargo run -p mobile_lab
 cargo check -p mobile_lab --target aarch64-linux-android
 ```
 
+## Android（打包）
+
+`android/` 目录已提供最小宿主工程（基于 `hello_mobile` 模板，已改为 `mobile_lab` 包名/库名）。构建前需要先把对应 ABI 的 `.so` 放到 `android/app/src/main/jniLibs/<abi>/`（或用 cargo-ndk/cargo-apk 流程生成）。
+
 ## 说明
 
 - 本示例用于验证 rgpui 基础能力与移动端适配，不是业务流程。
-- 相机/相册“采集/选择图片数据”属于后续平台能力扩展；当前先覆盖权限与文件/链接/通知等通用链路。
+- 相机/相册“采集与返回媒体数据”属于后续平台能力扩展；当前先覆盖权限与文件/链接/通知等通用链路。
