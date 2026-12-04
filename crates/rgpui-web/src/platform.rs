@@ -283,6 +283,15 @@ impl Platform for WebPlatform {
         rx
     }
 
+    fn read_file(&self, _path: &Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "read_file is not supported on the web"
+        )))
+        .ok();
+        rx
+    }
+
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.callbacks.borrow_mut().quit = Some(callback);
     }

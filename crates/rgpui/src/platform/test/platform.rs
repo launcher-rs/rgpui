@@ -515,6 +515,12 @@ impl Platform for TestPlatform {
         tx.send(crate::local_list_directory(path)).ok();
         rx
     }
+
+    fn read_file(&self, path: &Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(crate::local_read_file(path)).ok();
+        rx
+    }
 }
 
 impl TestScreenCaptureSource {

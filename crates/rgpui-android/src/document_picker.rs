@@ -466,3 +466,54 @@ fn list_content_uri_children(uri: &str) -> std::result::Result<Vec<DirectoryEntr
         Ok(entries)
     })
 }
+
+/// 读取文件字节。支持本地路径；Android 上支持 content:// URI。
+pub fn read_file(path: &std::path::Path) -> oneshot::Receiver<Result<Vec<u8>>> {
+    let (sender, receiver) = oneshot::channel();
+    let path_str = path.to_string_lossy().to_string();
+    let path = path.to_path_buf();
+    #[cfg(target_os = "android")]
+    std::thread::spawn(move || {
+        let result = if path_str.starts_with("content://") {
+            read_content_uri(&path_str).map_err(anyhow::Error::msg)
+        } else {
+            std::fs::read(&path).map_err(|e| e.to_string())
+        };
+        let _ = sender.send(result.map_err(anyhow::Error::msg));
+    });
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = path_str;
+        let _ = sender.send(std::fs::read(&path).map_err(anyhow::Error::msg));
+    }
+    receiver
+}
+
+#[cfg(target_os = "android")]
+fn read_content_uri(uri: &str) -> std::result::Result<Vec<u8>, String> {
+    use jni::objects::JValue;
+
+    super::bridge::with_env(|env| {
+        let activity = super::bridge::activity(env)?;
+        let class = super::bridge::find_app_class(env, "launcher.rgpui.RgpuiPathPicker")?;
+        let uri_j = env.new_string(uri).map_err(|e| e.to_string())?;
+        let result = env
+            .call_static_method(
+                &class,
+                jni::jni_str!("readUri"),
+                jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)[B"),
+                &[JValue::Object(&activity), JValue::Object(&uri_j)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| {
+                env.exception_describe();
+                env.exception_clear();
+                e.to_string()
+            })?;
+        if result.is_null() {
+            return Ok(Vec::new());
+        }
+        let array = unsafe { jni::objects::JByteArray::from_raw(env, result.as_raw()) };
+        env.convert_byte_array(&array).map_err(|e| e.to_string())
+    })
+}

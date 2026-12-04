@@ -41,7 +41,7 @@ Web 端先调 `rgpui_platform::web_init()`（`#![cfg_attr(target_family = "wasm"
 | 显示 | `displays`(:326)、`primary_display`(:328)、`active_window`(:330)、`window_stack`(:332)、`is_screen_capture_supported`(:337)、`screen_capture_sources`(:342) |
 | 外观 | `window_appearance`(:362)、`reduce_motion_enabled`(:368，系统「减少动态效果」)、`button_layout`(:373) |
 | URL | `open_url`(:378)、`on_open_urls`(:380)、`register_url_scheme`(:382) |
-| 文件 | `prompt_for_paths`(:385，返回 `Receiver<Result<Option<Vec<PickedPath>>>>`；本地路径用 `path()`/`into_path()`，Android SAF 无法映射的目录 URI 以 `content://` 返回，可用 `PickedPath::is_content_uri()` 判断)、`prompt_for_new_path`(:390，返回 `Receiver<Result<Option<SavePath>>>`；调用方写入 `SavePath::path()` 后调用 `commit()`/`save()`，桌面为 no-op，Android SAF 在 commit 时导出到用户选择的 URI)、`can_select_mixed_files_and_dirs`(:396)、`reveal_path`(:398)、`open_with_system`(:400)、`list_directory`(:403，返回 `Receiver<Result<Vec<DirectoryEntry>>>`；本地路径用 `std::fs::read_dir`，Android 支持 `content://` tree/document URI） |
+| 文件 | `prompt_for_paths`(:385，返回 `Receiver<Result<Option<Vec<PickedPath>>>>`；本地路径用 `path()`/`into_path()`，Android SAF 无法映射的目录 URI 以 `content://` 返回，可用 `PickedPath::is_content_uri()` 判断)、`prompt_for_new_path`(:390，返回 `Receiver<Result<Option<SavePath>>>`；调用方写入 `SavePath::path()` 后调用 `commit()`/`save()`，桌面为 no-op，Android SAF 在 commit 时导出到用户选择的 URI)、`can_select_mixed_files_and_dirs`(:396)、`reveal_path`(:398)、`open_with_system`(:400)、`list_directory`(:403，返回 `Receiver<Result<Vec<DirectoryEntry>>>`；本地路径用 `std::fs::read_dir`，Android 支持 `content://` tree/document URI）、`read_file`(:404，返回 `Receiver<Result<Vec<u8>>>`；Android 支持 `content://` URI） |
 | 菜单 | `set_menus`(:408)、`get_menus`(:410)、`set_dock_menu`(:415)、`perform_dock_menu_action`(:417)、`add_recent_document`(:419)、`update_jump_list`(:421)、`on_app_menu_action`(:429)、`on_will_open_app_menu`(:431)、`on_validate_app_menu_command`(:433) |
 | 电源/热 | `thermal_state`(:436)、`on_thermal_state_change`(:438)、`on_system_power_event`(:555)、`on_system_wake`(:558)、`start_power_save_blocker`(:567)、`system_idle_time`(:575) |
 | 系统信息 | `os_info`(:585)、`focused_window_info`(:537)、`network_status`(:580)、`compositor_name`(:441)、`app_path`(:445) |
@@ -101,6 +101,7 @@ Web 端先调 `rgpui_platform::web_init()`（`#![cfg_attr(target_family = "wasm"
 | `reveal_path(&Path)` | `:1589` |
 | `open_with_system(&Path)` | `:1594` |
 | `list_directory(&Path)` | `:1596` |
+| `read_file(&Path)` | `:1598` |
 | `restart()` | `:1604` |
 | `set_menus(...)` / `get_menus()` | `:2530` / `:2536` |
 | `on_app_menu_action(FnMut(&dyn Action, &mut App))` | `:2546` |

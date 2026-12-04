@@ -340,6 +340,19 @@ public final class RgpuiPathPicker extends Activity {
         return out.toArray(new String[0]);
     }
 
+    /** 读取 content:// URI 的全部字节。 */
+    public static byte[] readUri(Activity activity, String uriString) throws Exception {
+        Uri uri = Uri.parse(uriString);
+        try (java.io.InputStream input = activity.getContentResolver().openInputStream(uri);
+             java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+            if (input == null) throw new IOException("Could not open input stream for " + uriString);
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+            return output.toByteArray();
+        }
+    }
+
     /** 将本地文件内容写入 SAF content:// URI（用于 ACTION_CREATE_DOCUMENT 提交）。 */
     public static void writeUri(Activity activity, String uriString, String localPath) throws Exception {
         Uri uri = Uri.parse(uriString);

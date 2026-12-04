@@ -168,6 +168,18 @@ impl Platform for IosPlatform {
         rx
     }
 
+    fn read_file(
+        &self,
+        _path: &Path,
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "read_file is not supported on iOS yet"
+        )))
+        .ok();
+        rx
+    }
+
     fn on_quit(&self, _callback: Box<dyn FnMut()>) {}
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}

@@ -133,20 +133,46 @@ impl Render for HelloMobile {
                         .child("列目录")
                         .on_click(cx.listener(|_, _, _, cx| {
                             let rx = cx.list_directory(std::path::Path::new("."));
-                            cx.spawn(|_this, _cx: &mut rgpui::AsyncApp| async move {
-                                match rx.await {
-                                    Ok(Ok(entries)) => {
-                                        log::info!("list_directory: {} entries", entries.len());
-                                        for entry in entries.iter().take(20) {
-                                            log::info!(
-                                                "  {}{}",
-                                                entry.name,
-                                                if entry.is_dir { "/" } else { "" }
-                                            );
+                            cx.spawn(|_this, cx: &mut rgpui::AsyncApp| {
+                                let cx = cx.clone();
+                                async move {
+                                    match rx.await {
+                                        Ok(Ok(entries)) => {
+                                            log::info!("list_directory: {} entries", entries.len());
+                                            for entry in entries.iter().take(20) {
+                                                log::info!(
+                                                    "  {}{}",
+                                                    entry.name,
+                                                    if entry.is_dir { "/" } else { "" }
+                                                );
+                                            }
+                                            if let Some(file) = entries.iter().find(|e| !e.is_dir) {
+                                                match cx.read_file(file.path.path()).await {
+                                                    Ok(Ok(bytes)) => log::info!(
+                                                        "read_file {}: {} bytes",
+                                                        file.name,
+                                                        bytes.len()
+                                                    ),
+                                                    Ok(Err(error)) => {
+                                                        log::warn!(
+                                                            "read_file {} 失败: {error}",
+                                                            file.name
+                                                        )
+                                                    }
+                                                    Err(error) => log::warn!(
+                                                        "read_file {} 通道失败: {error}",
+                                                        file.name
+                                                    ),
+                                                }
+                                            }
+                                        }
+                                        Ok(Err(error)) => {
+                                            log::warn!("list_directory 失败: {error}")
+                                        }
+                                        Err(error) => {
+                                            log::warn!("list_directory 通道失败: {error}")
                                         }
                                     }
-                                    Ok(Err(error)) => log::warn!("list_directory 失败: {error}"),
-                                    Err(error) => log::warn!("list_directory 通道失败: {error}"),
                                 }
                             })
                             .detach();

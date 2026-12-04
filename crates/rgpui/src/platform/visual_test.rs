@@ -187,6 +187,10 @@ impl Platform for VisualTestPlatform {
         self.platform.list_directory(path)
     }
 
+    fn read_file(&self, path: &Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        self.platform.read_file(path)
+    }
+
     fn on_quit(&self, _callback: Box<dyn FnMut()>) {}
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}

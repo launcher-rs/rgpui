@@ -432,6 +432,9 @@ pub trait Platform: 'static {
     /// tree/document URI 使用 `ContentResolver`/`DocumentsContract`。
     fn list_directory(&self, path: &Path) -> oneshot::Receiver<Result<Vec<DirectoryEntry>>>;
 
+    /// 读取文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    fn read_file(&self, path: &Path) -> oneshot::Receiver<Result<Vec<u8>>>;
+
     /// 注册应用退出时的回调。
     fn on_quit(&self, callback: Box<dyn FnMut()>);
     /// 注册应用从后台恢复（macOS Dock 图标点击）时的回调。
@@ -2908,6 +2911,11 @@ pub fn local_list_directory(path: &Path) -> Result<Vec<DirectoryEntry>> {
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
     Ok(entries)
+}
+
+/// 读取本地文件字节（桌面平台/回退实现）。
+pub fn local_read_file(path: &Path) -> Result<Vec<u8>> {
+    Ok(std::fs::read(path)?)
 }
 
 /// 提示样式类型

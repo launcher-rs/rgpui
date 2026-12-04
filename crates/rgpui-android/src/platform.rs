@@ -473,6 +473,13 @@ impl Platform for SharedPlatform {
         self.inner.list_directory(path)
     }
 
+    fn read_file(
+        &self,
+        path: &Path,
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        self.inner.read_file(path)
+    }
+
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.inner.on_quit(callback)
     }
@@ -836,6 +843,13 @@ impl Platform for AndroidPlatform {
         path: &Path,
     ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
         super::document_picker::list_directory(path)
+    }
+
+    fn read_file(
+        &self,
+        path: &Path,
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        super::document_picker::read_file(path)
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {

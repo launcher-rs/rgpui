@@ -206,6 +206,11 @@ impl AsyncApp {
         self.app().borrow().list_directory(path)
     }
 
+    /// 读取文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    pub fn read_file(&self, path: &std::path::Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        self.app().borrow().read_file(path)
+    }
+
     /// 打开文件选择对话框，返回用户选择的路径列表。
     pub fn prompt_for_paths(
         &self,
