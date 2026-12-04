@@ -245,6 +245,18 @@ pub enum PermissionType {
     /// 用于发送系统通知。在 Android 13+ 对应 POST_NOTIFICATIONS 运行时权限；
     /// 桌面平台通常无独立运行时权限开关。
     Notification,
+
+    /// 相机权限（Camera）
+    Camera,
+
+    /// 麦克风权限（Microphone）
+    Microphone,
+
+    /// 定位权限（Location）
+    Location,
+
+    /// 相册/媒体库权限（Photo / Media Library）
+    PhotoLibrary,
 }
 
 /// 网络状态

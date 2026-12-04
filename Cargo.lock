@@ -4430,6 +4430,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mobile_lab"
+version = "0.1.0"
+dependencies = [
+ "android-activity",
+ "android_logger",
+ "log",
+ "rgpui",
+ "rgpui-android",
+ "rgpui-ios",
+ "rgpui-platform",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

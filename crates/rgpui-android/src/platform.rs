@@ -778,6 +778,10 @@ impl Platform for AndroidPlatform {
         let android_permission = match kind {
             PermissionType::ScreenCapture => P::Videos,
             PermissionType::Notification => P::Notification,
+            PermissionType::Camera => P::Camera,
+            PermissionType::Microphone => P::Microphone,
+            PermissionType::Location => P::LocationWhenInUse,
+            PermissionType::PhotoLibrary => P::Photos,
             PermissionType::Accessibility | PermissionType::InputMonitoring => {
                 return PermissionStatus::Unavailable;
             }
@@ -797,6 +801,10 @@ impl Platform for AndroidPlatform {
         let android_permission = match kind {
             PermissionType::ScreenCapture => P::Videos,
             PermissionType::Notification => P::Notification,
+            PermissionType::Camera => P::Camera,
+            PermissionType::Microphone => P::Microphone,
+            PermissionType::Location => P::LocationWhenInUse,
+            PermissionType::PhotoLibrary => P::Photos,
             PermissionType::Accessibility | PermissionType::InputMonitoring => {
                 log::info!("{kind:?} 在 Android 无对应系统权限，跳过请求");
                 return;

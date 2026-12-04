@@ -19,6 +19,7 @@ pub mod animated_text;
 pub mod app_menu;
 #[cfg(feature = "effects")]
 pub mod aurora;
+pub mod bottom_nav;
 pub mod bottom_sheet;
 pub mod canvas_component;
 pub mod carousel;
@@ -41,6 +42,7 @@ pub mod drag_drop;
 pub mod drawer_navigation;
 pub mod empty_state;
 pub mod expandable_card;
+pub mod fab;
 pub mod group_box;
 pub mod hotkey_input;
 pub mod hotkey_list_input;
@@ -48,6 +50,7 @@ pub mod image_viewer;
 pub mod infinite_scroll;
 pub mod inline_edit;
 pub mod layout_transition;
+pub mod list_tile;
 #[cfg(feature = "effects")]
 pub mod marquee;
 pub mod mermaid;
@@ -100,6 +103,7 @@ pub use animated_text::*;
 pub use app_menu::*;
 #[cfg(feature = "effects")]
 pub use aurora::*;
+pub use bottom_nav::*;
 pub use bottom_sheet::*;
 pub use canvas_component::*;
 pub use carousel::*;
@@ -120,6 +124,7 @@ pub use drag_drop::*;
 pub use drawer_navigation::*;
 pub use empty_state::*;
 pub use expandable_card::*;
+pub use fab::*;
 pub use group_box::*;
 pub use hotkey_input::*;
 pub use hotkey_list_input::*;
@@ -129,6 +134,7 @@ pub use inline_edit::{
     Cancel, InlineEdit, InlineEditBlurBehavior, InlineEditState, InlineEditTrigger, Save,
 };
 pub use layout_transition::*;
+pub use list_tile::*;
 #[cfg(feature = "effects")]
 pub use marquee::*;
 pub use mermaid::*;

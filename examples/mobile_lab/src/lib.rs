@@ -1,0 +1,887 @@
+//! 移动端基础能力实验室：用真实 rgpui API 覆盖文件/网络/权限/剪贴板/链接/系统信息等场景。
+//!
+//! 目标不是业务流程，而是把移动端常用基础能力放进一个可点击、可观察日志的示例里。
+
+use rgpui::components::bottom_nav::{BottomNav, BottomNavItem};
+use rgpui::components::fab::Fab;
+use rgpui::components::list_tile::ListTile;
+use rgpui::input_ui::{Input, InputState};
+use rgpui::{
+    App, BatteryStatus, ClipboardItem, Context, ElementId, Entity, FontWeight, IconName,
+    NetworkStatus, PathPromptOptions, PermissionStatus, PermissionType, Render, Rgba,
+    ScrollableElement, SharedString, Window, div, prelude::*, px, rgb,
+};
+use rgpui_platform::target_platform;
+
+/// 实验室页面。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabPage {
+    /// 系统与基础能力。
+    System,
+    /// 文件能力。
+    Files,
+    /// 权限与设备。
+    Permissions,
+    /// 网络与链接。
+    Network,
+}
+
+impl LabPage {
+    /// 页面标题。
+    fn title(self) -> &'static str {
+        match self {
+            Self::System => "系统",
+            Self::Files => "文件",
+            Self::Permissions => "权限",
+            Self::Network => "网络",
+        }
+    }
+}
+
+/// 移动端实验室视图。
+pub struct MobileLab {
+    /// 当前页面。
+    page: LabPage,
+    /// 日志行。
+    logs: Vec<String>,
+    /// URL 输入框。
+    url_input: Entity<InputState>,
+    /// 文本输入框（剪贴板/文件写入测试）。
+    text_input: Entity<InputState>,
+    /// 点击计数（冒烟）。
+    tap_count: u32,
+    /// 最近选择的目录（用于列目录/保存）。
+    picked_dir: Option<std::path::PathBuf>,
+}
+
+impl MobileLab {
+    /// 追加日志（保留最近 40 条）。
+    fn push_log(&mut self, line: impl Into<String>) {
+        self.logs.push(line.into());
+        if self.logs.len() > 40 {
+            let drain = self.logs.len() - 40;
+            self.logs.drain(0..drain);
+        }
+    }
+
+    /// 记录并刷新。
+    fn log(&mut self, line: impl Into<String>, cx: &mut Context<Self>) {
+        let line = line.into();
+        log::info!("{line}");
+        self.push_log(line);
+        cx.notify();
+    }
+
+    /// 渲染顶部标题。
+    fn render_header(&self) -> impl IntoElement {
+        let platform = target_platform();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .px(px(16.0))
+            .py(px(14.0))
+            .bg(rgb(0x111827))
+            .text_color(rgb(0xffffff))
+            .child(
+                div()
+                    .text_size(px(22.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child("rgpui Mobile Lab"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(0x9ca3af))
+                    .child(format!("平台: {} | 页面: {}", platform, self.page.title())),
+            )
+    }
+
+    /// 渲染日志面板。
+    fn render_logs(&self) -> impl IntoElement {
+        let mut col = div().flex().flex_col().gap(px(4.0));
+        if self.logs.is_empty() {
+            col = col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(0x9ca3af))
+                    .child("暂无日志，点击上方按钮开始测试。"),
+            );
+        } else {
+            for line in self
+                .logs
+                .iter()
+                .rev()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                col = col.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0xd1d5db))
+                        .child(line),
+                );
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(rgb(0x0f172a))
+            .border_1()
+            .border_color(rgb(0x334155))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(0x93c5fd))
+                    .child("日志"),
+            )
+            .child(col)
+    }
+
+    /// 渲染系统页。
+    fn render_system(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let battery = cx.battery_status();
+        let battery_text = battery_line(&battery);
+        let network = cx.network_status();
+        let network_text = network_line(network);
+        let tap_count = self.tap_count;
+        let text_input = self.text_input.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                ListTile::new("sys-platform", format!("平台: {}", target_platform()))
+                    .subtitle("运行时平台分支（desktop/android/ios）")
+                    .leading_icon(IconName::Info),
+            )
+            .child(
+                ListTile::new("sys-battery", battery_text)
+                    .subtitle("App::battery_status()")
+                    .leading_icon(IconName::Battery),
+            )
+            .child(
+                ListTile::new("sys-network", network_text)
+                    .subtitle("App::network_status()（点击刷新日志）")
+                    .leading_icon(IconName::Globe)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let status = cx.network_status();
+                        this.log(format!("网络状态: {:?}", status), cx);
+                    })),
+            )
+            .child(
+                ListTile::new("sys-tap", format!("点击计数: {tap_count}"))
+                    .subtitle("基础点击/触摸冒烟")
+                    .leading_icon(IconName::CircleCheck)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tap_count += 1;
+                        cx.vibrate(20);
+                        this.log(format!("tap_count={}", this.tap_count), cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(0x111827))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(0xffffff))
+                            .child("剪贴板 / 文本"),
+                    )
+                    .child(Input::new(&text_input).w_full())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .flex_wrap()
+                            .child(action_button(
+                                "sys-copy",
+                                "复制",
+                                rgb(0x2563eb),
+                                cx.listener(|this, _, _, cx| {
+                                    let text = this.text_input.read(cx).value().to_string();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                    this.log(
+                                        format!("已复制到剪贴板: {} chars", text.chars().count()),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(action_button(
+                                "sys-paste",
+                                "读取",
+                                rgb(0x059669),
+                                cx.listener(|this, _, _, cx| match cx.read_from_clipboard() {
+                                    Some(item) => {
+                                        let text = item.text().unwrap_or_default();
+                                        this.log(
+                                            format!("剪贴板文本: {} chars", text.chars().count()),
+                                            cx,
+                                        );
+                                    }
+                                    None => this.log("剪贴板为空或不可用", cx),
+                                }),
+                            ))
+                            .child(action_button(
+                                "sys-keyboard",
+                                "键盘",
+                                rgb(0x7c3aed),
+                                cx.listener(|this, _, _, cx| {
+                                    show_keyboard();
+                                    this.log("已请求显示软键盘（移动端）", cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+    /// 渲染文件页。
+    fn render_files(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let text_input = self.text_input.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(action_button(
+                        "file-pick",
+                        "选文件",
+                        rgb(0x2563eb),
+                        cx.listener(|_this, _, _, cx| {
+                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: true,
+                                prompt: None,
+                            });
+                            cx.spawn(async move |this, cx| {
+                                let Ok(result) = rx.await else {
+                                    return;
+                                };
+                                match result {
+                                    Ok(Some(paths)) => {
+                                        let names: Vec<String> = paths
+                                            .iter()
+                                            .map(|p| p.path().display().to_string())
+                                            .collect();
+                                        this.update(cx, |this, cx| {
+                                            this.log(
+                                                format!(
+                                                    "选中文件({}): {}",
+                                                    names.len(),
+                                                    names.join(", ")
+                                                ),
+                                                cx,
+                                            )
+                                        })
+                                        .ok();
+                                    }
+                                    Ok(None) => {
+                                        this.update(cx, |this, cx| this.log("取消选文件", cx)).ok();
+                                    }
+                                    Err(err) => {
+                                        this.update(cx, |this, cx| {
+                                            this.log(format!("选文件失败: {err:#}"), cx)
+                                        })
+                                        .ok();
+                                    }
+                                }
+                            })
+                            .detach();
+                        }),
+                    ))
+                    .child(action_button(
+                        "file-pick-dir",
+                        "选目录",
+                        rgb(0x0ea5e9),
+                        cx.listener(|_this, _, _, cx| {
+                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                files: false,
+                                directories: true,
+                                multiple: false,
+                                prompt: None,
+                            });
+                            cx.spawn(async move |this, cx| {
+                                let Ok(result) = rx.await else {
+                                    return;
+                                };
+                                match result {
+                                    Ok(Some(paths)) => {
+                                        let Some(dir) = paths.first() else {
+                                            return;
+                                        };
+                                        let dir = dir.path().to_path_buf();
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.picked_dir = Some(dir.clone());
+                                            this.log(format!("已选目录: {}", dir.display()), cx);
+                                        });
+                                    }
+                                    Ok(None) => {
+                                        this.update(cx, |this, cx| this.log("取消选目录", cx)).ok();
+                                    }
+                                    Err(err) => {
+                                        this.update(cx, |this, cx| {
+                                            this.log(format!("选目录失败: {err:#}"), cx)
+                                        })
+                                        .ok();
+                                    }
+                                }
+                            })
+                            .detach();
+                        }),
+                    ))
+                    .child(action_button(
+                        "file-list",
+                        "列目录",
+                        rgb(0x059669),
+                        cx.listener(|this, _, _, cx| {
+                            let dir = this.picked_dir.clone().unwrap_or_else(|| {
+                                std::env::current_dir()
+                                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                            });
+                            let rx = cx.list_directory(&dir);
+                            cx.spawn(
+                                |this: rgpui::WeakEntity<MobileLab>, cx: &mut rgpui::AsyncApp| {
+                                    let mut cx = cx.clone();
+                                    async move {
+                                        match rx.await {
+                                            Ok(Ok(entries)) => {
+                                                let preview = entries
+                                                    .iter()
+                                                    .take(8)
+                                                    .map(|e| {
+                                                        if e.is_dir {
+                                                            format!("{}/", e.name)
+                                                        } else {
+                                                            e.name.clone()
+                                                        }
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ");
+                                                this.update(&mut cx, |this, cx| {
+                                                    this.log(
+                                                        format!(
+                                                            "目录条目 {} @ {}: {}",
+                                                            entries.len(),
+                                                            dir.display(),
+                                                            preview
+                                                        ),
+                                                        cx,
+                                                    )
+                                                })
+                                                .ok();
+                                            }
+                                            Ok(Err(err)) => {
+                                                this.update(&mut cx, |this, cx| {
+                                                    this.log(format!("列目录失败: {err:#}"), cx)
+                                                })
+                                                .ok();
+                                            }
+                                            Err(err) => {
+                                                this.update(&mut cx, |this, cx| {
+                                                    this.log(format!("列目录通道失败: {err}"), cx)
+                                                })
+                                                .ok();
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            .detach();
+                        }),
+                    ))
+                    .child(action_button(
+                        "file-write-read",
+                        "写读探针",
+                        rgb(0xd97706),
+                        cx.listener(|this, _, _, cx| {
+                            let content = this.text_input.read(cx).value().to_string();
+                            let content = if content.is_empty() {
+                                "rgpui mobile lab probe".to_string()
+                            } else {
+                                content
+                            };
+                            let path = std::env::temp_dir().join("rgpui-mobile-lab-probe.txt");
+                            cx.spawn(
+                                |this: rgpui::WeakEntity<MobileLab>, cx: &mut rgpui::AsyncApp| {
+                                    let mut cx = cx.clone();
+                                    async move {
+                                        let write = cx
+                                            .write_file(&path, content.clone().into_bytes())
+                                            .await;
+                                        let read = cx.read_file(&path).await;
+                                        let msg = match (write, read) {
+                                            (Ok(Ok(())), Ok(Ok(bytes))) => format!(
+                                                "写读成功: {} bytes @ {}",
+                                                bytes.len(),
+                                                path.display()
+                                            ),
+                                            (Ok(Err(e)), _) => format!("写入失败: {e:#}"),
+                                            (_, Ok(Err(e))) => format!("读取失败: {e:#}"),
+                                            (Err(e), _) | (_, Err(e)) => format!("通道失败: {e}"),
+                                        };
+                                        this.update(&mut cx, |this, cx| this.log(msg, cx)).ok();
+                                    }
+                                },
+                            )
+                            .detach();
+                        }),
+                    ))
+                    .child(action_button(
+                        "file-save-as",
+                        "保存文本",
+                        rgb(0x7c3aed),
+                        cx.listener(|this, _, _, cx| {
+                            let content = this.text_input.read(cx).value().to_string();
+                            let dir = this.picked_dir.clone().unwrap_or_else(std::env::temp_dir);
+                            let rx = cx.prompt_for_new_path(&dir, Some("rgpui-mobile-lab.txt"));
+                            cx.spawn(
+                                |this: rgpui::WeakEntity<MobileLab>, cx: &mut rgpui::AsyncApp| {
+                                    let mut cx = cx.clone();
+                                    async move {
+                                        let Ok(result) = rx.await else {
+                                            return;
+                                        };
+                                        match result {
+                                            Ok(Some(save)) => {
+                                                let path = save.path().to_path_buf();
+                                                match cx
+                                                    .write_file(&path, content.into_bytes())
+                                                    .await
+                                                {
+                                                    Ok(Ok(())) => match save.commit() {
+                                                        Ok(()) => {
+                                                            this.update(&mut cx, |this, cx| {
+                                                                this.log(
+                                                                    format!(
+                                                                        "保存成功: {}",
+                                                                        path.display()
+                                                                    ),
+                                                                    cx,
+                                                                )
+                                                            })
+                                                            .ok();
+                                                        }
+                                                        Err(err) => {
+                                                            this.update(&mut cx, |this, cx| {
+                                                                this.log(
+                                                                    format!(
+                                                                        "保存提交失败: {err:#}"
+                                                                    ),
+                                                                    cx,
+                                                                )
+                                                            })
+                                                            .ok();
+                                                        }
+                                                    },
+                                                    Ok(Err(err)) => {
+                                                        this.update(&mut cx, |this, cx| {
+                                                            this.log(
+                                                                format!("保存写入失败: {err:#}"),
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .ok();
+                                                    }
+                                                    Err(err) => {
+                                                        this.update(&mut cx, |this, cx| {
+                                                            this.log(
+                                                                format!("保存通道失败: {err}"),
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .ok();
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => {
+                                                this.update(&mut cx, |this, cx| {
+                                                    this.log("取消保存", cx)
+                                                })
+                                                .ok();
+                                            }
+                                            Err(err) => {
+                                                this.update(&mut cx, |this, cx| {
+                                                    this.log(format!("保存对话框失败: {err:#}"), cx)
+                                                })
+                                                .ok();
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            .detach();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(0x111827))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(0xffffff))
+                            .child("写入内容（用于写读探针）"),
+                    )
+                    .child(Input::new(&text_input).w_full())
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0x9ca3af))
+                            .child("探针文件写入系统临时目录；Android 上也可测试 SAF 路径能力。"),
+                    ),
+            )
+    }
+
+    /// 渲染权限页。
+    fn render_permissions(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let perms = [
+            ("perm-notification", "通知", PermissionType::Notification),
+            ("perm-camera", "相机", PermissionType::Camera),
+            ("perm-microphone", "麦克风", PermissionType::Microphone),
+            ("perm-location", "定位", PermissionType::Location),
+            ("perm-photo", "相册/媒体库", PermissionType::PhotoLibrary),
+            (
+                "perm-accessibility",
+                "辅助功能",
+                PermissionType::Accessibility,
+            ),
+            ("perm-screen", "录屏/截屏", PermissionType::ScreenCapture),
+            ("perm-input", "输入监控", PermissionType::InputMonitoring),
+        ];
+        let mut col = div().flex().flex_col().gap(px(10.0));
+        for (id, label, perm) in perms {
+            let status = cx.check_permission(perm);
+            let status_text = permission_text(status);
+            let id_check = format!("{id}-check");
+            let id_req = format!("{id}-req");
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(0x111827))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(rgb(0xffffff))
+                            .child(label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x9ca3af))
+                            .child(format!("当前状态: {status_text}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(action_button(
+                                id_check,
+                                "检查",
+                                rgb(0x2563eb),
+                                cx.listener(move |this, _, _, cx| {
+                                    let status = cx.check_permission(perm);
+                                    this.log(
+                                        format!("{label} 权限: {}", permission_text(status)),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(action_button(
+                                id_req,
+                                "请求",
+                                rgb(0xd97706),
+                                cx.listener(move |this, _, _, cx| {
+                                    let before = cx.check_permission(perm);
+                                    cx.request_permission(perm);
+                                    let after = cx.check_permission(perm);
+                                    this.log(
+                                        format!(
+                                            "{label} 权限请求: {} -> {}",
+                                            permission_text(before),
+                                            permission_text(after)
+                                        ),
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    ),
+            );
+        }
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .flex_wrap()
+                .child(action_button(
+                    "perm-notify-send",
+                    "发通知",
+                    rgb(0x7c3aed),
+                    cx.listener(|this, _, _, cx| {
+                        match cx.show_notification("rgpui Mobile Lab", "这是一条测试通知") {
+                            Ok(()) => this.log("通知已请求发送", cx),
+                            Err(err) => this.log(format!("通知发送失败: {err:#}"), cx),
+                        }
+                    }),
+                ))
+                .child(action_button(
+                    "perm-vibrate",
+                    "振动",
+                    rgb(0x059669),
+                    cx.listener(|this, _, _, cx| {
+                        cx.vibrate(30);
+                        this.log("已请求振动 30ms", cx);
+                    }),
+                )),
+        );
+        col
+    }
+
+    /// 渲染网络页。
+    fn render_network(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let url_input = self.url_input.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div().flex().flex_col().gap(px(8.0)).p(px(12.0)).rounded(px(10.0)).bg(rgb(0x111827))
+                    .child(div().text_size(px(13.0)).text_color(rgb(0xffffff)).child("链接 / 外部应用"))
+                    .child(Input::new(&url_input).w_full())
+                    .child(div().flex().flex_row().gap(px(8.0)).flex_wrap()
+                        .child(action_button("net-open-url", "打开链接", rgb(0x2563eb), cx.listener(|this, _, _, cx| {
+                            let url = this.url_input.read(cx).value().to_string();
+                            let url = if url.trim().is_empty() { "https://example.com".to_string() } else { url };
+                            cx.open_url(&url);
+                            this.log(format!("已调用 open_url: {url}"), cx);
+                        })))
+                        .child(action_button("net-open-mail", "mailto", rgb(0x059669), cx.listener(|this, _, _, cx| {
+                            let url = "mailto:test@example.com?subject=rgpui%20mobile%20lab";
+                            cx.open_url(url);
+                            this.log(format!("已调用 open_url: {url}"), cx);
+                        }))))
+            )
+            .child(
+                div().flex().flex_col().gap(px(8.0)).p(px(12.0)).rounded(px(10.0)).bg(rgb(0x111827))
+                    .child(div().text_size(px(13.0)).text_color(rgb(0xffffff)).child("网络说明"))
+                    .child(div().text_size(px(12.0)).text_color(rgb(0x9ca3af)).child("本示例聚焦 rgpui 基础平台能力；HTTP 请求可在启用 reqwest/tokio 的业务示例中验证。这里先验证打开链接/外部应用链路。"))
+            )
+    }
+}
+
+impl Render for MobileLab {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.page;
+        let content = match page {
+            LabPage::System => self.render_system(cx).into_any_element(),
+            LabPage::Files => self.render_files(cx).into_any_element(),
+            LabPage::Permissions => self.render_permissions(cx).into_any_element(),
+            LabPage::Network => self.render_network(cx).into_any_element(),
+        };
+
+        let nav = BottomNav::new("mobile-lab-nav")
+            .items([
+                BottomNavItem::new("system", IconName::Info, "系统"),
+                BottomNavItem::new("files", IconName::Folder, "文件"),
+                BottomNavItem::new("permissions", IconName::Settings, "权限"),
+                BottomNavItem::new("network", IconName::Globe, "网络"),
+            ])
+            .selected(match page {
+                LabPage::System => "system",
+                LabPage::Files => "files",
+                LabPage::Permissions => "permissions",
+                LabPage::Network => "network",
+            })
+            .on_select(cx.listener(|this, id: &rgpui::SharedString, _, cx| {
+                this.page = match id.as_ref() {
+                    "files" => LabPage::Files,
+                    "permissions" => LabPage::Permissions,
+                    "network" => LabPage::Network,
+                    _ => LabPage::System,
+                };
+                cx.notify();
+            }));
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0x0b1220))
+            .text_color(rgb(0xffffff))
+            .child(self.render_header())
+            .child(
+                div()
+                    .id("mobile-lab-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scrollbar()
+                    .p(px(12.0))
+                    .gap(px(12.0))
+                    .child(content)
+                    .child(self.render_logs()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .child(
+                        Fab::new("mobile-lab-fab", IconName::Plus).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.log("FAB 点击：可用于快速新建/测试动作", cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(nav)
+    }
+}
+
+/// 渲染简单操作按钮。
+fn action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    color: Rgba,
+    on_click: impl Fn(&rgpui::ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .bg(color)
+        .text_color(rgb(0xffffff))
+        .text_size(px(13.0))
+        .cursor_pointer()
+        .child(label.into())
+        .on_click(move |event, window, cx| on_click(event, window, cx))
+}
+
+/// 电池状态展示文本。
+fn battery_line(battery: &BatteryStatus) -> String {
+    match battery.level_percent {
+        Some(percent) => {
+            let state = if battery.charging {
+                "充电中"
+            } else {
+                "未充电"
+            };
+            format!("电池: {percent}%（{state}）")
+        }
+        None => "电池: --".to_string(),
+    }
+}
+
+/// 网络状态展示文本。
+fn network_line(status: NetworkStatus) -> String {
+    let text = match status {
+        NetworkStatus::Connected => "已连接",
+        NetworkStatus::ConnectedBelowRequired => "已连接（受限）",
+        NetworkStatus::Disconnected => "未连接",
+    };
+    format!("网络: {text}")
+}
+
+/// 权限状态文本。
+fn permission_text(status: PermissionStatus) -> &'static str {
+    match status {
+        PermissionStatus::Granted => "已授权",
+        PermissionStatus::Denied => "已拒绝",
+        PermissionStatus::NotDetermined => "未决定/未知",
+        PermissionStatus::Unavailable => "不可用",
+    }
+}
+
+/// 打开主窗口（桌面与移动端共用）。
+pub fn open_main_window(cx: &mut App) {
+    cx.open_window(rgpui::WindowOptions::default(), |window, cx| {
+        let url_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com"));
+        let text_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入文本（剪贴板/文件探针）"));
+        cx.new(|_cx| MobileLab {
+            page: LabPage::System,
+            logs: vec!["MobileLab 已启动".to_string()],
+            url_input,
+            text_input,
+            tap_count: 0,
+            picked_dir: None,
+        })
+    })
+    .expect("打开主窗口失败");
+    cx.activate(true);
+}
+
+/// 弹出软键盘（仅 Android 真机；桌面端为空操作）。
+fn show_keyboard() {
+    #[cfg(target_os = "android")]
+    rgpui_android::show_keyboard();
+}
+
+// ── Android 入口 ─────────────────────────────────────────────────────────────
+
+/// Android 原生入口：初始化平台并运行 rgpui 应用。
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    use rgpui::Application;
+    use rgpui_android::bridge::{init_platform, install_panic_hook, shared_platform};
+
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("mobile_lab"),
+    );
+    install_panic_hook();
+    log::info!("mobile_lab: android_main entered");
+
+    let _platform = init_platform(&app);
+    let Some(shared) = shared_platform() else {
+        log::error!("mobile_lab: 全局平台未就绪");
+        return;
+    };
+    Application::with_platform(shared.into_rc()).run(|cx| {
+        open_main_window(cx);
+    });
+}
+
+// ── iOS 入口（占位） ─────────────────────────────────────────────────────────
+
+/// iOS 宿主注册入口（占位）。
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub extern "C" fn rgpui_ios_register_app() {
+    log::info!("mobile_lab: iOS 入口占位");
+}

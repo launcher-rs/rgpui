@@ -137,6 +137,17 @@ HEX/RGB 信息条；启动推流取首帧即停流，全程内存不落盘），
 `actions`（`:109`）、`show_drag_handle`（`:115`）、`close_on_backdrop_click`（`:121`）、
 `on_close`（`:127`）。
 
+**BottomNav**（`bottom_nav.rs`）：`BottomNavItem::new(id, icon, label)`、`badge(...)`；
+`BottomNav::new(id)`、`items(...)`、`selected(...)`、`on_select(fn(&SharedString, &mut Window, &mut App))`。
+用于移动端主导航（底部标签栏）。
+
+**Fab**（`fab.rs`）：`Fab::new(id, icon)`、`label(...)`、`size(FabSize::{Sm,Md,Lg})`、
+`on_click(fn(&ClickEvent, &mut Window, &mut App))`。Material 风格悬浮操作按钮。
+
+**ListTile**（`list_tile.rs`）：`ListTile::new(id, title)`、`subtitle(...)`、`leading_icon(...)`、
+`trailing_text(...)`、`trailing_icon(...)`、`on_click(fn(&ClickEvent, &mut Window, &mut App))`、
+`disabled(bool)`。移动端设置/列表行。
+
 **DrawerNavigation**（`drawer_navigation.rs`）、**AppMenu**（`components/app_menu.rs`，
 `AppMenuBar::new()` `:13`，与 `menu::AppMenuBar` 区分）、**Tree**（`rgpui::tree`，见下）。
 
