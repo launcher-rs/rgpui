@@ -406,7 +406,7 @@ pub fn list_directory(path: &std::path::Path) -> oneshot::Receiver<Result<Vec<Di
         let result = if path_str.starts_with("content://") {
             list_content_uri_children(&path_str).map_err(anyhow::Error::msg)
         } else {
-            rgpui::local_list_directory(&path).map_err(|e| e.to_string())
+            rgpui::local_list_directory(&path).map_err(anyhow::Error::msg)
         };
         let _ = sender.send(result.map_err(anyhow::Error::msg));
     });
@@ -457,7 +457,7 @@ fn list_content_uri_children(uri: &str) -> std::result::Result<Vec<DirectoryEntr
                 continue;
             }
             entries.push(DirectoryEntry {
-                path: PickedPath::local(PathBuf::from(child_uri)),
+                path: rgpui::PickedPath::local(std::path::PathBuf::from(child_uri)),
                 name,
                 is_dir,
             });
@@ -477,7 +477,7 @@ pub fn read_file(path: &std::path::Path) -> oneshot::Receiver<Result<Vec<u8>>> {
         let result = if path_str.starts_with("content://") {
             read_content_uri(&path_str).map_err(anyhow::Error::msg)
         } else {
-            std::fs::read(&path).map_err(|e| e.to_string())
+            std::fs::read(&path).map_err(anyhow::Error::msg)
         };
         let _ = sender.send(result.map_err(anyhow::Error::msg));
     });
@@ -528,7 +528,7 @@ pub fn write_file(path: &std::path::Path, contents: Vec<u8>) -> oneshot::Receive
         let result = if path_str.starts_with("content://") {
             write_content_uri(&path_str, &contents).map_err(anyhow::Error::msg)
         } else {
-            std::fs::write(&path, &contents).map_err(|e| e.to_string())
+            std::fs::write(&path, &contents).map_err(anyhow::Error::msg)
         };
         let _ = sender.send(result.map_err(anyhow::Error::msg));
     });
