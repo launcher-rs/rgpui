@@ -5435,9 +5435,7 @@ impl Window {
     /// 拿不到元素路径时（例如平台注入的临时元素）才退化回帧内递增序号。
     fn allocate_hitbox_id(&mut self) -> HitboxId {
         if !self.element_id_stack.is_empty() {
-            let mut hasher = FxBuildHasher::default().build_hasher();
-            self.element_id_stack.hash(&mut hasher);
-            let path_hash = hasher.finish();
+            let path_hash = FxBuildHasher.hash_one(&self.element_id_stack);
             let occurrence = self.hitbox_id_occurrences.entry(path_hash).or_insert(0);
             let id = HitboxId::from_path_hash(path_hash, *occurrence);
             *occurrence += 1;
