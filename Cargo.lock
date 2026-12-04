@@ -3228,6 +3228,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hot_reload"
+version = "0.1.0"
+dependencies = [
+ "hot_reload_abi",
+ "libloading",
+ "rgpui",
+ "rgpui-platform",
+]
+
+[[package]]
+name = "hot_reload_abi"
+version = "0.1.0"
+
+[[package]]
+name = "hot_reload_view"
+version = "0.1.0"
+dependencies = [
+ "hot_reload_abi",
+]
+
+[[package]]
 name = "html5ever"
 version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

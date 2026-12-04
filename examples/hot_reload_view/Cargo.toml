@@ -1,0 +1,15 @@
+[package]
+name = "hot_reload_view"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+hot_reload_abi = { path = "../hot_reload_abi" }
+
+[lints]
+workspace = true

@@ -19,6 +19,9 @@ members = [
     # examples（显式列出：image_showcase 仅保留共享资产，不是 crate）
     "examples/desktop_pet",
     "examples/desktop_pet_3d",
+    "examples/hot_reload",
+    "examples/hot_reload_abi",
+    "examples/hot_reload_view",
     "examples/rgpui_story",
     "examples/rgpui_term_basic",
     "examples/rgpui_term_integration",
