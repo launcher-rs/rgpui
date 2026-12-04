@@ -206,6 +206,25 @@ impl AsyncApp {
         self.app().borrow().list_directory(path)
     }
 
+    /// 打开文件选择对话框，返回用户选择的路径列表。
+    pub fn prompt_for_paths(
+        &self,
+        options: crate::PathPromptOptions,
+    ) -> oneshot::Receiver<anyhow::Result<Option<Vec<crate::PickedPath>>>> {
+        self.app().borrow().prompt_for_paths(options)
+    }
+
+    /// 打开文件保存对话框，返回用户指定的保存目标。
+    pub fn prompt_for_new_path(
+        &self,
+        directory: &std::path::Path,
+        suggested_name: Option<&str>,
+    ) -> oneshot::Receiver<anyhow::Result<Option<crate::SavePath>>> {
+        self.app()
+            .borrow()
+            .prompt_for_new_path(directory, suggested_name)
+    }
+
     /// 获取可用于在后台生成 future 的执行器。
     pub fn background_executor(&self) -> &BackgroundExecutor {
         &self.background_executor
