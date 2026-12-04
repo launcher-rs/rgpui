@@ -9,15 +9,178 @@
 | 子系统 | 模块 | 关键类型 |
 |--------|------|----------|
 | 滚动 | `elements/scroll/` | `Scrollable`、`Scrollbar`、`scrollable()`、`ScrollHandle` |
-| 基础元素 | `elements/` | `Button`、`Checkbox`、`Radio`、`Switch`、`Slider`、`Spinner`、`Skeleton`、`Badge`、`Tag`、`Separator`、`Kbd`、`Tooltip`、`Icon` |
+| 基础元素 | `elements/` | `Button`、`Checkbox`、`Radio`、`Switch`、`Slider`、`Spinner`、`Skeleton`、`Badge`、`Tag`、`Avatar`、`Separator`、`Kbd`、`Tooltip`、`Icon` |
+| 状态与容器 | `elements/` / `components/` | `Card`、`Alert`、`EmptyState`、`Timeline`、`DescriptionList`、`GroupBox`、`ExpandableCard` |
 | 表单 | `form/` | `Form`、`Field`、`FieldBuilder`、`v_form`/`h_form`/`field` |
-| 输入 | `input_ui/` | `Input`、`MaskedInput`、`NumberInput`、`PasswordInput`、`TextArea` |
-| 菜单 | `menu/` | `PopupMenu`、`ContextMenu`、`DropdownMenu`、`HoverCard`、`Notification`、`Toast` |
-| 对话框 | `dialog/` | `Dialog`、`AlertDialog`、`DialogHeader/Content/Footer/Title/Description` |
-| 列表 | `list/` | `List`、`VirtualList`、`ListDelegate`、`ListState` |
+| 输入 | `input_ui/` / `components/` | `Input`、`MaskedInput`、`NumberInput`、`PasswordInput`、`TextArea`、`Select`、`Combobox`、`OtpInput`、`TagInput`、`DatePicker` |
+| 菜单 | `menu/` | `PopupMenu`、`ContextMenu`、`DropdownMenu`、`Popover`、`HoverCard`、`Notification`、`Toast` |
+| 对话框与浮层 | `dialog/` / `components/` | `Dialog`、`AlertDialog`、`Drawer`、`BottomSheet`、`Spotlight`、`CommandPalette` |
+| 列表 | `list/` / `elements/` | `List`、`VirtualList`、`UniformList`、`ListDelegate`、`ListState`、`SortableList` |
 | 表格 | `table/` | `Table`、`DataTable`、`Column`、`TableState`、`TableHeader/Body/Footer/Row/Head/Cell/Caption` |
-| 标签页 | `tabs/` | `Tab`、`TabBar`、`TabVariant`、`Accordion`、`AccordionItem`、`Collapsible` |
+| 标签页 | `tabs/` | `Tab`、`TabBar`、`TabVariant`、`Tabs`、`Accordion`、`AccordionItem`、`Collapsible` |
+| 导航 | `components/` | `Sidebar`、`Backstage`、`TaskPane`、`StatusBar`、`Breadcrumb`、`Steps`、`Pagination`、`SegmentedNav` |
 | 标题栏 | `title_bar/` | `TitleBar`、`WindowBorder`、`window_paddings()` |
+| 数据与扩展 | `components/` | `Charts`、`QRCode`、`Markdown`、`Mermaid`、`ColorPicker`、`ImageViewer`、`SplitPane`、`DockArea` |
+
+## 交互组件文档原型
+
+`docs/rgpui-docs/` 是一个独立 crate：它用 rgpui 自己渲染文档，左侧是目录，右侧是
+「说明 + 实时预览 + 用法代码」。同一套代码可以跑桌面，也可以编译成 WASM 在浏览器运行。
+
+![rgpui 交互文档原型](images/docs-overview.png)
+
+每个组件页都有样式页签。点击不同样式，下面的预览和代码会一起切换；这比静态截图更容易
+记住「这个组件有哪些变体、对应 API 怎么写」。用法代码块右上角有复制按钮，点击后写入
+剪贴板并短暂显示对勾，不需要在 canvas 文本里手动选中。
+
+![点击样式页签后，预览和代码同步切换](images/docs-component-variants.png)
+
+线上入口：[交互组件文档](docs/)（与 mdBook 共存，部署在 `/docs/`）。本地运行：
+
+```bash
+cd docs/rgpui-docs
+cargo +stable run     # 桌面
+trunk serve           # 浏览器 / WASM
+```
+
+WASM 默认启用 `rgpui-dom` 纯 DOM 模式：由浏览器绘制文本，正文可以直接拖选复制，
+不需要额外 URL 参数。桌面版仍走 canvas，不受影响；DOM 模式受后端 v1 的元素覆盖范围限制。
+
+当前原型一共 70+ 个页面。顶部有五个横向 tab：**文档 / 基础组件 / 扩展组件 / 常用功能 / 技能索引**，
+每个 tab 决定侧栏显示哪些分类：
+
+| 顶层 tab | 侧栏分类 |
+| --- | --- |
+| 文档 | 开始、框架指南、参考 |
+| 基础组件 | 基础组件、输入与导航、数据与输入、布局与内容 |
+| 扩展组件 | gpui-kit 对照、进阶组件 |
+| 常用功能 | 常用功能 |
+| 技能索引 | 技能参考（初始化与注册 + 8 个专题，摘要对应 54 篇技能参考） |
+
+这样目录不会随页面增长而无限拉长；新增一组文档只需在 `docs/rgpui-docs/src/main.rs`
+的 `TOP_TABS` 加一行映射。除常用组件外，还包括 Icon、Progress、Rating、
+GroupBox、BottomSheet、Menu、Carousel、Diff、Dock、Questionnaire、Upload、ImageViewer 等独立页面；
+表格、OTP/TagInput/HotkeyInput、DatePicker/ColorPicker、SearchPanel、Timeline、
+DescriptionList、EmptyState、Mermaid、SplitPane、Toast/Notification、Charts/QRCode 也都有演示。
+进阶组件部分补齐了 Tree、Form、Resizable、Scrollable、Grid、Chat、SortableList、Motion
+和 Spotlight，以及底层动画原语页「动画 Animation」（Animation / 预设缓动 / Transition /
+Spring）。「常用功能」部分按任务组织主题切换、快捷键、通知中心、配置持久化、一键复制、
+命令面板和手势识别，详见 [常用功能](11-common-features.md)。
+
+**内置演示图片**：ImageViewer 页面配了 3 张 SVG 演示图（横版 1200×800、竖版 900×1200、
+网格 1000×700），通过 `demo_assets.rs` 的 `include_bytes!` 编进程序并用 `with_assets`
+注册，桌面和 WASM 都不依赖外网。用自己的图片时替换 `assets/images/` 下的文件并更新
+`ImageItem::new("images/demo-N.svg")` 即可；控制条的前后按钮和底部缩略图可直接点击切换。
+
+**浮层组件的布局要求**：BottomSheet 和 ImageViewer 内部用 `absolute + inset_0`，
+必须挂在窗口根层（`size_full` 且无滚动的容器），不能嵌在侧栏的内容滚动区里——
+否则会相对滚动容器定位，出现「只剩一条细线」或错位。交互原型把这类浮层统一放在
+根视图层渲染，页面按钮只切换开关；可复制代码里保留了这个写法。
+
+**预构造页面的动效**：文档站启动时一次性构造所有页面，打字机/倒计时若只在构造时
+启动，用户切到该页时早已播完。Motion 页改为「首次渲染该页签时才启动动画」，并提供
+重新播放按钮。Spotlight 的光斑只在 mousemove 时出现，静态截图看不到属正常现象。
+
+**逐页验证入口**：桌面端用 `RGPUI_DOCS_PAGE="页面标题" cargo run`；浏览器用
+`http://localhost:8081/?page=<页面标题>`（需 URL 编码）。自动化测试可用 Chrome CDP
+逐页打开并抓 console：先确认没有 panic，再在有 GPU 的真实浏览器里验证渲染与交互。
+本地预览流程：`trunk build --release --dist dist-local --public-url /` 后
+`python -m http.server 8081 --bind 127.0.0.1 --directory dist-local`。
+「扩展组件」tab 下的「gpui-kit 对照」分类，页面标题和 gpui-kit 官网的组件名保持一致，方便逐项查找。
+它和本章的静态清单互为补充：静态清单适合搜索与 AI 索引，交互原型适合「看一眼想起来」。
+
+## 与 gpui-kit 组件目录对照
+
+[gpui-kit 的组件目录](https://gpui-kit.com/component/)按 Basic / Form / Layout / Advanced
+四类组织。为了方便从 gpui-kit 迁移或对照，这里按同样的分类列出 rgpui 的对应组件；
+「交互页」一列指在 `docs/rgpui-docs/` 中有独立或分组演示页的组件。
+
+### Basic Components
+
+| gpui-kit | rgpui 对应 | 交互页 |
+|----------|------------|--------|
+| Accordion / Collapsible | `Accordion` / `Collapsible` / `AnimatedCollapsible` | 标签与折叠 |
+| Alert | `Alert` | 卡片与提示 |
+| Attachment | `UploadState` | 上传 |
+| Avatar | `Avatar` | 徽标头像与分隔 |
+| Badge | `Badge` | 徽标头像与分隔 |
+| Bubble / Message / MessageScroller | `Bubble` / `MessageScroller` / `ChatView` | 聊天消息 Chat |
+| Button | `Button` | 按钮 |
+| Checkbox | `Checkbox` | 选择控件 |
+| DropdownButton | `Button::dropdown_menu` / `DropdownMenu` | 菜单 |
+| Icon | `Icon` / `IconName` | Icon 图标 |
+| Image | `img()` / `ImageViewer` | 图片查看器 |
+| Kbd | `Kbd` | 徽标头像与分隔 |
+| Label | `Label` | 切换与标签 |
+| Marker | `chat::marker::Marker`（会话分隔） | — |
+| Pagination | `Pagination` | 导航组件 |
+| Progress | `AnimatedProgress` | 进度 Progress |
+| Questionnaire | `Questionnaire` | 问卷 |
+| Radio | `Radio` / `RadioGroup` | 选择控件 |
+| Rating | `Rate` | 评分 Rating |
+| Skeleton | `Skeleton` | 加载与占位 |
+| Slider | `Slider` / `SliderState` | 滑块 Slider |
+| Spinner | `Spinner` | 加载与占位 |
+| Stepper | `Steps` | 导航组件 |
+| Switch | `Switch` | 选择控件 |
+| Tag | `Tag` | 徽标头像与分隔 |
+| TextView | `Markdown` / `MermaidDiagram` | 内容展示 |
+| Toggle | `Toggle` / `ToggleGroup` | 切换与标签 |
+| Tooltip | `Tooltip` | 浮层提示 |
+
+### Form Components
+
+| gpui-kit | rgpui 对应 | 交互页 |
+|----------|------------|--------|
+| Input / Textarea | `Input` / `TextArea` | 输入框 Input |
+| Editor | `input_ui::editor::Editor` / `EditorInput` | —（源码级组件，未做文档页） |
+| Select / Combobox | `Select` / `Combobox` | 输入框 Input |
+| NumberInput | `NumberInput` | 输入框 Input |
+| DatePicker | `DatePickerState` | 日期与颜色 |
+| TimeField | —（可用 `Input` + 掩码自行组合） | — |
+| OtpInput | `OTPInput` | 输入增强 |
+| Speech | — | — |
+| ColorPicker | `ColorPickerState` | 日期与颜色 |
+| Form | `Form` / `Field` | 表单 Form |
+
+### Layout Components
+
+| gpui-kit | rgpui 对应 | 交互页 |
+|----------|------------|--------|
+| DescriptionList | `DescriptionList` | 内容展示 |
+| GroupBox | `GroupBox` | 分组框 GroupBox |
+| Root / Theme | `Theme::global_mut` / `init_all` | 快速开始 |
+| Dialog | `Dialog` / `AlertDialog` | 对话框 Dialog |
+| Notification | `Notification` / `Toast` | 通知与吐司 |
+| Popover | `Popover` | 浮层提示 |
+| Resizable | `ResizablePanelGroup` / `SplitPane` | 可调整分栏 Resizable、布局分栏 |
+| Scrollable | `ScrollableElement` / `overflow_y_scroll()` | 滚动容器 Scrollable |
+| Sheet | `BottomSheet` | 底部抽屉 Sheet |
+| Sidebar | `Sidebar` | 导航组件 |
+| StatusBar | `StatusBar` | 导航组件 |
+| Toolbar | `MiniToolbar`（需 `ribbon` feature） | — |
+
+### Advanced Components
+
+| gpui-kit | rgpui 对应 | 交互页 |
+|----------|------------|--------|
+| Diff | `DiffView` / `DiffState`（需 `diff` feature） | 差异 Diff |
+| Calendar | `DatePickerState` | 日期与颜色 |
+| Carousel | `Carousel` / `CarouselState` | 轮播 Carousel |
+| Command | `CommandPalette` | 搜索面板 |
+| Chart | `components::charts` | 图表与二维码 |
+| List / VirtualList | `List` / `VirtualList` | 列表与虚拟列表 |
+| Menu | `PopupMenu` / `DropdownMenu` / `ContextMenu` | 菜单 Menu |
+| DataTable | `DataTable` | 表格 Table |
+| Dock | `DockArea` / `DockAreaState` | 停靠布局 Dock |
+| GridLayout | `grid()` / `grid_cols()`（静态网格） | 网格布局 Grid |
+| Tabs | `TabBar` / `Tabs` | 标签与折叠 |
+| Tree | `Tree` / `TreeState` / `TreeItem` | 树 Tree |
+| Settings | `Theme` / `ConfigStore`（无专用设置页组件） | — |
+
+「—」表示 rgpui 当前没有直接对应实现，或交互原型暂未覆盖。例如 TimeField / Speech /
+Settings 没有对应的独立组件；GridLayout 只提供静态网格原语，可拖拽网格请用 DockArea。这份表和组件速查章节
+（`10-component-picker.md`）用途不同：这里按库对齐，速查章节按「我想做 X」组织。
 
 ## 预导入（prelude）
 

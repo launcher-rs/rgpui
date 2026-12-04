@@ -15,8 +15,8 @@ use std::sync::Arc;
 use crate::ScrollHandle;
 use crate::collections::{FxHashMap, FxHashSet};
 use crate::{
-    BorderStyle, Bounds, CursorStyle, ElementId, FontStyle, FontWeight, GlobalElementId, Hsla,
-    Pixels, Point, SharedString, TextAlign, WhiteSpace,
+    BorderStyle, Bounds, CursorStyle, Edges, ElementId, FontStyle, FontWeight, GlobalElementId,
+    Hsla, Pixels, Point, SharedString, TextAlign, WhiteSpace,
 };
 
 /// 内部不变量：值为 `None` 说明前提被破坏（DOM 栈为空、origins 与栈不平行等），
@@ -111,6 +111,22 @@ pub enum DomPosition {
     Relative,
 }
 
+/// DOM 图片适配方式（对应 CSS `object-fit`）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DomObjectFit {
+    /// 拉伸填充。
+    Fill,
+    /// 等比缩放以完整显示。
+    #[default]
+    Contain,
+    /// 等比缩放以铺满容器。
+    Cover,
+    /// 仅在图片大于容器时缩小。
+    ScaleDown,
+    /// 保持原始尺寸。
+    None,
+}
+
 /// DOM 文本装饰线（对应 CSS `text-decoration-line`）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DomTextDecoration {
@@ -151,8 +167,10 @@ pub struct DomStyle {
     pub border_radius: Option<Pixels>,
     /// 边框颜色。
     pub border_color: Option<Hsla>,
-    /// 边框宽度（统一四条边，v1 不支持逐边宽度）。
+    /// 兼容旧调用方的统一边框宽度；新代码应优先使用 `border_widths`。
     pub border_width: Option<Pixels>,
+    /// 逐边边框宽度（对应 CSS `border-width` 四值语法）。
+    pub border_widths: Edges<Pixels>,
     /// 边框样式（solid/dashed，v1 仅映射这两种）。
     pub border_style: Option<BorderStyle>,
     /// 盒阴影列表。
@@ -179,6 +197,8 @@ pub struct DomStyle {
     pub cursor: Option<CursorStyle>,
     /// 不透明度。
     pub opacity: Option<f32>,
+    /// 图片适配方式。
+    pub object_fit: Option<DomObjectFit>,
     /// z 轴层级（paint 顺序，由构建器填充）。
     pub z_index: u32,
 }
@@ -720,5 +740,332 @@ mod tests {
         assert_eq!(root_children, &vec![div_a.clone()]);
         let a_children = tree.children.get(&div_a).unwrap();
         assert_eq!(a_children, &vec![div_b]);
+    }
+}
+
+/// DOM 层输出的端到端断言：真实渲染一帧，检查交付给平台的 DOM 树。
+///
+/// 覆盖两处曾经「DOM 模式下失效」的行为：
+/// - 文本颜色继承（父 `div().text_color()` 必须作用到子文本 `<span>`）；
+/// - `svg()`/图标必须产出可加载的 `<img>`，且 `currentColor` 已被替换。
+#[cfg(all(test, feature = "dom-backend"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // 测试断言：失败时应立即指出渲染前提或 DOM 输出不成立
+mod dom_layer_tests {
+    use super::DomNodeKind;
+    use crate::{
+        AppContext as _, Context, IntoElement, ParentElement, Render, Styled, TestAppContext,
+        Window, div, px, svg,
+    };
+
+    /// 一个带 `currentColor` 的极简图标。
+    const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 4h16v16H4z"/></svg>"#;
+
+    struct Probe;
+
+    impl Render for Probe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                // 父级设色，子 div 不再设色：子文本必须继承这个颜色。
+                .text_color(crate::blue())
+                .child(div().child("inherited"))
+                .child(
+                    svg()
+                        .data(ICON_SVG.as_bytes())
+                        .size(px(16.0))
+                        .text_color(crate::white()),
+                )
+        }
+    }
+
+    fn base64_decode(input: &str) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::new();
+        let mut buf = 0u32;
+        let mut bits = 0u32;
+        for byte in input.bytes() {
+            if byte == b'=' {
+                break;
+            }
+            let Some(idx) = TABLE.iter().position(|b| *b == byte) else {
+                continue;
+            };
+            buf = (buf << 6) | idx as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dom_tree_carries_inherited_text_color_and_svg_images() {
+        let mut test_app = TestAppContext::single();
+        let window = test_app.add_window(|_, _| Probe);
+        let any_window = window.into();
+
+        test_app
+            .update_window(any_window, |_, window, cx| {
+                // 桌面测试窗口默认不启用 DOM 层，这里手动打开收集。
+                window.dom_builder = Some(crate::DomTreeBuilder::new());
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+
+        let tree = test_app
+            .test_window(any_window)
+            .last_dom_tree()
+            .expect("一帧绘制后应交付 DOM 树");
+
+        let mut text_color = None;
+        let mut svg_src = None;
+        for node in tree.nodes.values() {
+            match &node.kind {
+                DomNodeKind::Text { text } if text.as_ref() == "inherited" => {
+                    text_color = node.style.color;
+                }
+                DomNodeKind::Element {
+                    tag: "img", attrs, ..
+                } => {
+                    svg_src = attrs
+                        .iter()
+                        .find(|(name, _)| name == "src")
+                        .map(|(_, value)| value.clone());
+                }
+                _ => {}
+            }
+        }
+
+        // 文本继承父级颜色（动画卡片「黑底黑字」的根因回归测试）。
+        assert_eq!(text_color, Some(crate::blue()));
+
+        // SVG 变成 data URI 的 `<img>`，且 currentColor 已替换成实际颜色。
+        let src = svg_src.expect("svg() 应产出 <img> 节点");
+        let payload = src
+            .strip_prefix("data:image/svg+xml;base64,")
+            .expect("svg 应编码为 base64 data URI");
+        let decoded = String::from_utf8(base64_decode(payload)).expect("SVG 应为 UTF-8");
+        assert!(decoded.contains("stroke=\"rgba(255,255,255,1)\""));
+        assert!(!decoded.contains("currentColor"));
+    }
+}
+
+/// 滚动容器的 DOM 同步回归测试。
+///
+/// 背景：竖向导航（`overflow_y_scroll` + `track_scroll`）滚到底部会「自动回弹」。
+/// 这里断言浏览器原生滚动同步回来的偏移不会在下一帧被 `clamp_scroll_position`
+/// 或 `scroll_to_active_item` 拉回去。
+#[cfg(all(test, feature = "dom-backend"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // 测试断言：失败时应立即指出渲染前提或滚动同步不成立
+mod dom_scroll_tests {
+    use crate::{
+        AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement, Render,
+        ScrollHandle, StatefulInteractiveElement as _, Styled, TestAppContext, Window, div, px,
+        v_flex,
+    };
+
+    const ITEM_HEIGHT: f32 = 40.0;
+    const ITEM_COUNT: usize = 20;
+    const VIEWPORT_HEIGHT: f32 = 100.0;
+
+    struct ScrollProbe {
+        handle: ScrollHandle,
+    }
+
+    impl Render for ScrollProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .id("scroll-list")
+                .h(px(VIEWPORT_HEIGHT))
+                .overflow_y_scroll()
+                .track_scroll(&self.handle)
+                .children((0..ITEM_COUNT).map(|ix| {
+                    div()
+                        .flex_shrink_0()
+                        .h(px(ITEM_HEIGHT))
+                        .child(format!("item-{ix}"))
+                }))
+        }
+    }
+
+    fn draw(test_app: &mut TestAppContext, window: crate::AnyWindowHandle) {
+        test_app
+            .update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn native_scroll_offset_survives_next_frame() {
+        let mut test_app = TestAppContext::single();
+        // `update_window` 只给到 `AnyView`，因此测试侧保留一份共享的 handle。
+        let handle = ScrollHandle::new();
+        let probe_handle = handle.clone();
+        let window = test_app.add_window(move |_, _| ScrollProbe {
+            handle: probe_handle,
+        });
+        let any_window = window.into();
+
+        test_app
+            .update_window(any_window, |_, window, _| {
+                window.dom_builder = Some(crate::DomTreeBuilder::new());
+            })
+            .unwrap();
+
+        draw(&mut test_app, any_window);
+
+        // 布局给出正确的可滚动范围：内容 800 - 视口 100。
+        let max = handle.max_offset();
+        assert_eq!(max.y, px(ITEM_HEIGHT * ITEM_COUNT as f32 - VIEWPORT_HEIGHT));
+
+        // 模拟浏览器原生滚动到底部附近：DOM 层回传 (key 链, scrollLeft, scrollTop)。
+        let keys = test_app
+            .update_window(any_window, |_, window, _| {
+                window
+                    .rendered_frame
+                    .dom_scroll_handles
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert!(!keys.is_empty(), "可滚动容器应登记 ScrollHandle");
+        test_app
+            .update_window(any_window, |_, window, _| {
+                window.dispatch_dom_scroll(keys, 0.0, 320.0);
+            })
+            .unwrap();
+
+        // 回写后下一帧不得把偏移拉回（回弹）。
+        draw(&mut test_app, any_window);
+        assert_eq!(handle.offset().y, px(-320.0), "原生滚动位置被下一帧拉回了");
+    }
+
+    /// DOM 模式下浏览器是滚动位置的权威：即使浏览器允许的位置超出 Taffy 估算的
+    /// `max_offset`（padding/子像素/绝对定位都会让两者对不上），也不能 clamp 回来。
+    ///
+    /// 修复前这里会被 `clamp_scroll_position` 拉回 700，用户看到的就是「滚到底部自动回弹」。
+    #[test]
+    fn dom_mode_keeps_browser_scroll_beyond_estimated_max() {
+        let mut test_app = TestAppContext::single();
+        let handle = ScrollHandle::new();
+        let probe_handle = handle.clone();
+        let window = test_app.add_window(move |_, _| ScrollProbe {
+            handle: probe_handle,
+        });
+        let any_window = window.into();
+
+        test_app
+            .update_window(any_window, |_, window, _| {
+                window.dom_builder = Some(crate::DomTreeBuilder::new());
+            })
+            .unwrap();
+        draw(&mut test_app, any_window);
+
+        let keys = test_app
+            .update_window(any_window, |_, window, _| {
+                window
+                    .rendered_frame
+                    .dom_scroll_handles
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        test_app
+            .update_window(any_window, |_, window, _| {
+                // 比估算的 700 多滚 20px（浏览器 scrollHeight 更大）。
+                window.dispatch_dom_scroll(keys, 0.0, 720.0);
+            })
+            .unwrap();
+
+        draw(&mut test_app, any_window);
+        assert_eq!(
+            handle.offset().y,
+            px(-720.0),
+            "DOM 模式下不应按估算的 max_offset 回拉浏览器滚动位置"
+        );
+    }
+
+    /// 原生滚动不得产生「写回 DOM」的请求。
+    ///
+    /// 浏览器 `scroll` 事件是异步的：若原生滚动也置位写回请求，重绘时就会用上一帧
+    /// 的偏移覆盖浏览器刚滚到的位置，表现为滚动被拉回。
+    #[test]
+    fn native_scroll_does_not_request_dom_write() {
+        let mut test_app = TestAppContext::single();
+        let handle = ScrollHandle::new();
+        let probe_handle = handle.clone();
+        let window = test_app.add_window(move |_, _| ScrollProbe {
+            handle: probe_handle,
+        });
+        let any_window = window.into();
+
+        test_app
+            .update_window(any_window, |_, window, _| {
+                window.dom_builder = Some(crate::DomTreeBuilder::new());
+            })
+            .unwrap();
+        draw(&mut test_app, any_window);
+        // 首帧的初始化写回已消费掉。
+        assert!(handle.take_dom_scroll_request().is_none());
+
+        let keys = test_app
+            .update_window(any_window, |_, window, _| {
+                window
+                    .rendered_frame
+                    .dom_scroll_handles
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        test_app
+            .update_window(any_window, |_, window, _| {
+                window.dispatch_dom_scroll(keys, 0.0, 300.0);
+            })
+            .unwrap();
+
+        assert!(
+            handle.take_dom_scroll_request().is_none(),
+            "原生滚动不应请求写回 DOM"
+        );
+        draw(&mut test_app, any_window);
+        assert_eq!(handle.offset().y, px(-300.0));
+    }
+
+    /// 程序化滚动（`request_offset`）必须请求写回 DOM。
+    #[test]
+    fn programmatic_scroll_requests_dom_write() {
+        let mut test_app = TestAppContext::single();
+        let handle = ScrollHandle::new();
+        let probe_handle = handle.clone();
+        let window = test_app.add_window(move |_, _| ScrollProbe {
+            handle: probe_handle,
+        });
+        let any_window = window.into();
+
+        test_app
+            .update_window(any_window, |_, window, _| {
+                window.dom_builder = Some(crate::DomTreeBuilder::new());
+            })
+            .unwrap();
+        draw(&mut test_app, any_window);
+        handle.take_dom_scroll_request();
+
+        handle.request_offset(crate::point(px(0.0), px(-120.0)));
+        assert_eq!(
+            handle.take_dom_scroll_request(),
+            Some(crate::point(px(0.0), px(-120.0)))
+        );
+
+        draw(&mut test_app, any_window);
+        assert_eq!(handle.offset().y, px(-120.0), "程序化滚动应落地到 offset");
     }
 }

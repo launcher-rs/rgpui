@@ -1,12 +1,19 @@
 //! 滚动物理模型：处理滚动惯性（动量）、减速度与越界回弹（overscroll）。
+//!
+//! `tick(dt)` 以秒为单位推进，内部按最多 1/60 秒拆成子步；衰减按
+//! `deceleration^(dt * 60)` 换算，与历史逐帧版本一致且换帧率不改变轨迹。
+
+/// 单次 `tick` 最多拆出的子步数：覆盖约 267ms 的常见掉帧，再长的间隔用
+/// 加长子步的解析推进兜底，避免后台切回时循环爆炸。
+const MAX_TICK_SUBSTEPS: usize = 16;
 
 /// 滚动物理状态机。
 ///
 /// 提供滚动位置跟踪、惯性滑动（fling）衰减、边界钳制与越界回弹能力。
-/// 以帧为单位的 `tick` 驱动，返回是否仍在运动。
+/// 由 `tick(dt)` 按经过的秒数驱动，返回是否仍在运动。
 #[derive(Clone, Debug)]
 pub struct ScrollPhysics {
-    /// 当前速度（像素/帧的等效比例）。
+    /// 当前速度（60fps 下的像素/帧等效比例；`tick` 按秒换算）。
     velocity: f32,
     /// 当前滚动位置。
     position: f32,
@@ -96,16 +103,47 @@ impl ScrollPhysics {
         }
     }
 
-    /// 推进一帧物理模拟，返回是否仍在运动。
+    /// 按经过的秒数推进物理模拟，返回是否仍在运动。
     ///
-    /// 处理速度衰减、位移累计以及越界回弹或边界钳制。
+    /// 把 `dt` 拆成不超过 1/60 秒的子步，逐子步做解析推进。这样 60fps 下
+    /// 与旧版逐帧实现等价，掉帧时也不会把「动量位移」和「回弹」各算一次而
+    /// 冲出边界；子步内用指数衰减和等比数列求和保持轨迹连续：
+    ///
+    /// - `decay = deceleration^frames`
+    /// - `位移 = v * deceleration * (1 - decay) / (1 - deceleration)`
+    ///
+    /// 越界回弹同理：`resistance` 与速度减半都按 `frames` 指数换算。
+    /// `dt <= 0` 时不推进，仅保留当前运动状态。
     pub fn tick(&mut self, dt: f32) -> bool {
         if !self.momentum_enabled && !self.is_overscrolled() {
             return false;
         }
+        if dt <= 0.0 {
+            return self.velocity.abs() > 0.5 || self.is_overscrolled();
+        }
 
-        self.velocity *= self.deceleration;
-        self.position += self.velocity * dt * 60.0;
+        let frames = dt * 60.0;
+        let steps = (frames.ceil() as usize).clamp(1, MAX_TICK_SUBSTEPS);
+        let step_dt = dt / steps as f32;
+        for _ in 0..steps {
+            self.tick_step(step_dt);
+        }
+
+        self.velocity.abs() > 0.5 || self.is_overscrolled()
+    }
+
+    /// 推进一个子步；`dt` 单位为秒。
+    fn tick_step(&mut self, dt: f32) {
+        let frames = dt * 60.0;
+        let decay = self.deceleration.powf(frames);
+        // 位移用等比数列求和：60fps 单帧时正好退化为 `velocity * deceleration`。
+        let displacement =
+            self.velocity * self.deceleration * (1.0 - decay) / (1.0 - self.deceleration);
+        self.position += displacement;
+        self.velocity *= decay;
+
+        let resistance = 1.0 - (1.0 - self.overscroll_resistance).powf(frames);
+        let velocity_keep = 0.5_f32.powf(frames);
 
         if self.overscroll_enabled {
             if self.position < self.min_bound {
@@ -115,8 +153,8 @@ impl ScrollPhysics {
                     self.position = self.min_bound;
                     self.velocity = 0.0;
                 } else {
-                    self.position += overshoot * self.overscroll_resistance;
-                    self.velocity *= 0.5;
+                    self.position += overshoot * resistance;
+                    self.velocity *= velocity_keep;
                 }
             }
             if self.position > self.max_bound {
@@ -125,8 +163,8 @@ impl ScrollPhysics {
                     self.position = self.max_bound;
                     self.velocity = 0.0;
                 } else {
-                    self.position -= overshoot * self.overscroll_resistance;
-                    self.velocity *= 0.5;
+                    self.position -= overshoot * resistance;
+                    self.velocity *= velocity_keep;
                 }
             }
         } else {
@@ -135,8 +173,6 @@ impl ScrollPhysics {
                 self.velocity = 0.0;
             }
         }
-
-        self.velocity.abs() > 0.5 || self.is_overscrolled()
     }
 
     /// 返回当前滚动位置。
@@ -236,5 +272,90 @@ mod tests {
         physics.scroll_to(500.0);
         assert_eq!(physics.position(), 100.0);
         assert_eq!(physics.velocity(), 0.0);
+    }
+
+    #[test]
+    fn tick_at_60fps_matches_legacy_discrete_step() {
+        let mut physics = ScrollPhysics::new()
+            .with_bounds(0.0, f32::MAX)
+            .overscroll(false);
+        physics.fling(50.0);
+        assert!(physics.tick(1.0 / 60.0));
+        assert!(
+            (physics.position() - 47.5).abs() < 1e-4,
+            "60fps 单帧位移应与旧版一致"
+        );
+        assert!(
+            (physics.velocity() - 47.5).abs() < 1e-4,
+            "60fps 单帧速度应与旧版一致"
+        );
+    }
+
+    #[test]
+    fn tick_is_frame_rate_independent() {
+        fn run(dt: f32, frames: usize) -> (f32, f32) {
+            let mut physics = ScrollPhysics::new()
+                .with_bounds(0.0, f32::MAX)
+                .overscroll(false);
+            physics.fling(50.0);
+            for _ in 0..frames {
+                physics.tick(dt);
+            }
+            (physics.position(), physics.velocity())
+        }
+
+        let (pos_60, vel_60) = run(1.0 / 60.0, 120);
+        let (pos_30, vel_30) = run(1.0 / 30.0, 60);
+        assert!(
+            (pos_60 - pos_30).abs() < 1e-3,
+            "同样 2 秒，30fps 与 60fps 位移应一致：{pos_60} vs {pos_30}"
+        );
+        assert!(
+            (vel_60 - vel_30).abs() < 1e-3,
+            "同样 2 秒，30fps 与 60fps 速度应一致：{vel_60} vs {vel_30}"
+        );
+    }
+
+    #[test]
+    fn overscroll_recovery_is_frame_rate_independent() {
+        fn settle(dt: f32, frames: usize) -> f32 {
+            let mut physics = ScrollPhysics::new().with_bounds(0.0, 0.0);
+            physics.set_position(-20.0);
+            for _ in 0..frames {
+                physics.tick(dt);
+            }
+            physics.position()
+        }
+
+        let at_60 = settle(1.0 / 60.0, 120);
+        let at_30 = settle(1.0 / 30.0, 60);
+        assert!(
+            (at_60 - at_30).abs() < 0.5,
+            "同样 2 秒，回弹结果不应依赖帧率：{at_60} vs {at_30}"
+        );
+    }
+
+    #[test]
+    fn overscroll_with_velocity_is_frame_rate_independent() {
+        fn settle(dt: f32, frames: usize) -> (f32, f32) {
+            let mut physics = ScrollPhysics::new().with_bounds(0.0, 0.0);
+            // 与 overscroll 的真实拉伸一致：位置 17.5、速度 14。
+            physics.apply_delta(17.5);
+            for _ in 0..frames {
+                physics.tick(dt);
+            }
+            (physics.position(), physics.velocity())
+        }
+
+        let (pos_60, vel_60) = settle(1.0 / 60.0, 6);
+        let (pos_30, vel_30) = settle(1.0 / 30.0, 3);
+        assert!(
+            (pos_60 - pos_30).abs() < 0.01,
+            "带速度的回弹位移不应依赖帧率：{pos_60} vs {pos_30}"
+        );
+        assert!(
+            (vel_60 - vel_30).abs() < 0.01,
+            "带速度的回弹速度不应依赖帧率：{vel_60} vs {vel_30}"
+        );
     }
 }

@@ -37,6 +37,9 @@ pub(crate) struct TestWindowState {
     input_handler: Option<PlatformInputHandler>,
     is_fullscreen: bool,
     appearance: WindowAppearance,
+    /// 最近若干帧交付的 DOM 树，供测试断言 DOM 层的输出（只保留末尾几帧）。
+    #[cfg(all(feature = "dom-backend", test))]
+    pub(crate) dom_trees: Vec<crate::dom::DomTree>,
 }
 
 /// 测试窗口包装器
@@ -93,7 +96,15 @@ impl TestWindow {
             input_handler: None,
             is_fullscreen: false,
             appearance: WindowAppearance::Light,
+            #[cfg(all(feature = "dom-backend", test))]
+            dom_trees: Vec::new(),
         })))
+    }
+
+    /// 最近一帧交付的 DOM 树（仅当测试里手动启用了 `window.dom_builder`）。
+    #[cfg(all(feature = "dom-backend", test))]
+    pub(crate) fn last_dom_tree(&self) -> Option<crate::dom::DomTree> {
+        self.0.lock().dom_trees.last().cloned()
     }
 
     /// 模拟窗口大小变化
@@ -328,6 +339,17 @@ impl PlatformWindow for TestWindow {
 
     fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
         self.0.lock().sprite_atlas.clone()
+    }
+
+    /// 记录每帧交付的 DOM 树，测试可直接断言 DOM 层的实际输出。
+    #[cfg(all(feature = "dom-backend", test))]
+    fn dom_tree_update(&self, tree: &crate::dom::DomTree) {
+        let mut lock = self.0.lock();
+        lock.dom_trees.push(tree.clone());
+        // 只保留最近几帧，避免长测试里无限增长。
+        while lock.dom_trees.len() > 4 {
+            lock.dom_trees.remove(0);
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]

@@ -49,6 +49,14 @@ use rgpui_platform::application;
 
 fn main() {
     application().run(|cx: &mut App| {
+        // 先注册全局能力，再打开窗口（详见下文「注册模块」）
+        rgpui::theme::init(cx);
+        rgpui::input_ui::init(cx);
+        rgpui::menu::init(cx);
+        rgpui::list::init(cx);
+        rgpui::table::init(cx);
+        rgpui::components::init(cx);
+
         let bounds = Bounds::centered(None, size(px(500.0), px(400.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -99,6 +107,24 @@ cargo run
 Linux 的 Wayland 或 X11 / Web），并把闭包里的 `cx: &mut App` 交给应用。传 `rgpui` 自带
 的 `Application` 而绕过 `rgpui-platform` 会漏掉平台后端的选择。
 
+### 注册模块（`init`）
+
+很多组件不是 `new` 出来就能用：全局动作、KeyContext、焦点上下文和主题都要先注册。
+这些调用必须放在 `open_window` **之前**，通常只在 `main` 里调一次：
+
+| 调用 | 不调用的典型症状 | 覆盖组件 |
+| --- | --- | --- |
+| `rgpui::theme::init(cx)` | 颜色全用默认值，滚动条外观不同步 | 所有读 `cx.theme()` 的组件 |
+| `rgpui::input_ui::init(cx)` | 输入框不响应按键 | Input / TextArea / NumberInput / Editor |
+| `rgpui::menu::init(cx)` | 弹出菜单、右键菜单点击无反应 | PopupMenu / ContextMenu / DropdownMenu / Popover / AppMenuBar |
+| `rgpui::list::init(cx)` | 列表快捷键（Esc、Enter、上下键）无效 | List / VirtualList / DataTable |
+| `rgpui::table::init(cx)` | 表格全局行为缺失 | DataTable |
+| `rgpui::components::init(cx)` | 内联编辑、OTP、图片查看器、Tree 不工作 | InlineEdit / OTPInput / ImageViewer / Tree |
+
+注意 `charts` / `qr-code` / `diff` / `effects` 等是 Cargo feature，开启即可用，**不需要**
+运行时注册。完整对照见交互文档的「技能索引 → 初始化与注册」页，以及
+`skills/rgpui/references/` 下各主题文档。
+
 ### `cx.open_window(options, build_view)`
 
 `open_window` 接收 [`WindowOptions`] 和一个构建根视图的闭包。视图通过 `cx.new(...)` 创建成
@@ -113,6 +139,7 @@ Linux 的 Wayland 或 X11 / Web），并把闭包里的 `cx: &mut App` 交给应
 ## 下一步
 
 - [实体系统](./02-entity-system.md) - 了解 Entity、Context 与生命周期管理
+- [交互组件文档](docs/) → 顶部 tab「技能索引」→「初始化与注册」- 按症状查漏掉的注册
 - [订阅系统](./03-subscription.md) - 学习事件订阅和组件间通信
 - [快捷键系统](./04-keymap.md) - 为应用添加键盘快捷键
 - [平台契约审计](../../docs/linux-api-parity-audit.md) - 哪些「跨平台」API 实际只有某平台生效

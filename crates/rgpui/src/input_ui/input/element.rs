@@ -19,7 +19,7 @@ use crate::{DomNode, DomNodeKind, DomStyle};
 
 use super::super::{
     LastLayout, MASK_CHAR, RopeExt as _, RowTopY, TextDecoration, WhitespaceIndicators,
-    blink_cursor::CURSOR_WIDTH, display_map::LineLayout,
+    display_map::LineLayout,
 };
 use super::{InputState, mode::InputMode};
 
@@ -40,6 +40,26 @@ fn invariant<T>(value: Option<T>, message: &str) -> T {
         Some(value) => value,
         None => panic!("{message}"),
     }
+}
+
+/// 计算输入框实际使用的行高：外部覆盖优先，否则沿用原先的按字号推导逻辑。
+///
+/// 结果统一对齐到设备像素网格（`Window::pixel_snap`），与 `TextLayout`（styled text）
+/// 的行高处理保持完全一致。两者若差零点几像素，`paint_line` 计算出的基线
+/// `(line_height - ascent - descent) / 2 + ascent` 就会偏移，字形光栅化后表现为
+/// 文本整体上下移动 1 个像素——外部排版器把静态文字替换成 Input 时肉眼可见的“下沉”。
+fn effective_line_height(state: &InputState, window: &Window) -> Pixels {
+    let text_style = window.text_style();
+    let raw = match state.line_height_override {
+        Some(line_height) => line_height,
+        None => match state.font_size_override {
+            Some(font_size) => text_style
+                .line_height
+                .to_pixels(crate::AbsoluteLength::Pixels(font_size), window.rem_size()),
+            None => window.line_height(),
+        },
+    };
+    window.pixel_snap(raw)
 }
 
 /// 将文本装饰范围限制在可见范围内并合并样式。
@@ -444,6 +464,7 @@ impl TextElement {
         Vec<Bounds<Pixels>>,
     ) {
         let state = self.state.read(cx);
+        let cursor_width = state.cursor_width();
 
         let line_height = last_layout.line_height;
         let visible_range = &last_layout.visible_range;
@@ -529,7 +550,7 @@ impl TextElement {
                     // 输入框不做段落方向重排，`Start` / `End` 按 LTR 处理。
                     TextAlign::Left | TextAlign::Start => RIGHT_MARGIN,
                     TextAlign::Right | TextAlign::End => px(0.),
-                    TextAlign::Center => CURSOR_WIDTH,
+                    TextAlign::Center => cursor_width,
                 };
 
                 scroll_offset.x = if scroll_offset.x + cursor_pos.x
@@ -588,7 +609,7 @@ impl TextElement {
             // 使其无需移动文本即可保持可见。
             let cursor_x = bounds.left() + cursor_pos.x + line_number_width + cursor_scroll_x;
             let cursor_x = if last_layout.text_align == TextAlign::Right {
-                cursor_x.min(bounds.right() - CURSOR_WIDTH)
+                cursor_x.min(bounds.right() - cursor_width)
             } else {
                 cursor_x
             };
@@ -597,7 +618,7 @@ impl TextElement {
                     cursor_x,
                     bounds.top() + cursor_pos.y + ((line_height - cursor_height) / 2.),
                 ),
-                size(CURSOR_WIDTH, cursor_height),
+                size(cursor_width, cursor_height),
             ))
         };
 
@@ -949,6 +970,7 @@ impl TextElement {
                 "+".repeat(line_number_len).into(),
                 measure_size,
                 &[TextRun {
+                    font_size: None,
                     len: line_number_len,
                     font: measure_font,
                     color: crate::black(),
@@ -1012,6 +1034,7 @@ impl TextElement {
             space_text.clone(),
             space_font_size,
             &[TextRun {
+                font_size: None,
                 len: space_text.len(),
                 font: style.font(),
                 color: invisible_color,
@@ -1027,6 +1050,7 @@ impl TextElement {
             tab_text.clone(),
             tab_font_size,
             &[TextRun {
+                font_size: None,
                 len: tab_text.len(),
                 font: style.font(),
                 color: invisible_color,
@@ -1301,6 +1325,7 @@ impl Element for TextElement {
                         && state.core.selected_range.start == state.core.selected_range.end;
                     if at_end {
                         let run = TextRun {
+                            font_size: None,
                             len: display.len(),
                             font: text_style.font(),
                             color: crate::black(),
@@ -1312,12 +1337,10 @@ impl Element for TextElement {
                             .text_system()
                             .shape_line(display.clone(), text_size, &[run], None)
                             .width;
-                        let line_height = text_style
-                            .line_height
-                            .to_pixels(crate::AbsoluteLength::Pixels(text_size), rem_size);
+                        let line_height = effective_line_height(state, window);
                         Some(Bounds {
                             origin: point(bounds.origin.x + caret_x, bounds.origin.y),
-                            size: size(CURSOR_WIDTH, line_height),
+                            size: size(state.cursor_width(), line_height),
                         })
                     } else if let Some(last_layout) = last_layout {
                         let mut cbounds = bounds;
@@ -1348,11 +1371,7 @@ impl Element for TextElement {
         container_style.font_family = Some(text_style.font_family.clone());
         container_style.font_weight = Some(text_style.font_weight);
         container_style.font_style = Some(text_style.font_style);
-        container_style.line_height = Some(
-            text_style
-                .line_height
-                .to_pixels(text_style.font_size, rem_size),
-        );
+        container_style.line_height = Some(effective_line_height(&self.state.read(cx), window));
         container_style.white_space = Some(text_style.white_space);
 
         // 文本子节点（沿用 from_bounds 绝对定位，作为容器首个子节点）。
@@ -1363,11 +1382,7 @@ impl Element for TextElement {
         text_style2.font_family = Some(text_style.font_family.clone());
         text_style2.font_weight = Some(text_style.font_weight);
         text_style2.font_style = Some(text_style.font_style);
-        text_style2.line_height = Some(
-            text_style
-                .line_height
-                .to_pixels(text_style.font_size, rem_size),
-        );
+        text_style2.line_height = Some(effective_line_height(&self.state.read(cx), window));
         text_style2.white_space = Some(text_style.white_space);
 
         let mut children = vec![DomNode {
@@ -1411,31 +1426,25 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = self.state.read(cx);
-        let text_style = window.text_style();
-        let font_size_override = state.font_size_override;
-        let text_size =
-            font_size_override.unwrap_or(text_style.font_size.to_pixels(window.rem_size()));
-        let line_height = if font_size_override.is_some() {
-            text_style
-                .line_height
-                .to_pixels(crate::AbsoluteLength::Pixels(text_size), window.rem_size())
-                .round()
-        } else {
-            window.line_height()
-        };
+        let line_height = effective_line_height(state, window);
 
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         if state.mode.is_multi_line() {
             style.flex_grow = 1.0;
             style.size.height = relative(1.).into();
-            if state.mode.is_auto_grow() {
-                // 自动增长，使高度匹配行数但不超出最大行数。
-                let rows = state.mode.max_rows().min(state.mode.rows());
-                style.min_size.height = (rows * line_height).into();
-            } else {
-                style.min_size.height = line_height.into();
-            }
+            // 外部排版器给定行数时直接采用，避免 auto-grow 缓存造成首帧高度跳变。
+            let rows = state
+                .row_count_override
+                .unwrap_or_else(|| {
+                    if state.mode.is_auto_grow() {
+                        state.mode.max_rows().min(state.mode.rows())
+                    } else {
+                        1
+                    }
+                })
+                .max(1);
+            style.min_size.height = (rows * line_height).into();
         } else {
             // 单行输入的最小高度应为行高。
             style.size.height = line_height.into();
@@ -1461,6 +1470,13 @@ impl Element for TextElement {
         self.state.update(cx, |state, cx| {
             state.display_map.set_font(font, text_size, cx);
             state.display_map.ensure_text_prepared(&state.core.text, cx);
+            // 字号变化会重算折行，但 auto-grow 的行数是缓存值。若不同步，切换段落后的
+            // 首帧仍按旧行数布局，下一帧才跳到正确高度，表现为点击时行边界抖动。
+            let rows_before = state.mode.rows();
+            state.mode.update_auto_grow(&state.display_map);
+            if state.mode.rows() != rows_before {
+                cx.notify();
+            }
         });
 
         let state = self.state.read(cx);
@@ -1501,7 +1517,7 @@ impl Element for TextElement {
 
         let mut bounds = bounds;
         let wrap_width = if multi_line && state.soft_wrap {
-            Some(bounds.size.width - line_number_width - RIGHT_MARGIN)
+            Some(bounds.size.width - line_number_width - state.wrap_width_inset)
         } else {
             None
         };
@@ -1523,18 +1539,17 @@ impl Element for TextElement {
             self.state.update(cx, |state, cx| {
                 state.display_map.on_layout_changed(wrap_width, cx);
                 state.display_map.set_wrapping_indent(wrapping_indent, cx);
+                // 折行变化同样会改变 auto-grow 的目标行数，立即同步，避免下一帧跳高。
+                let rows_before = state.mode.rows();
+                state.mode.update_auto_grow(&state.display_map);
+                if state.mode.rows() != rows_before {
+                    cx.notify();
+                }
             });
         }
 
         let state = self.state.read(cx);
-        let line_height = if font_size_override.is_some() {
-            text_style
-                .line_height
-                .to_pixels(crate::AbsoluteLength::Pixels(text_size), window.rem_size())
-                .round()
-        } else {
-            window.line_height()
-        };
+        let line_height = effective_line_height(state, window);
 
         let (visible_range, visible_buffer_lines, visible_top) =
             self.calculate_visible_range(&state, line_height, bounds.size.height);
@@ -1592,6 +1607,7 @@ impl Element for TextElement {
         };
 
         let run = TextRun {
+            font_size: None,
             len: display_text.len(),
             font: style.font(),
             color: text_color,
@@ -1600,6 +1616,7 @@ impl Element for TextElement {
             strikethrough: None,
         };
         let marked_run = TextRun {
+            font_size: None,
             len: 0,
             font: style.font(),
             color: text_color,
@@ -1653,6 +1670,9 @@ impl Element for TextElement {
             }
             for (range, style) in &highlight_styles {
                 let mut run = text_style.clone().highlight(*style).to_run(range.len());
+                // 装饰里带字号时逐片段生效（Word 那种一行内几个字放大），
+                // 没有字号的片段继续用行基准字号。
+                run.font_size = style.font_size;
                 if disabled {
                     run.color = run.color.opacity(0.5);
                 }
@@ -1714,6 +1734,7 @@ impl Element for TextElement {
                     longest_line.clone(),
                     text_size,
                     &[TextRun {
+                        font_size: None,
                         len: longest_line.len(),
                         font: style.font(),
                         color: crate::black(),
@@ -1789,6 +1810,7 @@ impl Element for TextElement {
             let line_number_size = gutter.font_size.unwrap_or(text_size);
             let mut line_numbers = Vec::with_capacity(last_layout.visible_buffer_lines.len());
             let other_line_runs = vec![TextRun {
+                font_size: None,
                 len: line_number_len,
                 font: line_number_font(),
                 color: line_number_color,
@@ -1797,6 +1819,7 @@ impl Element for TextElement {
                 strikethrough: None,
             }];
             let current_line_runs = vec![TextRun {
+                font_size: None,
                 len: line_number_len,
                 font: line_number_font(),
                 color: active_line_number_color,
@@ -2447,6 +2470,7 @@ mod tests {
     #[test]
     fn test_runs_for_range() {
         let run = TextRun {
+            font_size: None,
             len: 0,
             font: font(".SystemUIFont"),
             color: black(),
@@ -2593,6 +2617,7 @@ mod tests {
     #[test]
     fn test_placeholder_line_runs() {
         let run = TextRun {
+            font_size: None,
             len: 0,
             font: font(".SystemUIFont"),
             color: black(),
@@ -2631,6 +2656,7 @@ mod tests {
     #[test]
     fn test_split_runs_by_bg_segments() {
         let run = TextRun {
+            font_size: None,
             len: 0,
             font: font(".SystemUIFont"),
             color: blue(),

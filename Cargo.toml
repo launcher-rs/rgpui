@@ -12,6 +12,7 @@ members = [
     "crates/rgpui-markdown",
     "crates/rgpui-platform",
     "crates/rgpui-term",
+    "crates/rgpui-tooling",
     "crates/rgpui-web",
     "crates/rgpui-wgpu",
     "crates/rgpui-windows",
@@ -31,24 +32,24 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "1.8.5"
+version = "1.8.6"
 
 # ==================== 工作区依赖 ====================
 [workspace.dependencies]
 # ---- 内部 crates ----
-rgpui-macros = { path = "crates/rgpui-macros" ,version = "1.8.5"}
-rgpui = { path = "crates/rgpui", default-features = false ,version = "1.8.5"}
-rgpui-wgpu = { path = "crates/rgpui-wgpu",version = "1.8.5" }
-rgpui-linux = { path = "crates/rgpui-linux", default-features = false,version = "1.8.5" }
-rgpui-windows = { path = "crates/rgpui-windows", default-features = false ,version = "1.8.5"}
-rgpui-macos = { path = "crates/rgpui-macos", default-features = false ,version = "1.8.5"}
-rgpui-web = { path = "crates/rgpui-web", default-features = false, version = "1.8.5" }
-rgpui-platform = { path = "crates/rgpui-platform", default-features = false,version = "1.8.5" }
-rgpui-dom = { path = "crates/rgpui-dom", version = "1.8.5" }
-rgpui-character = {path = "crates/rgpui-character",version = "1.8.5"}
-rgpui-3d = {path = "crates/rgpui-3d",version = "1.8.5"}
-rgpui-term = {path = "crates/rgpui-term", version = "1.8.5"}
-rgpui-markdown = {path = "crates/rgpui-markdown", version = "1.8.5"}
+rgpui-macros = { path = "crates/rgpui-macros" ,version = "1.8.6"}
+rgpui = { path = "crates/rgpui", default-features = false ,version = "1.8.6"}
+rgpui-wgpu = { path = "crates/rgpui-wgpu",version = "1.8.6" }
+rgpui-linux = { path = "crates/rgpui-linux", default-features = false,version = "1.8.6" }
+rgpui-windows = { path = "crates/rgpui-windows", default-features = false ,version = "1.8.6"}
+rgpui-macos = { path = "crates/rgpui-macos", default-features = false ,version = "1.8.6"}
+rgpui-web = { path = "crates/rgpui-web", default-features = false, version = "1.8.6" }
+rgpui-platform = { path = "crates/rgpui-platform", default-features = false,version = "1.8.6" }
+rgpui-dom = { path = "crates/rgpui-dom", version = "1.8.6" }
+rgpui-character = {path = "crates/rgpui-character",version = "1.8.6"}
+rgpui-3d = {path = "crates/rgpui-3d",version = "1.8.6"}
+rgpui-term = {path = "crates/rgpui-term", version = "1.8.6"}
+rgpui-markdown = {path = "crates/rgpui-markdown", version = "1.8.6"}
 
 
 # ---- 辅助功能（AccessKit） ----
@@ -418,7 +419,7 @@ console_error_panic_hook = "0.1.7"
 # WASM Future桥接
 wasm-bindgen-futures = "0.4.80"
 # Windows原生菜单栏
-muda = "0.21.2"
+muda = "0.22.0"
 # Windows数值类型
 windows-numerics = "0.3"
 # Windows注册表操作

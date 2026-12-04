@@ -49,7 +49,7 @@ use crate::{
     prelude::*, profiler, px, root::Root, size, transparent_black,
 };
 
-use crate::collections::{FxHashMap, FxHashSet};
+use crate::collections::{FxBuildHasher, FxHashMap, FxHashSet};
 use crate::frame_throttle::{FrameThrottle, combine_interval};
 use crate::refineable::Refineable;
 use crate::rgpui_util::post_inc;
@@ -75,7 +75,7 @@ use std::{
     cell::{Cell, RefCell},
     cmp,
     fmt::{Debug, Display},
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     marker::PhantomData,
     mem,
     ops::{DerefMut, Range},
@@ -732,6 +732,12 @@ pub enum WindowControlArea {
 }
 
 /// 包含 [HitboxBehavior] 的 [Hitbox] 标识符。
+///
+/// 编号优先由元素的 id 路径派生（跨帧稳定），因此 retained 复用——`reuse_prepaint`
+/// 把上一帧的 hitbox 原样搬进新帧、不重新分配——不会与「计数器归零后重新发号」的
+/// 新元素撞号。此前两者共用同一个从 0 递增的序号空间：复用区间的旧编号被新元素
+/// 重复占用，`hit_test` 按编号认人，于是出现「鼠标在树上却是文本光标」「点一个
+/// 元素触发另一个元素」这类错乱。只有拿不到元素路径时（极少）才退化回帧内序号。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct HitboxId(u64);
 
@@ -791,6 +797,19 @@ impl HitboxId {
 
     fn next(mut self) -> HitboxId {
         HitboxId(self.0.wrapping_add(1))
+    }
+
+    /// 由元素 id 路径的哈希与「同路径下的出现序号」构造编号。
+    ///
+    /// 路径哈希保证同一元素跨帧、跨复用拿到同一个编号；出现序号用于区分同一路径
+    /// 插入的多个 hitbox。序号 0 直接用哈希，后续序号与之做奇数乘法再异或，
+    /// 避免同一路径内部相互撞号。
+    fn from_path_hash(hash: u64, occurrence: u32) -> Self {
+        if occurrence == 0 {
+            Self(hash)
+        } else {
+            Self(hash ^ (occurrence as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        }
     }
 }
 
@@ -1208,6 +1227,8 @@ pub struct Window {
     /// `Some(false)` 即逐帧全量重建，是“从零绘制”的对照基线。
     retention_override: Option<bool>,
     next_hitbox_id: HitboxId,
+    /// 元素 id 路径哈希 → 本帧该路径已插入的 hitbox 数（区分同路径多个 hitbox）。
+    hitbox_id_occurrences: FxHashMap<u64, u32>,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
@@ -1252,6 +1273,12 @@ pub struct Window {
     captured_hitbox: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
+    /// 工具链按元素 id 记录的当帧边界（`rgpui-tooling` 的 `click_key` 用）。
+    /// 与 inspector 的树记录分开：后者依赖 retained 帧的 hitbox 映射，无头场景
+    /// 里曾拿到宽度 0 的旧布局；这里在 prepaint 当场取 hitbox bounds，关闭时为 `None`。
+    #[cfg(any(test, feature = "test-support"))]
+    tooling_element_bounds: Option<FxHashMap<String, Bounds<Pixels>>>,
+
     /// 检查器树记录栈（I2）：prepaint 嵌套压栈，paint 结束弹栈；关闭时保持空。
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector_tree_stack: Vec<crate::InspectorElementId>,
@@ -2190,6 +2217,7 @@ impl Window {
             retention_override: None,
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
+            hitbox_id_occurrences: FxHashMap::default(),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
@@ -2227,6 +2255,8 @@ impl Window {
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
+            #[cfg(any(test, feature = "test-support"))]
+            tooling_element_bounds: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_tree_stack: Vec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2392,10 +2422,11 @@ impl Window {
             .find_map(|k| self.rendered_frame.dom_scroll_handles.get(k).cloned());
         let Some(handle) = handle else { return };
         let new_offset = Point::new(px(-left as f32), px(-top as f32));
-        // 仅在滚动位置真正变化时刷新，避免原生滚动回写引发的重绘循环。
         if handle.offset() != new_offset {
             handle.set_offset(new_offset);
-            self.refresh();
+            // DOM 模式下滚动是浏览器自己画的：这里再 `refresh()` 只会触发一次
+            // 全量 prepaint + DOM 对账，滚动越滚越卡，却不会改变已经画好的结果。
+            // 需要响应滚动的业务视图应在自己的滚动监听里 `cx.notify()`。
         }
     }
 
@@ -3340,11 +3371,11 @@ impl Window {
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
 
-        // 每帧重置 hitbox 计数器：hitbox 注册表本就按帧清空，
-        // id 也应帧内有效——同一元素在相邻帧拿到相同 id（绘制顺序确定时）。
-        // 这是 `capture_pointer` 跨帧生效的前提（否则捕获的 id 下一帧即过期，
-        // 拖出元素即中断；另见 `InspectorResizeState` 拖拽条回归测试）。
+        // 每帧重置兜底计数器与路径出现序号表。hitbox 编号本身取自元素 id 路径
+        // （见 `allocate_hitbox_id`），复用上一帧子树时无需重新分配、也不会与
+        // 新元素撞号；这里的计数器只在元素没有 id 路径时兜底。
         self.next_hitbox_id = HitboxId(0);
+        self.hitbox_id_occurrences.clear();
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -5397,6 +5428,25 @@ impl Window {
         bounds
     }
 
+    /// 为新 hitbox 分配标识。
+    ///
+    /// 优先由当前元素 id 路径派生：同一元素跨帧、跨 retained 复用都得到同一个编号，
+    /// 于是「上一帧搬过来的 hitbox」和「本帧新插入的 hitbox」不会共用编号。
+    /// 拿不到元素路径时（例如平台注入的临时元素）才退化回帧内递增序号。
+    fn allocate_hitbox_id(&mut self) -> HitboxId {
+        if !self.element_id_stack.is_empty() {
+            let path_hash = FxBuildHasher.hash_one(&self.element_id_stack);
+            let occurrence = self.hitbox_id_occurrences.entry(path_hash).or_insert(0);
+            let id = HitboxId::from_path_hash(path_hash, *occurrence);
+            *occurrence += 1;
+            return id;
+        }
+
+        let id = self.next_hitbox_id;
+        self.next_hitbox_id = self.next_hitbox_id.next();
+        id
+    }
+
     /// 此方法应在 `prepaint` 期间调用。你可以使用
     /// 返回的 [Hitbox] 在 `paint` 期间或事件处理程序中
     /// 来确定插入的 hitbox 是否是最顶层的。
@@ -5406,8 +5456,7 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
 
         let content_mask = self.content_mask();
-        let mut id = self.next_hitbox_id;
-        self.next_hitbox_id = self.next_hitbox_id.next();
+        let id = self.allocate_hitbox_id();
         let hitbox = Hitbox {
             id,
             bounds,
@@ -7493,14 +7542,49 @@ impl Window {
         _cx: &App,
     ) {
         self.invalidator.debug_assert_paint_or_prepaint();
-        if self.inspector.is_none() {
+        #[cfg(any(test, feature = "test-support"))]
+        let recording_bounds = self.tooling_element_bounds.is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let recording_bounds = false;
+        if self.inspector.is_none() && !recording_bounds {
             return;
         }
         if let Some(inspector_id) = inspector_id {
-            self.next_frame
-                .inspector_hitboxes
-                .insert(hitbox_id, inspector_id.clone());
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(recording) = self.tooling_element_bounds.as_mut() {
+                if let Some(bounds) = self
+                    .next_frame
+                    .hitboxes
+                    .iter()
+                    .rev()
+                    .find(|hitbox| hitbox.id == hitbox_id)
+                    .map(|hitbox| hitbox.bounds)
+                {
+                    recording.insert(inspector_id.short_label(), bounds);
+                }
+            }
+            if self.inspector.is_some() {
+                self.next_frame
+                    .inspector_hitboxes
+                    .insert(hitbox_id, inspector_id.clone());
+            }
         }
+    }
+
+    /// 开始按元素 id 记录当帧边界（工具链 `click_key` 用）。
+    ///
+    /// 只记录带 `ElementId` 的元素；每帧 prepaint 当场取 hitbox bounds，
+    /// 不依赖 inspector 的树映射。关闭时零开销。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_element_bounds_recording(&mut self) {
+        self.tooling_element_bounds = Some(FxHashMap::default());
+        self.refresh();
+    }
+
+    /// 结束并取出按元素 id 记录的边界。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_element_bounds(&mut self) -> Option<FxHashMap<String, Bounds<Pixels>>> {
+        self.tooling_element_bounds.take()
     }
 
     /// 已渲染帧中指定检查器元素的边界（I1 双向映射的包含消歧用）。
@@ -8629,5 +8713,77 @@ mod tests {
             ));
         });
         assert!(quads.is_empty(), "完全透明不应提交任何四边形");
+    }
+
+    /// 复用上一帧子树时搬过来的 hitbox 与本帧新插入的 hitbox 必须编号互不相同。
+    ///
+    /// 编号此前是「每帧从 0 递增」的帧内序号：retained 复用把旧 hitbox 原样搬入
+    /// 新帧却不推进计数器，新元素于是重新发出相同编号。`hit_test` 只按编号认人，
+    /// 于是点击 / 悬停 / 光标样式会派发到别的元素上。
+    #[test]
+    fn hitbox_ids_stay_unique_when_a_subtree_is_reused() {
+        struct Row;
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("reused-row").w_full().h(px(24.)).cursor_pointer()
+            }
+        }
+
+        struct Parent {
+            child: crate::Entity<Row>,
+            extra: usize,
+        }
+
+        impl Render for Parent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut root = div().flex().flex_col().child(self.child.clone());
+                for ix in 0..self.extra {
+                    root = root.child(div().id(ix + 1).h(px(12.)).cursor_pointer());
+                }
+                root
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, cx| {
+            let child = cx.new(|_| Row);
+            Parent { child, extra: 0 }
+        });
+
+        // 只改父视图（子视图保持干净，走 retained 复用），并追加新元素。
+        window
+            .update(&mut cx, |parent, _, cx| {
+                parent.extra = 8;
+                cx.notify();
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(
+                window.fast_stats.snapshot().views_reused > 0,
+                "子视图应走 retained 复用，否则该用例没有覆盖到复用路径"
+            );
+            let hitboxes = &window.rendered_frame.hitboxes;
+            let unique = hitboxes
+                .iter()
+                .map(|hitbox| hitbox.id)
+                .collect::<crate::collections::FxHashSet<_>>();
+            assert_eq!(
+                unique.len(),
+                hitboxes.len(),
+                "同一帧内 hitbox 编号必须唯一：复用搬来的编号不能与新元素重复"
+            );
+            assert!(
+                hitboxes.len() >= 9,
+                "复用行与 8 个新元素都应注册 hitbox，实际 {}",
+                hitboxes.len()
+            );
+        })
+        .unwrap();
     }
 }

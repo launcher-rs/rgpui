@@ -1978,6 +1978,13 @@ impl Element for Div {
 
         let mut dom_style = DomStyle::from_bounds(bounds);
 
+        // 容器也输出文字颜色：子 `<span>` 自己会写 `color`（取自 `window.text_style()`，
+        // 已在父级 prepaint 的 `with_text_style` 内解析），这里再写一遍是给没有显式
+        // 颜色的后代（如 `<img>` 之外的裸节点、伪元素）保留 CSS 继承链。
+        if let Some(color) = style.text.color {
+            dom_style.color = Some(color);
+        }
+
         // 布局由 Taffy 完成，DOM 只负责绝对定位呈现，因此 Block/Flex/Grid 统一映射为 block。
         dom_style.display = match style.display {
             crate::Display::None => DomDisplay::None,
@@ -2037,7 +2044,8 @@ impl Element for Div {
             let max_width = widths.max();
             if max_width > Pixels::ZERO && !color.is_transparent() {
                 dom_style.border_color = Some(color);
-                dom_style.border_width = Some(max_width);
+                // 保留逐边宽度：border_b_1() 等单边样式在 DOM 里不能再被放大成整框。
+                dom_style.border_widths = widths;
                 dom_style.border_style = Some(style.border_style);
             }
         }
@@ -2455,10 +2463,38 @@ impl Interactivity {
             let scroll_max = Point::from(padded_content_size - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
-            // Clamp scroll offset in case scroll max is smaller now (e.g., if children
-            // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
 
+            // DOM 模式下滚动位置由浏览器原生承载，浏览器才是权威：Rust 侧的
+            // `content_size` 只是 Taffy 估算（padding/子像素/绝对定位差异都会让
+            // 它与 `scrollHeight` 对不上）。若在这里按估算值 clamp，浏览器允许的
+            // 位置会被每帧拉回，表现就是「滚到底部自动回弹」。
+            #[cfg(feature = "dom-backend")]
+            let dom_owns_scroll = window.dom_builder_active();
+            #[cfg(not(feature = "dom-backend"))]
+            let dom_owns_scroll = false;
+
+            if dom_owns_scroll {
+                if scroll_to_bottom {
+                    scroll_offset.y = -scroll_max.y;
+                    let landed = *scroll_offset;
+                    if let Some(mut scroll_handle_state) = tracked_scroll_handle {
+                        scroll_handle_state.max_offset = scroll_max;
+                        scroll_handle_state.bounds = bounds;
+                        // `scroll_to_bottom` 是 Rust 主动滚动，需要推给浏览器。
+                        scroll_handle_state.dom_scroll_request = Some(landed);
+                    }
+                    return landed;
+                }
+                if let Some(mut scroll_handle_state) = tracked_scroll_handle {
+                    scroll_handle_state.max_offset = scroll_max;
+                    scroll_handle_state.bounds = bounds;
+                }
+                return *scroll_offset;
+            }
+
+            // Clamp scroll offset in case scroll max is smaller now (e.g., if children
+            // were removed or the bounds became larger).
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
             if scroll_to_bottom {
                 scroll_offset.y = -scroll_max.y;
@@ -3302,6 +3338,14 @@ impl Interactivity {
         window: &mut Window,
         _cx: &mut App,
     ) {
+        // DOM 模式下滚轮由浏览器原生滚动承载（容器是 `overflow:auto`）。
+        // 这里若再改一次 `scroll_offset`，就会和原生滚动互相覆盖：每帧
+        // `update()` 按 Rust 侧的旧偏移回写 `scrollTop`，表现为滚动抖动/回弹。
+        #[cfg(feature = "dom-backend")]
+        if window.dom_builder_active() {
+            return;
+        }
+
         if let Some(scroll_offset) = self.scroll_offset.clone() {
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
@@ -4182,6 +4226,14 @@ struct ScrollHandleState {
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
+    /// 外部显式请求的偏移量：在下一次 prepaint 中落地，保证布局与绘制同步更新。
+    requested_offset: Option<Point<Pixels>>,
+    /// DOM 后端专用：Rust 侧主动请求的滚动位置，等待下一帧写入浏览器 `scrollTop`。
+    ///
+    /// 浏览器原生滚动（`scroll` 事件 → `dispatch_dom_scroll`）只更新 `offset`，
+    /// **不设置**此字段。否则每帧都会拿上一帧的 `offset` 去覆盖浏览器刚滚到的位置，
+    /// 表现就是「滚动被拉回 / 滚到底部自动回弹」。
+    dom_scroll_request: Option<Point<Pixels>>,
     /// 共享状态版本号（Retained P1b）：语义写入递增；每帧重建子边界等刷新不递增。
     version: crate::fast::dependencies::StateVersion,
 }
@@ -4304,11 +4356,24 @@ impl ScrollHandle {
     fn scroll_to_active_item(&self) {
         let mut state = self.0.borrow_mut();
 
+        // 外部显式请求的偏移先落地（键盘跟随光标、程序化翻页）。
+        // 放在 prepaint 里做，绘制偏移与布局偏移才会在同一帧更新。
+        if let Some(requested) = state.requested_offset.take() {
+            *state.offset.borrow_mut() = requested;
+            // DOM 后端：Rust 主动滚动需要同步给浏览器。
+            #[cfg(feature = "dom-backend")]
+            {
+                state.dom_scroll_request = Some(requested);
+            }
+        }
+
         let Some(active_item) = state.active_item else {
             return;
         };
 
-        let active_item = match state.child_bounds.get(active_item.index) {
+        // 先拷贝 bounds：后面要写 `state.dom_scroll_request`，不能再持有 `child_bounds` 的借用。
+        let active_bounds = state.child_bounds.get(active_item.index).copied();
+        let active_item = match active_bounds {
             Some(bounds) => {
                 let mut scroll_offset = state.offset.borrow_mut();
 
@@ -4342,6 +4407,15 @@ impl ScrollHandle {
                         scroll_offset.x = state.bounds.right() - bounds.right();
                     }
                 }
+
+                // 定位改动了偏移：DOM 模式下要把结果推回浏览器。
+                #[cfg(feature = "dom-backend")]
+                let landed = *scroll_offset;
+                drop(scroll_offset);
+                #[cfg(feature = "dom-backend")]
+                {
+                    state.dom_scroll_request = Some(landed);
+                }
                 None
             }
             None => Some(active_item),
@@ -4358,11 +4432,36 @@ impl ScrollHandle {
 
     /// 显式设置偏移量。偏移量是父容器左上角到第一个子元素左上角的距离。
     /// 随着向下滚动，偏移量变得更负。
+    ///
+    /// 注意：这里只写共享状态，保留渲染下滚动容器不会重新 prepaint，
+    /// 视觉上可能不更新。需要「立刻滚过去」时用 [`Self::request_offset`]。
     pub fn set_offset(&self, mut position: Point<Pixels>) {
         let state = self.0.borrow();
         // 相同值写入不递增：调用方常在每帧同步偏移量，无变化即无过期。
         state.version.bump_if(*state.offset.borrow() != position);
         *state.offset.borrow_mut() = position;
+    }
+
+    /// 请求在下一次 prepaint 时把偏移量设置为给定值。
+    ///
+    /// 与 [`Self::set_offset`] 的区别：请求会在滚动容器 prepaint 阶段落地，
+    /// 于是「布局偏移」和「绘制偏移」在同一帧一起更新，保留渲染下也能立刻看到结果
+    /// （键盘输入跟随光标、程序化翻页等场景需要这个语义）。
+    pub fn request_offset(&self, position: Point<Pixels>) {
+        let mut state = self.0.borrow_mut();
+        state.version.bump();
+        state.requested_offset = Some(position);
+        // DOM 后端：这是 Rust 主动滚动，必须同步给浏览器。
+        #[cfg(feature = "dom-backend")]
+        {
+            state.dom_scroll_request = Some(position);
+        }
+    }
+
+    /// 取出待写入浏览器的滚动请求（DOM 后端每帧消费一次）。
+    #[cfg(feature = "dom-backend")]
+    pub fn take_dom_scroll_request(&self) -> Option<Point<Pixels>> {
+        self.0.borrow_mut().dom_scroll_request.take()
     }
 
     /// 获取逻辑滚动顶部，基于子元素索引和像素偏移量。
@@ -4590,6 +4689,26 @@ mod tests {
         // prepaint 应用待定滚动是意图的落实，不另递增。
         handle.scroll_to_active_item();
         assert_eq!(handle.version().get(), baseline + 2);
+    }
+
+    /// `request_offset` 只登记意图，偏移量在 prepaint 阶段才落地；
+    /// 这样保留渲染下布局偏移与绘制偏移会一起更新。
+    #[test]
+    fn scroll_handle_request_offset_applies_during_prepaint() {
+        let handle = ScrollHandle::new();
+        let baseline = handle.version().get();
+
+        handle.request_offset(point(px(0.), px(-120.)));
+        assert_eq!(handle.version().get(), baseline + 1);
+        assert_eq!(handle.offset().y, px(0.), "请求阶段不应直接改偏移");
+
+        handle.scroll_to_active_item();
+        assert_eq!(handle.offset().y, px(-120.));
+
+        // 请求是一次性的：再次应用不会重复生效。
+        handle.set_offset(Point::default());
+        handle.scroll_to_active_item();
+        assert_eq!(handle.offset().y, px(0.));
     }
 
     fn setup_tooltip_owner_test(

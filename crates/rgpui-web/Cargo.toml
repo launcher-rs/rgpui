@@ -12,8 +12,11 @@ repository = "https://github.com/launcher-rs/rgpui"
 workspace = true
 
 [features]
-default = ["multithreaded"]
+default = ["multithreaded", "bundled-fonts"]
 multithreaded = ["dep:wasm_thread"]
+# Embed IBM Plex, Lilex, and full Noto Sans SC fallback fonts.
+# Applications with their own font set can disable this to reduce WASM size.
+bundled-fonts = []
 
 [lib]
 path = "src/rgpui_web.rs"

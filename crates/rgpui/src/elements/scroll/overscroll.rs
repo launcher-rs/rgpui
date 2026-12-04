@@ -6,12 +6,14 @@
 //! [`ScrollPhysics`](crate::scroll_physics::ScrollPhysics)（每轴一个，边界
 //! `[0, 0]`，位置即视觉位移），该模块至此终于有了生产调用点。
 //!
-//! v1 约束：固定 60fps 步长回弹（与帧率无关的精确弹簧以后再说）；触摸与滚轮
-//! 走同一条 `ScrollWheelEvent` 路径（触摸以带 `touch_phase` 的滚轮事件呈现），
+//! 回弹按 `cx.background_executor().now()` 计算帧间 dt，测试里由虚拟时钟推进；
+//! [`ScrollPhysics::tick`] 自身按秒换算衰减，换帧率不改变轨迹。触摸与滚轮走
+//! 同一条 `ScrollWheelEvent` 路径（触摸以带 `touch_phase` 的滚轮事件呈现），
 //! 不做手势方向锁与动量抑制；`reduce_motion` 开启时跳过拉伸（装饰性位移）。
 
 use std::{cell::RefCell, panic::Location, rc::Rc};
 
+use crate::scheduler::Instant;
 use crate::scroll_physics::ScrollPhysics;
 use crate::{
     App, ElementId, EntityId, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
@@ -24,8 +26,6 @@ use super::ScrollbarAxis;
 const MAX_PULL: f32 = 96.0;
 /// 拉伸阻力：滚轮/触摸增量进入视觉位移的比例。
 const PULL_RESISTANCE: f32 = 0.35;
-/// 回弹步进（固定步长，见模块头 v1 约束）。
-const SETTLE_DT: f32 = 1.0 / 60.0;
 
 /// 越界回弹状态（`Rc<RefCell>`：滚轮监听里只有 `&mut App`，用内部可变性；
 /// 模板抄 `scrollbar.rs` 的 `ScrollbarState`）。
@@ -40,6 +40,8 @@ struct OverscrollInner {
     y: ScrollPhysics,
     /// 上一次看到的内层逻辑偏移（钳制口径，随帧同步，见 [`OverscrollState::sync_last_offset`]）。
     last_offset: Point<Pixels>,
+    /// 上一次推进回弹的时间；`None` 表示下一帧只建立基准、不推进。
+    last_settle: Option<Instant>,
 }
 
 impl Default for OverscrollInner {
@@ -48,6 +50,7 @@ impl Default for OverscrollInner {
             x: ScrollPhysics::new().with_bounds(0.0, 0.0),
             y: ScrollPhysics::new().with_bounds(0.0, 0.0),
             last_offset: point(px(0.), px(0.)),
+            last_settle: None,
         }
     }
 }
@@ -80,14 +83,20 @@ impl OverscrollState {
         inner.x.stop();
         inner.y.set_position(0.0);
         inner.y.stop();
+        inner.last_settle = None;
         had
     }
 
-    /// 推进一帧回弹。
-    fn settle(&self) {
+    /// 按距上一次推进经过的秒数回弹；首帧只建立时间基准。
+    fn settle(&self, now: Instant) {
         let mut inner = self.0.borrow_mut();
-        inner.x.tick(SETTLE_DT);
-        inner.y.tick(SETTLE_DT);
+        let dt = inner
+            .last_settle
+            .map(|last| now.saturating_duration_since(last).as_secs_f32())
+            .unwrap_or(0.0);
+        inner.last_settle = Some(now);
+        inner.x.tick(dt);
+        inner.y.tick(dt);
     }
 
     /// 用内层当前逻辑位刷新「上次偏移」（钳制口径，与 [`Self::pull`] 同）。
@@ -122,6 +131,12 @@ impl OverscrollState {
         }
         if axis.has_vertical() {
             changed |= Self::pull_axis(&mut inner.y, delta.y, clamped.y, max.y, moved_y);
+        }
+        if changed {
+            // 新的拉伸（或清零）从此刻重新计时。否则上一次回弹结束到这次拉伸之间
+            // 静止了几秒，第一帧就会拿「几秒」当 dt，把整段回弹一次跑完——视觉上
+            // 是拉一下就瞬间弹回，而不是平滑回弹。
+            inner.last_settle = None;
         }
         changed
     }
@@ -209,9 +224,9 @@ where
         let handle = self.handle.clone();
         state.sync_last_offset(&handle);
 
-        // 回弹推进：有残留即收敛一帧并请求下一帧；收敛完自动停。
+        // 回弹推进：有残留即按真实/虚拟时钟经过的时间收敛并请求下一帧；收敛完自动停。
         if state.settling() {
-            state.settle();
+            state.settle(cx.background_executor().now());
             window.request_animation_frame();
         }
         let visual = state.visual();
@@ -255,6 +270,9 @@ mod tests {
         Context, Div, Render, ScrollDelta, ScrollWheelEvent, StatefulInteractiveElement,
         TestAppContext, VisualTestContext, point, px,
     };
+    use std::time::Duration;
+
+    const FRAME_STEP: Duration = Duration::from_micros(16_667);
 
     /// 强制重绘一帧（`scrollable.rs` 测试同款）。
     fn draw(cx: &mut VisualTestContext) {
@@ -264,14 +282,20 @@ mod tests {
         });
     }
 
-    /// 推进 `n` 帧（含下一帧回调的交付，即 `request_animation_frame` 链）。
+    /// 推进 `n` 帧（含虚拟时钟与下一帧回调的交付，即 `request_animation_frame` 链）。
     fn pump_frames(cx: &mut VisualTestContext, n: usize) {
         for _ in 0..n {
-            cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-            });
-            draw(cx);
+            cx.background_executor.advance_clock(FRAME_STEP);
+            pump_frame_without_clock(cx);
         }
+    }
+
+    /// 只交付一帧，不推进虚拟时钟（用于验证回弹确实读时钟而非帧计数）。
+    fn pump_frame_without_clock(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        draw(cx);
     }
 
     /// 在给定位置发送滚轮事件并重绘。
@@ -335,6 +359,77 @@ mod tests {
         assert!(
             (settled_y - initial_y).abs() < px(1.0),
             "回弹后应归位（{settled_y:?} ≈ {initial_y:?}）"
+        );
+    }
+
+    /// 回弹推进必须来自虚拟时钟；只交付帧而不推进时间时，视觉位移应保持不变。
+    #[crate::test]
+    fn overscroll_settle_follows_virtual_clock(cx: &mut TestAppContext) {
+        cx.update(crate::theme::init);
+        let (_, cx) = cx.add_window_view(|_, _| BounceTest);
+        let cx: &mut VisualTestContext = cx;
+        draw(cx);
+
+        let initial_y = cx.debug_bounds("bounce-first").unwrap().origin.y;
+        scroll(cx, 10., 10., 0., 50.);
+        let pulled_y = cx.debug_bounds("bounce-first").unwrap().origin.y;
+
+        // 交付多帧但不推进时钟：dt 始终为 0，回弹不能悄悄按帧数走。
+        for _ in 0..10 {
+            pump_frame_without_clock(cx);
+        }
+        let frozen_y = cx.debug_bounds("bounce-first").unwrap().origin.y;
+        assert!(
+            (frozen_y - pulled_y).abs() < px(0.5),
+            "时钟不动时回弹不应推进（{frozen_y:?} ≈ {pulled_y:?}）"
+        );
+
+        // 时钟前进后一帧内收敛到位。
+        cx.background_executor
+            .advance_clock(Duration::from_millis(250));
+        pump_frame_without_clock(cx);
+        let settled_y = cx.debug_bounds("bounce-first").unwrap().origin.y;
+        assert!(
+            (settled_y - initial_y).abs() < px(1.0),
+            "虚拟时钟前进后应按 dt 回弹归位（{settled_y:?} ≈ {initial_y:?}）"
+        );
+    }
+
+    /// 静止很久后再次拉到边界：回弹必须从「现在」重新计时，
+    /// 不能拿上一次回弹留下的旧时间戳算出巨大 dt、一帧跑完整段回弹。
+    #[crate::test]
+    fn new_pull_after_long_idle_restarts_settle_clock(cx: &mut TestAppContext) {
+        cx.update(crate::theme::init);
+        let (_, cx) = cx.add_window_view(|_, _| BounceTest);
+        let cx: &mut VisualTestContext = cx;
+        draw(cx);
+
+        let initial_y = cx.debug_bounds("bounce-first").unwrap().origin.y;
+
+        // 先完整走一遍「拉伸 → 回弹归位」，留下一个旧的回弹时间基准。
+        scroll(cx, 10., 10., 0., 50.);
+        pump_frames(cx, 300);
+        let settled_y = cx.debug_bounds("bounce-first").unwrap().origin.y;
+        assert!(
+            (settled_y - initial_y).abs() < px(1.0),
+            "第一次回弹应归位（{settled_y:?} ≈ {initial_y:?}）"
+        );
+
+        // 静止 5 秒后再拉：若沿用旧基准，dt=5s 会在同一帧把回弹跑完。
+        cx.background_executor.advance_clock(Duration::from_secs(5));
+        scroll(cx, 10., 10., 0., 50.);
+        let pulled_again = cx.debug_bounds("bounce-first").unwrap().origin.y;
+        assert!(
+            pulled_again > initial_y + px(1.0),
+            "静止后重新拉伸应仍有可见位移，而不是瞬间归位（{pulled_again:?} vs {initial_y:?}）"
+        );
+
+        // 之后按帧正常回弹。
+        pump_frames(cx, 300);
+        let settled_again = cx.debug_bounds("bounce-first").unwrap().origin.y;
+        assert!(
+            (settled_again - initial_y).abs() < px(1.0),
+            "重新拉伸后仍应正常回弹归位（{settled_again:?} ≈ {initial_y:?}）"
         );
     }
 

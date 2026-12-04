@@ -235,6 +235,9 @@ pub struct ImageViewer {
 impl ImageViewer {
     /// 创建图片查看器。
     pub fn new(state: Entity<ImageViewerState>, cx: &mut Context<Self>) -> Self {
+        // 订阅状态实体：切换图片/缩放只改 `ImageViewerState`，若不订阅，
+        // `state.notify()` 不会让查看器重绘，表现为「点切换按钮没反应」。
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         Self {
             focus_handle: cx.focus_handle(),
             state,
@@ -354,31 +357,47 @@ impl Render for ImageViewer {
             .on_action({
                 let state_entity = state_entity.clone();
                 move |_: &ImageViewerNext, _, cx| {
-                    cx.update_entity(&state_entity, |state, _| state.next());
+                    // `update_entity` 不会自动通知实体，不 notify 时图片不会重绘切换。
+                    cx.update_entity(&state_entity, |state, state_cx| {
+                        state.next();
+                        state_cx.notify();
+                    });
                 }
             })
             .on_action({
                 let state_entity = state_entity.clone();
                 move |_: &ImageViewerPrev, _, cx| {
-                    cx.update_entity(&state_entity, |state, _| state.prev());
+                    cx.update_entity(&state_entity, |state, state_cx| {
+                        state.prev();
+                        state_cx.notify();
+                    });
                 }
             })
             .on_action({
                 let state_entity = state_entity.clone();
                 move |_: &ImageViewerZoomIn, _, cx| {
-                    cx.update_entity(&state_entity, |state, _| state.zoom_in());
+                    cx.update_entity(&state_entity, |state, state_cx| {
+                        state.zoom_in();
+                        state_cx.notify();
+                    });
                 }
             })
             .on_action({
                 let state_entity = state_entity.clone();
                 move |_: &ImageViewerZoomOut, _, cx| {
-                    cx.update_entity(&state_entity, |state, _| state.zoom_out());
+                    cx.update_entity(&state_entity, |state, state_cx| {
+                        state.zoom_out();
+                        state_cx.notify();
+                    });
                 }
             })
             .on_action({
                 let state_entity = state_entity.clone();
                 move |_: &ImageViewerResetZoom, _, cx| {
-                    cx.update_entity(&state_entity, |state, _| state.reset_zoom());
+                    cx.update_entity(&state_entity, |state, state_cx| {
+                        state.reset_zoom();
+                        state_cx.notify();
+                    });
                 }
             })
             .child(
@@ -413,8 +432,9 @@ impl Render for ImageViewer {
                                     .ghost()
                                     .icon(IconName::Minus)
                                     .on_click(move |_, _, cx| {
-                                        cx.update_entity(&state_entity, |state, _| {
-                                            state.zoom_out()
+                                        cx.update_entity(&state_entity, |state, state_cx| {
+                                            state.zoom_out();
+                                            state_cx.notify();
                                         });
                                     }),
                             )
@@ -432,8 +452,9 @@ impl Render for ImageViewer {
                                     .ghost()
                                     .icon(IconName::Plus)
                                     .on_click(move |_, _, cx| {
-                                        cx.update_entity(&state_entity2, |state, _| {
-                                            state.zoom_in()
+                                        cx.update_entity(&state_entity2, |state, state_cx| {
+                                            state.zoom_in();
+                                            state_cx.notify();
                                         });
                                     }),
                             )
@@ -450,8 +471,9 @@ impl Render for ImageViewer {
                                     .ghost()
                                     .small()
                                     .on_click(move |_, _, cx| {
-                                        cx.update_entity(&state_entity3, |state, _| {
-                                            state.reset_zoom()
+                                        cx.update_entity(&state_entity3, |state, state_cx| {
+                                            state.reset_zoom();
+                                            state_cx.notify();
                                         });
                                     }),
                             )
@@ -501,9 +523,15 @@ impl Render for ImageViewer {
                                     Button::new("prev-image")
                                         .secondary()
                                         .icon(IconName::ArrowLeft)
+                                        // content 的 backdrop 关闭监听也在冒泡链上，
+                                        // 不拦住会把「上一张」变成「关闭」。
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .on_click(move |_, _, cx| {
-                                            cx.update_entity(&state_entity, |state, _| {
-                                                state.prev()
+                                            cx.update_entity(&state_entity, |state, state_cx| {
+                                                state.prev();
+                                                state_cx.notify();
                                             });
                                         }),
                                 ),
@@ -524,9 +552,13 @@ impl Render for ImageViewer {
                                     Button::new("next-image")
                                         .secondary()
                                         .icon(IconName::ArrowRight)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .on_click(move |_, _, cx| {
-                                            cx.update_entity(&state_entity, |state, _| {
-                                                state.next()
+                                            cx.update_entity(&state_entity, |state, state_cx| {
+                                                state.next();
+                                                state_cx.notify();
                                             });
                                         }),
                                 ),
@@ -596,7 +628,10 @@ impl Render for ImageViewer {
                                 .hover(|style| style.opacity(0.8))
                                 .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
                                     cx.stop_propagation();
-                                    cx.update_entity(&state_entity, |state, _| state.go_to(idx));
+                                    cx.update_entity(&state_entity, |state, state_cx| {
+                                        state.go_to(idx);
+                                        state_cx.notify();
+                                    });
                                 })
                                 .child(
                                     img(image.src.clone())

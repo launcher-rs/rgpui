@@ -4,8 +4,8 @@
 //! 不依赖浏览器重排；视觉字段按 [`rgpui::DomStyle`] 字段逐一映射。
 
 use rgpui::{
-    BorderStyle, CursorStyle, DomDisplay, DomGradientKind, DomOverflow, DomPosition, DomStyle,
-    DomTextDecoration, FontStyle, FontWeight, Hsla, TextAlign, WhiteSpace,
+    BorderStyle, CursorStyle, DomDisplay, DomGradientKind, DomObjectFit, DomOverflow, DomPosition,
+    DomStyle, DomTextDecoration, FontStyle, FontWeight, Hsla, TextAlign, WhiteSpace,
 };
 use std::fmt::Write;
 
@@ -40,7 +40,9 @@ pub fn dom_style_to_css(style: &DomStyle) -> String {
     match style.overflow {
         DomOverflow::Visible => {}
         DomOverflow::Hidden => out.push_str("overflow:hidden;"),
-        DomOverflow::Scroll => out.push_str("overflow:auto;"),
+        // `overscroll-behavior:contain` 阻止滚动链：内层容器滚到边界后不再
+        // 带动外层页面/父容器滚动（否则视觉上像「滚到底部又被整页弹回去」）。
+        DomOverflow::Scroll => out.push_str("overflow:auto;overscroll-behavior:contain;"),
     }
 
     if let Some(color) = style.color {
@@ -57,8 +59,24 @@ pub fn dom_style_to_css(style: &DomStyle) -> String {
     if let Some(color) = style.border_color {
         let _ = write!(out, "border-color:{};", hsla_to_css(color));
     }
-    if let Some(width) = style.border_width {
+    let zero = rgpui::px(0.0);
+    let has_sided_borders = style.border_widths.top != zero
+        || style.border_widths.right != zero
+        || style.border_widths.bottom != zero
+        || style.border_widths.left != zero;
+    if has_sided_borders {
+        let _ = write!(
+            out,
+            "border-width:{}px {}px {}px {}px;",
+            style.border_widths.top.as_f32(),
+            style.border_widths.right.as_f32(),
+            style.border_widths.bottom.as_f32(),
+            style.border_widths.left.as_f32()
+        );
+    } else if let Some(width) = style.border_width {
         push_px(&mut out, "border-width", width);
+    }
+    if has_sided_borders || style.border_width.is_some() {
         // 边框样式默认实线；虚线映射为 CSS dashed（DOM 模式下虚线分隔线依赖此映射）。
         let border_style = match style.border_style {
             Some(BorderStyle::Dashed) => "dashed",
@@ -106,6 +124,16 @@ pub fn dom_style_to_css(style: &DomStyle) -> String {
     }
     if let Some(opacity) = style.opacity {
         let _ = write!(out, "opacity:{};", opacity);
+    }
+    if let Some(fit) = style.object_fit {
+        let css = match fit {
+            DomObjectFit::Fill => "fill",
+            DomObjectFit::Contain => "contain",
+            DomObjectFit::Cover => "cover",
+            DomObjectFit::ScaleDown => "scale-down",
+            DomObjectFit::None => "none",
+        };
+        let _ = write!(out, "object-fit:{};", css);
     }
     let _ = write!(out, "z-index:{};", style.z_index);
 
@@ -275,6 +303,21 @@ mod tests {
         let css = dom_style_to_css(&style);
         assert!(css.contains("display:none"));
         assert!(css.contains("overflow:hidden"));
+    }
+
+    #[test]
+    fn test_dom_style_to_css_sided_border_widths() {
+        // border_b_1() 这类单边样式必须只输出下边框宽度，
+        // 否则横向 tab 会在 DOM 模式下出现一圈矩形边框。
+        let style = DomStyle {
+            border_widths: rgpui::Edges {
+                bottom: px(1.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let css = dom_style_to_css(&style);
+        assert!(css.contains("border-width:0px 0px 1px 0px;"), "{css}");
     }
 
     #[test]

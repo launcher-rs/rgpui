@@ -99,8 +99,20 @@ impl Render for OracleRoot {
 }
 
 /// 截取窗口可比快照（场景图元 + 命中盒 + 调试边界）。
+///
+/// 命中盒只比较几何与行为、并按出现顺序编号：`HitboxId` 由元素 id 路径派生，
+/// 两个窗口的实体 id 不同（路径哈希随之不同），但它只是内部标识，不影响
+/// 「增量帧与全量帧场景是否一致」这一语义。id 唯一性由
+/// `window::tests::hitbox_ids_stay_unique_when_a_subtree_is_reused` 单独守着。
 fn capture(window: &Window) -> String {
     let scene = &window.rendered_frame.scene;
+    let hitboxes = window
+        .rendered_frame
+        .hitboxes
+        .iter()
+        .enumerate()
+        .map(|(ix, hitbox)| (ix, hitbox.bounds, hitbox.content_mask, hitbox.behavior))
+        .collect::<Vec<_>>();
     format!(
         "quads={:?}\nshadows={:?}\npaths={:?}\nunderlines={:?}\nmono={:?}\nsub={:?}\npoly={:?}\nsurfaces={:?}\nhitboxes={:?}\ndebug={:?}",
         scene.quads,
@@ -111,7 +123,7 @@ fn capture(window: &Window) -> String {
         scene.subpixel_sprites,
         scene.polychrome_sprites,
         scene.surfaces,
-        window.rendered_frame.hitboxes,
+        hitboxes,
         window.rendered_frame.debug_bounds_log,
     )
 }

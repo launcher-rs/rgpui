@@ -752,6 +752,7 @@ impl TerminalElement {
         };
 
         TextRun {
+            font_size: None,
             len: indexed.c.len_utf8(),
             color: if hyperlink_uri.is_some() {
                 link_color

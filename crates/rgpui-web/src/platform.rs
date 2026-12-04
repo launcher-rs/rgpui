@@ -11,8 +11,9 @@ use rgpui::{
     ThermalState, WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use rgpui_wgpu::WgpuContext;
+#[cfg(feature = "bundled-fonts")]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
@@ -20,6 +21,7 @@ use std::{
 };
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "bundled-fonts")]
 static BUNDLED_FONTS: &[&[u8]] = &[
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"),
@@ -76,18 +78,18 @@ impl WebPlatform {
         let text_system = Arc::new(rgpui_wgpu::CosmicTextSystem::new_without_system_fonts(
             "IBM Plex Sans",
         ));
-        let fonts = BUNDLED_FONTS
-            .iter()
-            .map(|bytes| Cow::Borrowed(*bytes))
-            .collect();
-        if let Err(error) = text_system.add_fonts(fonts) {
-            log::error!("failed to load bundled fonts: {error:#}");
+        #[cfg(feature = "bundled-fonts")]
+        {
+            let fonts = BUNDLED_FONTS
+                .iter()
+                .map(|bytes| Cow::Borrowed(*bytes))
+                .collect();
+            if let Err(error) = text_system.add_fonts(fonts) {
+                log::error!("failed to load bundled fonts: {error:#}");
+            }
+            // 注册平台内嵌的默认 UI 字体，避免 DOM 覆盖层回退到浏览器默认字体。
+            rgpui::set_dom_font_face(".SystemUIFont", BUNDLED_FONTS[0]);
         }
-        // 把内嵌默认 UI 字体同步注册给 DOM 覆盖层（@font-face），让默认主题
-        // （`.SystemUIFont`）在 DOM 层与应用使用同一字面，避免双重绘制时浏览器
-        // 回退到默认字体造成“重影”。应用自带的字体（如 rgpui_story 的 Inter）
-        // 由应用自行调用 `rgpui::set_dom_font_face` 注册。
-        rgpui::set_dom_font_face(".SystemUIFont", BUNDLED_FONTS[0]);
         let text_system: Arc<dyn PlatformTextSystem> = text_system;
         let active_display: Rc<dyn PlatformDisplay> =
             Rc::new(WebDisplay::new(browser_window.clone()));

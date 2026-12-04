@@ -2,16 +2,21 @@
 
 use crate::{prelude::FluentBuilder as _, *};
 
-/// 聚光灯状态：记录当前鼠标位置。
+/// 聚光灯状态：记录容器边界与鼠标位置（窗口绝对坐标）。
 pub struct SpotlightState {
-    /// 鼠标位置。
+    /// 容器在窗口中的边界（由 `on_prepaint` 写入）。
+    bounds: Bounds<Pixels>,
+    /// 鼠标位置（窗口绝对坐标）。
     mouse_pos: Option<Point<Pixels>>,
 }
 
 impl SpotlightState {
     /// 创建状态。
     pub fn new() -> Self {
-        Self { mouse_pos: None }
+        Self {
+            bounds: Bounds::default(),
+            mouse_pos: None,
+        }
     }
 }
 
@@ -84,19 +89,27 @@ impl RenderOnce for Spotlight {
         let spot_color = self.color.unwrap_or(hsla(0.6, 0.8, 0.7, 1.0));
         let spot_size = self.spot_size;
         let intensity = self.intensity;
+        // 这里存的是容器内坐标；`on_mouse_move` 用容器边界把窗口坐标换算过来。
         let mouse_pos = self.state.read(cx).mouse_pos;
         let half_size = px(f32::from(spot_size) / 2.0);
         let user_style = self.style;
 
+        let state_for_prepaint = self.state.clone();
         let state_for_move = self.state.clone();
 
         let mut container = div()
             .id(self.id)
             .relative()
             .overflow_hidden()
+            // 记住容器边界，鼠标事件里才能把窗口坐标转成容器内坐标。
+            .on_prepaint(move |bounds, _, cx| {
+                state_for_prepaint.update(cx, |s, _| s.bounds = bounds);
+            })
             .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+                let origin = state_for_move.read(cx).bounds.origin;
+                let local = point(event.position.x - origin.x, event.position.y - origin.y);
                 state_for_move.update(cx, |s, cx| {
-                    s.mouse_pos = Some(event.position);
+                    s.mouse_pos = Some(local);
                     cx.notify();
                 });
             })
@@ -115,6 +128,7 @@ impl RenderOnce for Spotlight {
                 ..spot_color
             };
 
+            // glow 是容器的绝对定位子元素，left/top 用容器内坐标。
             let glow = div()
                 .absolute()
                 .left(pos.x - half_size)

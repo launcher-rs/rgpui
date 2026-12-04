@@ -152,6 +152,15 @@ pub enum InputEvent {
     Focus,
     /// 失去焦点。
     Blur,
+    /// 选区从无到有或从有到无。
+    ///
+    /// 用于"选中文字即浮出迷你工具栏"这类交互：文本内容不变，只是选区
+    /// 建立或折叠时也通知订阅方。拖动过程不逐帧发送，只在跨越空/非空
+    /// 边界时发一次，避免高频刷新。
+    SelectionChanged {
+        /// 变化后是否存在非空选区。
+        has_selection: bool,
+    },
 }
 
 pub(crate) const CONTEXT: &str = "Input";
@@ -439,8 +448,21 @@ pub struct InputState {
     pub(crate) context_menu_override: Option<InputContextMenuBuilder>,
     /// 只读模式：保持正常样式，允许移动/选择/复制，拦截一切用户编辑。
     pub(crate) read_only: bool,
+    /// 编辑器内联输入框的整套度量快照（见 `EditorMetrics`）。用于去重：
+    /// 同一份度量的 render 不重复写入、不触发 notify；只在变化时同步各项。
+    pub(crate) editor_metrics: Option<super::editor_input::EditorMetrics>,
     /// 字号覆盖：Editor 组件通过此字段透传缩放字号，TextElement 使用时优先于 window.text_style()。
     pub(crate) font_size_override: Option<crate::Pixels>,
+    /// 行高覆盖：富文本编辑器把外部段落行高透传给 Input，避免内部按字号推导并取整后
+    /// 与外部静态文本的行高不一致（点击切换编辑态时段落边界会跳动）。
+    pub(crate) line_height_override: Option<crate::Pixels>,
+    /// 光标宽度覆盖（`None` 用平台默认值）。
+    pub(crate) cursor_width_override: Option<crate::Pixels>,
+    /// 折行宽度右侧预留：默认沿用原先的 `RIGHT_MARGIN`（10px）。外部排版器若已
+    /// 计算好完全相同的折行宽度，可设为 0，使 Input 与外部文本在相同宽度处折行。
+    pub(crate) wrap_width_inset: crate::Pixels,
+    /// 外部排版器给定的行数覆盖（`Some` 时 request_layout 直接使用，绕过 auto-grow 的帧延迟）。
+    pub(crate) row_count_override: Option<usize>,
     /// 括号自动闭合：`None` 为自动（多行开、单行关），`Some` 显式覆盖
     ///（`editor` feature 门控）。
     #[cfg(feature = "editor")]
@@ -585,7 +607,12 @@ impl InputState {
             context_menu_extra: None,
             context_menu_override: None,
             read_only: false,
+            editor_metrics: None,
             font_size_override: None,
+            line_height_override: None,
+            cursor_width_override: None,
+            wrap_width_inset: super::element::RIGHT_MARGIN,
+            row_count_override: None,
             #[cfg(feature = "editor")]
             auto_close_pairs: None,
             #[cfg(feature = "editor")]
@@ -818,10 +845,88 @@ impl InputState {
     /// 覆盖文本渲染字号（`None` 恢复窗口默认；Editor 缩放透传用）。
     pub fn set_font_size_override(
         &mut self,
+        window: &mut Window,
         font_size: Option<crate::Pixels>,
         cx: &mut Context<Self>,
     ) {
         self.font_size_override = font_size;
+        // 立即用新字号重算折行和 auto-grow 行数。若等到 prepaint 才同步，
+        // request_layout 会先用旧行数布局一帧，切换段落时出现可见的高度跳变。
+        let text_style = window.text_style();
+        let font = text_style.font();
+        let text_size = font_size.unwrap_or(text_style.font_size.to_pixels(window.rem_size()));
+        self.display_map.set_font(font, text_size, cx);
+        let _ = self.display_map.ensure_text_prepared(&self.core.text, cx);
+        self.mode.update_auto_grow(&self.display_map);
+        cx.notify();
+    }
+
+    /// 覆盖文本渲染行高（`None` 恢复按字号推导；富文本编辑器透传段落行高用）。
+    ///
+    /// 默认行高由 `text_style.line_height` 结合字号推导并取整，可能与外部
+    /// `StyledText` 的段落行高不同。设置后 `request_layout` 与绘制都直接使用该值，
+    /// 使输入态和非输入态的段落高度一致。
+    pub fn set_line_height_override(
+        &mut self,
+        line_height: Option<crate::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.line_height_override = line_height;
+        cx.notify();
+    }
+
+    /// 读取当前行高覆盖值，便于外部诊断编辑态与静态排版是否一致。
+    pub fn line_height_override(&self) -> Option<crate::Pixels> {
+        self.line_height_override
+    }
+
+    /// 覆盖光标宽度（`None` 用平台默认值）。
+    ///
+    /// 外部排版器按真实文档字号排版时，默认的 2px 光标在高分屏缩放下会显得偏粗，
+    /// 调用方可传更细的宽度（如 1px）。
+    pub fn set_cursor_width_override(
+        &mut self,
+        width: Option<crate::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cursor_width_override = width;
+        cx.notify();
+    }
+
+    /// 实际使用的光标宽度。
+    pub(crate) fn cursor_width(&self) -> crate::Pixels {
+        self.cursor_width_override
+            .unwrap_or(super::super::blink_cursor::CURSOR_WIDTH)
+    }
+
+    /// 设置折行宽度的右侧预留（默认 10px）。
+    ///
+    /// 外部排版器已按相同宽度折行时设为 0，可避免 Input 因额外预留而提前折行。
+    pub fn set_wrap_width_inset(&mut self, inset: crate::Pixels, cx: &mut Context<Self>) {
+        self.wrap_width_inset = inset.max(crate::px(0.));
+        cx.notify();
+    }
+
+    /// 覆盖 auto-grow 的行数：外部排版器已算好行数时直接传入，避免等待
+    /// display_map 的折行结果导致首帧高度不正确。`None` 恢复 auto-grow。
+    pub fn set_row_count_override(&mut self, rows: Option<usize>, cx: &mut Context<Self>) {
+        self.row_count_override = rows;
+        cx.notify();
+    }
+
+    /// 预置折行宽度：外部排版器已知段落可用宽度时，在首次布局前先把折行和
+    /// auto-grow 行数算好。
+    ///
+    /// 富文本编辑器切换段落时，输入框要等到 `prepaint` 拿到真实 bounds 才重新
+    /// 折行；`request_layout` 在那之前会用上一段的旧行数布局一帧，表现为段落
+    /// 高度先跳一下。提前传入与真实布局一致的宽度即可消除这一帧。
+    /// 这里不改变布局来源，`prepaint` 仍以真实 bounds 为准。
+    pub fn set_wrap_width(&mut self, width: Option<crate::Pixels>, cx: &mut Context<Self>) {
+        if let Some(width) = width {
+            self.display_map.on_layout_changed(Some(width), cx);
+            let _ = self.display_map.ensure_text_prepared(&self.core.text, cx);
+            self.mode.update_auto_grow(&self.display_map);
+        }
         cx.notify();
     }
 
@@ -2490,6 +2595,7 @@ impl InputState {
     /// 确保使用 self.next_boundary 或 self.previous_boundary 获得正确的偏移量。
     pub(crate) fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         let offset = offset.clamp(0, self.core.text.len());
+        let was_empty = self.core.selected_range.is_empty();
         if self.core.selection_reversed {
             self.core.selected_range.start = offset
         } else {
@@ -2518,7 +2624,13 @@ impl InputState {
         self.refresh_bracket_match(cx);
         #[cfg(feature = "editor")]
         self.refresh_current_line(cx);
-        cx.notify()
+        cx.notify();
+        // 只在跨越"无选区/有选区"边界时通知，拖动过程不逐帧发送。
+        if self.emit_events && was_empty != self.core.selected_range.is_empty() {
+            cx.emit(InputEvent::SelectionChanged {
+                has_selection: !self.core.selected_range.is_empty(),
+            });
+        }
     }
 
     /// 取消当前选择的文本。
@@ -3484,6 +3596,56 @@ mod gesture_tests {
         // selecting 复位；选区保留（拖选已完成的选区不受影响）。
         state.read_with(cx, |state, _| {
             assert!(!state.selecting, "selecting 应复位");
+        });
+    }
+}
+
+#[cfg(test)]
+mod external_layout_tests {
+    use super::*;
+    use crate::Entity;
+
+    struct Probe {
+        _state: Entity<InputState>,
+    }
+
+    impl crate::Render for Probe {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            crate::div()
+        }
+    }
+
+    #[rgpui::test]
+    fn line_height_and_wrap_inset_overrides(cx: &mut crate::TestAppContext) {
+        cx.update(crate::input_ui::init);
+        cx.update(crate::theme::init);
+        let _ = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+            state.update(cx, |state, cx| {
+                assert_eq!(state.line_height_override, None);
+                assert_eq!(state.wrap_width_inset, super::super::element::RIGHT_MARGIN);
+                assert_eq!(state.row_count_override, None);
+
+                state.set_line_height_override(Some(crate::px(22.)), cx);
+                state.set_row_count_override(Some(3), cx);
+                state.set_wrap_width_inset(crate::px(0.), cx);
+                assert_eq!(state.line_height_override, Some(crate::px(22.)));
+                assert_eq!(state.wrap_width_inset, crate::px(0.));
+                assert_eq!(state.row_count_override, Some(3));
+
+                state.set_wrap_width_inset(crate::px(-4.), cx);
+                assert_eq!(state.wrap_width_inset, crate::px(0.));
+
+                state.set_line_height_override(None, cx);
+                state.set_row_count_override(None, cx);
+                assert_eq!(state.line_height_override, None);
+                assert_eq!(state.row_count_override, None);
+            });
+            Probe { _state: state }
         });
     }
 }
