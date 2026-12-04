@@ -1,4 +1,4 @@
-package rs.rgpui;
+package launcher.rgpui;
 
 import android.content.Context;
 import android.view.View;

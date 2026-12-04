@@ -149,7 +149,7 @@ pub fn activity<'local>(env: &jni::Env<'local>) -> Result<JObject<'local>, Strin
     Ok(unsafe { JObject::from_raw(env, ptr as jni::sys::jobject) })
 }
 
-/// 用 Activity 的 ClassLoader 查找应用类（点分名，如 `rs.rgpui.GpuiPathPicker`）。
+/// 用 Activity 的 ClassLoader 查找应用类（点分名，如 `launcher.rgpui.GpuiPathPicker`）。
 ///
 /// 原生线程上的 `FindClass` 走系统 ClassLoader，看不到应用自己的类；必须从
 /// Activity 实例拿 `getClassLoader()` 再 `loadClass()`。`NativeActivity` 属于
@@ -289,7 +289,7 @@ pub fn hide_keyboard_android() {
 ///
 /// 只写原子量 + 唤醒主循环，不拿窗口锁、不等 native，避免 UI 线程 ANR。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputActivity_nativeKeyboardHeight(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputActivity_nativeKeyboardHeight(
     _env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     height_dp: jni::sys::jfloat,
@@ -1302,7 +1302,7 @@ fn guess_mime_from_path<'a>(env: &mut jni::Env<'a>, path: &str) -> Result<JObjec
 pub fn show_notification_android(title: &str, body: &str) {
     let result = with_env(|env| {
         let activity_obj = activity(env)?;
-        let class = find_app_class(env, "rs.rgpui.GpuiNotifications")?;
+        let class = find_app_class(env, "launcher.rgpui.GpuiNotifications")?;
         let title = env.new_string(title).map_err(|e| e.to_string())?;
         let body = env.new_string(body).map_err(|e| e.to_string())?;
         env.call_static_method(
@@ -1426,7 +1426,7 @@ fn store_battery_status(status: rgpui::BatteryStatus) {
 
 /// 电池广播推送（Java `GpuiInputActivity` 的 receiver 调；只存取脏，不拿窗口锁）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputActivity_nativeBatteryChanged(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputActivity_nativeBatteryChanged(
     _env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     level: jni::sys::jint,

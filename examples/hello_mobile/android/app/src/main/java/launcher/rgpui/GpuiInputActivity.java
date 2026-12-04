@@ -1,4 +1,4 @@
-package rs.rgpui;
+package launcher.rgpui;
 
 import android.app.NativeActivity;
 import android.content.BroadcastReceiver;
@@ -16,7 +16,7 @@ import android.view.inputmethod.InputMethodManager;
 /**
  * 带输入法的 NativeActivity：挂载 {@link GpuiInputView} 提供组合串通道。
  *
- * <p>包名固定 `rs.rgpui`（与应用 `applicationId` 无关），Rust 侧 JNI 入口
+ * <p>包名固定 `launcher.rgpui`（与应用 `applicationId` 无关），Rust 侧 JNI 入口
  * 按此包名拼接（见 `rgpui-android/src/ime.rs`）。注意：`onCreateInputConnection`
  * 是 `View` 的方法，Activity 本身没有——连接必须由聚焦的 View 提供，
  * 这里复用一个 1px 的 {@link GpuiInputView}（Godot/SDL 同款思路）。
@@ -25,7 +25,7 @@ public class GpuiInputActivity extends NativeActivity {
     static {
         // framework 经 loadNativeCode 直载 .so，不走 ClassLoader 登记，
         // JNI 按名解析看不见符号；这里再 load 一次（已加载只做登记，不重复映射）。
-        System.loadLibrary("__RGPUI_LIB_NAME__");
+        System.loadLibrary("hello_mobile");
     }
 
     private GpuiInputView inputView;

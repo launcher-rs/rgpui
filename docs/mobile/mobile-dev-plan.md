@@ -184,7 +184,7 @@ rgpui-ios（新 crate，M1 仅桩）
       注：核心 `GestureTuning`/`PlatformGestures` 暂无消费方，
       平台注入等核心接线后再做；真机手感以 `adb` 实测为准。
 - [x] M3-2. IME 组合（M3-2a 提交方向已通，查询方向记 M3-2b）：
-      自定义 Activity（`rs.rgpui.GpuiInputActivity` + 1px
+      自定义 Activity（`launcher.rgpui.GpuiInputActivity` + 1px
       `GpuiInputView` + `GpuiInputConnection`，包名固定与 JNI 对应；
       示例与 CLI 模板 + manifest + `new` 落盘/校验 + `run` 启动组件
       全同步）→ JNI 入队（`run_jni` 保 JVM）→ 主循环消化 →
@@ -337,3 +337,11 @@ rgpui-ios（新 crate，M1 仅桩）
 4. CI 的 `mobile-check` job 加对应 target 的 `cargo check -p rgpui-ohos`。
 5. 示例：`examples/hello_mobile/` 能在新平台点亮（或至少可 check），
    AGENTS.md 完整性清单同步新平台条目。
+
+### 7.4 应用侧胶水、扩展与插件边界
+
+平台 crate（`rgpui-android/ios/ohos`）负责 **Platform 实现**；应用侧 Android/iOS 工程里的少量 Java/Kotlin/ObjC/Swift 文件是**框架胶水**，用于桥接系统 SDK 能力（IME、权限、文件选择、通知等）。
+
+- **胶水分发**：当前通过 CLI 模板/示例复制；规划 `cargo rgpui android init/sync`（iOS 同理）做生成与同步；长期目标是 AAR / Swift Package / xcframework 化，减少应用仓库复制源码。
+- **自定义扩展**：应用私有原生能力放应用自己的包名/模块中，通过 JNI/FFI 调用，不修改 `launcher.rgpui.*` 框架胶水。通用能力再提升到 `Platform` trait / `App` API。
+- **插件系统后置**：不提前做 Flutter 式完整插件生态。先稳定核心能力、胶水分发、init/sync 和自定义扩展约定；等第三方能力需求明确后再评估插件系统。

@@ -129,15 +129,15 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         &template_dir.join("gradle/wrapper/gradle-wrapper.jar"),
         &project_dir.join("android/gradle/wrapper/gradle-wrapper.jar"),
     )?;
-    // 输入法 Activity（含 InputConnection，包名固定 rs.rgpui 与 JNI 对应）
+    // 输入法 Activity（含 InputConnection，包名固定 launcher.rgpui 与 JNI 对应）
     copy_file(
-        &template_dir.join("app/src/main/java/rs/rgpui/GpuiInputActivity.java"),
-        &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiInputActivity.java"),
+        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiInputActivity.java"),
+        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiInputActivity.java"),
     )?;
     // 模板里 .so 名是占位符，换成真实 lib 名（ClassLoader 登记用，不换则启动即崩）。
     {
         let activity_java =
-            project_dir.join("android/app/src/main/java/rs/rgpui/GpuiInputActivity.java");
+            project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiInputActivity.java");
         let content = fs::read_to_string(&activity_java)?;
         if !content.contains("__RGPUI_LIB_NAME__") {
             anyhow::bail!("模板损坏：GpuiInputActivity.java 缺少 __RGPUI_LIB_NAME__ 占位符");
@@ -148,24 +148,28 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         )?;
     }
     copy_file(
-        &template_dir.join("app/src/main/java/rs/rgpui/GpuiInputView.java"),
-        &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiInputView.java"),
+        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiInputView.java"),
+        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiInputView.java"),
     )?;
     copy_file(
-        &template_dir.join("app/src/main/java/rs/rgpui/GpuiInputConnection.java"),
-        &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiInputConnection.java"),
+        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiInputConnection.java"),
+        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiInputConnection.java"),
     )?;
     copy_file(
-        &template_dir.join("app/src/main/java/rs/rgpui/GpuiPathPicker.java"),
-        &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiPathPicker.java"),
+        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiPathPicker.java"),
+        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiPathPicker.java"),
     )?;
     copy_file(
-        &template_dir.join("app/src/main/java/rs/rgpui/GpuiPermissions.java"),
-        &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiPermissions.java"),
+        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiPermissions.java"),
+        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiPermissions.java"),
     )?;
     copy_file(
-        &template_dir.join("app/src/main/java/rs/rgpui/GpuiPermissionActivity.java"),
-        &project_dir.join("android/app/src/main/java/rs/rgpui/GpuiPermissionActivity.java"),
+        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiPermissionActivity.java"),
+        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiPermissionActivity.java"),
+    )?;
+    copy_file(
+        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiNotifications.java"),
+        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiNotifications.java"),
     )?;
 
     // 防错校验
@@ -184,7 +188,7 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn write_file(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -192,7 +196,7 @@ fn write_file(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-fn copy_file(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -200,7 +204,7 @@ fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn is_valid_crate_name(name: &str) -> bool {
+pub(crate) fn is_valid_crate_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -234,18 +238,20 @@ fn validate_project(
             lib_name
         ));
     }
-    if !manifest.contains("android:name=\"rs.rgpui.GpuiInputActivity\"") {
+    if !manifest.contains("android:name=\"launcher.rgpui.GpuiInputActivity\"") {
         errors.push(
-            "AndroidManifest.xml 必须用 rs.rgpui.GpuiInputActivity（含 InputConnection）".into(),
+            "AndroidManifest.xml 必须用 launcher.rgpui.GpuiInputActivity（含 InputConnection）"
+                .into(),
         );
     }
     for java in [
-        "android/app/src/main/java/rs/rgpui/GpuiInputActivity.java",
-        "android/app/src/main/java/rs/rgpui/GpuiInputView.java",
-        "android/app/src/main/java/rs/rgpui/GpuiInputConnection.java",
-        "android/app/src/main/java/rs/rgpui/GpuiPathPicker.java",
-        "android/app/src/main/java/rs/rgpui/GpuiPermissions.java",
-        "android/app/src/main/java/rs/rgpui/GpuiPermissionActivity.java",
+        "android/app/src/main/java/launcher/rgpui/GpuiInputActivity.java",
+        "android/app/src/main/java/launcher/rgpui/GpuiInputView.java",
+        "android/app/src/main/java/launcher/rgpui/GpuiInputConnection.java",
+        "android/app/src/main/java/launcher/rgpui/GpuiPathPicker.java",
+        "android/app/src/main/java/launcher/rgpui/GpuiPermissions.java",
+        "android/app/src/main/java/launcher/rgpui/GpuiPermissionActivity.java",
+        "android/app/src/main/java/launcher/rgpui/GpuiNotifications.java",
     ] {
         if !dir.join(java).exists() {
             errors.push(format!("缺 Java 桥接文件：{java}"));
@@ -425,7 +431,7 @@ fn main() {{
     )
 }
 
-fn root_build_gradle() -> String {
+pub(crate) fn root_build_gradle() -> String {
     r#"plugins {
     id("com.android.application") version "8.5.2" apply false
 }
@@ -433,7 +439,7 @@ fn root_build_gradle() -> String {
     .to_string()
 }
 
-fn settings_gradle(name: &str) -> String {
+pub(crate) fn settings_gradle(name: &str) -> String {
     format!(
         r#"pluginManagement {{
     repositories {{
@@ -456,7 +462,7 @@ include(":app")
     )
 }
 
-fn app_build_gradle(package_id: &str, cfg: &Config) -> String {
+pub(crate) fn app_build_gradle(package_id: &str, cfg: &Config) -> String {
     let abis = cfg
         .abis()
         .iter()
@@ -530,7 +536,7 @@ android {{
     )
 }
 
-fn android_manifest(lib_name: &str, display_name: &str) -> String {
+pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -547,7 +553,7 @@ fn android_manifest(lib_name: &str, display_name: &str) -> String {
         android:supportsRtl="true"
         android:resizeableActivity="true">
         <activity
-            android:name="rs.rgpui.GpuiInputActivity"
+            android:name="launcher.rgpui.GpuiInputActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|density|uiMode"
@@ -562,14 +568,14 @@ fn android_manifest(lib_name: &str, display_name: &str) -> String {
         </activity>
         <!-- SAF 文件选择器：导入 content:// 文档到缓存目录（cx.prompt_for_paths） -->
         <activity
-            android:name="rs.rgpui.GpuiPathPicker"
+            android:name="launcher.rgpui.GpuiPathPicker"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
         />
         <!-- 运行时权限代收（NativeActivity 收不到 onRequestPermissionsResult） -->
         <activity
-            android:name="rs.rgpui.GpuiPermissionActivity"
+            android:name="launcher.rgpui.GpuiPermissionActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
         />
@@ -579,13 +585,13 @@ fn android_manifest(lib_name: &str, display_name: &str) -> String {
     )
 }
 
-const COLORS_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+pub(crate) const COLORS_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#101418</color>
 </resources>
 "##;
 
-const IC_LAUNCHER_FOREGROUND_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+pub(crate) const IC_LAUNCHER_FOREGROUND_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -597,16 +603,16 @@ const IC_LAUNCHER_FOREGROUND_XML: &str = r##"<?xml version="1.0" encoding="utf-8
 </vector>
 "##;
 
-const IC_LAUNCHER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+pub(crate) const IC_LAUNCHER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
     <background android:drawable="@color/ic_launcher_background" />
     <foreground android:drawable="@drawable/ic_launcher_foreground" />
 </adaptive-icon>
 "#;
 
-const IC_LAUNCHER_ROUND_XML: &str = IC_LAUNCHER_XML;
+pub(crate) const IC_LAUNCHER_ROUND_XML: &str = IC_LAUNCHER_XML;
 
-const GRADLE_WRAPPER_PROPERTIES: &str = r#"distributionBase=GRADLE_USER_HOME
+pub(crate) const GRADLE_WRAPPER_PROPERTIES: &str = r#"distributionBase=GRADLE_USER_HOME
 distributionPath=wrapper/dists
 distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
 networkTimeout=10000
@@ -615,7 +621,7 @@ zipStoreBase=GRADLE_USER_HOME
 zipStorePath=wrapper/dists
 "#;
 
-const ANDROID_GITIGNORE: &str = r#"app/src/main/jniLibs/
+pub(crate) const ANDROID_GITIGNORE: &str = r#"app/src/main/jniLibs/
 *.keystore
 keystore.properties
 local.properties
@@ -624,8 +630,24 @@ build/
 app/build/
 "#;
 
-const KEYSTORE_PROPERTIES_EXAMPLE: &str = r#"storeFile=your-keystore.jks
+pub(crate) const KEYSTORE_PROPERTIES_EXAMPLE: &str = r#"storeFile=your-keystore.jks
 storePassword=your-store-password
 keyAlias=your-key-alias
 keyPassword=your-key-password
 "#;
+
+/// 模板中的 Android 目录。
+pub(crate) fn template_android_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/templates/android")
+}
+
+/// 框架管理的 Java 胶水文件（相对于 android/app/src/main/java/）。
+pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
+    "launcher/rgpui/GpuiInputActivity.java",
+    "launcher/rgpui/GpuiInputConnection.java",
+    "launcher/rgpui/GpuiInputView.java",
+    "launcher/rgpui/GpuiNotifications.java",
+    "launcher/rgpui/GpuiPathPicker.java",
+    "launcher/rgpui/GpuiPermissionActivity.java",
+    "launcher/rgpui/GpuiPermissions.java",
+];

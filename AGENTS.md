@@ -41,11 +41,13 @@ examples/               # 17 个示例 crate（同根 workspace；showcase 为�
 ```bash
 cargo check --workspace            # 日常检查（比 build 快）
 cargo run -p <pkg>                 # 运行示例；showcase 加 --bin，如 -p image_showcase --bin image
-cargo test --workspace             # 所有测试
+cargo test --workspace             # 全量测试（CI/合并前按需跑）
 cargo test -p rgpui                # 单包测试
 cargo clippy -p <pkg> --all-targets -- -D warnings   # 提交前对改动包执行
 cargo fmt --all                    # 提交前格式化
 ```
+
+**测试范围原则**：开发/调试时只测受影响的 crate、模块或示例，不默认跑全量 `--workspace`。优先 `cargo test -p <pkg>`、`cargo test -p <pkg> <test_name>`、`cargo check -p <pkg> --target ...` 等精确命令；只有在改动跨 crate、合并前或 CI 需要时才扩大范围。Android/模拟器验证同理，优先构建和启动受影响的示例/应用，不重复全量构建无关目标。
 
 ## Clippy 规则
 

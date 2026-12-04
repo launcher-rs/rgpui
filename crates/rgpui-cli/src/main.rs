@@ -1,4 +1,5 @@
 mod adb;
+mod android;
 mod build;
 mod config;
 mod doctor;
@@ -12,7 +13,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "rgpui",
     about = "rgpui 移动端开发 CLI",
-    long_about = "一站式工具：检查环境 / 创建项目 / 构建部署到 Android/iOS 真机"
+    long_about = "一站式工具：检查环境 / 创建项目 / 构建部署 Android/iOS 包"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,7 +28,7 @@ enum Commands {
     New {
         /// 项目名（kebab-case，如 my_app）
         name: String,
-        /// 包名前缀（覆盖配置），如 com.mycompany.
+        /// 包名前缀（覆盖配置，如 com.mycompany.）
         #[arg(long)]
         package_prefix: Option<String>,
         /// rgpui git 分支（覆盖配置）
@@ -39,7 +40,7 @@ enum Commands {
         /// 构建 release 版本
         #[arg(long)]
         release: bool,
-        /// 主 ABI（覆盖配置），如 arm64-v8a / x86_64
+        /// 目标 ABI（覆盖配置，如 arm64-v8a / x86_64）
         #[arg(long)]
         abi: Option<String>,
         /// 跳过 strip（覆盖配置）
@@ -51,19 +52,19 @@ enum Commands {
         /// 构建 release 版本
         #[arg(long)]
         release: bool,
-        /// 主 ABI（覆盖配置）
+        /// 目标 ABI（覆盖配置）
         #[arg(long)]
         abi: Option<String>,
         /// 跳过 strip
         #[arg(long)]
         no_strip: bool,
     },
-    /// 构建 + 安装 + 启动 + 实时日志
+    /// 构建 + 安装 + 运行 + 实时日志
     Run {
         /// 构建 release 版本
         #[arg(long)]
         release: bool,
-        /// 主 ABI（覆盖配置）
+        /// 目标 ABI（覆盖配置）
         #[arg(long)]
         abi: Option<String>,
         /// 跳过 strip
@@ -75,14 +76,38 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Android 目标管理（初始化 / 同步框架胶水）
+    Android {
+        #[command(subcommand)]
+        action: AndroidAction,
+    },
 }
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// 显示生效配置（全局 + 项目合并后）
+    /// 显示生效配置（全局 + 项目合并）
     Show,
     /// 在当前目录生成默认 rgpui.toml
     Init,
+}
+
+#[derive(Subcommand)]
+enum AndroidAction {
+    /// 给已有项目补齐 Android 目标目录
+    Init {
+        /// 覆盖已有 android/ 目录中的框架管理文件（谨慎）
+        #[arg(long)]
+        force: bool,
+    },
+    /// 同步框架胶水 Java 文件
+    Sync {
+        /// 只预览变更，不写入
+        #[arg(long)]
+        dry_run: bool,
+        /// 将旧 rs/rgpui 胶水目录迁移到 launcher/rgpui（删除旧目录中的已知胶水文件）
+        #[arg(long)]
+        migrate_package: bool,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -156,12 +181,22 @@ fn main() -> anyhow::Result<()> {
             ConfigAction::Init => {
                 let path = std::path::Path::new(config::PROJECT_CONFIG_FILE);
                 if path.exists() {
-                    anyhow::bail!("{} 已存在，不覆盖", config::PROJECT_CONFIG_FILE);
+                    anyhow::bail!("{} 已存在，拒绝覆盖", config::PROJECT_CONFIG_FILE);
                 }
                 std::fs::write(path, config::default_config_toml())?;
                 println!("已生成 {}", config::PROJECT_CONFIG_FILE);
             }
         },
+        Commands::Android { action } => {
+            let (cfg, _) = config::load(std::path::Path::new("."))?;
+            match action {
+                AndroidAction::Init { force } => android::init(&cfg, force)?,
+                AndroidAction::Sync {
+                    dry_run,
+                    migrate_package,
+                } => android::sync(dry_run, migrate_package)?,
+            }
+        }
     }
 
     Ok(())

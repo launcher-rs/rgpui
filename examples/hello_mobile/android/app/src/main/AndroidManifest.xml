@@ -18,7 +18,7 @@
         android:supportsRtl="true"
         android:resizeableActivity="true">
         <activity
-            android:name="rs.rgpui.GpuiInputActivity"
+            android:name="launcher.rgpui.GpuiInputActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|density|uiMode"
@@ -33,14 +33,14 @@
         </activity>
         <!-- SAF 文件选择器：导入 content:// 文档到缓存目录（cx.prompt_for_paths） -->
         <activity
-            android:name="rs.rgpui.GpuiPathPicker"
+            android:name="launcher.rgpui.GpuiPathPicker"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
         />
         <!-- 运行时权限代收（NativeActivity 收不到 onRequestPermissionsResult） -->
         <activity
-            android:name="rs.rgpui.GpuiPermissionActivity"
+            android:name="launcher.rgpui.GpuiPermissionActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
         />

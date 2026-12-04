@@ -352,15 +352,15 @@ let battery = cx.battery_status(); // level_percent: Option<u8>, charging: bool
 是 `View` 的方法，`Activity` 根本没有——javac 实证），中文拼音组词
 必须自带 Activity + View，照 Godot/SDL 思路：
 
-- `rs.rgpui.GpuiInputActivity(NativeActivity)`：挂 1px 的
+- `launcher.rgpui.GpuiInputActivity(NativeActivity)`：挂 1px 的
   `GpuiInputView`，`showKeyboard/hideKeyboard`（`runOnUiThread` 切线程），
   电池广播接收器也在此。包名固定与 `applicationId` 无关。
-- `rs.rgpui.GpuiInputView(View)`：`onCheckIsTextEditor() == true`（绑定前提），
+- `launcher.rgpui.GpuiInputView(View)`：`onCheckIsTextEditor() == true`（绑定前提），
   `onCreateInputConnection` 填 `EditorInfo`（`inputType` 经 JNI 问 Rust
   的键盘类型）并返回 `GpuiInputConnection`。
-- `rs.rgpui.GpuiInputConnection(BaseInputConnection)`：提交方向全量透传
+- `launcher.rgpui.GpuiInputConnection(BaseInputConnection)`：提交方向全量透传
   JNI（组词/提交/删环绕/按键/动作）；查询方向现阶段回空（M3-2b 接快照）。
--manifest 的 activity 必须指 `rs.rgpui.GpuiInputActivity`
+-manifest 的 activity 必须指 `launcher.rgpui.GpuiInputActivity`
  （CLI 模板同改；`cargo rgpui run` 的启动组件也同步改了）。
 
 Rust 侧三段式（线程规则见 `ime.rs` 模块头）：
@@ -409,3 +409,141 @@ Rust 侧三段式（线程规则见 `ime.rs` 模块头）：
   Gradle 遇空格与超长路径会出玄学错误。
 - **转屏黑屏？** 先确认 manifest 的 `configChanges` 含 `orientation|screenSize`；
   M1 无渲染所以是正常现象，M2 的 `TERM/INIT` 保图集逻辑落地后再验。
+
+## 13. 开发提速与“热更新”调研
+
+### 13.1 结论
+
+- **Rust/NativeActivity 没有 Flutter 式原生代码热重载。** Rust 编译为 native `.so`，运行时没有 Dart VM 那种可替换字节码/组件树的机制；改 Rust 代码后需要重新编译 `.so`、重新打包/安装 APK。
+- **也不建议期待通用“热更新 so”方案。** Android 上动态替换正在运行的 native 库有 ABI、符号、状态一致性、签名/安全策略限制，工程风险高，不适合作为 rgpui 开发流程。
+
+### 13.2 可行的提速手段
+
+| 手段 | 效果 | 说明 |
+|------|------|------|
+| 增量编译 | 大 | 不要 `clean`；只改应用 crate 时通常只重编少量 crate。 |
+| 只构建目标 ABI | 大 | 模拟器用 `x86_64`，真机用 `arm64-v8a`；不要同时打多 ABI。 |
+| 保持模拟器/设备常驻 | 中 | 省去启动模拟器和冷启动成本；`adb install -r` 替换安装。 |
+| Gradle daemon/缓存 | 中 | 复用 `gradlew` 进程和构建缓存；避免频繁 `clean`。 |
+| 只重装受影响 APK | 中 | 只构建/安装当前示例或应用，不重建无关示例。 |
+| 缩小编译范围 | 中 | `cargo ndk ... build -p <app>`，避免 workspace 全量目标。 |
+| 日志优先排查 | 中 | UI/布局问题先看 `adb logcat`、检查点日志、确定性复现，再决定是否重编。 |
+| 发布/验证分离 | 小 | 日常用 debug；release 只在性能/体积/签名验证时做。 |
+
+### 13.3 推荐开发循环
+
+```powershell
+# 1. 只构建受影响的 .so（示例：x86_64 模拟器）
+cargo ndk -t x86_64 -P 31 -o crates/<app>/android/app/src/main/jniLibs build -p <app>
+
+# 2. 增量打包并替换安装
+cd crates/<app>/android
+./gradlew.bat assembleDebug -Pemulator
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+
+# 3. 只看相关日志
+adb logcat -c
+adb shell monkey -p <applicationId> -c android.intent.category.LAUNCHER 1
+adb logcat -d | Select-String 'rukit|rgpui|FATAL|panic'
+```
+
+### 13.4 后续可研究方向
+
+- **布局/资源热更新**：若未来把部分 UI 描述做成数据驱动（如 RON/JSON/脚本），可实现“资源级热更新”；但这不是 Rust 代码热更新。
+- **桌面优先调 UI**：能在 Windows/Linux 桌面复现的布局问题，先桌面快速迭代，再到 Android 验证平台差异。
+- **构建缓存**：团队环境可评估 `sccache`/共享 target dir；需注意 Android target 与宿主 target 分开。
+
+## 14. 框架胶水与项目维护
+
+### 14.1 什么是框架胶水
+
+`android/app/src/main/java/launcher/rgpui/` 下的 Java 类是 rgpui 框架胶水，用于桥接 Android SDK 能力（NativeActivity 本身无法覆盖的部分）。当前包括：
+
+| 文件 | 作用 |
+|---|---|
+| `GpuiInputActivity.java` | 自定义 Activity，承载 IME/View/生命周期桥接 |
+| `GpuiInputView.java` | 输入视图，创建 `InputConnection` |
+| `GpuiInputConnection.java` | IME 提交/删除/组合文本桥接到 JNI |
+| `GpuiPermissions.java` | 权限查询/请求 JNI 桥接 |
+| `GpuiPermissionActivity.java` | 透明 Activity，接收权限回调 |
+| `GpuiPathPicker.java` | SAF 文档/目录选择 Activity |
+| `GpuiNotifications.java` | 通知渠道/显示 JNI 桥接 |
+
+这些文件**由 rgpui 框架维护**，应用不应把业务逻辑写进去。
+
+### 14.2 当前分发方式与限制
+
+- `cargo rgpui new` 会从 CLI 模板生成这些文件（快照）。
+- `examples/hello_mobile`、CLI 模板、应用项目中的胶水需要保持一致。
+- rgpui 升级后，当前**没有自动同步命令**；需要手动对照模板/示例更新。规划中的 `cargo rgpui android sync` 会提供 diff/同步；长期目标是 AAR 化，让应用不再复制这些 Java 源码。
+
+### 14.3 应用应自己维护的部分
+
+- `applicationId` / 签名 / 图标 / 应用名 / 版本号
+- 应用自己的 Java/Kotlin 代码（放应用包名下，不要放 `launcher.rgpui`）
+- 应用特有权限、Service/Receiver、第三方 SDK、Manifest 配置
+- Rust 业务代码
+
+## 15. 应用自定义原生扩展
+
+当应用需要 rgpui 尚未提供的 Android 能力时，优先按下面顺序选择：
+
+1. **使用已有 rgpui API**：`App`/`Platform` 能力、现有 `rgpui-android` 桥接。
+2. **通用能力回馈 rgpui**：如果多个应用都会用，优先加到 `Platform` trait / `App` 方法 / `rgpui-android`，并同步 CLI 模板。
+3. **应用私有扩展**：仅当前应用需要时，在应用侧实现，不改框架胶水。
+
+### 15.1 应用私有扩展最小模式
+
+目录建议：
+
+```text
+android/app/src/main/java/com/example/myapp/
+  MyNativeBridge.java        # 应用自己的 Java/Kotlin 桥接
+src/android_ext.rs           # Rust 侧 JNI 调用封装
+```
+
+Java 侧（示例）：
+
+```java
+package com.example.myapp;
+
+import android.content.Context;
+
+public final class MyNativeBridge {
+    public static String doSomething(Context ctx) {
+        return "ok";
+    }
+}
+```
+
+Rust 侧（示例，应用 crate 内）：
+
+```rust
+#[cfg(target_os = "android")]
+fn call_my_bridge() -> anyhow::Result<String> {
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+    let mut env = vm.attach_current_thread()?;
+    let class = env.find_class("com/example/myapp/MyNativeBridge")?;
+    let value = env.call_static_method(
+        class,
+        "doSomething",
+        "(Landroid/content/Context;)Ljava/lang/String;",
+        &[jni::objects::JValue::Object(&unsafe {
+            jni::objects::JObject::from_raw(ctx.context().cast())
+        })],
+    )?.l()?;
+    let s: String = env.get_string((&value).into())?.into();
+    Ok(s)
+}
+```
+
+> 说明：实际代码应按项目使用的 `jni` crate 版本调整 API；涉及 UI/Activity 的调用要在 Android 主线程执行。
+
+### 15.2 约束
+
+- **不要修改 `launcher.rgpui.Gpui*`** 来承载业务逻辑；框架同步时会冲突或被覆盖。
+- **不要把应用私有 SDK 绑进 rgpui core**；先在应用侧验证，通用后再抽象。
+- **JNI/生命周期要保守**：UI 操作走主线程，避免持有跨线程无效的 `JNIEnv`/`JObject`，异常要转成日志或 Rust `Result`。
+- **Manifest/Gradle 由应用维护**：新增权限、Activity、Service、Provider 时，在应用 `AndroidManifest.xml` 和 `build.gradle.kts` 中声明。
+- **插件系统后置**：当前不引入 Flutter 式插件生态；先用 Platform API + 自定义扩展模式满足需求。

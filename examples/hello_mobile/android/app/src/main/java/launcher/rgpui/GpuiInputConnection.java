@@ -1,4 +1,4 @@
-package rs.rgpui;
+package launcher.rgpui;
 
 import android.view.KeyEvent;
 import android.view.View;

@@ -9,7 +9,7 @@
 //!   `Window::dispatch_ime_event`（take/restore 输入处理器，与 macOS 同模式）。
 //!
 //! 本模块仅 Android 编译（`#[cfg(target_os = "android")]` 门控），
-//! Java 对端见 `examples/hello_mobile/android/.../rs/rgpui/`。
+//! Java 对端见 `examples/hello_mobile/android/.../launcher/rgpui/`。
 
 use parking_lot::Mutex;
 use rgpui::ImeEvent;
@@ -120,7 +120,7 @@ fn push_snapshot_to_java() {
         return;
     };
     let _ = super::bridge::with_env(|env| {
-        let class = super::bridge::find_app_class(env, "rs.rgpui.GpuiInputConnection")?;
+        let class = super::bridge::find_app_class(env, "launcher.rgpui.GpuiInputConnection")?;
         let text = env
             .new_string(&snapshot.text)
             .map_err(|error| error.to_string())?;
@@ -148,7 +148,7 @@ fn push_snapshot_to_java() {
 }
 
 // ── JNI 入口（Java `GpuiInputConnection` / `GpuiInputActivity` 调） ─────────────
-// 包名固定 `rs.rgpui`（与应用 `applicationId` 无关），函数名按 JNI 规范拼接。
+// 包名固定 `launcher.rgpui`（与应用 `applicationId` 无关），函数名按 JNI 规范拼接。
 // 一律经 `run_jni`（异常转日志 + panic 截获），只入队即返回。
 
 /// JNI 字符串转 Rust 字符串（空指针给空串）。
@@ -162,7 +162,7 @@ fn jstring_to_string(env: &mut jni::Env<'_>, raw: jni::sys::jstring) -> String {
 
 /// 提交确定文本。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeCommitText(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputConnection_nativeCommitText(
     raw_env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     text: jni::sys::jstring,
@@ -177,7 +177,7 @@ pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeCommitText(
 
 /// 设置组合串（`new_cursor` 照 Android `setComposingText` 语义透传，core 侧换算）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeSetComposingText(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputConnection_nativeSetComposingText(
     raw_env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     text: jni::sys::jstring,
@@ -194,7 +194,7 @@ pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeSetComposingTex
 
 /// 输入法移动光标/选区（UTF-16 偏移）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeSetSelection(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputConnection_nativeSetSelection(
     raw_env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     start: jni::sys::jint,
@@ -214,7 +214,7 @@ pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeSetSelection(
 
 /// 结束组合（确认当前组合串）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeFinishComposing(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputConnection_nativeFinishComposing(
     raw_env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
 ) {
@@ -225,7 +225,7 @@ pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeFinishComposing
 
 /// 删除光标前后文本（Java 侧 UTF-16 计数，core 侧超界钳制）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeDeleteSurroundingText(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputConnection_nativeDeleteSurroundingText(
     raw_env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     before: jni::sys::jint,
@@ -238,7 +238,7 @@ pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeDeleteSurroundi
 
 /// 输入法按键（只处理退格/回车，其余走 NDK 按键通道不管）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeSendKeyEvent(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputConnection_nativeSendKeyEvent(
     raw_env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     key_code: jni::sys::jint,
@@ -260,7 +260,7 @@ pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativeSendKeyEvent(
 
 /// 编辑器动作（搜索/发送/完成等收键盘；未指定则提交换行）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativePerformEditorAction(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputConnection_nativePerformEditorAction(
     raw_env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     action: jni::sys::jint,
@@ -277,7 +277,7 @@ pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputConnection_nativePerformEditorAc
 
 /// 取当前键盘类型的 `InputType` 整型（`GpuiInputView.onCreateInputConnection` 用）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_rs_rgpui_GpuiInputView_nativeGetInputType(
+pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputView_nativeGetInputType(
     _env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
 ) -> jni::sys::jint {

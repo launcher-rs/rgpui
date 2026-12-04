@@ -13,7 +13,7 @@ use crate::bridge::{find_app_class, with_env};
 use jni::objects::JValue;
 
 #[cfg(target_os = "android")]
-const HELPER_CLASS: &str = "rs.rgpui.GpuiPermissions";
+const HELPER_CLASS: &str = "launcher.rgpui.GpuiPermissions";
 
 /// Android 平台可申请的权限类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

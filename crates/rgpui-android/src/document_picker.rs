@@ -35,7 +35,7 @@ fn pick_files(multiple: bool) -> std::result::Result<Option<Vec<PathBuf>>, Strin
 
     super::bridge::with_env(|env| {
         let activity = super::bridge::activity(env)?;
-        let class = super::bridge::find_app_class(env, "rs.rgpui.GpuiPathPicker")?;
+        let class = super::bridge::find_app_class(env, "launcher.rgpui.GpuiPathPicker")?;
         let result = env
             .call_static_method(
                 &class,
@@ -71,7 +71,7 @@ fn pick_directory() -> std::result::Result<Option<Vec<PathBuf>>, String> {
 
     super::bridge::with_env(|env| {
         let activity = super::bridge::activity(env)?;
-        let class = super::bridge::find_app_class(env, "rs.rgpui.GpuiPathPicker")?;
+        let class = super::bridge::find_app_class(env, "launcher.rgpui.GpuiPathPicker")?;
         let result = env
             .call_static_method(
                 &class,

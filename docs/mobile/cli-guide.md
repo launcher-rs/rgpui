@@ -17,15 +17,17 @@ cargo install --path crates/rgpui-cli   # 仓库内安装
 
 ## 命令一览
 
-| 命令 | 作用 |
-|------|------|
-| `cargo rgpui doctor` | 检查移动端开发环境（JDK / SDK / NDK / Rust target / cargo-ndk / strip / 设备） |
-| `cargo rgpui new <name>` | 生成新的 rgpui 移动端项目骨架 |
-| `cargo rgpui build` | `cargo ndk` → `llvm-strip` → `gradlew assembleDebug/Release` |
-| `cargo rgpui install` | build + `adb install -r -d` 到设备 |
-| `cargo rgpui run` | install + 强制停旧实例 + 启动 Activity + 实时 logcat |
-| `cargo rgpui config show` | 显示合并后的生效配置及各来源 |
-| `cargo rgpui config init` | 在当前目录生成 `rgpui.toml`（已存在则不覆盖） |
+| 命令 | 作用 | 状态 |
+|------|------|------|
+| `cargo rgpui doctor` | 检查移动端开发环境（JDK / SDK / NDK / Rust target / cargo-ndk / strip / 设备） | 已实现 |
+| `cargo rgpui new <name>` | 生成新的 rgpui 移动端项目骨架 | 已实现 |
+| `cargo rgpui build` | `cargo ndk` → `llvm-strip` → `gradlew assembleDebug/Release` | 已实现 |
+| `cargo rgpui install` | build + `adb install -r -d` 到设备 | 已实现 |
+| `cargo rgpui run` | install + 强制停旧实例 + 启动 Activity + 实时 logcat | 已实现 |
+| `cargo rgpui config show` | 显示合并后的生效配置及各来源 | 已实现 |
+| `cargo rgpui config init` | 在当前目录生成 `rgpui.toml`（已存在则不覆盖） | 已实现 |
+| `cargo rgpui android init [--force]` | 给已有项目补 Android 目标目录 | 已实现（基础） |
+| `cargo rgpui android sync [--dry-run] [--migrate-package]` | 同步框架胶水 Java 文件；可清理旧 `rs/rgpui` 胶水 | 已实现（基础） |
 
 ## 1. `doctor` — 环境检查
 
@@ -90,8 +92,8 @@ my_app/
     ├── gradle/wrapper/              # gradle-wrapper.jar + properties
     └── app/src/main/
         ├── AndroidManifest.xml      # 注册 GpuiInputActivity / GpuiPathPicker / GpuiPermissionActivity
-        └── java/rs/rgpui/           # GpuiInputActivity / InputView / InputConnection
-                                     # Permissions / PermissionActivity / PathPicker
+        └── java/launcher/rgpui/           # 框架胶水：GpuiInputActivity / InputView / InputConnection
+                                     # Permissions / PermissionActivity / PathPicker / Notifications
 ```
 
 生成时会做防错校验：`lib_name`（`[lib] name`，`-` 转 `_`）与 Manifest 的
@@ -169,7 +171,7 @@ cargo rgpui run [--release] [--abi <abi>] [--no-strip]
 在 `install` 基础上：
 
 1. `adb shell am force-stop <package>`
-2. `adb shell am start -n <package>/rs.rgpui.GpuiInputActivity`
+2. `adb shell am start -n <package>/launcher.rgpui.GpuiInputActivity`
 3. `adb logcat -s <crate 名>`（按 crate 名过滤，Ctrl+C 退出）
 
 包名从 `android/app/build.gradle.kts` 的 `applicationId`（debug 追加
@@ -195,6 +197,28 @@ cargo rgpui run --abi x86_64
 cargo rgpui build --no-strip
 cargo rgpui config show
 ```
+
+## 7. 框架胶水、同步与自定义扩展
+
+### 框架胶水
+
+`android/app/src/main/java/launcher/rgpui/Gpui*.java` 是 rgpui 框架胶水，用于桥接 Android SDK 能力（IME、权限、文件选择、通知等）。这些文件应视为**框架管理**：
+
+- 新项目：`cargo rgpui new` 生成。
+- 已有项目：`cargo rgpui android init` 补齐 Android 目标目录（在包含 `[package]` 的 crate 目录运行）。
+- rgpui 升级：`cargo rgpui android sync --dry-run` 预览差异，`cargo rgpui android sync` 同步框架胶水 Java。长期目标是 AAR 化，减少应用仓库中的复制源码。
+
+不要把应用业务逻辑直接塞进 `launcher.rgpui.Gpui*` 胶水类，否则升级同步会冲突。
+
+### 应用自定义原生功能
+
+当 rgpui 尚未提供某个通用能力时，应用可以添加自己的原生扩展：
+
+1. **优先使用 rgpui 已有 API**：`Platform` trait / `App` 方法 / 现有桥接。
+2. **通用能力**：考虑贡献到 rgpui（Platform/App API + `rgpui-android` + 模板）。
+3. **应用私有能力**：在应用自己的包名下添加 Java/Kotlin 类（如 `com.example.myapp/MyBridge.java`），Rust 侧通过 JNI 调用；需要 Activity/权限/Manifest 声明时由应用维护。详见 [`android-guide.md`](android-guide.md) 的“应用自定义原生扩展”。
+
+> 插件系统后置：当前不引入 Flutter 式完整插件生态，先把核心能力、胶水分发、init/sync 和自定义扩展模式做稳。
 
 ## 常见问题
 

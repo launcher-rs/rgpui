@@ -1,4 +1,4 @@
-package rs.rgpui;
+package launcher.rgpui;
 
 import android.app.Activity;
 import android.app.NotificationChannel;

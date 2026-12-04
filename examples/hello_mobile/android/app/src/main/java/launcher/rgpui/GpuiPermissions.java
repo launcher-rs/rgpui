@@ -1,4 +1,4 @@
-package rs.rgpui;
+package launcher.rgpui;
 
 import android.app.Activity;
 import android.content.Intent;
@@ -12,7 +12,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
 /**
- * 运行时权限桥接（移植自 gpui-mobile 的 GpuiPermissions，改为 rs.rgpui 包名）。
+ * 运行时权限桥接（移植自 gpui-mobile 的 GpuiPermissions，改为 launcher.rgpui 包名）。
  *
  * <p>NativeActivity 收不到 onRequestPermissionsResult，由透明的
  * {@link GpuiPermissionActivity} 代收结果。请求方必须是 native 事件线程：
