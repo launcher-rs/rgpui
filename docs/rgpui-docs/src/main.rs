@@ -398,7 +398,7 @@ fn header(_window: &mut Window, cx: &mut Context<DocsApp>) -> impl IntoElement {
             .label("Markdown 文档")
             .on_click(cx.listener(|_, _, _, _| {
                 if let Some(window) = web_sys::window() {
-                    let _ = window.location().set_href("/rgpui/dev/book/");
+                    let _ = window.location().set_href("/rgpui/book/");
                 }
             })),
     );

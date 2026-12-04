@@ -18,3 +18,5 @@ docs/rgpui-docs/dist-root/
 docs/rgpui-docs/dist-sub/
 docs/rgpui-docs/dist-local/
 docs/rgpui-docs/dist-local-next/
+
+.qoder-plugin/

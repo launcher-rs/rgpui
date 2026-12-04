@@ -1,23 +1,18 @@
 name: Docs
 
-# 双版本文档站：
-#   main -> https://launcher-rs.github.io/rgpui/        （稳定版）
-#   dev  -> https://launcher-rs.github.io/rgpui/dev/    （WASM 交互画廊）
-#   dev 文档 -> https://launcher-rs.github.io/rgpui/dev/book/
-# 同时构建 WASM 交互组件画廊：
-#   稳定版 -> https://launcher-rs.github.io/rgpui/docs/
-#   dev    -> 与 dev 根路径相同
-# 每次 push 到 main 或 dev 都会重新构建两个版本并整体发布，
-# 因此两个地址始终同时可用；也支持在 Actions 页手动触发。
+# 文档站部署：
+#   https://launcher-rs.github.io/rgpui/        WASM 交互画廊（默认）
+#   https://launcher-rs.github.io/rgpui/book/   mdBook 文字文档
+# 仅 main 分支触发构建与部署，也支持手动触发。
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# 文档发布不做并发取消：后到的构建直接排队，避免 Pages 发布到一半被中断。
+# 文档部署串行化，避免后到的构建被中断。
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -26,24 +21,14 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      # 两个分支都拉下来：无论从哪个分支触发，都能一次构建出完整站点。
-      - name: Checkout main (stable)
+      - name: Checkout main
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
           path: src-main
           fetch-depth: 1
 
-      - name: Checkout dev (preview)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: dev
-          path: src-dev
-          fetch-depth: 1
-
-      # 发布型工作流固定工具链版本：mdBook 带 SHA256 校验防止下载被篡改，
-      # nightly / trunk 锁定版本避免上游更新让文档站无预警构建失败或输出漂移。
-      # 升级时只需改下面三处版本（以及 mdBook 对应的校验和）。
+      # 固定工具版本，避免上游发布导致文档站不可预期失败。
       - name: Install mdBook
         run: |
           mkdir -p "$HOME/.local/bin"
@@ -53,39 +38,32 @@ jobs:
           tar -xzf mdbook.tar.gz -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Install Rust nightly and Trunk
+      - name: Install Rust nightly
         run: |
           rustup toolchain install nightly-2026-11-20 --profile minimal --target wasm32-unknown-unknown
-          cargo +nightly-2026-11-20 install trunk --version 0.22.2 --locked
 
-      - name: Build both versions
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@1800853f2578f8c34492ec76154caef8e163fbca # v1.17.7
+
+      - name: Install Trunk
+        run: |
+          cargo binstall trunk --version 0.22.2 --no-confirm
+
+      - name: Build mdBook
         run: |
           set -e
-          mkdir -p site
-
+          mkdir -p site/book
           if [ -f src-main/docs/rgpui-book/book.toml ]; then
             mdbook build src-main/docs/rgpui-book
-            cp -r src-main/docs/rgpui-book/book/. site/
+            cp -r src-main/docs/rgpui-book/book/. site/book/
           else
-            # 过渡期：main 尚未带文档配置时，根目录跳转到 dev 版。
             printf '%s\n' \
               '<!doctype html><meta charset="utf-8">' \
-              '<meta http-equiv="refresh" content="0; url=dev/">' \
-              '<a href="dev/">稳定版文档尚未发布，前往 dev 预览版 →</a>' \
-              > site/index.html
+              '<p>mdBook 文档尚未生成。</p>' \
+              > site/book/index.html
           fi
 
-          if [ -f src-dev/docs/rgpui-book/book.toml ]; then
-            mdbook build src-dev/docs/rgpui-book
-            mkdir -p site/dev/book
-            cp -r src-dev/docs/rgpui-book/book/. site/dev/book/
-          fi
-
-      # 字形守卫是原生 Linux 构建（cargo test 不带 --target），既要编译 font-kit
-      # 链路（yeslogic-fontconfig-sys 的 build.rs 需要 fontconfig.pc），最终链接
-      # 还会带上 winit / x11-dl 的 XCB、xkbcommon 符号；只装 fontconfig 会在
-      # `rust-lld: unable to find library -lxkbcommon/-lxkbcommon-x11/-lxcb` 失败。
-      # 库清单与 ci.yml 的 Linux 依赖保持一致（去掉 docs 用不到的 webkit/gtk）。
+      # 原生依赖清单与 ci.yml 的 Linux 检查保持一致。
       - name: Install native font system deps
         run: |
           sudo apt-get update
@@ -103,72 +81,46 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev
 
-      # 稳定版文字主站仍在根路径；dev 默认展示 WASM 画廊。
-      # main 暂时没有 docs crate 时，稳定版画廊用 dev 构建兜底。
-      # canvas 测量与 DOM 绘制共用同一份中文子集；漏字会让标题字形不一致并裁切按钮文字。
       - name: Check docs CJK font coverage
         run: |
           set -e
-          if [ -f src-dev/docs/rgpui-docs/Cargo.toml ]; then
-            (cd src-dev/docs/rgpui-docs && cargo test --test font_coverage)
+          if [ -f src-main/docs/rgpui-docs/Cargo.toml ]; then
+            (cd src-main/docs/rgpui-docs && cargo test --test font_coverage)
           fi
 
-      - name: Build WASM component galleries
+      # WASM 画廊构建到临时目录，再复制到站点根目录，避免 trunk 清理 dist 时影响 book/。
+      - name: Build WASM gallery
         run: |
           set -e
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-wasm"
-
-          build_gallery() {
-            src="$1"
-            out="$2"
-            url="$3"
-            if [ ! -f "$src/docs/rgpui-docs/Cargo.toml" ]; then
-              return 1
-            fi
+          if [ -f src-main/docs/rgpui-docs/Cargo.toml ]; then
             (
-              cd "$src/docs/rgpui-docs"
-              trunk build --release --cargo-profile wasm --dist "$out" --public-url "$url"
+              cd src-main/docs/rgpui-docs
+              trunk build --release --cargo-profile wasm --dist "$GITHUB_WORKSPACE/wasm-main" --public-url /rgpui/
             )
-          }
-
-          if build_gallery src-main "$GITHUB_WORKSPACE/wasm-main" /rgpui/docs/; then
-            mkdir -p site/docs
-            cp -r "$GITHUB_WORKSPACE/wasm-main/." site/docs/
-          elif build_gallery src-dev "$GITHUB_WORKSPACE/wasm-stable-fallback" /rgpui/docs/; then
-            mkdir -p site/docs
-            cp -r "$GITHUB_WORKSPACE/wasm-stable-fallback/." site/docs/
+            cp -r "$GITHUB_WORKSPACE/wasm-main/." site/
+          else
+            printf '%s\n' \
+              '<!doctype html><meta charset="utf-8">' \
+              '<p>WASM 画廊尚未生成。</p>' \
+              > site/index.html
           fi
 
-          if build_gallery src-dev "$GITHUB_WORKSPACE/wasm-dev" /rgpui/dev/; then
-            mkdir -p site/dev
-            cp -r "$GITHUB_WORKSPACE/wasm-dev/." site/dev/
-          fi
-
-      - name: Add version banners
+      - name: Add navigation banners
         run: |
-          # 稳定版文字页面顶部加 dev 画廊入口。
-          for f in site/*.html; do
+          # mdBook 页面：返回 WASM 画廊
+          for f in site/book/*.html; do
             [ -f "$f" ] || continue
-            sed -i 's|<body>|<body><div style="background:#eef2ff;padding:6px 14px;font:13px sans-serif"><a href="dev/">dev WASM 交互画廊 →</a> · <a href="docs/">稳定版交互画廊 →</a></div>|' "$f"
+            sed -i 's|<body>|<body><div style="background:#eef2ff;padding:6px 14px;font:13px sans-serif"><a href="../">WASM 交互画廊 →</a></div>|' "$f"
           done
-          # dev 普通文档放在 /book/，顶部可返回 WASM 画廊。
-          for f in site/dev/book/*.html; do
+          # WASM 根页：前往文字文档
+          for f in site/index.html; do
             [ -f "$f" ] || continue
-            sed -i 's|<body>|<body><div style="background:#fff7ed;padding:6px 14px;font:13px sans-serif"><a href="../../">← 稳定版文档</a> · dev 普通文档 · <a href="../">WASM 交互画廊 →</a></div>|' "$f"
+            sed -i 's|<body>|<body><div style="background:#fff7ed;padding:6px 14px;font:13px sans-serif"><a href="book/">文字文档 →</a></div>|' "$f"
           done
-          # WASM 画廊入口加回文字文档入口。
-          for f in site/docs/index.html; do
-            [ -f "$f" ] || continue
-            sed -i 's|<body>|<body><div style="background:#eef2ff;padding:6px 14px;font:13px sans-serif"><a href="../">← 文字文档</a> · 交互组件画廊</div>|' "$f"
-          done
-          for f in site/dev/index.html; do
-            [ -f "$f" ] || continue
-            sed -i 's|<body>|<body><div style="background:#fff7ed;padding:6px 14px;font:13px sans-serif"><a href="book/">普通文档 →</a> · dev WASM 交互组件画廊</div>|' "$f"
-          done
-
-          # 保持旧的 /dev/docs/ 地址可用，并引导到新的默认画廊入口。
-          mkdir -p site/dev/docs
-          printf '%s\n' '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=../"><a href="../">前往 dev WASM 交互画廊 →</a>' > site/dev/docs/index.html
+          # 兼容旧的 /docs/ 路径
+          mkdir -p site/docs
+          printf '%s\n' '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=../"><a href="../">前往 rgpui 交互画廊 →</a>' > site/docs/index.html
 
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
