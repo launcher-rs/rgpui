@@ -2,8 +2,8 @@
 
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, BackgroundExecutor, BorrowAppContext,
-    Entity, EntityId, EventEmitter, Focusable, ForegroundExecutor, Global, GpuiBorrow,
-    PromptButton, PromptLevel, Render, Reservation, Result, Subscription, Task, VisualContext,
+    Entity, EntityId, EventEmitter, Focusable, ForegroundExecutor, Global, PromptButton,
+    PromptLevel, Render, Reservation, Result, RgpuiBorrow, Subscription, Task, VisualContext,
     Window, WindowHandle,
 };
 use anyhow::{Context as _, bail};
@@ -114,7 +114,7 @@ impl AppContext for AsyncApp {
     }
 
     #[allow(clippy::panic)] // API 误用：异步上下文中不能直接可变借用，必须立刻暴露
-    fn as_mut<'a, T>(&'a mut self, _handle: &Entity<T>) -> GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, _handle: &Entity<T>) -> RgpuiBorrow<'a, T>
     where
         T: 'static,
     {
@@ -196,6 +196,14 @@ impl AsyncApp {
         let app = self.app();
         let mut lock = app.borrow_mut();
         lock.refresh_windows();
+    }
+
+    /// 列出目录条目。支持本地路径；Android 上也支持 `content://` tree/document URI。
+    pub fn list_directory(
+        &self,
+        path: &std::path::Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<crate::DirectoryEntry>>> {
+        self.app().borrow().list_directory(path)
     }
 
     /// 获取可用于在后台生成 future 的执行器。
@@ -484,7 +492,7 @@ impl AppContext for AsyncWindowContext {
     }
 
     #[allow(clippy::panic)] // API 误用：异步上下文中不能直接可变借用，必须立刻暴露
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> RgpuiBorrow<'a, T>
     where
         T: 'static,
     {

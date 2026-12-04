@@ -6,15 +6,15 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 
 /**
- * 输入法宿主视图：1px 占位，向输入法提供 {@link GpuiInputConnection}。
+ * 输入法宿主视图：1px 占位，向输入法提供 {@link RgpuiInputConnection}。
  *
  * <p>`onCheckIsTextEditor() == true` 是输入法绑定的前提；
  * `onCreateInputConnection` 里按 Rust 侧键盘类型填 `EditorInfo`。
  */
-public class GpuiInputView extends View {
-    private GpuiInputConnection inputConnection;
+public class RgpuiInputView extends View {
+    private RgpuiInputConnection inputConnection;
 
-    public GpuiInputView(Context context) {
+    public RgpuiInputView(Context context) {
         super(context);
         setFocusable(true);
         setFocusableInTouchMode(true);
@@ -33,7 +33,7 @@ public class GpuiInputView extends View {
                 EditorInfo.IME_ACTION_UNSPECIFIED | EditorInfo.IME_FLAG_NO_FULLSCREEN;
         outAttrs.initialCapsMode = 0;
         if (inputConnection == null) {
-            inputConnection = new GpuiInputConnection(this, true);
+            inputConnection = new RgpuiInputConnection(this, true);
         }
         return inputConnection;
     }

@@ -54,6 +54,7 @@ impl LinuxPermissions {
             PermissionType::Accessibility => check_accessibility(),
             PermissionType::ScreenCapture => check_screen_capture(),
             PermissionType::InputMonitoring => check_input_monitoring(),
+            PermissionType::Notification => PermissionStatus::Unavailable,
         }
     }
 
@@ -76,6 +77,9 @@ impl LinuxPermissions {
             PermissionType::InputMonitoring => log::info!(
                 "X11 会话的全局按键监听无需授权；Wayland 会话要求合成器提供 global-shortcuts 门户"
             ),
+            PermissionType::Notification => {
+                log::info!("通知权限在 Linux 桌面通常由桌面环境/通知服务管理，无统一运行时弹窗")
+            }
         }
     }
 }

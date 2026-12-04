@@ -14,21 +14,21 @@ import android.view.ViewTreeObserver;
 import android.view.inputmethod.InputMethodManager;
 
 /**
- * 带输入法的 NativeActivity：挂载 {@link GpuiInputView} 提供组合串通道。
+ * 带输入法的 NativeActivity：挂载 {@link RgpuiInputView} 提供组合串通道。
  *
  * <p>包名固定 `launcher.rgpui`（与应用 `applicationId` 无关），Rust 侧 JNI 入口
  * 按此包名拼接（见 `rgpui-android/src/ime.rs`）。注意：`onCreateInputConnection`
  * 是 `View` 的方法，Activity 本身没有——连接必须由聚焦的 View 提供，
- * 这里复用一个 1px 的 {@link GpuiInputView}（Godot/SDL 同款思路）。
+ * 这里复用一个 1px 的 {@link RgpuiInputView}（Godot/SDL 同款思路）。
  */
-public class GpuiInputActivity extends NativeActivity {
+public class RgpuiInputActivity extends NativeActivity {
     static {
         // framework 经 loadNativeCode 直载 .so，不走 ClassLoader 登记，
         // JNI 按名解析看不见符号；这里再 load 一次（已加载只做登记，不重复映射）。
         System.loadLibrary("__RGPUI_LIB_NAME__");
     }
 
-    private GpuiInputView inputView;
+    private RgpuiInputView inputView;
     private ViewTreeObserver.OnGlobalLayoutListener keyboardLayoutListener;
 
     @Override
@@ -88,9 +88,9 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     /** 取输入视图（没有就挂一个 1px 的到 content，不挡 GL 渲染）。 */
-    private GpuiInputView ensureInputView() {
+    private RgpuiInputView ensureInputView() {
         if (inputView == null) {
-            inputView = new GpuiInputView(this);
+            inputView = new RgpuiInputView(this);
             ViewGroup content =
                     (ViewGroup)
                             getWindow()
@@ -107,7 +107,7 @@ public class GpuiInputActivity extends NativeActivity {
     public void showKeyboard() {
         runOnUiThread(
                 () -> {
-                    GpuiInputView view = ensureInputView();
+                    RgpuiInputView view = ensureInputView();
                     view.requestFocus();
                     InputMethodManager imm =
                             (InputMethodManager)
@@ -122,7 +122,7 @@ public class GpuiInputActivity extends NativeActivity {
     public void hideKeyboard() {
         runOnUiThread(
                 () -> {
-                    GpuiInputView view = ensureInputView();
+                    RgpuiInputView view = ensureInputView();
                     InputMethodManager imm =
                             (InputMethodManager)
                                     getSystemService(Context.INPUT_METHOD_SERVICE);

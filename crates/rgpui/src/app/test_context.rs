@@ -7,7 +7,7 @@ use crate::{
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Platform, Point, Render, Result, Size, Task, TestDispatcher, TestPlatform,
     TestScreenCaptureSource, TestWindow, TextSystem, VisualContext, Window, WindowBounds,
-    WindowHandle, WindowOptions, app::GpuiMode, window::ElementArenaScope,
+    WindowHandle, WindowOptions, app::RgpuiMode, window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -63,7 +63,7 @@ impl AppContext for TestAppContext {
         app.update_entity(handle, update)
     }
 
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> super::GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> super::RgpuiBorrow<'a, T>
     where
         T: 'static,
     {
@@ -140,7 +140,7 @@ impl TestAppContext {
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
 
         let app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        app.borrow_mut().mode = RgpuiMode::test();
 
         Self {
             app,
@@ -156,7 +156,7 @@ impl TestAppContext {
 
     /// 在此测试期间跳过所有绘制操作。
     pub fn skip_drawing(&mut self) {
-        self.app.borrow_mut().mode = GpuiMode::Test { skip_drawing: true };
+        self.app.borrow_mut().mode = RgpuiMode::Test { skip_drawing: true };
     }
 
     /// 创建单个 TestAppContext，用于非多客户端测试
@@ -996,7 +996,7 @@ impl AppContext for VisualTestContext {
         self.cx.update_entity(handle, update)
     }
 
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> super::GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> super::RgpuiBorrow<'a, T>
     where
         T: 'static,
     {
@@ -1151,7 +1151,12 @@ mod tests {
         assert!(!cx.did_prompt_for_paths());
 
         let response = receiver.await.unwrap().unwrap();
-        assert_eq!(response, Some(selected));
+        let paths = response
+            .unwrap()
+            .into_iter()
+            .map(|p| p.into_path())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, selected);
     }
 
     #[rgpui::test]

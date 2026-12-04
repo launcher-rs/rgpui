@@ -46,7 +46,7 @@ cargo rgpui ios sync [--dry-run]                 # 预留
 生成内容包括：
 - Rust 入口：`Cargo.toml` / `src/lib.rs` / `src/main.rs`
 - Gradle 工程：`build.gradle.kts` / `settings.gradle.kts` / `gradlew` / wrapper
-- Manifest 与框架胶水 Java：`GpuiInputActivity`、`GpuiInputView`、`GpuiInputConnection`、`GpuiPermissions`、`GpuiPermissionActivity`、`GpuiPathPicker`、`GpuiNotifications`
+- Manifest 与框架胶水 Java：`RgpuiInputActivity`、`RgpuiInputView`、`RgpuiInputConnection`、`RgpuiPermissions`、`RgpuiPermissionActivity`、`RgpuiPathPicker`、`RgpuiNotifications`
 
 关键防错：`lib_name` 与 Manifest `android:value` 一致；`namespace == applicationId`；`abiFilters` 与配置一致；`minSdk` 与配置一致；模板文件存在性校验。
 
@@ -82,7 +82,7 @@ cargo rgpui ios sync [--dry-run]                 # 预留
 ### 胶水边界
 
 框架管理（可同步）：
-- `android/app/src/main/java/launcher/rgpui/Gpui*.java`
+- `android/app/src/main/java/launcher/rgpui/Rgpui*.java`
 - Manifest 中 rgpui 必需组件声明（由 CLI 检查/提示）
 - Gradle/wrapper 基础约定片段
 

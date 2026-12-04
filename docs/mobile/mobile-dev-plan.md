@@ -50,7 +50,7 @@
 | 渲染 | `gpui_wgpu::WgpuRenderer` + `CosmicTextSystem`；Android 偏好 Vulkan、回退 GLES；120Hz 按需 `dlsym` 查 `ANativeWindow_setFrameRate` | `rgpui-wgpu` 已是 `wgpu 30` + `cosmic-text 0.19`，直接复用；不锁 GLES 回退细节 |
 | 窗口 | `AndroidWindow`（`ANativeWindow` + renderer `Mutex<Option<…>>`）+ `AndroidPlatformWindow: PlatformWindow`；`term_window` 只 `unconfigure_surface` 保图集 | 照搬生命周期语义（INIT/TERM/RESIZE 三态） |
 | 输入 | NDK `MotionEvent` → 多点触摸扇出（`DOWN/UP` 只派受影响指针）；`KeyEvent` + JNI `getUnicodeChar` 回填 unicode | M2 落地；M1 先空实现可编译 |
-| 键盘/IME | `GpuiInputActivity`（`InputConnection` 多阶段组合）+ `show/hide_keyboard` + `keyboard_height` + `TEXT_INPUT_DIRTY` 强制帧 | M2 先明文提交；组合串/删除环绕记入 M3 |
+| 键盘/IME | `RgpuiInputActivity`（`InputConnection` 多阶段组合）+ `show/hide_keyboard` + `keyboard_height` + `TEXT_INPUT_DIRTY` 强制帧 | M2 先明文提交；组合串/删除环绕记入 M3 |
 | 安全区/深浅色 | `content_rect` 算 `SafeAreaInsets`；`Configuration.uiMode_night` 查深浅色；`SystemChromeStyle` 设状态栏/导航栏 | M2 落地安全区 + 深浅色；chrome 样式 M3 |
 | 字体/Emoji | 显式加载 `/system/fonts/Roboto*` + `NotoSans*`；Emoji 检测 CBDT，有则用系统，否则读 APK `assets/fonts/NotoColorEmoji.ttf` | 照搬（`swash` 渲 CBDT，不啃 COLR v1） |
 | 手势 | `ScrollPhysics::android()`（AOSP `OverScroller` 摩擦样条）+ 动量/惯性模块 | `rgpui` 已有 `scroll_physics.rs`，M3 对齐即可 |
@@ -184,8 +184,8 @@ rgpui-ios（新 crate，M1 仅桩）
       注：核心 `GestureTuning`/`PlatformGestures` 暂无消费方，
       平台注入等核心接线后再做；真机手感以 `adb` 实测为准。
 - [x] M3-2. IME 组合（M3-2a 提交方向已通，查询方向记 M3-2b）：
-      自定义 Activity（`launcher.rgpui.GpuiInputActivity` + 1px
-      `GpuiInputView` + `GpuiInputConnection`，包名固定与 JNI 对应；
+      自定义 Activity（`launcher.rgpui.RgpuiInputActivity` + 1px
+      `RgpuiInputView` + `RgpuiInputConnection`，包名固定与 JNI 对应；
       示例与 CLI 模板 + manifest + `new` 落盘/校验 + `run` 启动组件
       全同步）→ JNI 入队（`run_jni` 保 JVM）→ 主循环消化 →
       `PlatformInput::Ime`（core 新增 `ImeEvent` + 分发直调
@@ -196,7 +196,7 @@ rgpui-ios（新 crate，M1 仅桩）
       即变，关掉了用户报的“拔线不更新”）。
 - [x] M3-2b. IME 查询快照 + 软键盘优先返回键：
       native 单向推送 `ImeSnapshot`（文本/选区/组合区）到 Java
-      `GpuiInputConnection` 本地 volatile 缓存，`getTextBefore/AfterCursor`、
+      `RgpuiInputConnection` 本地 volatile 缓存，`getTextBefore/AfterCursor`、
       `getSelectedText`、`getExtractedText` 同步查缓存，绝不阻塞 UI 线程等 native；
       `setSelection` 经 `nativeSetSelection` → `ImeEvent::SetSelection` 回核心；
       `deleteSurroundingTextInCodePoints` 按 UTF-16 字符边界换算删除范围
@@ -209,8 +209,8 @@ rgpui-ios（新 crate，M1 仅桩）
 - [x] M3-3. 系统集成最小集（设备无关部分）：`SystemChromeStyle`
       （状态栏/导航栏底色 + 文字深浅，`dlsym` 式兼容写法，同值跳过 JNI）+
       剪贴板 JNI 实装（`ClipboardManager`，失败回退进程内缓存）+
-      `open_url`（`ACTION_VIEW` Intent）；通知已接入基础 JNI 桥接（`GpuiNotifications` + `show_notification`，待设备验收）；文件选择打开已实现（SAF），目录选择已桥接（OPEN_DOCUMENT_TREE，primary 路径映射，待设备验收），保存占位
-      （`prompt_for_new_path` 仍返回 None，需 ACTION_CREATE_DOCUMENT 语义适配）；
+      `open_url`（`ACTION_VIEW` Intent）；通知已接入基础 JNI 桥接（`RgpuiNotifications` + `show_notification`，待设备验收）；文件选择打开已实现（SAF），目录选择已桥接（`ACTION_OPEN_DOCUMENT_TREE`：primary/home/raw 映射本地路径，其他 provider 回退 `content://` URI，由 `PickedPath::is_content_uri()` 标识；待设备验收），保存已接入
+      `ACTION_CREATE_DOCUMENT`（`prompt_for_new_path` 返回 `SavePath`：先写临时文件，`commit()` 导出到用户选择的 `content://` URI；SAF 失败回退本地导出路径）；
       验收待做：通知权限/渠道在真机上的表现、保存文件流程。
 - [x] M3-4. `PlatformView` 预留：`PlatformViewId/Bounds/Params/View/Factory/`
       `Registry/Handle` 全量落地（`platform_view.rs`，注册/命中/销毁 4 单测，

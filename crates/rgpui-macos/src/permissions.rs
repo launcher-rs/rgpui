@@ -25,6 +25,7 @@ impl MacPermissions {
             PermissionType::Accessibility => self.check_accessibility_permission(),
             PermissionType::ScreenCapture => self.check_screen_capture_permission(),
             PermissionType::InputMonitoring => self.check_input_monitoring_permission(),
+            PermissionType::Notification => PermissionStatus::Unavailable,
         }
     }
 

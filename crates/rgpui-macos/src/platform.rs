@@ -830,7 +830,7 @@ impl Platform for MacPlatform {
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<rgpui::PickedPath>>>> {
         let (done_tx, done_rx) = oneshot::channel();
         self.foreground_executor()
             .spawn(async move {
@@ -861,7 +861,8 @@ impl Platform for MacPlatform {
                         };
 
                         if let Some(done_tx) = done_tx.take() {
-                            let _ = done_tx.send(Ok(result));
+                            let _ = done_tx.send(Ok(result
+                                .map(|ps| ps.into_iter().map(rgpui::PickedPath::local).collect())));
                         }
                     });
                     let block = block.copy();
@@ -881,7 +882,7 @@ impl Platform for MacPlatform {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<rgpui::SavePath>>> {
         let directory = directory.to_owned();
         let suggested_name = suggested_name.map(|s| s.to_owned());
         let (done_tx, done_rx) = oneshot::channel();
@@ -937,7 +938,7 @@ impl Platform for MacPlatform {
                         }
 
                         if let Some(done_tx) = done_tx.take() {
-                            let _ = done_tx.send(Ok(result));
+                            let _ = done_tx.send(Ok(result.map(rgpui::SavePath::local)));
                         }
                     });
                     let block = block.copy();
@@ -990,6 +991,22 @@ impl Platform for MacPlatform {
                 }
             })
             .detach();
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.0
+            .lock()
+            .background_executor
+            .spawn(async move {
+                tx.send(rgpui::local_list_directory(&path)).ok();
+            })
+            .detach();
+        rx
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {

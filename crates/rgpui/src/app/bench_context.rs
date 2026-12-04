@@ -16,7 +16,7 @@ use crate::{
     Entity, EntityId, Focusable, ForegroundExecutor, Global, Platform, PlatformHeadlessRenderer,
     PlatformTextSystem, Render, Reservation, Task, TestPlatform, ThreadedDispatcher, VisualContext,
     Window, WindowBounds, WindowHandle, WindowOptions,
-    app::GpuiBorrow,
+    app::RgpuiBorrow,
     profiler::{self, FrameTiming, FrameTimingCollector},
 };
 
@@ -533,7 +533,7 @@ impl AppContext for BenchAppContext<'_, '_> {
         app.update_entity(handle, update)
     }
 
-    fn as_mut<'b, T>(&'b mut self, _: &Entity<T>) -> GpuiBorrow<'b, T>
+    fn as_mut<'b, T>(&'b mut self, _: &Entity<T>) -> RgpuiBorrow<'b, T>
     where
         T: 'static,
     {
@@ -660,7 +660,7 @@ impl AppContext for BenchWindowContext<'_, '_> {
         self.cx.update_entity(handle, update)
     }
 
-    fn as_mut<'b, T>(&'b mut self, handle: &Entity<T>) -> GpuiBorrow<'b, T>
+    fn as_mut<'b, T>(&'b mut self, handle: &Entity<T>) -> RgpuiBorrow<'b, T>
     where
         T: 'static,
     {

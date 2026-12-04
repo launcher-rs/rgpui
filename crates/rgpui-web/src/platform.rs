@@ -240,7 +240,7 @@ impl Platform for WebPlatform {
     fn prompt_for_paths(
         &self,
         _options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<rgpui::PickedPath>>>> {
         let (tx, rx) = oneshot::channel();
         tx.send(Err(anyhow::anyhow!(
             "prompt_for_paths is not supported on the web"
@@ -253,7 +253,7 @@ impl Platform for WebPlatform {
         &self,
         _directory: &Path,
         _suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<rgpui::SavePath>>> {
         let (sender, receiver) = oneshot::channel();
         sender
             .send(Err(anyhow::anyhow!(
@@ -270,6 +270,18 @@ impl Platform for WebPlatform {
     fn reveal_path(&self, _path: &Path) {}
 
     fn open_with_system(&self, _path: &Path) {}
+
+    fn list_directory(
+        &self,
+        _path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "list_directory is not supported on the web"
+        )))
+        .ok();
+        rx
+    }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.callbacks.borrow_mut().quit = Some(callback);

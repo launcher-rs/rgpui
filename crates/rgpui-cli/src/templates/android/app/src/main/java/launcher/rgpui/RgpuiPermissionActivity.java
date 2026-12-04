@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
  * 透明辅助 Activity：代 NativeActivity 接收 onRequestPermissionsResult。
  * 进程在权限对话框显示期间被杀时，重建后安静退出，不崩。
  */
-public class GpuiPermissionActivity extends Activity {
+public class RgpuiPermissionActivity extends Activity {
     private static final int REQUEST_CODE = 9002;
     private static final String KEY_WAITING = "rgpui_waiting_for_permission";
 

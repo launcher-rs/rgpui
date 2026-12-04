@@ -1,7 +1,7 @@
 //! Android 运行时权限（移植自 gpui-mobile 的 permission_handler 包）。
 //!
 //! `android-activity` 的 NativeActivity 收不到 `onRequestPermissionsResult`，
-//! 所以由透明辅助 Activity `GpuiPermissionActivity` 代收并回传结果。
+//! 所以由透明辅助 Activity `RgpuiPermissionActivity` 代收并回传结果。
 //!
 //! 线程约定：`check` 可任意线程调用；`request` 会弹系统对话框，必须从
 //! **原生事件线程**调用（不能是 Java UI 线程），Java 侧用 CountDownLatch
@@ -13,7 +13,7 @@ use crate::bridge::{find_app_class, with_env};
 use jni::objects::JValue;
 
 #[cfg(target_os = "android")]
-const HELPER_CLASS: &str = "launcher.rgpui.GpuiPermissions";
+const HELPER_CLASS: &str = "launcher.rgpui.RgpuiPermissions";
 
 /// Android 平台可申请的权限类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

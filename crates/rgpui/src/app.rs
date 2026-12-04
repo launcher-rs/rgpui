@@ -766,7 +766,7 @@ impl SystemWindowTabController {
     }
 }
 
-pub(crate) enum GpuiMode {
+pub(crate) enum RgpuiMode {
     #[cfg(any(test, feature = "test-support"))]
     Test {
         skip_drawing: bool,
@@ -774,10 +774,10 @@ pub(crate) enum GpuiMode {
     Production,
 }
 
-impl GpuiMode {
+impl RgpuiMode {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test() -> Self {
-        GpuiMode::Test {
+        RgpuiMode::Test {
             skip_drawing: false,
         }
     }
@@ -786,8 +786,8 @@ impl GpuiMode {
     pub(crate) fn skip_drawing(&self) -> bool {
         match self {
             #[cfg(any(test, feature = "test-support"))]
-            GpuiMode::Test { skip_drawing } => *skip_drawing,
-            GpuiMode::Production => false,
+            RgpuiMode::Test { skip_drawing } => *skip_drawing,
+            RgpuiMode::Production => false,
         }
     }
 }
@@ -884,7 +884,7 @@ pub struct App {
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
 
     pub(crate) window_update_stack: Vec<WindowId>,
-    pub(crate) mode: GpuiMode,
+    pub(crate) mode: RgpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
     /// 应用是否已通过 [`App::set_reduce_motion`] 显式指定过减少动态效果。
@@ -940,7 +940,7 @@ impl App {
                 platform: platform.clone(),
                 text_system,
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
-                mode: GpuiMode::Production,
+                mode: RgpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 flushing_effects: false,
                 pending_updates: 0,
@@ -1636,26 +1636,29 @@ impl App {
     /// 显示用于选择路径的平台模态框。
     ///
     /// 当选择一个或多个路径时，它们将通过返回的 oneshot 通道异步中继。
+    /// 返回 [`PickedPath`]，本地路径可直接使用；Android SAF 无法映射的目录 URI
+    /// 会以 `content://` 形式返回。
     /// 如果取消，则中继 `None`。
     /// 在 Linux 上，如果无法打开文件选择器，可能返回错误。
     pub fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<crate::PickedPath>>>> {
         self.platform.prompt_for_paths(options)
     }
 
-    /// 显示用于选择新路径的平台模态框，文件可以保存到该路径。
+    /// 显示用于选择新路径的平台模态框，文件可以保存到该目标。
     ///
-    /// 提供的目录将用于设置初始位置。
-    /// 当选择路径时，它将通过返回的 oneshot 通道异步中继。
+    /// 提供的目录将用于设置初始位置。调用方应写入 [`SavePath::path`]，
+    /// 完成后调用 [`SavePath::commit`]；普通路径 `commit` 为 no-op，SAF 等
+    /// 目标会在 `commit` 时导出。
     /// 如果取消，则中继 `None`。
     /// 在 Linux 上，如果无法打开文件选择器，可能返回错误。
     pub fn prompt_for_new_path(
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<crate::SavePath>>> {
         self.platform.prompt_for_new_path(directory, suggested_name)
     }
 
@@ -1686,6 +1689,14 @@ impl App {
     /// 使用系统默认应用程序打开指定路径。
     pub fn open_with_system(&self, path: &Path) {
         self.platform.open_with_system(path)
+    }
+
+    /// 列出目录条目。支持本地路径；Android 上也支持 `content://` tree/document URI。
+    pub fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<crate::DirectoryEntry>>> {
+        self.platform.list_directory(path)
     }
 
     /// 返回用户是否在平台级别配置了滚动条自动隐藏。
@@ -3315,11 +3326,11 @@ impl AppContext for App {
         })
     }
 
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> RgpuiBorrow<'a, T>
     where
         T: 'static,
     {
-        GpuiBorrow::new(handle.clone(), self)
+        RgpuiBorrow::new(handle.clone(), self)
     }
 
     fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
@@ -3526,12 +3537,12 @@ impl HttpClient for NullHttpClient {
 }
 
 /// 对 RGPUI 拥有的实体的可变引用
-pub struct GpuiBorrow<'a, T> {
+pub struct RgpuiBorrow<'a, T> {
     inner: Option<Lease<T>>,
     app: &'a mut App,
 }
 
-impl<'a, T: 'static> GpuiBorrow<'a, T> {
+impl<'a, T: 'static> RgpuiBorrow<'a, T> {
     fn new(inner: Entity<T>, app: &'a mut App) -> Self {
         app.start_update();
         let lease = app.entities.lease(&inner);
@@ -3542,41 +3553,41 @@ impl<'a, T: 'static> GpuiBorrow<'a, T> {
     }
 }
 
-impl<'a, T: 'static> std::borrow::Borrow<T> for GpuiBorrow<'a, T> {
+impl<'a, T: 'static> std::borrow::Borrow<T> for RgpuiBorrow<'a, T> {
     fn borrow(&self) -> &T {
-        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        // 借用期内实体必然存在（Lease 借用后由 RgpuiBorrow 持有）。
         let lease: &Lease<T> = invariant(self.inner.as_ref(), "borrow must be alive");
         lease
     }
 }
 
-impl<'a, T: 'static> std::borrow::BorrowMut<T> for GpuiBorrow<'a, T> {
+impl<'a, T: 'static> std::borrow::BorrowMut<T> for RgpuiBorrow<'a, T> {
     fn borrow_mut(&mut self) -> &mut T {
-        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        // 借用期内实体必然存在（Lease 借用后由 RgpuiBorrow 持有）。
         let lease: &mut Lease<T> = invariant(self.inner.as_mut(), "borrow must be alive");
         lease
     }
 }
 
-impl<'a, T: 'static> std::ops::Deref for GpuiBorrow<'a, T> {
+impl<'a, T: 'static> std::ops::Deref for RgpuiBorrow<'a, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        // 借用期内实体必然存在（Lease 借用后由 RgpuiBorrow 持有）。
         let lease: &Lease<T> = invariant(self.inner.as_ref(), "borrow must be alive");
         lease
     }
 }
 
-impl<'a, T: 'static> std::ops::DerefMut for GpuiBorrow<'a, T> {
+impl<'a, T: 'static> std::ops::DerefMut for RgpuiBorrow<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        // 借用期内实体必然存在（Lease 借用后由 RgpuiBorrow 持有）。
         let lease: &mut Lease<T> = invariant(self.inner.as_mut(), "borrow must be alive");
         lease
     }
 }
 
-impl<'a, T> Drop for GpuiBorrow<'a, T> {
+impl<'a, T> Drop for RgpuiBorrow<'a, T> {
     fn drop(&mut self) {
         let lease = invariant(self.inner.take(), "borrow must be alive");
         self.app.notify(lease.id);

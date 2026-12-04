@@ -13,7 +13,7 @@ import android.view.inputmethod.ExtractedTextRequest;
  * {@link #updateSnapshot} 单向推送新状态；Java 侧只维护一份供 InputConnection
  * 查询的缓存，因此 getTextBeforeCursor 等可以同步返回（不会 ANR / 死锁）。
  */
-public class GpuiInputConnection extends BaseInputConnection {
+public class RgpuiInputConnection extends BaseInputConnection {
     // 由 native 事件线程推送、UI 线程读取；用 volatile 保证可见性。
     private static volatile String sText = "";
     private static volatile int sSelectionStart = 0;
@@ -21,7 +21,7 @@ public class GpuiInputConnection extends BaseInputConnection {
     private static volatile int sMarkedStart = -1;
     private static volatile int sMarkedEnd = -1;
 
-    public GpuiInputConnection(View targetView, boolean fullEditor) {
+    public RgpuiInputConnection(View targetView, boolean fullEditor) {
         super(targetView, fullEditor);
     }
 

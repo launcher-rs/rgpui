@@ -442,7 +442,7 @@ impl Platform for SharedPlatform {
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<rgpui::PickedPath>>>> {
         self.inner.prompt_for_paths(options)
     }
 
@@ -450,7 +450,7 @@ impl Platform for SharedPlatform {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<rgpui::SavePath>>> {
         self.inner.prompt_for_new_path(directory, suggested_name)
     }
 
@@ -464,6 +464,13 @@ impl Platform for SharedPlatform {
 
     fn open_with_system(&self, path: &Path) {
         self.inner.open_with_system(path)
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        self.inner.list_directory(path)
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
@@ -713,7 +720,21 @@ impl Platform for AndroidPlatform {
     fn show_notification(&self, title: &str, body: &str) -> anyhow::Result<()> {
         #[cfg(target_os = "android")]
         {
-            super::bridge::show_notification_android(title, body);
+            // Android 13+ 需要 POST_NOTIFICATIONS 运行时权限；未授权时通知会被系统静默丢弃。
+            match super::permissions::check_permission(
+                super::permissions::AndroidPermission::Notification,
+            ) {
+                Ok(status) if status.is_granted() => {
+                    super::bridge::show_notification_android(title, body);
+                }
+                Ok(status) => {
+                    log::warn!("跳过通知：POST_NOTIFICATIONS 权限未授予（{status:?}）");
+                }
+                Err(error) => {
+                    log::warn!("检查通知权限失败（{error}），仍尝试发送通知");
+                    super::bridge::show_notification_android(title, body);
+                }
+            }
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -741,6 +762,7 @@ impl Platform for AndroidPlatform {
         // （ captures 屏幕内容）→ 媒体文件读取；辅助功能/输入监控无系统开关。
         let android_permission = match kind {
             PermissionType::ScreenCapture => P::Videos,
+            PermissionType::Notification => P::Notification,
             PermissionType::Accessibility | PermissionType::InputMonitoring => {
                 return PermissionStatus::Unavailable;
             }
@@ -759,6 +781,7 @@ impl Platform for AndroidPlatform {
         use super::permissions::{AndroidPermission as P, request_permission};
         let android_permission = match kind {
             PermissionType::ScreenCapture => P::Videos,
+            PermissionType::Notification => P::Notification,
             PermissionType::Accessibility | PermissionType::InputMonitoring => {
                 log::info!("{kind:?} 在 Android 无对应系统权限，跳过请求");
                 return;
@@ -772,9 +795,9 @@ impl Platform for AndroidPlatform {
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
-        // SAF 文件选择：Java 侧 Activity 把 content:// 文档导入缓存目录后
-        // 返回真实路径；工作线程等待，原生事件线程不阻塞。
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<rgpui::PickedPath>>>> {
+        // SAF 文件/目录选择：文件导入缓存后返回本地路径；目录尽量映射为路径，
+        // 无法映射时回退返回 content:// URI（PickedPath::is_content_uri）。
         super::document_picker::prompt(options)
     }
 
@@ -782,7 +805,7 @@ impl Platform for AndroidPlatform {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<rgpui::SavePath>>> {
         super::document_picker::prompt_for_new_path(directory, suggested_name)
     }
 
@@ -806,6 +829,13 @@ impl Platform for AndroidPlatform {
         {
             let _ = path;
         }
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        super::document_picker::list_directory(path)
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {

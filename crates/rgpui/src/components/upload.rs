@@ -127,7 +127,7 @@ impl UploadState {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = receiver.await {
                 _ = this.update(cx, |state, cx| {
-                    state.push_paths(paths);
+                    state.push_paths(paths.into_iter().map(|p| p.into_path()).collect());
                     state.pending_select = true;
                     cx.notify();
                 });

@@ -5,7 +5,7 @@ use crate::{
     Bounds, ClipboardItem, Context, Entity, EntityId, ForegroundExecutor, Global, InputEvent,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem, VisualTestPlatform,
-    Window, WindowBounds, WindowHandle, WindowOptions, app::GpuiMode,
+    Window, WindowBounds, WindowHandle, WindowOptions, app::RgpuiMode,
 };
 use anyhow::anyhow;
 use image::RgbaImage;
@@ -76,7 +76,7 @@ impl VisualTestAppContext {
         let http_client = crate::http_client::FakeHttpClient::with_404_response();
 
         let mut app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        app.borrow_mut().mode = RgpuiMode::test();
 
         Self {
             app,
@@ -425,7 +425,7 @@ impl AppContext for VisualTestAppContext {
         app.update_entity(handle, update)
     }
 
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> crate::GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> crate::RgpuiBorrow<'a, T>
     where
         T: 'static,
     {

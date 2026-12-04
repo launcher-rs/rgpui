@@ -107,6 +107,9 @@ enum AndroidAction {
         /// 将旧 rs/rgpui 胶水目录迁移到 launcher/rgpui（删除旧目录中的已知胶水文件）
         #[arg(long)]
         migrate_package: bool,
+        /// 自动补齐 AndroidManifest.xml 中缺失的框架组件声明
+        #[arg(long)]
+        fix_manifest: bool,
     },
 }
 
@@ -194,7 +197,8 @@ fn main() -> anyhow::Result<()> {
                 AndroidAction::Sync {
                     dry_run,
                     migrate_package,
-                } => android::sync(dry_run, migrate_package)?,
+                    fix_manifest,
+                } => android::sync(dry_run, migrate_package, fix_manifest)?,
             }
         }
     }

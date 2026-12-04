@@ -664,7 +664,7 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<rgpui::PickedPath>>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
@@ -715,7 +715,9 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                     Err(ashpd::Error::Response(_)) => Ok(None),
                     Err(e) => Err(e.into()),
                 };
-                let _ = done_tx.send(result);
+                let _ = done_tx.send(result.map(|opt| {
+                    opt.map(|ps| ps.into_iter().map(rgpui::PickedPath::local).collect())
+                }));
             })
             .detach();
         done_rx
@@ -725,7 +727,7 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<rgpui::SavePath>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
@@ -776,7 +778,7 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                         Err(ashpd::Error::Response(_)) => Ok(None),
                         Err(e) => Err(e.into()),
                     };
-                    let _ = done_tx.send(result);
+                    let _ = done_tx.send(result.map(|opt| opt.map(rgpui::SavePath::local)));
                 }
             })
             .detach();
@@ -808,6 +810,20 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                     .log_err();
             })
             .detach();
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.background_executor()
+            .spawn(async move {
+                tx.send(rgpui::local_list_directory(&path)).ok();
+            })
+            .detach();
+        rx
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {

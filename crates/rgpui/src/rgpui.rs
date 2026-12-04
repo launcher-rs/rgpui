@@ -736,11 +736,11 @@ pub trait AppContext {
     where
         T: 'static;
 
-    /// 获取实体的可变借用句柄（`GpuiBorrow`），用于需要长时间持有可变引用的场景。
+    /// 获取实体的可变借用句柄（`RgpuiBorrow`），用于需要长时间持有可变引用的场景。
     ///
-    /// 返回的 `GpuiBorrow` 实现了 `Deref` 和 `DerefMut`，
+    /// 返回的 `RgpuiBorrow` 实现了 `Deref` 和 `DerefMut`，
     /// 允许直接操作实体数据。
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> RgpuiBorrow<'a, T>
     where
         T: 'static;
 

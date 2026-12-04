@@ -239,6 +239,12 @@ pub enum PermissionType {
     ///
     /// 用于监听键盘和鼠标输入事件（如全局快捷键、输入记录等）。
     InputMonitoring,
+
+    /// 通知权限（Notification）
+    ///
+    /// 用于发送系统通知。在 Android 13+ 对应 POST_NOTIFICATIONS 运行时权限；
+    /// 桌面平台通常无独立运行时权限开关。
+    Notification,
 }
 
 /// 网络状态
@@ -393,17 +399,24 @@ pub trait Platform: 'static {
     /// 注册自定义 URL scheme（如 `myapp://`），使系统将该 scheme 的 URL 分发到本应用。
     fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
 
-    /// 打开文件选择对话框，返回用户选择的文件路径列表。
+    /// 打开文件选择对话框，返回用户选择的路径列表。
+    ///
+    /// 返回 [`PickedPath`]：本地路径可直接作为文件系统路径使用；Android SAF
+    /// 无法映射的目录 URI 会以 `content://` 形式返回，可用
+    /// [`PickedPath::is_content_uri`] 判断。
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>>;
-    /// 打开文件保存对话框，返回用户指定的保存路径。
+    ) -> oneshot::Receiver<Result<Option<Vec<PickedPath>>>>;
+    /// 打开文件保存对话框，返回用户指定的保存目标。
+    ///
+    /// 调用方应写入 [`SavePath::path`]，完成后调用 [`SavePath::commit`]。
+    /// 普通文件系统路径的 `commit` 是 no-op；Android SAF 等环境会在 `commit` 时导出。
     fn prompt_for_new_path(
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
+    ) -> oneshot::Receiver<Result<Option<SavePath>>>;
     /// 文件选择对话框是否支持同时选择文件和目录。
     fn can_select_mixed_files_and_dirs(&self) -> bool;
     /// 在系统文件管理器中显示（reveal）指定路径。
@@ -412,6 +425,12 @@ pub trait Platform: 'static {
     fn reveal_path(&self, path: &Path);
     /// 使用系统默认应用打开指定路径。
     fn open_with_system(&self, path: &Path);
+
+    /// 列出目录条目。
+    ///
+    /// 对本地文件系统路径使用 `std::fs::read_dir`；Android 上对 `content://`
+    /// tree/document URI 使用 `ContentResolver`/`DocumentsContract`。
+    fn list_directory(&self, path: &Path) -> oneshot::Receiver<Result<Vec<DirectoryEntry>>>;
 
     /// 注册应用退出时的回调。
     fn on_quit(&self, callback: Box<dyn FnMut()>);
@@ -2744,6 +2763,151 @@ pub struct PathPromptOptions {
     pub multiple: bool,
     /// 选择路径时显示给用户的提示文本
     pub prompt: Option<SharedString>,
+}
+
+/// `prompt_for_new_path` 的保存目标。
+///
+/// 桌面平台通常直接返回普通文件系统路径；Android SAF 等环境可能无法把
+/// `content://` URI 暴露为可写 `PathBuf`，此时返回一个临时可写路径，并在
+/// [`commit`](Self::commit) 时把内容导出到用户选择的位置。
+pub struct SavePath {
+    path: PathBuf,
+    commit: Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>>,
+}
+
+impl SavePath {
+    /// 创建普通文件系统路径目标（提交为 no-op）。
+    pub fn local(path: PathBuf) -> Self {
+        Self { path, commit: None }
+    }
+
+    /// 创建“先写入临时路径，完成后提交导出”的目标。
+    pub fn with_commit(
+        path: PathBuf,
+        commit: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) -> Self {
+        Self {
+            path,
+            commit: Some(Box::new(commit)),
+        }
+    }
+
+    /// 调用方应写入的路径。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 消费并返回调用方应写入的路径。
+    pub fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    /// 提交保存。普通路径目标为 no-op；SAF 导出目标会把临时文件写回用户选择的位置。
+    pub fn commit(self) -> anyhow::Result<()> {
+        if let Some(commit) = self.commit {
+            commit()?;
+        }
+        Ok(())
+    }
+
+    /// 将字节写入目标路径并提交。适合“生成内容后一次性保存”的场景。
+    pub fn save(self, bytes: impl AsRef<[u8]>) -> anyhow::Result<()> {
+        std::fs::write(&self.path, bytes.as_ref())?;
+        self.commit()
+    }
+
+    /// 是否需要显式提交。
+    pub fn needs_commit(&self) -> bool {
+        self.commit.is_some()
+    }
+}
+
+impl std::fmt::Debug for SavePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavePath")
+            .field("path", &self.path)
+            .field("needs_commit", &self.commit.is_some())
+            .finish()
+    }
+}
+
+/// `prompt_for_paths` 返回的已选路径。
+///
+/// 大多数平台返回本地文件系统路径。Android SAF 在无法映射为文件系统路径时
+/// 可能返回 `content://` URI（例如非 primary/home provider 的目录选择）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedPath {
+    path: PathBuf,
+}
+
+impl PickedPath {
+    /// 创建本地文件系统路径。
+    pub fn local(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// 返回路径（可能是本地路径或 `content://` URI 字符串）。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 消费并返回路径。
+    pub fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    /// 是否为 `content://` URI（Android SAF 无法映射为本地路径时）。
+    pub fn is_content_uri(&self) -> bool {
+        self.path
+            .to_str()
+            .is_some_and(|s| s.starts_with("content://"))
+    }
+}
+
+impl AsRef<Path> for PickedPath {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl From<PathBuf> for PickedPath {
+    fn from(path: PathBuf) -> Self {
+        Self::local(path)
+    }
+}
+
+impl From<PickedPath> for PathBuf {
+    fn from(value: PickedPath) -> Self {
+        value.path
+    }
+}
+
+/// 目录条目（用于 [`Platform::list_directory`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    /// 条目路径或 content:// URI。
+    pub path: PickedPath,
+    /// 显示名称。
+    pub name: String,
+    /// 是否为目录。
+    pub is_dir: bool,
+}
+
+/// 列出本地文件系统目录条目（桌面平台/回退实现）。
+pub fn local_list_directory(path: &Path) -> Result<Vec<DirectoryEntry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        entries.push(DirectoryEntry {
+            path: PickedPath::local(entry.path()),
+            name,
+            is_dir: file_type.is_dir(),
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(entries)
 }
 
 /// 提示样式类型

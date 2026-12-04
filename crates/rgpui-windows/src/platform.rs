@@ -647,12 +647,14 @@ impl Platform for WindowsPlatform {
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> Receiver<Result<Option<Vec<rgpui::PickedPath>>>> {
         let (tx, rx) = oneshot::channel();
         let window = self.find_current_active_window();
         self.foreground_executor()
             .spawn(async move {
-                let _ = tx.send(file_open_dialog(options, window));
+                let _ = tx.send(file_open_dialog(options, window).map(|opt| {
+                    opt.map(|ps| ps.into_iter().map(rgpui::PickedPath::local).collect())
+                }));
             })
             .detach();
 
@@ -663,14 +665,17 @@ impl Platform for WindowsPlatform {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> Receiver<Result<Option<PathBuf>>> {
+    ) -> Receiver<Result<Option<rgpui::SavePath>>> {
         let directory = directory.to_owned();
         let suggested_name = suggested_name.map(|s| s.to_owned());
         let (tx, rx) = oneshot::channel();
         let window = self.find_current_active_window();
         self.foreground_executor()
             .spawn(async move {
-                let _ = tx.send(file_save_dialog(directory, suggested_name, window));
+                let _ = tx.send(
+                    file_save_dialog(directory, suggested_name, window)
+                        .map(|opt| opt.map(rgpui::SavePath::local)),
+                );
             })
             .detach();
 
@@ -708,6 +713,20 @@ impl Platform for WindowsPlatform {
                     .log_err();
             })
             .detach();
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.background_executor()
+            .spawn(async move {
+                tx.send(rgpui::local_list_directory(&path)).ok();
+            })
+            .detach();
+        rx
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {

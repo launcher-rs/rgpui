@@ -149,7 +149,7 @@ pub fn activity<'local>(env: &jni::Env<'local>) -> Result<JObject<'local>, Strin
     Ok(unsafe { JObject::from_raw(env, ptr as jni::sys::jobject) })
 }
 
-/// 用 Activity 的 ClassLoader 查找应用类（点分名，如 `launcher.rgpui.GpuiPathPicker`）。
+/// 用 Activity 的 ClassLoader 查找应用类（点分名，如 `launcher.rgpui.RgpuiPathPicker`）。
 ///
 /// 原生线程上的 `FindClass` 走系统 ClassLoader，看不到应用自己的类；必须从
 /// Activity 实例拿 `getClassLoader()` 再 `loadClass()`。`NativeActivity` 属于
@@ -244,11 +244,11 @@ pub fn is_dark_mode() -> bool {
 }
 
 // ── 软键盘（NativeActivity 兼容路径） ─────────────────────────────────────────
-// 自定义 `GpuiInputActivity` 的 `InputConnection` 组合串记 M3；
+// 自定义 `RgpuiInputActivity` 的 `InputConnection` 组合串记 M3；
 // M2 用系统输入法开关 + 按键事件明文（见 `window.rs` 的键盘分支）。
 
 /// 弹出软键盘（调自家 Activity 的 `showKeyboard`：挂输入视图 + 聚焦 + 显键盘；
-/// 不走 `android-activity` 的 helper，那条路不经过 `GpuiInputView` 就没有组合串）。
+/// 不走 `android-activity` 的 helper，那条路不经过 `RgpuiInputView` 就没有组合串）。
 pub fn show_keyboard_android(keyboard_type: super::KeyboardType) {
     let _ = keyboard_type;
     let result = with_env(|env| {
@@ -285,11 +285,11 @@ pub fn hide_keyboard_android() {
     }
 }
 
-/// 软键盘高度回传（Java `GpuiInputActivity` 的 layout 回调；UI 线程轻活）。
+/// 软键盘高度回传（Java `RgpuiInputActivity` 的 layout 回调；UI 线程轻活）。
 ///
 /// 只写原子量 + 唤醒主循环，不拿窗口锁、不等 native，避免 UI 线程 ANR。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputActivity_nativeKeyboardHeight(
+pub unsafe extern "C" fn Java_launcher_rgpui_RgpuiInputActivity_nativeKeyboardHeight(
     _env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     height_dp: jni::sys::jfloat,
@@ -1148,37 +1148,6 @@ pub fn open_url_android(url: &str) {
 pub fn open_with_system_android(path: &str) {
     let result = with_env(|env| {
         let activity_obj = activity(env)?;
-        let path_jstr = env.new_string(path).map_err(|e| e.to_string())?;
-        let file = env
-            .new_object(
-                jni::jni_str!("java/io/File"),
-                jni::jni_sig!("(Ljava/lang/String;)V"),
-                &[JValue::Object(&path_jstr.into())],
-            )
-            .map_err(|e| {
-                env.exception_clear();
-                e.to_string()
-            })?;
-
-        // 优先尝试 FileProvider（避免 Android 7+ FileUriExposedException）
-        let uri = match file_provider_uri(env, &activity_obj, &file) {
-            Ok(u) => u,
-            Err(_) => env
-                .call_static_method(
-                    jni::jni_str!("android/net/Uri"),
-                    jni::jni_str!("fromFile"),
-                    jni::jni_sig!("(Ljava/io/File;)Landroid/net/Uri;"),
-                    &[JValue::Object(&file)],
-                )
-                .and_then(|v| v.l())
-                .map_err(|e| {
-                    env.exception_clear();
-                    e.to_string()
-                })?,
-        };
-
-        let mime = guess_mime_from_path(env, path)
-            .unwrap_or_else(|_| env.new_string("*/*").expect("mime fallback").into());
         let action = env
             .new_string("android.intent.action.VIEW")
             .map_err(|e| e.to_string())?;
@@ -1192,13 +1161,94 @@ pub fn open_with_system_android(path: &str) {
                 env.exception_clear();
                 e.to_string()
             })?;
-        let _ = env.call_method(
-            &intent,
-            jni::jni_str!("setDataAndType"),
-            jni::jni_sig!("(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;"),
-            &[JValue::Object(&uri), JValue::Object(&mime)],
-        );
-        env.exception_clear();
+
+        if path.starts_with("content://") {
+            let uri_jstr = env.new_string(path).map_err(|e| e.to_string())?;
+            let uri = env
+                .call_static_method(
+                    jni::jni_str!("android/net/Uri"),
+                    jni::jni_str!("parse"),
+                    jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                    &[JValue::Object(&uri_jstr)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    e.to_string()
+                })?;
+            let mime = env
+                .call_method(
+                    &activity_obj,
+                    jni::jni_str!("getContentResolver"),
+                    jni::jni_sig!("()Landroid/content/ContentResolver;"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .ok()
+                .and_then(|resolver| {
+                    let t = env
+                        .call_method(
+                            &resolver,
+                            jni::jni_str!("getType"),
+                            jni::jni_sig!("(Landroid/net/Uri;)Ljava/lang/String;"),
+                            &[JValue::Object(&uri)],
+                        )
+                        .and_then(|v| v.l())
+                        .ok()?;
+                    if t.is_null() { None } else { Some(t) }
+                });
+            let mime = match mime {
+                Some(m) => m,
+                None => env.new_string("*/*").map_err(|e| e.to_string())?.into(),
+            };
+            let _ = env.call_method(
+                &intent,
+                jni::jni_str!("setDataAndType"),
+                jni::jni_sig!("(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;"),
+                &[JValue::Object(&uri), JValue::Object(&mime)],
+            );
+            env.exception_clear();
+        } else {
+            let path_jstr = env.new_string(path).map_err(|e| e.to_string())?;
+            let file = env
+                .new_object(
+                    jni::jni_str!("java/io/File"),
+                    jni::jni_sig!("(Ljava/lang/String;)V"),
+                    &[JValue::Object(&path_jstr.into())],
+                )
+                .map_err(|e| {
+                    env.exception_clear();
+                    e.to_string()
+                })?;
+
+            // 优先尝试 FileProvider（避免 Android 7+ FileUriExposedException）
+            let uri = match file_provider_uri(env, &activity_obj, &file) {
+                Ok(u) => u,
+                Err(_) => env
+                    .call_static_method(
+                        jni::jni_str!("android/net/Uri"),
+                        jni::jni_str!("fromFile"),
+                        jni::jni_sig!("(Ljava/io/File;)Landroid/net/Uri;"),
+                        &[JValue::Object(&file)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|e| {
+                        env.exception_clear();
+                        e.to_string()
+                    })?,
+            };
+
+            let mime = guess_mime_from_path(env, path)
+                .unwrap_or_else(|_| env.new_string("*/*").expect("mime fallback").into());
+            let _ = env.call_method(
+                &intent,
+                jni::jni_str!("setDataAndType"),
+                jni::jni_sig!("(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;"),
+                &[JValue::Object(&uri), JValue::Object(&mime)],
+            );
+            env.exception_clear();
+        }
+
         // FLAG_ACTIVITY_NEW_TASK | FLAG_GRANT_READ_URI_PERMISSION
         let _ = env.call_method(
             &intent,
@@ -1223,6 +1273,10 @@ pub fn open_with_system_android(path: &str) {
 
 /// 在系统文件管理器中显示路径（尽力而为：打开父目录）。
 pub fn reveal_path_android(path: &str) {
+    if path.starts_with("content://") {
+        open_with_system_android(path);
+        return;
+    }
     let p = std::path::Path::new(path);
     let target = if p.is_dir() {
         p
@@ -1302,7 +1356,7 @@ fn guess_mime_from_path<'a>(env: &mut jni::Env<'a>, path: &str) -> Result<JObjec
 pub fn show_notification_android(title: &str, body: &str) {
     let result = with_env(|env| {
         let activity_obj = activity(env)?;
-        let class = find_app_class(env, "launcher.rgpui.GpuiNotifications")?;
+        let class = find_app_class(env, "launcher.rgpui.RgpuiNotifications")?;
         let title = env.new_string(title).map_err(|e| e.to_string())?;
         let body = env.new_string(body).map_err(|e| e.to_string())?;
         env.call_static_method(
@@ -1424,9 +1478,9 @@ fn store_battery_status(status: rgpui::BatteryStatus) {
     super::mark_text_input_dirty();
 }
 
-/// 电池广播推送（Java `GpuiInputActivity` 的 receiver 调；只存取脏，不拿窗口锁）。
+/// 电池广播推送（Java `RgpuiInputActivity` 的 receiver 调；只存取脏，不拿窗口锁）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_launcher_rgpui_GpuiInputActivity_nativeBatteryChanged(
+pub unsafe extern "C" fn Java_launcher_rgpui_RgpuiInputActivity_nativeBatteryChanged(
     _env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     level: jni::sys::jint,

@@ -86,10 +86,10 @@ struct TestPrompt {
 #[derive(Default)]
 pub(crate) struct TestPrompts {
     multiple_choice: VecDeque<TestPrompt>,
-    new_path: VecDeque<(PathBuf, oneshot::Sender<Result<Option<PathBuf>>>)>,
+    new_path: VecDeque<(PathBuf, oneshot::Sender<Result<Option<crate::SavePath>>>)>,
     paths: VecDeque<(
         PathPromptOptions,
-        oneshot::Sender<Result<Option<Vec<PathBuf>>>>,
+        oneshot::Sender<Result<Option<Vec<crate::PickedPath>>>>,
     )>,
 }
 
@@ -151,7 +151,8 @@ impl TestPlatform {
             .new_path
             .pop_front()
             .expect("no pending new path prompt");
-        tx.send(Ok(select_path(&path))).ok();
+        tx.send(Ok(select_path(&path).map(crate::SavePath::local)))
+            .ok();
     }
 
     pub(crate) fn simulate_path_prompt_response(
@@ -164,7 +165,8 @@ impl TestPlatform {
             .paths
             .pop_front()
             .expect("no pending paths prompt");
-        let selection = select_paths(&options);
+        let selection: Option<Vec<crate::PickedPath>> = select_paths(&options)
+            .map(|paths| paths.into_iter().map(crate::PickedPath::local).collect());
         if let Some(paths) = &selection
             && !options.multiple
             && paths.len() > 1
@@ -391,7 +393,7 @@ impl Platform for TestPlatform {
     fn prompt_for_paths(
         &self,
         options: crate::PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<std::path::PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<crate::PickedPath>>>> {
         let (tx, rx) = oneshot::channel();
         self.prompts.borrow_mut().paths.push_back((options, tx));
         rx
@@ -401,7 +403,7 @@ impl Platform for TestPlatform {
         &self,
         directory: &std::path::Path,
         _suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<std::path::PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<crate::SavePath>>> {
         let (tx, rx) = oneshot::channel();
         self.prompts
             .borrow_mut()
@@ -503,6 +505,15 @@ impl Platform for TestPlatform {
 
     fn open_with_system(&self, _path: &Path) {
         unimplemented!()
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<crate::DirectoryEntry>>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(crate::local_list_directory(path)).ok();
+        rx
     }
 }
 

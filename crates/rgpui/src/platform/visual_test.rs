@@ -152,7 +152,7 @@ impl Platform for VisualTestPlatform {
     fn prompt_for_paths(
         &self,
         _options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<crate::PickedPath>>>> {
         let (tx, rx) = oneshot::channel();
         tx.send(Ok(None)).ok();
         rx
@@ -162,7 +162,7 @@ impl Platform for VisualTestPlatform {
         &self,
         _directory: &Path,
         _suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<crate::SavePath>>> {
         let (tx, rx) = oneshot::channel();
         tx.send(Ok(None)).ok();
         rx
@@ -178,6 +178,13 @@ impl Platform for VisualTestPlatform {
 
     fn open_with_system(&self, path: &Path) {
         self.platform.open_with_system(path)
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<crate::DirectoryEntry>>> {
+        self.platform.list_directory(path)
     }
 
     fn on_quit(&self, _callback: Box<dyn FnMut()>) {}

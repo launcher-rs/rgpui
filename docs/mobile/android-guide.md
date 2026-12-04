@@ -352,15 +352,15 @@ let battery = cx.battery_status(); // level_percent: Option<u8>, charging: bool
 是 `View` 的方法，`Activity` 根本没有——javac 实证），中文拼音组词
 必须自带 Activity + View，照 Godot/SDL 思路：
 
-- `launcher.rgpui.GpuiInputActivity(NativeActivity)`：挂 1px 的
-  `GpuiInputView`，`showKeyboard/hideKeyboard`（`runOnUiThread` 切线程），
+- `launcher.rgpui.RgpuiInputActivity(NativeActivity)`：挂 1px 的
+  `RgpuiInputView`，`showKeyboard/hideKeyboard`（`runOnUiThread` 切线程），
   电池广播接收器也在此。包名固定与 `applicationId` 无关。
-- `launcher.rgpui.GpuiInputView(View)`：`onCheckIsTextEditor() == true`（绑定前提），
+- `launcher.rgpui.RgpuiInputView(View)`：`onCheckIsTextEditor() == true`（绑定前提），
   `onCreateInputConnection` 填 `EditorInfo`（`inputType` 经 JNI 问 Rust
-  的键盘类型）并返回 `GpuiInputConnection`。
-- `launcher.rgpui.GpuiInputConnection(BaseInputConnection)`：提交方向全量透传
+  的键盘类型）并返回 `RgpuiInputConnection`。
+- `launcher.rgpui.RgpuiInputConnection(BaseInputConnection)`：提交方向全量透传
   JNI（组词/提交/删环绕/按键/动作）；查询方向现阶段回空（M3-2b 接快照）。
--manifest 的 activity 必须指 `launcher.rgpui.GpuiInputActivity`
+-manifest 的 activity 必须指 `launcher.rgpui.RgpuiInputActivity`
  （CLI 模板同改；`cargo rgpui run` 的启动组件也同步改了）。
 
 Rust 侧三段式（线程规则见 `ime.rs` 模块头）：
@@ -461,13 +461,13 @@ adb logcat -d | Select-String 'rukit|rgpui|FATAL|panic'
 
 | 文件 | 作用 |
 |---|---|
-| `GpuiInputActivity.java` | 自定义 Activity，承载 IME/View/生命周期桥接 |
-| `GpuiInputView.java` | 输入视图，创建 `InputConnection` |
-| `GpuiInputConnection.java` | IME 提交/删除/组合文本桥接到 JNI |
-| `GpuiPermissions.java` | 权限查询/请求 JNI 桥接 |
-| `GpuiPermissionActivity.java` | 透明 Activity，接收权限回调 |
-| `GpuiPathPicker.java` | SAF 文档/目录选择 Activity |
-| `GpuiNotifications.java` | 通知渠道/显示 JNI 桥接 |
+| `RgpuiInputActivity.java` | 自定义 Activity，承载 IME/View/生命周期桥接 |
+| `RgpuiInputView.java` | 输入视图，创建 `InputConnection` |
+| `RgpuiInputConnection.java` | IME 提交/删除/组合文本桥接到 JNI |
+| `RgpuiPermissions.java` | 权限查询/请求 JNI 桥接 |
+| `RgpuiPermissionActivity.java` | 透明 Activity，接收权限回调 |
+| `RgpuiPathPicker.java` | SAF 文档/目录选择 Activity |
+| `RgpuiNotifications.java` | 通知渠道/显示 JNI 桥接 |
 
 这些文件**由 rgpui 框架维护**，应用不应把业务逻辑写进去。
 
@@ -542,7 +542,7 @@ fn call_my_bridge() -> anyhow::Result<String> {
 
 ### 15.2 约束
 
-- **不要修改 `launcher.rgpui.Gpui*`** 来承载业务逻辑；框架同步时会冲突或被覆盖。
+- **不要修改 `launcher.rgpui.Rgpui*`** 来承载业务逻辑；框架同步时会冲突或被覆盖。
 - **不要把应用私有 SDK 绑进 rgpui core**；先在应用侧验证，通用后再抽象。
 - **JNI/生命周期要保守**：UI 操作走主线程，避免持有跨线程无效的 `JNIEnv`/`JObject`，异常要转成日志或 Rust `Result`。
 - **Manifest/Gradle 由应用维护**：新增权限、Activity、Service、Provider 时，在应用 `AndroidManifest.xml` 和 `build.gradle.kts` 中声明。

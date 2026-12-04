@@ -12,13 +12,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
 /**
- * 运行时权限桥接（移植自 gpui-mobile 的 GpuiPermissions，改为 launcher.rgpui 包名）。
+ * 运行时权限桥接（移植自 gpui-mobile 的 RgpuiPermissions，改为 launcher.rgpui 包名）。
  *
  * <p>NativeActivity 收不到 onRequestPermissionsResult，由透明的
- * {@link GpuiPermissionActivity} 代收结果。请求方必须是 native 事件线程：
+ * {@link RgpuiPermissionActivity} 代收结果。请求方必须是 native 事件线程：
  * Java 侧 latch 等待用户选择，native 不等 Java UI 线程，避免死锁。
  */
-public final class GpuiPermissions {
+public final class RgpuiPermissions {
     private static final int STATUS_GRANTED = 0;
     private static final int STATUS_DENIED = 1;
     private static final int STATUS_PERMANENTLY_DENIED = 2;
@@ -59,7 +59,7 @@ public final class GpuiPermissions {
                     try {
                         activity.startActivity(intent);
                     } catch (Exception error) {
-                        android.util.Log.e("GpuiPermissions", "open overlay settings failed", error);
+                        android.util.Log.e("RgpuiPermissions", "open overlay settings failed", error);
                     }
                 });
                 // 设置页是异步的，本次只能如实返回当前状态。
@@ -69,28 +69,28 @@ public final class GpuiPermissions {
         }
 
         CountDownLatch latch = new CountDownLatch(1);
-        synchronized (GpuiPermissionActivity.class) {
-            if (GpuiPermissionActivity.sLatch != null
-                    && GpuiPermissionActivity.sLatch.getCount() > 0) {
-                android.util.Log.w("GpuiPermissions", "Permission request already pending");
+        synchronized (RgpuiPermissionActivity.class) {
+            if (RgpuiPermissionActivity.sLatch != null
+                    && RgpuiPermissionActivity.sLatch.getCount() > 0) {
+                android.util.Log.w("RgpuiPermissions", "Permission request already pending");
                 return STATUS_DENIED;
             }
-            GpuiPermissionActivity.sLatch = latch;
-            GpuiPermissionActivity.sPermissions = new String[]{permission};
-            GpuiPermissionActivity.sResults = new AtomicIntegerArray(1);
-            GpuiPermissionActivity.sResults.set(0, PackageManager.PERMISSION_DENIED);
-            GpuiPermissionActivity.sShouldShowRationale = false;
+            RgpuiPermissionActivity.sLatch = latch;
+            RgpuiPermissionActivity.sPermissions = new String[]{permission};
+            RgpuiPermissionActivity.sResults = new AtomicIntegerArray(1);
+            RgpuiPermissionActivity.sResults.set(0, PackageManager.PERMISSION_DENIED);
+            RgpuiPermissionActivity.sShouldShowRationale = false;
         }
 
-        Intent intent = new Intent(activity, GpuiPermissionActivity.class);
+        Intent intent = new Intent(activity, RgpuiPermissionActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         // Activity 方法只在 UI 线程调用；native 事件线程只等 latch。
         activity.runOnUiThread(() -> {
             try {
                 activity.startActivity(intent);
             } catch (Exception error) {
-                android.util.Log.e("GpuiPermissions", "startActivity failed", error);
-                GpuiPermissionActivity.deliverResult();
+                android.util.Log.e("RgpuiPermissions", "startActivity failed", error);
+                RgpuiPermissionActivity.deliverResult();
             }
         });
 
@@ -102,14 +102,14 @@ public final class GpuiPermissions {
             return STATUS_DENIED;
         }
         if (!completed) {
-            android.util.Log.w("GpuiPermissions", "Permission request timed out: " + permission);
+            android.util.Log.w("RgpuiPermissions", "Permission request timed out: " + permission);
             return STATUS_DENIED;
         }
 
-        int grantResult = GpuiPermissionActivity.sResults.get(0);
+        int grantResult = RgpuiPermissionActivity.sResults.get(0);
         if (grantResult == PackageManager.PERMISSION_GRANTED) return STATUS_GRANTED;
         // 在 UI 线程采集，避免 native 线程直接调 Activity 方法。
-        return GpuiPermissionActivity.sShouldShowRationale
+        return RgpuiPermissionActivity.sShouldShowRationale
                 ? STATUS_DENIED : STATUS_PERMANENTLY_DENIED;
     }
 
@@ -129,15 +129,15 @@ public final class GpuiPermissions {
                 try {
                     activity.startActivity(intent);
                 } catch (Exception error) {
-                    android.util.Log.e("GpuiPermissions", "openAppSettings failed", error);
+                    android.util.Log.e("RgpuiPermissions", "openAppSettings failed", error);
                 }
             });
             return true;
         } catch (Exception error) {
-            android.util.Log.e("GpuiPermissions", "openAppSettings failed", error);
+            android.util.Log.e("RgpuiPermissions", "openAppSettings failed", error);
             return false;
         }
     }
 
-    private GpuiPermissions() {}
+    private RgpuiPermissions() {}
 }

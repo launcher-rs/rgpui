@@ -4,7 +4,10 @@
 //! 视图代码经 [`rgpui_platform::target_platform`] 做运行时分支，不写 `#[cfg]`。
 
 use rgpui::input_ui::{Input, InputState};
-use rgpui::{App, BatteryStatus, Context, Entity, Window, div, prelude::*, px, rgb};
+use rgpui::{
+    App, BatteryStatus, Context, Entity, PermissionStatus, PermissionType, Window, div, prelude::*,
+    px, rgb,
+};
 use rgpui_platform::target_platform;
 
 /// 移动端冒烟视图：展示当前平台 + 点按计数（顺带验证触摸→点击）+
@@ -68,6 +71,87 @@ impl Render for HelloMobile {
                                 show_keyboard();
                             })),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("notification-permission-button")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px(px(12.0))
+                            .h(px(40.0))
+                            .rounded_lg()
+                            .bg(rgb(0xf59e0b))
+                            .text_color(rgb(0xffffff))
+                            .child("通知权限")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                let status = cx.check_permission(PermissionType::Notification);
+                                log::info!("通知权限状态: {status:?}");
+                                if status != PermissionStatus::Granted {
+                                    cx.request_permission(PermissionType::Notification);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("notification-send-button")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px(px(12.0))
+                            .h(px(40.0))
+                            .rounded_lg()
+                            .bg(rgb(0x8b5cf6))
+                            .text_color(rgb(0xffffff))
+                            .child("发通知")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                if let Err(error) =
+                                    cx.show_notification("Rgpui", "来自 hello_mobile 的测试通知")
+                                {
+                                    log::warn!("发送通知失败: {error}");
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div().flex().flex_row().gap_2().child(
+                    div()
+                        .id("list-dir-button")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(12.0))
+                        .h(px(40.0))
+                        .rounded_lg()
+                        .bg(rgb(0x10b981))
+                        .text_color(rgb(0xffffff))
+                        .child("列目录")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            let rx = cx.list_directory(std::path::Path::new("."));
+                            cx.spawn(|_this, _cx: &mut rgpui::AsyncApp| async move {
+                                match rx.await {
+                                    Ok(Ok(entries)) => {
+                                        log::info!("list_directory: {} entries", entries.len());
+                                        for entry in entries.iter().take(20) {
+                                            log::info!(
+                                                "  {}{}",
+                                                entry.name,
+                                                if entry.is_dir { "/" } else { "" }
+                                            );
+                                        }
+                                    }
+                                    Ok(Err(error)) => log::warn!("list_directory 失败: {error}"),
+                                    Err(error) => log::warn!("list_directory 通道失败: {error}"),
+                                }
+                            })
+                            .detach();
+                        })),
+                ),
             )
             .child(
                 div()

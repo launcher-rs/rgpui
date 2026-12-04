@@ -129,48 +129,8 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         &template_dir.join("gradle/wrapper/gradle-wrapper.jar"),
         &project_dir.join("android/gradle/wrapper/gradle-wrapper.jar"),
     )?;
-    // 输入法 Activity（含 InputConnection，包名固定 launcher.rgpui 与 JNI 对应）
-    copy_file(
-        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiInputActivity.java"),
-        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiInputActivity.java"),
-    )?;
-    // 模板里 .so 名是占位符，换成真实 lib 名（ClassLoader 登记用，不换则启动即崩）。
-    {
-        let activity_java =
-            project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiInputActivity.java");
-        let content = fs::read_to_string(&activity_java)?;
-        if !content.contains("__RGPUI_LIB_NAME__") {
-            anyhow::bail!("模板损坏：GpuiInputActivity.java 缺少 __RGPUI_LIB_NAME__ 占位符");
-        }
-        fs::write(
-            activity_java,
-            content.replace("__RGPUI_LIB_NAME__", lib_name.as_str()),
-        )?;
-    }
-    copy_file(
-        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiInputView.java"),
-        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiInputView.java"),
-    )?;
-    copy_file(
-        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiInputConnection.java"),
-        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiInputConnection.java"),
-    )?;
-    copy_file(
-        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiPathPicker.java"),
-        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiPathPicker.java"),
-    )?;
-    copy_file(
-        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiPermissions.java"),
-        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiPermissions.java"),
-    )?;
-    copy_file(
-        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiPermissionActivity.java"),
-        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiPermissionActivity.java"),
-    )?;
-    copy_file(
-        &template_dir.join("app/src/main/java/launcher/rgpui/GpuiNotifications.java"),
-        &project_dir.join("android/app/src/main/java/launcher/rgpui/GpuiNotifications.java"),
-    )?;
+    // 框架胶水 Java（含输入法、通知、权限、选择器等）
+    crate::android::copy_glue_java(&project_dir, &lib_name, false, false)?;
 
     // 防错校验
     validate_project(&project_dir, name, &lib_name, &package_id, cfg)?;
@@ -238,20 +198,20 @@ fn validate_project(
             lib_name
         ));
     }
-    if !manifest.contains("android:name=\"launcher.rgpui.GpuiInputActivity\"") {
+    if !manifest.contains("android:name=\"launcher.rgpui.RgpuiInputActivity\"") {
         errors.push(
-            "AndroidManifest.xml 必须用 launcher.rgpui.GpuiInputActivity（含 InputConnection）"
+            "AndroidManifest.xml 必须用 launcher.rgpui.RgpuiInputActivity（含 InputConnection）"
                 .into(),
         );
     }
     for java in [
-        "android/app/src/main/java/launcher/rgpui/GpuiInputActivity.java",
-        "android/app/src/main/java/launcher/rgpui/GpuiInputView.java",
-        "android/app/src/main/java/launcher/rgpui/GpuiInputConnection.java",
-        "android/app/src/main/java/launcher/rgpui/GpuiPathPicker.java",
-        "android/app/src/main/java/launcher/rgpui/GpuiPermissions.java",
-        "android/app/src/main/java/launcher/rgpui/GpuiPermissionActivity.java",
-        "android/app/src/main/java/launcher/rgpui/GpuiNotifications.java",
+        "android/app/src/main/java/launcher/rgpui/RgpuiInputActivity.java",
+        "android/app/src/main/java/launcher/rgpui/RgpuiInputView.java",
+        "android/app/src/main/java/launcher/rgpui/RgpuiInputConnection.java",
+        "android/app/src/main/java/launcher/rgpui/RgpuiPathPicker.java",
+        "android/app/src/main/java/launcher/rgpui/RgpuiPermissions.java",
+        "android/app/src/main/java/launcher/rgpui/RgpuiPermissionActivity.java",
+        "android/app/src/main/java/launcher/rgpui/RgpuiNotifications.java",
     ] {
         if !dir.join(java).exists() {
             errors.push(format!("缺 Java 桥接文件：{java}"));
@@ -553,7 +513,7 @@ pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
         android:supportsRtl="true"
         android:resizeableActivity="true">
         <activity
-            android:name="launcher.rgpui.GpuiInputActivity"
+            android:name="launcher.rgpui.RgpuiInputActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|density|uiMode"
@@ -568,14 +528,14 @@ pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
         </activity>
         <!-- SAF 文件选择器：导入 content:// 文档到缓存目录（cx.prompt_for_paths） -->
         <activity
-            android:name="launcher.rgpui.GpuiPathPicker"
+            android:name="launcher.rgpui.RgpuiPathPicker"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
         />
         <!-- 运行时权限代收（NativeActivity 收不到 onRequestPermissionsResult） -->
         <activity
-            android:name="launcher.rgpui.GpuiPermissionActivity"
+            android:name="launcher.rgpui.RgpuiPermissionActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
         />
@@ -643,11 +603,26 @@ pub(crate) fn template_android_dir() -> PathBuf {
 
 /// 框架管理的 Java 胶水文件（相对于 android/app/src/main/java/）。
 pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
-    "launcher/rgpui/GpuiInputActivity.java",
-    "launcher/rgpui/GpuiInputConnection.java",
-    "launcher/rgpui/GpuiInputView.java",
-    "launcher/rgpui/GpuiNotifications.java",
-    "launcher/rgpui/GpuiPathPicker.java",
-    "launcher/rgpui/GpuiPermissionActivity.java",
-    "launcher/rgpui/GpuiPermissions.java",
+    "launcher/rgpui/RgpuiAudio.java",
+    "launcher/rgpui/RgpuiAuthActivity.java",
+    "launcher/rgpui/RgpuiCalendar.java",
+    "launcher/rgpui/RgpuiClipboard.java",
+    "launcher/rgpui/RgpuiContacts.java",
+    "launcher/rgpui/RgpuiDeepLink.java",
+    "launcher/rgpui/RgpuiFilePicker.java",
+    "launcher/rgpui/RgpuiImagePicker.java",
+    "launcher/rgpui/RgpuiInAppReview.java",
+    "launcher/rgpui/RgpuiInputActivity.java",
+    "launcher/rgpui/RgpuiInputConnection.java",
+    "launcher/rgpui/RgpuiInputView.java",
+    "launcher/rgpui/RgpuiLocalAuth.java",
+    "launcher/rgpui/RgpuiLocation.java",
+    "launcher/rgpui/RgpuiMapsLauncher.java",
+    "launcher/rgpui/RgpuiMediaSession.java",
+    "launcher/rgpui/RgpuiMicrophone.java",
+    "launcher/rgpui/RgpuiNotifications.java",
+    "launcher/rgpui/RgpuiPathPicker.java",
+    "launcher/rgpui/RgpuiPermissionActivity.java",
+    "launcher/rgpui/RgpuiPermissions.java",
+    "launcher/rgpui/RgpuiPickerActivity.java",
 ];

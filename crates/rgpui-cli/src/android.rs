@@ -100,7 +100,7 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
 }
 
 /// `cargo rgpui android sync` - 同步框架胶水 Java 文件。
-pub fn sync(dry_run: bool, migrate_package: bool) -> Result<()> {
+pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool) -> Result<()> {
     let project_dir = PathBuf::from(".");
     let cargo_toml_path = project_dir.join("Cargo.toml");
     if !cargo_toml_path.exists() {
@@ -118,7 +118,8 @@ pub fn sync(dry_run: bool, migrate_package: bool) -> Result<()> {
         if dry_run { "（dry-run）" } else { "" }
     );
     copy_glue_java(&project_dir, &lib_name, dry_run, migrate_package)?;
-    check_manifest(&project_dir);
+    check_manifest(&project_dir, &lib_name, dry_run, fix_manifest);
+    check_gradle(&project_dir);
     Ok(())
 }
 
@@ -147,7 +148,7 @@ fn copy_gradle_wrapper(project_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_glue_java(
+pub(crate) fn copy_glue_java(
     project_dir: &Path,
     lib_name: &str,
     dry_run: bool,
@@ -176,9 +177,9 @@ fn copy_glue_java(
         let dst = java_base.join(rel);
         let content =
             fs::read_to_string(&src).with_context(|| format!("读取模板失败: {}", src.display()))?;
-        let content = if rel.ends_with("GpuiInputActivity.java") {
+        let content = if rel.ends_with("RgpuiInputActivity.java") {
             if !content.contains("__RGPUI_LIB_NAME__") {
-                anyhow::bail!("模板损坏：GpuiInputActivity.java 缺少 __RGPUI_LIB_NAME__ 占位符");
+                anyhow::bail!("模板损坏：RgpuiInputActivity.java 缺少 __RGPUI_LIB_NAME__ 占位符");
             }
             content.replace("__RGPUI_LIB_NAME__", lib_name)
         } else {
@@ -218,13 +219,51 @@ fn copy_glue_java(
 /// 将旧 `rs/rgpui` 目录中的已知框架胶水文件迁移清理。
 fn migrate_old_glue(old_base: &Path, dry_run: bool) -> Result<()> {
     let old_files = [
+        // 旧命名（Gpui*）与新命名（Rgpui*）都清理，兼容升级路径
+        "GpuiAudio.java",
+        "GpuiAuthActivity.java",
+        "GpuiCalendar.java",
+        "GpuiClipboard.java",
+        "GpuiContacts.java",
+        "GpuiDeepLink.java",
+        "GpuiFilePicker.java",
+        "GpuiImagePicker.java",
+        "GpuiInAppReview.java",
         "GpuiInputActivity.java",
         "GpuiInputConnection.java",
         "GpuiInputView.java",
+        "GpuiLocalAuth.java",
+        "GpuiLocation.java",
+        "GpuiMapsLauncher.java",
+        "GpuiMediaSession.java",
+        "GpuiMicrophone.java",
         "GpuiNotifications.java",
         "GpuiPathPicker.java",
         "GpuiPermissionActivity.java",
         "GpuiPermissions.java",
+        "GpuiPickerActivity.java",
+        "RgpuiAudio.java",
+        "RgpuiAuthActivity.java",
+        "RgpuiCalendar.java",
+        "RgpuiClipboard.java",
+        "RgpuiContacts.java",
+        "RgpuiDeepLink.java",
+        "RgpuiFilePicker.java",
+        "RgpuiImagePicker.java",
+        "RgpuiInAppReview.java",
+        "RgpuiInputActivity.java",
+        "RgpuiInputConnection.java",
+        "RgpuiInputView.java",
+        "RgpuiLocalAuth.java",
+        "RgpuiLocation.java",
+        "RgpuiMapsLauncher.java",
+        "RgpuiMediaSession.java",
+        "RgpuiMicrophone.java",
+        "RgpuiNotifications.java",
+        "RgpuiPathPicker.java",
+        "RgpuiPermissionActivity.java",
+        "RgpuiPermissions.java",
+        "RgpuiPickerActivity.java",
     ];
     for name in old_files {
         let path = old_base.join(name);
@@ -273,7 +312,7 @@ fn remove_dir_if_empty(path: &Path) -> Result<()> {
 }
 
 /// 检查 AndroidManifest 中框架胶水组件声明。
-fn check_manifest(project_dir: &Path) {
+fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifest: bool) {
     let manifest = project_dir.join("android/app/src/main/AndroidManifest.xml");
     let Ok(text) = fs::read_to_string(&manifest) else {
         println!(
@@ -283,9 +322,9 @@ fn check_manifest(project_dir: &Path) {
         return;
     };
     let required = [
-        "launcher.rgpui.GpuiInputActivity",
-        "launcher.rgpui.GpuiPathPicker",
-        "launcher.rgpui.GpuiPermissionActivity",
+        "launcher.rgpui.RgpuiInputActivity",
+        "launcher.rgpui.RgpuiPathPicker",
+        "launcher.rgpui.RgpuiPermissionActivity",
     ];
     let mut missing = Vec::new();
     for name in required {
@@ -301,15 +340,147 @@ fn check_manifest(project_dir: &Path) {
             style("!").yellow(),
             missing.join(", ")
         );
-        println!(
-            "  {} 请对照模板补齐，或运行 cargo rgpui android init --force（会覆盖框架管理文件）",
-            style("i").cyan()
-        );
+        let mut snippets = Vec::new();
+        for name in &missing {
+            let snippet = match *name {
+                "launcher.rgpui.RgpuiInputActivity" => {
+                    r#"        <activity
+            android:name="launcher.rgpui.RgpuiInputActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|density|uiMode"
+            android:screenOrientation="unspecified">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="__RGPUI_LIB_NAME__" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>"#
+                }
+                "launcher.rgpui.RgpuiPathPicker" => {
+                    r#"        <activity
+            android:name="launcher.rgpui.RgpuiPathPicker"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+        />"#
+                }
+                "launcher.rgpui.RgpuiPermissionActivity" => {
+                    r#"        <activity
+            android:name="launcher.rgpui.RgpuiPermissionActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+        />"#
+                }
+                _ => "",
+            };
+            if !snippet.is_empty() {
+                let snippet = snippet.replace("__RGPUI_LIB_NAME__", lib_name);
+                println!("  {} 建议补齐：\n{}", style("i").cyan(), snippet);
+                snippets.push(snippet);
+            }
+        }
+
+        if fix_manifest {
+            if let Some(pos) = text.rfind("</application>") {
+                let mut patched = text.clone();
+                let insert = format!("{}\n    ", snippets.join("\n"));
+                patched.insert_str(pos, &insert);
+                if dry_run {
+                    println!(
+                        "  {} 将自动补齐 {} 个 manifest 组件（dry-run 未写入）",
+                        style("i").cyan(),
+                        snippets.len()
+                    );
+                } else {
+                    match fs::write(&manifest, patched) {
+                        Ok(()) => println!(
+                            "  {} 已自动补齐 {} 个 manifest 组件",
+                            style("✅").green(),
+                            snippets.len()
+                        ),
+                        Err(err) => {
+                            println!("  {} 自动补齐 manifest 失败：{err}", style("!").yellow())
+                        }
+                    }
+                }
+            } else {
+                println!(
+                    "  {} 未找到 </application>，无法自动补齐 manifest",
+                    style("!").yellow()
+                );
+            }
+        } else {
+            println!(
+                "  {} 可运行 cargo rgpui android sync --fix-manifest 自动补齐，或 android init --force 重新生成框架管理文件",
+                style("i").cyan()
+            );
+        }
     }
     if text.contains("rs.rgpui.") {
         println!(
             "  {} AndroidManifest 仍包含旧包名 rs.rgpui，请更新为 launcher.rgpui",
             style("!").yellow()
+        );
+    }
+
+    // 检查 NativeActivity 的 lib_name 元数据是否与 Cargo lib 名一致
+    let lib_name_meta = format!("android:value=\"{}\"", lib_name);
+    if text.contains("android.app.lib_name") && !text.contains(&lib_name_meta) {
+        println!(
+            "  {} AndroidManifest 的 android.app.lib_name 与 Cargo lib 名 `{}` 不一致，请检查 <meta-data android:name=\"android.app.lib_name\" android:value=\"...\" />",
+            style("!").yellow(),
+            lib_name
+        );
+    } else if !text.contains("android.app.lib_name") {
+        println!(
+            "  {} AndroidManifest 缺少 android.app.lib_name meta-data（应为 `{}`）",
+            style("!").yellow(),
+            lib_name
+        );
+    }
+}
+
+/// 检查 app/build.gradle.kts 的关键配置（cargo-ndk jniLibs、ABI 过滤、namespace）。
+fn check_gradle(project_dir: &Path) {
+    let gradle = project_dir.join("android/app/build.gradle.kts");
+    let Ok(text) = fs::read_to_string(&gradle) else {
+        println!(
+            "  {} 未找到 android/app/build.gradle.kts，跳过 Gradle 检查",
+            style("!").yellow()
+        );
+        return;
+    };
+    let mut warnings = Vec::new();
+    if !text.contains("src/main/jniLibs") {
+        warnings.push(
+            "缺少 jniLibs.srcDirs(\"src/main/jniLibs\")，cargo-ndk 输出的 .so 可能不会被打包"
+                .to_string(),
+        );
+    }
+    if !text.contains("abiFilters") {
+        warnings.push(
+            "缺少 ndk.abiFilters，可能导致打包所有 ABI 或与 cargo-ndk 目标不一致".to_string(),
+        );
+    }
+    if !text.contains("namespace") {
+        warnings.push("缺少 namespace 配置".to_string());
+    }
+    if !text.contains("applicationId") {
+        warnings.push("缺少 applicationId 配置".to_string());
+    }
+
+    if warnings.is_empty() {
+        println!("  {} Gradle 关键配置检查通过", style("✅").green());
+    } else {
+        for w in warnings {
+            println!("  {} {w}", style("!").yellow());
+        }
+        println!(
+            "  {} 可参考 cargo rgpui 生成的模板或 docs/mobile/android-guide.md",
+            style("i").cyan()
         );
     }
 }

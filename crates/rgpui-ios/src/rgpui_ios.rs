@@ -132,7 +132,7 @@ impl Platform for IosPlatform {
     fn prompt_for_paths(
         &self,
         _options: PathPromptOptions,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<rgpui::PickedPath>>>> {
         let (tx, rx) = futures::channel::oneshot::channel();
         let _ = tx.send(Ok(None));
         rx
@@ -142,7 +142,7 @@ impl Platform for IosPlatform {
         &self,
         _directory: &Path,
         _suggested_name: Option<&str>,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<rgpui::SavePath>>> {
         let (tx, rx) = futures::channel::oneshot::channel();
         let _ = tx.send(Ok(None));
         rx
@@ -155,6 +155,18 @@ impl Platform for IosPlatform {
     fn reveal_path(&self, _path: &Path) {}
 
     fn open_with_system(&self, _path: &Path) {}
+
+    fn list_directory(
+        &self,
+        _path: &Path,
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "list_directory is not supported on iOS yet"
+        )))
+        .ok();
+        rx
+    }
 
     fn on_quit(&self, _callback: Box<dyn FnMut()>) {}
 
