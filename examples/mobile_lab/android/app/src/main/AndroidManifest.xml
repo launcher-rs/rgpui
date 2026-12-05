@@ -44,6 +44,13 @@
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
         />
+        <!-- 图片/相册选择代理 Activity（cx.prompt_for_images） -->
+        <activity
+            android:name="launcher.rgpui.RgpuiPickerActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+        />
         <!-- FileProvider：open_with_system / reveal_path 分享本地文件时使用 -->
         <provider
             android:name="androidx.core.content.FileProvider"

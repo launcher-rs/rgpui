@@ -59,12 +59,12 @@ public final class RgpuiPathPicker extends Activity {
 
     /** 只允许 Rust 后台线程调用（UI / 原生事件线程调用会直接死锁）。 */
     public static String[] openFiles(Activity activity, boolean multiple) throws Exception {
-        return open(activity, multiple, false, false, null);
+        return open(activity, multiple, false, false, null, null);
     }
 
     /** 选择目录，返回可访问的文件系统路径。 */
     public static String[] openDirectory(Activity activity) throws Exception {
-        return open(activity, false, true, false, null);
+        return open(activity, false, true, false, null, null);
     }
 
     /** 创建文档（ACTION_CREATE_DOCUMENT），返回 content:// URI 字符串。 */
