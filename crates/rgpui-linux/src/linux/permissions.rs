@@ -68,7 +68,7 @@ impl LinuxPermissions {
     /// 的实现，屏幕捕获的授权发生在真正创建门户会话的那一刻。
     /// 所以这里只报告当前状态并给出用户能照着做的指引，不假装已经拿到授权。
     pub fn request_permission(permission: PermissionType) {
-        let status = Self.new().query_permission(permission);
+        let status = Self::new().query_permission(permission);
         log::info!("Linux 没有应用侧权限弹窗，{permission:?} 当前状态: {status:?}");
         match permission {
             PermissionType::Accessibility => log::info!(
