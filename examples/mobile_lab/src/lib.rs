@@ -8,8 +8,9 @@ use rgpui::components::list_tile::ListTile;
 use rgpui::input_ui::{Input, InputState};
 use rgpui::{
     App, BatteryStatus, ClipboardItem, Context, ElementId, Entity, FontWeight, IconName,
-    NetworkStatus, PathPromptOptions, PermissionStatus, PermissionType, Render, Rgba,
-    ScrollableElement, SharedString, Window, div, prelude::*, px, rgb,
+    ImagePickOptions, ImagePickSource, NetworkStatus, PathPromptOptions, PermissionStatus,
+    PermissionType, Render, Rgba, ScrollableElement, SharedString, Window, div, prelude::*, px,
+    rgb,
 };
 use rgpui_platform::target_platform;
 
@@ -630,6 +631,102 @@ impl MobileLab {
                             };
                             cx.reveal_path(&path);
                             this.log(format!("已请求定位: {}", path.display()), cx);
+                        }),
+                    ))
+                    .child(action_button(
+                        "file-pick-image",
+                        "选图",
+                        rgb(0x16a34a),
+                        cx.listener(|_this, _, _, cx| {
+                            let rx = cx.prompt_for_images(ImagePickOptions {
+                                source: ImagePickSource::Gallery,
+                                multiple: false,
+                                front_camera: false,
+                            });
+                            cx.spawn(async move |this, cx| {
+                                let Ok(result) = rx.await else {
+                                    return;
+                                };
+                                match result {
+                                    Ok(Some(paths)) => {
+                                        let names: Vec<String> = paths
+                                            .iter()
+                                            .map(|p| p.path().display().to_string())
+                                            .collect();
+                                        let first = paths.first().map(|p| p.path().to_path_buf());
+                                        this.update(cx, |this, cx| {
+                                            this.picked_file = first;
+                                            this.log(
+                                                format!(
+                                                    "选图({}): {}",
+                                                    names.len(),
+                                                    names.join(", ")
+                                                ),
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                    }
+                                    Ok(None) => {
+                                        this.update(cx, |this, cx| this.log("取消选图", cx)).ok();
+                                    }
+                                    Err(err) => {
+                                        this.update(cx, |this, cx| {
+                                            this.log(format!("选图失败: {err:#}"), cx)
+                                        })
+                                        .ok();
+                                    }
+                                }
+                            })
+                            .detach();
+                        }),
+                    ))
+                    .child(action_button(
+                        "file-capture-photo",
+                        "拍照",
+                        rgb(0xdc2626),
+                        cx.listener(|_this, _, _, cx| {
+                            let rx = cx.prompt_for_images(ImagePickOptions {
+                                source: ImagePickSource::Camera,
+                                multiple: false,
+                                front_camera: false,
+                            });
+                            cx.spawn(async move |this, cx| {
+                                let Ok(result) = rx.await else {
+                                    return;
+                                };
+                                match result {
+                                    Ok(Some(paths)) => {
+                                        let names: Vec<String> = paths
+                                            .iter()
+                                            .map(|p| p.path().display().to_string())
+                                            .collect();
+                                        let first = paths.first().map(|p| p.path().to_path_buf());
+                                        this.update(cx, |this, cx| {
+                                            this.picked_file = first;
+                                            this.log(
+                                                format!(
+                                                    "拍照结果({}): {}",
+                                                    names.len(),
+                                                    names.join(", ")
+                                                ),
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                    }
+                                    Ok(None) => {
+                                        this.update(cx, |this, cx| this.log("取消拍照", cx)).ok();
+                                    }
+                                    Err(err) => {
+                                        this.update(cx, |this, cx| {
+                                            this.log(format!("拍照失败: {err:#}"), cx)
+                                        })
+                                        .ok();
+                                    }
+                                }
+                            })
+                            .detach();
                         }),
                     )),
             )

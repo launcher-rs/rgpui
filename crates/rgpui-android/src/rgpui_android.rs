@@ -11,6 +11,7 @@ pub mod display;
 pub mod document_picker;
 pub mod fling_guard;
 pub mod gestures;
+pub mod image_picker;
 #[cfg(target_os = "android")]
 pub mod ime;
 pub mod keyboard;

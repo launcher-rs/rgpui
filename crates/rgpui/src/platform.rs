@@ -420,6 +420,19 @@ pub trait Platform: 'static {
         &self,
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PickedPath>>>>;
+
+    /// 打开图片选择/拍照流程（移动端优先）。
+    ///
+    /// 默认实现返回“不支持”；平台可按能力覆盖（Android 使用系统相册/相机）。
+    fn prompt_for_images(
+        &self,
+        options: ImagePickOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PickedPath>>>> {
+        let _ = options;
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Err(anyhow::anyhow!("当前平台暂不支持图片选择")));
+        rx
+    }
     /// 打开文件保存对话框，返回用户指定的保存目标。
     ///
     /// 调用方应写入 [`SavePath::path`]，完成后调用 [`SavePath::commit`]。
@@ -2768,6 +2781,27 @@ pub enum TextRenderingMode {
     Subpixel,
     /// 使用灰度文本渲染。
     Grayscale,
+}
+
+/// 图片选择来源。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImagePickSource {
+    /// 相册/图库。
+    #[default]
+    Gallery,
+    /// 相机拍摄。
+    Camera,
+}
+
+/// 图片选择选项。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImagePickOptions {
+    /// 来源（相册/相机）。
+    pub source: ImagePickSource,
+    /// 是否允许多选（相机通常忽略）。
+    pub multiple: bool,
+    /// 相机是否优先前置。
+    pub front_camera: bool,
 }
 
 /// 文件对话框提示可配置的选项

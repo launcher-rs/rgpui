@@ -446,6 +446,13 @@ impl Platform for SharedPlatform {
         self.inner.prompt_for_paths(options)
     }
 
+    fn prompt_for_images(
+        &self,
+        options: rgpui::ImagePickOptions,
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<rgpui::PickedPath>>>> {
+        self.inner.prompt_for_images(options)
+    }
+
     fn prompt_for_new_path(
         &self,
         directory: &Path,
@@ -822,6 +829,13 @@ impl Platform for AndroidPlatform {
         // SAF 文件/目录选择：文件导入缓存后返回本地路径；目录尽量映射为路径，
         // 无法映射时回退返回 content:// URI（PickedPath::is_content_uri）。
         super::document_picker::prompt(options)
+    }
+
+    fn prompt_for_images(
+        &self,
+        options: rgpui::ImagePickOptions,
+    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<rgpui::PickedPath>>>> {
+        super::image_picker::prompt(options)
     }
 
     fn prompt_for_new_path(

@@ -72,9 +72,9 @@ use crate::{
     Action, ActionBuildError, ActionRegistry, Any, AnyView, AnyWindowHandle, AppContext, Arena,
     ArenaBox, Asset, AssetSource, BackgroundExecutor, BatteryStatus, Bounds, ClipboardItem,
     CursorStyle, DispatchPhase, DisplayId, EventEmitter, FocusHandle, FocusMap, FocusedWindowInfo,
-    ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, Menu,
-    MenuItem, NetworkStatus, OsInfo, OwnedMenu, PathPromptOptions, PermissionStatus,
-    PermissionType, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    ForegroundExecutor, Global, ImagePickOptions, KeyBinding, KeyContext, Keymap, Keystroke,
+    LayoutId, Menu, MenuItem, NetworkStatus, OsInfo, OwnedMenu, PathPromptOptions,
+    PermissionStatus, PermissionType, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformKeyboardMapper, Point, PowerSaveBlocker, PowerSaveBlockerKind, Priority, PromptBuilder,
     PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
     Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
@@ -1645,6 +1645,14 @@ impl App {
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<crate::PickedPath>>>> {
         self.platform.prompt_for_paths(options)
+    }
+
+    /// 打开图片选择/拍照流程（移动端优先）。
+    pub fn prompt_for_images(
+        &self,
+        options: ImagePickOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<crate::PickedPath>>>> {
+        self.platform.prompt_for_images(options)
     }
 
     /// 显示用于选择新路径的平台模态框，文件可以保存到该目标。
