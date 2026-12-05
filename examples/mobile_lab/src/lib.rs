@@ -603,6 +603,34 @@ impl MobileLab {
                             )
                             .detach();
                         }),
+                    ))
+                    .child(action_button(
+                        "file-open-system",
+                        "系统打开",
+                        rgb(0x0f766e),
+                        cx.listener(|this, _, _, cx| {
+                            let Some(path) = this.picked_file.clone() else {
+                                this.log("请先选择文件", cx);
+                                return;
+                            };
+                            cx.open_with_system(&path);
+                            this.log(format!("已请求系统打开: {}", path.display()), cx);
+                        }),
+                    ))
+                    .child(action_button(
+                        "file-reveal",
+                        "定位文件",
+                        rgb(0x475569),
+                        cx.listener(|this, _, _, cx| {
+                            let Some(path) =
+                                this.picked_file.clone().or_else(|| this.picked_dir.clone())
+                            else {
+                                this.log("请先选择文件或目录", cx);
+                                return;
+                            };
+                            cx.reveal_path(&path);
+                            this.log(format!("已请求定位: {}", path.display()), cx);
+                        }),
                     )),
             )
             .child(
