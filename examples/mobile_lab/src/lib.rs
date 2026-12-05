@@ -52,6 +52,8 @@ pub struct MobileLab {
     tap_count: u32,
     /// 最近选择的目录（用于列目录/保存）。
     picked_dir: Option<std::path::PathBuf>,
+    /// 最近选择的文件（用于读取探针）。
+    picked_file: Option<std::path::PathBuf>,
 }
 
 impl MobileLab {
@@ -296,7 +298,9 @@ impl MobileLab {
                                             .iter()
                                             .map(|p| p.path().display().to_string())
                                             .collect();
+                                        let first = paths.first().map(|p| p.path().to_path_buf());
                                         this.update(cx, |this, cx| {
+                                            this.picked_file = first;
                                             this.log(
                                                 format!(
                                                     "选中文件({}): {}",
@@ -535,6 +539,61 @@ impl MobileLab {
                                             Err(err) => {
                                                 this.update(&mut cx, |this, cx| {
                                                     this.log(format!("保存对话框失败: {err:#}"), cx)
+                                                })
+                                                .ok();
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            .detach();
+                        }),
+                    ))
+                    .child(action_button(
+                        "file-read-picked",
+                        "读选中文件",
+                        rgb(0x334155),
+                        cx.listener(|this, _, _, cx| {
+                            let Some(path) = this.picked_file.clone() else {
+                                this.log("请先选择文件", cx);
+                                return;
+                            };
+                            cx.spawn(
+                                |this: rgpui::WeakEntity<MobileLab>, cx: &mut rgpui::AsyncApp| {
+                                    let mut cx = cx.clone();
+                                    async move {
+                                        match cx.read_file(&path).await {
+                                            Ok(Ok(bytes)) => {
+                                                let preview = String::from_utf8_lossy(
+                                                    &bytes[..bytes.len().min(120)],
+                                                )
+                                                .to_string();
+                                                this.update(&mut cx, |this, cx| {
+                                                    this.log(
+                                                        format!(
+                                                            "读取文件 {} bytes: {}{}",
+                                                            bytes.len(),
+                                                            preview.replace('\n', "\\n"),
+                                                            if bytes.len() > 120 {
+                                                                "..."
+                                                            } else {
+                                                                ""
+                                                            }
+                                                        ),
+                                                        cx,
+                                                    )
+                                                })
+                                                .ok();
+                                            }
+                                            Ok(Err(err)) => {
+                                                this.update(&mut cx, |this, cx| {
+                                                    this.log(format!("读取文件失败: {err:#}"), cx)
+                                                })
+                                                .ok();
+                                            }
+                                            Err(err) => {
+                                                this.update(&mut cx, |this, cx| {
+                                                    this.log(format!("读取文件通道失败: {err}"), cx)
                                                 })
                                                 .ok();
                                             }
@@ -870,6 +929,7 @@ pub fn open_main_window(cx: &mut App) {
             text_input,
             tap_count: 0,
             picked_dir: None,
+            picked_file: None,
         })
     })
     .expect("打开主窗口失败");
