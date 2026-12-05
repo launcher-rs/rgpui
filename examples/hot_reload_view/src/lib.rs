@@ -63,3 +63,40 @@ fn build_frame() -> HotFrame {
 fn reduce(state: i32, action: u32) -> i32 {
     if action == 1 { state + 1 } else { state }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_carries_valid_abi() {
+        let frame = build_frame();
+        assert_eq!(frame.abi, HOT_ABI_VERSION);
+        assert_eq!(frame.schema, HOT_SCHEMA);
+        assert!(frame.title_len > 0);
+        assert!(std::str::from_utf8(&frame.title[..frame.title_len as usize]).is_ok());
+        assert!(std::str::from_utf8(&frame.hint[..frame.hint_len as usize]).is_ok());
+    }
+
+    #[test]
+    fn reduce_only_handles_known_action() {
+        assert_eq!(reduce(41, 1), 42);
+        assert_eq!(reduce(41, 0), 41);
+    }
+
+    #[test]
+    fn exported_build_rejects_null() {
+        assert_eq!(
+            unsafe { rgpui_hot_build(std::ptr::null_mut()) },
+            HOT_ERR_NULL
+        );
+    }
+
+    #[test]
+    fn exported_build_fills_frame() {
+        let mut frame = HotFrame::EMPTY;
+        let code = unsafe { rgpui_hot_build(&mut frame) };
+        assert_eq!(code, HOT_OK);
+        assert_eq!(frame.abi, HOT_ABI_VERSION);
+    }
+}

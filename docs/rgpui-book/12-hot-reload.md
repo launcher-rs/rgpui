@@ -11,19 +11,28 @@ rgpui 正在试验一套**可选、仅调试构建生效**的热更新机制。�
 
 两者之间只传递定长字节帧，不传递 rgpui 的视图、实体或元素。这样热模块可以单独、快速地重新编译，而不会把整个框架重新链接进动态库。
 
+原型提供两条通道：
+
+- **原生模块通道**：桌面调试构建中监听 `examples/hot_reload_view/src/lib.rs`，自动增量编译并校验后换入；
+- **纯数据通道**：监听 `examples/hot_reload/assets/hot_frame.txt`，只解析文本、不编译也不加载原生代码。iOS / Android 调试构建走这条通道，文件由开发机通过 `adb push` 或局域网调试服务推送到应用工作目录。数据帧优先于原生模块的描述。
+
 ## 运行示例
 
 ```bash
 cargo run -p hot_reload --features hot-reload
 ```
 
-窗口打开后，编辑 `examples/hot_reload_view/src/lib.rs` 并保存：
+窗口打开后，改 `examples/hot_reload_view/src/lib.rs` 的 `generation` / 颜色 / 标题，或把 `reduce` 里的步长从 1 改成 2：界面与点击行为都会变化，宿主里的计数器和窗口不会重建。
 
-- 改标题、颜色或 `generation`：界面自动刷新；
-- 把 `reduce` 里的步长从 1 改成 2：点击行为立即变化；
-- 宿主里的计数器不会归零，窗口也不会重建。
+也可以直接改 `examples/hot_reload/assets/hot_frame.txt`（例如 `generation=3` → `generation=4`、`step=2` → `step=3`），无需编译即可刷新。数据帧是 `key=value` 文本，支持 `generation`、`step`、`accent`、`title`、`hint`，`#` 开头的是注释。
 
-如果新代码编译失败，窗口会保持上一版界面并显示错误摘要。
+不打开窗口也能自检：
+
+```bash
+cargo run -p hot_reload --features hot-reload -- --verify
+```
+
+如果新代码或新数据帧校验失败，窗口会保持上一版界面并显示错误摘要。
 
 ## 发布构建
 
@@ -37,4 +46,5 @@ cargo build -p hot_reload --release
 
 - 只能热替换「数据帧」和简单处理逻辑，不能替换类型定义、函数签名、窗口代码或框架本身；
 - 这类变化需要重启应用，并由业务侧自己负责状态快照；
-- 这是实验原型，完整设计依据与实测数据见 `docs/hot-reload-prototype.md`。
+- 真机移动端只验证了通道隔离与编译，未在设备上实跑；
+- 这是实验原型，完整设计依据、实测数据与验证记录见 `docs/hot-reload-prototype.md`。

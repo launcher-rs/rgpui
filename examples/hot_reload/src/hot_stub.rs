@@ -3,11 +3,9 @@
 //! 这里刻意不引用 `libloading`、不启动线程、不做任何文件 IO，
 //! 保证热更新在发布版本里没有任何运行时开销。
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 
-use crate::{ReloadEvent, ViewData};
+use crate::ViewData;
 
 pub(crate) struct HotModule;
 
@@ -37,6 +35,7 @@ pub(crate) fn initial_status() -> &'static str {
         // release 下 feature 被 profile 门禁忽略；仅提示对应的动态库文件名，
         // 不启动监听、不加载任何库。
         let _ignored_artifact = libloading::library_filename("hot_reload_view");
+        let _ignored_abi = hot_reload_abi::HOT_ABI_VERSION;
         "热更新在 release 构建中已禁用（feature 被忽略）"
     }
     #[cfg(not(feature = "hot-reload"))]
@@ -45,4 +44,14 @@ pub(crate) fn initial_status() -> &'static str {
     }
 }
 
-pub(crate) fn spawn_watcher(_source: PathBuf, _tx: Sender<ReloadEvent>) {}
+pub(crate) fn verify_once() -> Result<(), String> {
+    #[cfg(all(feature = "hot-reload", any(target_os = "ios", target_os = "android")))]
+    {
+        println!("[热更新] 移动端目标：原生模块通道关闭，仅使用纯数据通道");
+        Ok(())
+    }
+    #[cfg(not(all(feature = "hot-reload", any(target_os = "ios", target_os = "android"))))]
+    {
+        Err("当前构建未启用热更新：需要调试构建并指定 --features hot-reload".to_owned())
+    }
+}

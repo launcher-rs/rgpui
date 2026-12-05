@@ -93,6 +93,11 @@ pub(crate) fn initial_status() -> &'static str {
 /// 后台监听线程：源文件变化 → 只编译热模块 crate → 影子副本 → 校验 → 发送。
 pub(crate) fn spawn_watcher(source: PathBuf, tx: Sender<ReloadEvent>) {
     let dll = library_path();
+    eprintln!(
+        "[热更新] 监听源码：{}；动态库：{}",
+        source.display(),
+        dll.display()
+    );
     std::thread::Builder::new()
         .name("rgpui-hot-watch".to_owned())
         .spawn(move || {
@@ -114,8 +119,20 @@ pub(crate) fn spawn_watcher(source: PathBuf, tx: Sender<ReloadEvent>) {
                         .unwrap_or(stamp);
                     last = settled;
                     shadow_id += 1;
+                    let started = std::time::Instant::now();
                     let event = rebuild_and_load(&dll, shadow_id);
-                    if tx.send(event.map(Arc::new)).is_err() {
+                    let elapsed = started.elapsed().as_millis();
+                    let event = match event {
+                        Ok(module) => {
+                            eprintln!("[热更新] 第 {shadow_id} 代模块已就绪，耗时 {elapsed} 毫秒");
+                            ReloadEvent::Module(Arc::new(module))
+                        }
+                        Err(error) => {
+                            eprintln!("[热更新] 第 {shadow_id} 代模块被拒绝：{error}");
+                            ReloadEvent::Failed(error)
+                        }
+                    };
+                    if tx.send(event).is_err() {
                         break;
                     }
                 }
@@ -185,4 +202,32 @@ fn library_path() -> PathBuf {
     target
         .join(profile)
         .join(libloading::library_filename("hot_reload_view"))
+}
+
+/// 无界面自检：构建、加载、校验热模块，并调用一次导出函数。
+///
+/// 用法：`cargo run -p hot_reload --features hot-reload -- --verify`。
+/// 这条路径不打开窗口，适合在没有桌面会话的环境里验证整条 ABI 链路。
+pub(crate) fn verify_once() -> Result<(), String> {
+    let source = workspace_root().join("examples/hot_reload_view/src/lib.rs");
+    let stamp = source
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .map_err(|error| format!("无法读取热模块源码时间戳：{error}"))?;
+    eprintln!("[热更新] 自检开始：{}", source.display());
+    let started = std::time::Instant::now();
+    let module = rebuild_and_load(&library_path(), 0)?;
+    eprintln!(
+        "[热更新] 自检加载成功，耗时 {} 毫秒（源码时间戳 {stamp:?}）",
+        started.elapsed().as_millis()
+    );
+    let view = module.view_data()?;
+    let added = module.apply_action(7, 1);
+    let ignored = module.apply_action(7, 99);
+    println!(
+        "自检通过：标题「{}」；代号 v{}；声明步长 {}；颜色 #{:06X}",
+        view.title, view.generation, view.step, view.accent
+    );
+    println!("行为校验：7 经动作 1 变为 {added}；未知动作保持 {ignored}");
+    Ok(())
 }
