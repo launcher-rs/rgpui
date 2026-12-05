@@ -23,7 +23,17 @@ cargo check -p mobile_lab --target aarch64-linux-android
 
 ## Android（打包）
 
-`android/` 目录已提供最小宿主工程（基于 `hello_mobile` 模板，已改为 `mobile_lab` 包名/库名）。构建前需要先把对应 ABI 的 `.so` 放到 `android/app/src/main/jniLibs/<abi>/`（或用 cargo-ndk/cargo-apk 流程生成）。
+`android/` 目录已提供最小宿主工程（基于 `hello_mobile` 模板，已改为 `mobile_lab` 包名/库名）。
+
+```powershell
+# 真机 arm64
+./build-android.ps1 -Install
+
+# 模拟器 x86_64（需先 rustup target add x86_64-linux-android）
+./build-android.ps1 -Abi x86_64 -Install
+```
+
+脚本会执行 `cargo ndk` 生成 `.so` 到 `android/app/src/main/jniLibs/`，再调用 Gradle 打包/安装。
 
 ## 说明
 
