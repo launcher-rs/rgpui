@@ -160,6 +160,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            clang \
+            libfontconfig1-dev
+
       - name: Set up Android SDK + NDK
         uses: android-actions/setup-android@v4
         with:
@@ -196,6 +205,15 @@ jobs:
           targets: aarch64-linux-android
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            clang \
+            libfontconfig1-dev
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked

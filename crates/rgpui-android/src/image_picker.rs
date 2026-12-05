@@ -2,7 +2,9 @@
 
 use anyhow::Result;
 use futures::channel::oneshot;
-use rgpui::{ImagePickOptions, ImagePickSource, PickedPath};
+#[cfg(target_os = "android")]
+use rgpui::ImagePickSource;
+use rgpui::{ImagePickOptions, PickedPath};
 #[cfg(target_os = "android")]
 use std::path::PathBuf;
 
