@@ -19,6 +19,14 @@ type BuildFn = unsafe extern "C" fn(*mut HotFrame) -> i32;
 type ReduceFn = unsafe extern "C" fn(i32, u32) -> i32;
 type VersionFn = unsafe extern "C" fn() -> u32;
 
+/// 源码静默多久才触发编译。AI 连续保存时，静默期内每次新保存都会重新计时，
+/// 把一串改动合并成一次编译。
+const DEBOUNCE: Duration = Duration::from_millis(350);
+/// 时间戳轮询间隔。
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// 影子动态库最多保留几代；更早的会在换入后尝试删除。
+const SHADOW_KEEP: usize = 3;
+
 /// 一次成功加载的热模块。`Library` 与函数指针同生共死：只要还有界面闭包
 /// 持有这个 `Arc`，旧动态库就不会被卸载。
 pub(crate) struct HotModule {
@@ -104,6 +112,10 @@ pub(crate) fn spawn_watcher(source: PathBuf, tx: Sender<ReloadEvent>) {
             let mut last = SystemTime::UNIX_EPOCH;
             let mut first = true;
             let mut shadow_id = 0u64;
+            let shadow_dir = dll
+                .parent()
+                .map(|parent| parent.join("hot_reload_shadow"))
+                .unwrap_or_else(|| PathBuf::from("hot_reload_shadow"));
             loop {
                 let stamp = source
                     .metadata()
@@ -111,17 +123,26 @@ pub(crate) fn spawn_watcher(source: PathBuf, tx: Sender<ReloadEvent>) {
                     .unwrap_or(UNIX_EPOCH);
                 if first || stamp > last {
                     first = false;
-                    // 编辑器可能分多次写盘；等它安静下来再读。
-                    std::thread::sleep(Duration::from_millis(250));
-                    let settled = source
-                        .metadata()
-                        .and_then(|meta| meta.modified())
-                        .unwrap_or(stamp);
+                    // 等到源码真正静默：期间每次新保存都重新计时，避免编译中间态。
+                    let settled = wait_until_quiet(&source, POLL_INTERVAL, DEBOUNCE);
                     last = settled;
+
                     shadow_id += 1;
                     let started = std::time::Instant::now();
                     let event = rebuild_and_load(&dll, shadow_id);
                     let elapsed = started.elapsed().as_millis();
+                    // 无论换入、拒绝还是丢弃，都清掉过期影子，避免累积。
+                    prune_shadows(&shadow_dir, SHADOW_KEEP);
+                    let newest = source
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    // 编译耗时期间源码若又变化，丢弃这个中间版本：不发送给界面，
+                    // 也不更新 last，让外层循环等源码安静后只编译最后一版。
+                    if newest > settled {
+                        eprintln!("[热更新] 第 {shadow_id} 代模块编译期间源码又变化，丢弃中间版本");
+                        continue;
+                    }
                     let event = match event {
                         Ok(module) => {
                             eprintln!("[热更新] 第 {shadow_id} 代模块已就绪，耗时 {elapsed} 毫秒");
@@ -133,13 +154,65 @@ pub(crate) fn spawn_watcher(source: PathBuf, tx: Sender<ReloadEvent>) {
                         }
                     };
                     if tx.send(event).is_err() {
-                        break;
+                        return;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(POLL_INTERVAL);
             }
         })
         .ok();
+}
+
+/// 轮询源码时间戳，直到连续一整段静默期内没有新保存，返回最终时间戳。
+fn wait_until_quiet(source: &Path, poll: Duration, quiet_for: Duration) -> SystemTime {
+    let mut last = source
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .unwrap_or(UNIX_EPOCH);
+    let mut quiet = Duration::ZERO;
+    loop {
+        std::thread::sleep(poll);
+        let stamp = source
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if stamp > last {
+            last = stamp;
+            quiet = Duration::ZERO;
+        } else {
+            quiet += poll;
+            if quiet >= quiet_for {
+                return last;
+            }
+        }
+    }
+}
+
+/// 删除更早的影子 DLL，只保留最近 `keep` 个。仍被旧模块占用的文件会删不掉，
+/// 忽略即可，下一轮换入再试。
+fn prune_shadows(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut shadows: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(|entry| entry.ok().map(|item| item.path()))
+        .filter(|path| path.is_file())
+        .filter_map(|path| {
+            path.metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .map(|stamp| (stamp, path))
+        })
+        .collect();
+    if shadows.len() <= keep {
+        return;
+    }
+    // 按修改时间排序，避免文件名字典序把第 10 代排在第 2 代前面。
+    shadows.sort_by_key(|(stamp, _)| *stamp);
+    let stale = shadows.len() - keep;
+    for (_, path) in shadows.into_iter().take(stale) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn rebuild_and_load(dll: &Path, shadow_id: u64) -> Result<HotModule, String> {
