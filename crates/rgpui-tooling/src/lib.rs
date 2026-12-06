@@ -1064,6 +1064,11 @@ pub fn run(registry: &SceneRegistry, options: &RunOptions) -> Result<(RunOutput,
     let mut inspector = None;
     let mut a11y = None;
     if options.tree.is_some() {
+        // 无头平台不会触发系统无障碍激活，`debug_a11y_tree_json` 会一直返回 `None`；
+        // 强制打开活跃标志，让 a11y 树（角色 / 文本 / 值）真正产出。
+        cx.update_window(handle, |_, window, _app| {
+            window.force_a11y_active_for_test();
+        })?;
         // 同时记一份按元素 id 的当帧边界，覆盖 inspector 树里可能过期的 bounds。
         cx.update_window(handle, |_, window, app| {
             window.start_element_bounds_recording();

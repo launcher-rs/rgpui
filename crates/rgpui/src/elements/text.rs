@@ -233,6 +233,12 @@ impl Element for Text {
         node.set_value(self.text.to_string());
     }
 
+    /// 检查器/自检导出把文本带出来，`div().child("count = 0")` 的内容才可读。
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn inspector_text(&self) -> Option<crate::SharedString> {
+        Some(self.text.clone())
+    }
+
     #[cfg(feature = "dom-backend")]
     fn dom(
         &self,
@@ -306,6 +312,12 @@ impl Element for &'static str {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    /// `div().child("文字")` 走这条实现；把内容带进检查器树。
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn inspector_text(&self) -> Option<crate::SharedString> {
+        Some(crate::SharedString::from(*self))
     }
 
     fn request_layout(
@@ -390,6 +402,12 @@ impl Element for SharedString {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    /// 动态文本（`format!` 出来的状态）走这条实现；把内容带进检查器树。
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn inspector_text(&self) -> Option<crate::SharedString> {
+        Some(self.clone())
     }
 
     fn request_layout(
@@ -1311,6 +1329,12 @@ impl Element for InteractiveText {
 
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
         node.set_value(self.text.text.to_string());
+    }
+
+    /// 同 [`Text`]：把可见文本带进检查器树，供导出与 AI 读取。
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn inspector_text(&self) -> Option<crate::SharedString> {
+        Some(self.text.text.clone())
     }
 
     #[cfg(feature = "dom-backend")]

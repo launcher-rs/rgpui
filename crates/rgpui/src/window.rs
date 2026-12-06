@@ -7158,6 +7158,12 @@ impl Window {
                 instance: id.instance_id,
                 parent,
                 bounds,
+                text: self
+                    .rendered_frame
+                    .inspector_tree_nodes
+                    .get(id)
+                    .and_then(|node| node.text.clone())
+                    .map(|text| text.to_string()),
             }
         };
 
@@ -7249,7 +7255,11 @@ impl Window {
     /// 仅检查器打开且元素带 `inspector_id` 时记录；调用方需在
     /// prepaint 返回后以同一 id 调用 [`Self::pop_inspector_tree`] 弹栈。
     #[cfg(any(feature = "inspector", debug_assertions))]
-    pub(crate) fn push_inspector_tree(&mut self, id: &crate::InspectorElementId) -> bool {
+    pub(crate) fn push_inspector_tree(
+        &mut self,
+        id: &crate::InspectorElementId,
+        text: Option<SharedString>,
+    ) -> bool {
         self.invalidator.debug_assert_paint_or_prepaint();
         if self.inspector.is_none() || self.inspector_tree_suspended {
             return false;
@@ -7260,6 +7270,10 @@ impl Window {
             .inspector_tree_nodes
             .entry(id.clone())
             .or_default();
+        // 文本只由承载它的元素提供一次；同一元素重挂时不覆盖已有值。
+        if entry.text.is_none() {
+            entry.text = text;
+        }
         // 同一元素跨不同父级复用（如 deferred 重挂）时保留首次父级，
         // 避免子节点被重复追加。
         if let Some(parent) = parent.clone()
@@ -7278,6 +7292,7 @@ impl Window {
                     crate::InspectorTreeNode {
                         parent: None,
                         children: vec![id.clone()],
+                        text: None,
                     },
                 );
                 if !self.next_frame.inspector_tree_roots.contains(&parent) {
@@ -7289,6 +7304,32 @@ impl Window {
         }
         self.inspector_tree_stack.push(id.clone());
         true
+    }
+
+    /// 把没有独立节点的文本挂到最近的已记录祖先节点上。
+    ///
+    /// 文本元素（`div().child("…")` 里的那段字）没有源码位置，因此拿不到
+    /// `InspectorElementId`、不会单独成节点；把内容上提到最近祖先，
+    /// 导出时才知道这个容器里写的是什么。只在检查器打开时生效。
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub(crate) fn attach_inspector_text(&mut self, text: Option<SharedString>) {
+        let Some(text) = text else {
+            return;
+        };
+        if self.inspector.is_none() || self.inspector_tree_suspended {
+            return;
+        }
+        let Some(parent) = self.inspector_tree_stack.last().cloned() else {
+            return;
+        };
+        let entry = self
+            .next_frame
+            .inspector_tree_nodes
+            .entry(parent)
+            .or_default();
+        if entry.text.is_none() {
+            entry.text = Some(text);
+        }
     }
 
     /// 与 [`Self::push_inspector_tree`] 配对的弹栈。
@@ -7401,14 +7442,23 @@ impl Window {
                 } else {
                     ""
                 };
+                // 文本元素把内容带出来，导出即是「页面写了什么」，不必靠截图。
+                let text = self
+                    .rendered_frame
+                    .inspector_tree_nodes
+                    .get(&id)
+                    .and_then(|node| node.text.as_ref())
+                    .map(|text| format!(" = {:?}", text.as_ref()))
+                    .unwrap_or_default();
                 _ = writeln!(
                     lines,
-                    "{}- {} #{} [{}] {}{}",
+                    "{}- {} #{} [{}] {}{}{}",
                     "  ".repeat(depth),
                     id.short_label(),
                     id.instance_id,
                     id.source_label(),
                     bounds_of(&id),
+                    text,
                     mark,
                 );
             }

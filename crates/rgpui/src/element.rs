@@ -124,6 +124,16 @@ pub trait Element: 'static + IntoElement {
     /// 概览见[无障碍指南](crate::_accessibility)。
     fn write_a11y_info(&self, _node: &mut accesskit::Node) {}
 
+    /// 该元素承载的可见文本，供检查器树 / 无头自检导出（默认无）。
+    ///
+    /// 只影响调试读取：不参与布局、绘制与无障碍。文本元素实现它之后，
+    /// `Window::inspector_tree_text` / `InspectorSnapshot` / `rgpui-tooling --tree`
+    /// 才能读到页面上一段文字到底写了什么，而不是只能靠截图识别。
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn inspector_text(&self) -> Option<SharedString> {
+        None
+    }
+
     /// 为拥有 [`.id()`][Element::id] 和 [`.role()`][Element::a11y_role] 的
     /// [`Element`] 添加合成子节点。
     ///
@@ -460,11 +470,16 @@ impl<E: Element> Drawable<E> {
 
                 let node_id = window.next_frame.dispatch_tree.push_node();
                 // 检查器完整树（I2）：prepaint 嵌套即父子关系，仅打开时记录。
+                // 文本元素没有 `source_location`，因此拿不到 `inspector_id`、不会单独成节点；
+                // 这里把它的文本挂到最近的已记录祖先上，导出时才能知道「这块写了什么」。
                 #[cfg(any(feature = "inspector", debug_assertions))]
-                let inspector_pushed = inspector_id
-                    .as_ref()
-                    .map(|id| window.push_inspector_tree(id))
-                    .unwrap_or(false);
+                let inspector_pushed = match inspector_id.as_ref() {
+                    Some(id) => window.push_inspector_tree(id, self.element.inspector_text()),
+                    None => {
+                        window.attach_inspector_text(self.element.inspector_text());
+                        false
+                    }
+                };
                 let mut prepaint = self.element.prepaint(
                     global_id.as_ref(),
                     inspector_id.as_ref(),
