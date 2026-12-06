@@ -43,7 +43,7 @@ apply_patch  →  repair_stack_probe_thunks  →  request_redraw
 
 ```toml
 [dependencies]
-rgpui = { path = "…/crates/rgpui", default-features = false, features = ["hot-reload"] }
+rgpui = { path = "…/crates/rgpui", default-features = false }
 ```
 
 ```rust
@@ -55,6 +55,10 @@ application().run(|cx: &mut App| {
 ```
 
 `connect()` 在非调试构建、未开 feature、无 devserver 环境变量时都是**空操作**，可以长期留在代码里。
+
+> **踩坑提醒**：不要在 `[dependencies]` 里直接写 `features = ["hot-reload"]`。那样 rgpui
+> 会**永远**带这个 feature，`cargo build --release` 也甩不掉，开关等于失效。
+> 开关只走下面 `[features]` 的转发，默认关闭。（这条是实测踩出来的，见 §4.2。）
 
 ### 3.2 应用 crate 还要两处配置（独立项目尤其容易漏）
 
@@ -94,6 +98,8 @@ dx serve --hot-patch --platform server --open false \
 
 ## 4. 实测数据
 
+### 4.1 开发期：热更新 vs 不热更新
+
 | 场景 | 数据 |
 |---|---|
 | 无热更新：冷构建（showcase） | 6m16s；改一行增量重建 47s **且要重启，状态全丢** |
@@ -104,16 +110,37 @@ dx serve --hot-patch --platform server --open false \
 | 独立项目 bin 重建（非补丁） | 16s |
 
 结论：**补丁耗时随 tip crate 体积线性涨**（小项目 6s，showcase 28s），不取决于依赖规模。
-
 无热更新与热更新的边际差异，就是「47s + 重启丢状态」对「6~28s + 状态全留」。
+
+调试构建里唯一被加进去的运行时成本，是 `AnyView::render` 每次多走一次
+`subsecond::HotFn::current(..)`（跳板表查表 + 间接调用），release 与大函数体无此开销。
+
+### 4.2 发布期：feature 开与不开
+
+同一个项目（`rgpui_ceshi`）、同一台机器，`cargo build --release --target x86_64-pc-windows-msvc`：
+
+| 配置 | 产物大小 | 说明 |
+|---|---|---|
+| 不开 `hot-reload` | 13,565,440 B | 基线 |
+| 开 `hot-reload`（平台钩子按 `debug_assertions` 门控后） | 13,565,952 B | **+512 B（+0.004%）** |
+| 开 `hot-reload`（门控之前） | 13,585,408 B | +19,968 B（+0.15%），多出来的是那个永远不会被调用的重绘钩子 |
+
+- **`subsecond` / `dioxus-devtools` 不会被链接进发布产物**：release 下所有 `HotFn` 调用点都被
+  `cfg(debug_assertions)` 换成直接调用，这两个 crate 只是被编译（占 target 空间），没有符号进 exe。
+- **devserver 相关代码整体消失**：`hot_reload::imp`（连接、`apply_patch`、日志）整个模块
+  是 `cfg(all(feature, debug_assertions, not(wasm)))`，`connect()` 在 release 就是个空函数。
+- 因此 release 不是「优化了」，而是**功能直接不参与，代价趋近于零**。剩余 512 B 来自仍被编译的
+  真实 `hot_reload` 模块本身（静态变量与几个空函数），属于噪声级。
+- 反过来说：**release 里开这个 feature 没有任何收益**。要么不加，要么像本仓库一样由发布流水线
+  决定——`hot-reload` 只在 dev 构建传 `--features hot-reload` 即可，不需要为发布单独维护清单。
 
 ## 5. 优势
 
 - **状态零丢失**：进程、实体、窗口都不重建，改 render 的排版/文案/逻辑时不用重新点回现场。
 - **改动生效范围不受限**：函数体里可以改布局、改颜色、改判断、改字符串、改数字，
   跳板表连 rodata 重定位一起处理（实测改中文字符串字面量也能生效）。
-- **零发布风险**：`not(hot-reload)` 与发布构建下是直接函数调用，`subsecond` 不参与，无额外开销；
-  代码可以长期保留，不需要为它加任何条件编译。
+- **零发布风险**：`not(hot-reload)` 与发布构建下是直接函数调用，`subsecond` 不参与；
+  实测 release 开启该 feature 仅比不开多 512 B（+0.004%，详见 §4.2），可以长期保留在代码里。
 - **接入成本低**：应用侧两条（feature + `connect()`），框架侧不需要改业务代码。
 - **不需要 `Dioxus.toml`、不需要改 crate 结构**，普通 `cargo` 工程直接 `dx serve --hot-patch`。
 
@@ -196,12 +223,20 @@ dx 只对 `--bin` 所属的包打补丁。改 `rgpui`、`rgpui-markdown` 这些�
 补丁失败、跳板改写 0 处、重绘钩子缺失，目前都是 `eprintln!("[rgpui-hot] …")` 打到 stderr
 （dx 把它标成 ERROR 行）。没有结构化状态、没有 UI 提示，也没有「补丁版本号」可以确认当前跑的是哪一版。
 
+### P11 release 里白编进一个永不调用的重绘钩子 —— ✅ 已修
+
+平台构造时无条件注册 `set_redraw_hook`，release 下 `connect()` 是空实现，这个钩子永远不会被调用，
+但它把闭包、`Arc`、`PostMessageW` 投递代码一起带进了发布产物：实测 **+19,968 B（+0.15%）**。
+现按 `cfg(debug_assertions)` 门控，release 下不再注册，差距降到 **+512 B（+0.004%）**。
+
+这条也说明：判断「release 有没有代价」不能只看 feature 名，要看**有没有未被 cfg 掉的注册点**。
+
 ## 7. 硬边界（不是 bug，是方案本身）
 
 - 只有**函数体**能改。
 - 只有**tip crate** 能改。
 - 状态必须放 `Entity`，不能放 `static` 或自建缓存视图结构，否则补丁后内存布局对不上。
-- 发布构建（`--release`）与未开 feature 的构建，整条链路是空实现。
+- 发布构建（`--release`）与未开 feature 的构建，整条链路是空实现（实测差异见 §4.2）。
 
 ## 8. 风险与回退
 

@@ -227,8 +227,12 @@ impl WindowsPlatform {
 
         // 热更新补丁在 devserver 的回调线程上装载，那里拿不到 `&mut App`。
         // 注册一个可从任意线程调用的钩子：向每个窗口投递强制重绘消息，
-        // 事件循环被唤醒后就会用补丁后的新代码重绘。非热更新场景不会调用它，
-        // 唯一代价是构造平台时多存一个闭包。
+        // 事件循环被唤醒后就会用补丁后的新代码重绘。
+        //
+        // 只在调试构建里注册：release 下 `hot_reload::connect` 本来就是空实现，
+        // 这个钩子永远不会被调用，但它会把闭包、Arc 和投递消息的代码一起编进
+        // 发布产物（实测约 20KB）。测试确认 release 下没有它也一样跑。
+        #[cfg(debug_assertions)]
         {
             let windows = Arc::downgrade(&raw_window_handles);
             rgpui::hot_reload::set_redraw_hook(move || {
