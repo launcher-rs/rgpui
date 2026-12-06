@@ -36,6 +36,7 @@ public final class RgpuiImagePicker {
      */
     public static String pickImage(final Activity activity, int source, int cameraFacing) {
         Intent intent;
+        File captureFile = null;
         if (source == SOURCE_CAMERA) {
             intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
             if (cameraFacing == CAMERA_FRONT) {
@@ -43,12 +44,36 @@ public final class RgpuiImagePicker {
                 intent.putExtra("android.intent.extras.LENS_FACING_FRONT", 1);
                 intent.putExtra("android.intent.extra.USE_FRONT_CAMERA", true);
             }
+            try {
+                File dir = new File(activity.getCacheDir(), "camera");
+                if (!dir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    dir.mkdirs();
+                }
+                captureFile = File.createTempFile("capture_", ".jpg", dir);
+                Uri outputUri = androidx.core.content.FileProvider.getUriForFile(
+                        activity,
+                        activity.getPackageName() + ".fileprovider",
+                        captureFile);
+                intent.putExtra(MediaStore.EXTRA_OUTPUT, outputUri);
+                intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception e) {
+                android.util.Log.e("RgpuiImagePicker", "Failed to prepare camera output", e);
+                captureFile = null;
+            }
         } else {
             intent = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
             intent.setType("image/*");
         }
 
         ArrayList<String> result = launchPicker(activity, intent);
+        if (captureFile != null) {
+            // ACTION_IMAGE_CAPTURE + EXTRA_OUTPUT: result intent 通常无 URI，照片写入 output 文件。
+            if (captureFile.exists() && captureFile.length() > 0) {
+                return captureFile.getAbsolutePath();
+            }
+            return null;
+        }
         if (result != null && !result.isEmpty()) {
             return result.get(0);
         }
