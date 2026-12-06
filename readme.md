@@ -23,9 +23,9 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 - **菜单**：PopupMenu（含 danger 样式）、ContextMenu、DropdownMenu、MenuBar、HoverCard、Notification、Toast、Popconfirm、NativeMenu（OS 原生弹出菜单，Linux 自动回退自绘菜单）
 - **对话框**：Dialog（按标识关闭 `DialogId`）、AlertDialog、遮罩可见性控制
 - **列表/表格**：List、VirtualList、DataTable
-- **标签页**：Tab、TabBar、无状态 Tabs（值驱动，v1.3）、Accordion、TabDragDrop（拖拽排序）
+- **标签页**：Tab、TabBar、无状态 Tabs（值驱动）、Accordion、TabDragDrop（拖拽排序）
 - **滚动**：Scrollable、Scrollbar、ScrollHandle、VirtualScroll
-- **状态栏**：StatusBar（v1.3 数据驱动重写，纯值驱动无实体）
+- **状态栏**：StatusBar（数据驱动，纯值驱动无实体）
 - **搜索**：SearchPanelState
 - **聊天**：ChatView、Bubble、MessageScroller、Marker、Prompts、Suggestion、ThoughtChain
 - **侧边栏**：Sidebar、SidebarSection
@@ -58,15 +58,6 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 - **CodeLens**：行上透镜 + 点击回调
 - **标尺 + 括号彩虹**、搜索弹窗、Gutter 菜单化
 
-### 检查器（Inspector，v1.3）
-- **两行启用**：`App::enable_default_inspector()` + F12 开关
-- **完整元素树**：逐节点折叠/展开，点击选中画布区域并高亮
-- **盒模型展示**：margin/border/padding 四边值 + 已指定样式列表
-- **运行卡**：帧率/CPU/内存/GPU 实时监控
-- **崩溃快照**：`InspectorSnapshot` + `last.json` 滚动落盘 + panic 日志钩子
-- **面板插槽化**：Header/Section 可覆盖，支持自定义面板
-- **AI 可读**：`Window::inspector_tree_text` 导出 Markdown 缩进树
-
 ### 终端（rgpui-term）
 - **仿真内核**：Alacritty `Term` + `vte` 状态机，VT100/xterm、256 色与 TrueColor、同步输出
 - **两种字节来源**：本地 PTY（`TerminalBuilder::new`）与**外接 IO**（`TerminalBuilder::new_external`：SSH / Telnet / 串口等外部字节流接入，`FeedHandle::feed` 下行、`PtyBoundReceiver` 上行键入与 resize，无本地进程）
@@ -93,14 +84,14 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 ### 平台特有
 - **Windows**：Mica/Acrylic 毛玻璃、鼠标穿透（NCHITTEST）、自动启动、窗口扩展样式
 - **macOS**（代码保留，暂无设备验证）：标签页管理、红绿灯按钮、Dock 徽标、系统字符面板
-- **Linux**：X11/Wayland 双后端、CSD、layer-shell。下游应经 `rgpui_platform::application()` 启动（或显式开启 `rgpui` 的 `wayland`/`x11` feature），否则会静默退化成无头后端；构建需 `libwebkit2gtk-4.1-dev` / `libgtk-3-dev` / `libglib2.0-dev`（见 AGENTS.md）。平台能力差异见 [Linux 审计清单](docs/linux-api-parity-audit.md)。
+- **Linux**：X11/Wayland 双后端、CSD、layer-shell。下游应经 `rgpui_platform::application()` 启动（或显式开启 `rgpui` 的 `wayland`/`x11` feature），否则会静默退化成无头后端；构建需 `libwebkit2gtk-4.1-dev` / `libgtk-3-dev` / `libglib2.0-dev`（见 AGENTS.md）。
 - **Web/WASM**：Canvas 渲染、DOM 覆盖层（文本选择/复制）、tokio 集成
 
 ## 项目结构
 
 ```
 crates/
-├── rgpui/              # 核心 UI 框架（组件库、动画、手势、滚动物理、检查器、编辑器）
+├── rgpui/              # 核心 UI 框架（组件库、动画、手势、滚动物理、编辑器）
 ├── rgpui-3d/           # 3D 渲染支持
 ├── rgpui-character/    # 字符/文本处理
 ├── rgpui-dom/          # Web DOM 后端
@@ -143,14 +134,16 @@ cargo run -p showcase --bin <名称>   # 运行核心示例（见 examples/READM
 
 ## 文档
 
-- [8 章教程](docs/rgpui-book/)
-- [1.2 → 1.3 迁移指南](docs/migration-guide-1.2-to-1.3.md)
+- [教程](docs/rgpui-book/)（11 章）：快速入门 → 实体系统 → 订阅 → 快捷键 → 异步任务 → 元素系统 → 窗口管理 → 组件库 → 常用功能
+- [组件速查](docs/rgpui-book/10-component-picker.md)：按意图找组件
+- [编辑器输入指南](docs/editor-input-guide.md)：`Input` 与 `EditorInput` 的适用场景与取舍
+- [保留模式](docs/retained-mode.md)：行为变化、实测收益与应用层契约
+- [框架级热更新](docs/hot-reload.md)：用法、实测数据、硬边界与已知问题
+- [UTF-8 切片安全](docs/utf8-slice-safety.md)：中文输入导致的 panic 与规范
 - [Web DOM 后端用法](docs/web-dom-backend-usage.md)
-- [UTF-8 切片安全](docs/utf8-slice-safety.md)
-- [开发指南](AGENTS.md)
-- [Linux / macOS 平台契约审计](docs/linux-api-parity-audit.md)
-- [Linux 平台历史审计](docs/linux-platform-audit.md)
-- [贡献指南](CONTRIBUTING.md)
+- [从 rgpui-component 迁移](docs/migration-guide-from-rgpui-component.md)：旧 `rgpui-component` / `rgpui-tokio` / `rgpui-ui` 用户
+- [任务状态板](docs/TODO.md)：已完成 / 进行中 / 未开始，含落地位置与回归测试
+- [开发指南](AGENTS.md) · [贡献指南](CONTRIBUTING.md) · [变更日志](CHANGELOG.md)
 
 ## 许可证
 
