@@ -6,6 +6,58 @@
 
 暂无未发布变更。
 
+## [1.9.0] - 2026-12-06
+
+本版主线是把热更新从「三个互不相干的原型」收敛成一条框架级通道（subsecond 补丁 dylib + dx 推送 +
+自动重绘），同时把检查器的元素树补到「能读出页面上写了什么」，让无头导出取代截图；其余为 SVG 修复与文档清理。
+本版为小版本，公开 API 向后兼容。
+
+### 新增
+
+- **框架级热更新（`hot-reload` feature，仅调试构建生效）**：`AnyView::render` 加 subsecond 边界，
+  由 dx 的 devserver 推送补丁 dylib、`apply_patch` 就地替换函数体。应用侧两条
+  （依赖/自 crate 开 feature + `rgpui::hot_reload::connect()`），`scripts/rgpui-dev.sh` 封装
+  `dx serve --hot-patch`。实测改函数体 **28s**（showcase）/ **6s**（小型 bin）生效，
+  进程不重启、`Entity` 状态与输入内容全保留。新增 `docs/hot-reload.md`
+  （用法、实测数据、硬边界、P1–P11 已知问题、按收益排序的优化候选）。
+- **保存即自动重绘**：`hot_reload::set_redraw_hook` / `request_redraw`。Windows 平台注册钩子，
+  向每个窗口投递 `WM_GPUI_FORCE_UPDATE_WINDOW`，补丁装载后不必动鼠标就能看到新界面。
+- **检查器元素树带出可见文本**：新增 `Element::inspector_text()`（`Text` / `&'static str` /
+  `SharedString` 三处实现），没有独立节点的文本上提到最近的已记录祖先；`SnapshotNode` 增加
+  `text` 字段（`None` 不序列化），`inspector_tree_text` 每行附 `= "内容"`。
+  `rgpui-tooling --tree` 导出前调用 `Window::force_a11y_active_for_test`，无头下 `a11y` 不再恒为 `null`。
+- **`skills/rgpui/references/tooling.md`**：无头场景 + 同一渲染器的结构化导出（`--tree` / `--snap` /
+  `--script` / `--trace`），以及 AI 读页面的正确顺序与当前拿不到什么。
+
+### 修复
+
+- **Windows x64 补丁后必崩的栈探测崩溃**：subsecond 跳板是 `movabs rax, <addr>; jmp rax`，
+  而栈帧 >4KB 的函数序言为 `mov eax, <size>; call __chkstk`，探测长度就放在 `rax` 里——
+  跳板先吃掉 `rax`，长度变成函数地址，`__chkstk` 一路踩到 guard page。跳板地址正确也照样崩。
+  改为原地 16 字节 `jmp qword ptr [rip+2]` + 保留原 imm64 数据槽，不触碰任何通用寄存器；
+  去重键从「立即数」改为「跳板位置」后，实际改写 29 处。
+- **补丁装载瞬间递归连接**：补丁 dylib 里也链接了 `rgpui`，被 `libloading` 加载时会重跑 `#[ctor]`，
+  在 `apply_patch` 的调用栈中再次连 devserver，表现为装载即栈溢出。移除 `auto_connect`，
+  改为入口显式 `connect()`。
+- **SVG 未指定 `text_color` 时文字不可见**：回退到当前文字颜色 (#101)。
+- **无头导出缺文本**：见「新增」第三条 —— 此前树里只有 label/source/bounds，页面内容只能靠截图。
+
+### 性能
+
+- **release 产物里的死钩子**：平台构造无条件注册重绘钩子，而 release 下 `connect()` 是空实现，
+  钩子永不触发，却把闭包与 `PostMessageW` 投递代码编进发布产物（实测 +19968 B / +0.15%）。
+  按 `debug_assertions` 门控后降到 **+512 B（+0.004%）**；同时确认 `subsecond` /
+  `dioxus-devtools` 在 release 下完全不进产物，开启该 feature 无发布代价、也无收益。
+
+### 变更
+
+- **旧热更新三原型下线**：`examples/hot_reload`（移动端数据帧）、`hot_reload_abi`（换库）、
+  `hot_reload_view`（热替换视图模块）及其文档一并移除，框架级方案成为唯一实现。
+- **文档站清理**：删除 `docs/1.1.0` ~ `docs/1.5.0` 的历史归档（过期的开发计划与设计稿），
+  文档构建改用 `cargo-binstall` 安装 trunk。
+- **README 精简**：去掉检查器整节与版本标注，文档清单改为按价值列举（教程 11 章、热更新、
+  保留模式、编辑器输入、UTF-8 安全、旧包迁移、任务状态板等）。
+
 ## [1.8.6] - 2026-12-04
 
 本版为维护版，所有发布 crate 统一到 1.8.6。主线是修复 retained 复用下的命中框编号
