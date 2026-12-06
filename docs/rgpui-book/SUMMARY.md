@@ -13,4 +13,3 @@
 - [元素检查器](09-inspector.md)
 - [组件速查：按意图找组件](10-component-picker.md)
 - [常用功能：不止是组件](11-common-features.md)
-- [热更新（实验功能）](12-hot-reload.md)
