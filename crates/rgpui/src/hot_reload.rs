@@ -11,7 +11,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! rgpui = { version = "1.8.6", features = ["hot-reload"] }
+//! rgpui = { version = "1.9.0", features = ["hot-reload"] }
 //! ```
 //!
 //! ```ignore

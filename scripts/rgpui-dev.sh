@@ -8,7 +8,8 @@
 #   bash scripts/rgpui-dev.sh core_gallery 9912
 #
 # 前提：
-#   - 已安装 dioxus-cli 0.7.10（cargo install dioxus-cli --version 0.7.10 --locked）
+#   - 已安装 dioxus-cli（`cargo install dioxus-cli --locked`，0.7.10 及以上；
+#     本机实测 0.8.0-alpha.4 可用）
 #   - 目标 bin 所在 crate 已透传 `hot-reload` feature（showcase 已配好）
 #   - 只改应用 bin（tip crate）里 Render::render 的函数体；改类型/签名/静态变量需重启
 #
