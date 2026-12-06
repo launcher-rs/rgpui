@@ -1,12 +1,17 @@
 package launcher.rgpui;
 
 import android.app.Activity;
+import android.content.ContentResolver;
 import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
 
@@ -75,7 +80,7 @@ public final class RgpuiImagePicker {
             return null;
         }
         if (result != null && !result.isEmpty()) {
-            return result.get(0);
+            return materializeToCache(activity, result.get(0));
         }
         return null;
     }
@@ -93,7 +98,12 @@ public final class RgpuiImagePicker {
 
         ArrayList<String> result = launchPicker(activity, intent);
         if (result != null) {
-            return result.toArray(new String[0]);
+            ArrayList<String> out = new ArrayList<>();
+            for (String uri : result) {
+                String path = materializeToCache(activity, uri);
+                if (path != null) out.add(path);
+            }
+            return out.toArray(new String[0]);
         }
         return null;
     }
@@ -122,7 +132,7 @@ public final class RgpuiImagePicker {
 
         ArrayList<String> result = launchPicker(activity, intent);
         if (result != null && !result.isEmpty()) {
-            return result.get(0);
+            return materializeToCache(activity, result.get(0));
         }
         return null;
     }
@@ -147,6 +157,69 @@ public final class RgpuiImagePicker {
         }
 
         return RgpuiPickerActivity.sResult.get();
+    }
+
+    /** 将 content:// URI 复制到缓存目录，返回本地文件路径；已是本地路径则原样返回。 */
+    private static String materializeToCache(Activity activity, String uriStr) {
+        if (uriStr == null || uriStr.isEmpty()) return null;
+        if (!uriStr.startsWith("content://")) return uriStr;
+        try {
+            Uri uri = Uri.parse(uriStr);
+            String name = queryDisplayName(activity.getContentResolver(), uri);
+            if (name == null || name.trim().isEmpty()) name = "picked_" + System.currentTimeMillis();
+            name = sanitizeName(name);
+            File dir = new File(activity.getCacheDir(), "picker");
+            if (!dir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+            }
+            File out = new File(dir, System.currentTimeMillis() + "_" + name);
+            try (InputStream in = activity.getContentResolver().openInputStream(uri);
+                 FileOutputStream os = new FileOutputStream(out)) {
+                if (in == null) return uriStr;
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    os.write(buf, 0, n);
+                }
+            }
+            return out.getAbsolutePath();
+        } catch (Exception e) {
+            android.util.Log.e("RgpuiImagePicker", "Failed to materialize uri: " + uriStr, e);
+            return uriStr;
+        }
+    }
+
+    private static String queryDisplayName(ContentResolver resolver, Uri uri) {
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) return cursor.getString(idx);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        return null;
+    }
+
+    private static String sanitizeName(String name) {
+        String out = name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        if (out.isEmpty()) return "picked";
+        if (out.length() > 120) {
+            String ext = "";
+            int dot = out.lastIndexOf('.');
+            if (dot > 0 && dot >= out.length() - 16) {
+                ext = out.substring(dot);
+                out = out.substring(0, Math.min(dot, 120 - ext.length()));
+            } else {
+                out = out.substring(0, 120);
+            }
+            out = out + ext;
+        }
+        return out;
     }
 
     private RgpuiImagePicker() {}
