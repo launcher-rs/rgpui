@@ -90,7 +90,14 @@ RGPUI_DEVSERVER_ADDR=127.0.0.1:9911 ./my_app
 
 `jump_table` 就是 `subsecond` 的 `JumpTable` 的 JSON 形式；`for_pid` 与本进程不符的消息
 会被应用直接丢弃。换句话说，**这套客户端不认 dx，只认这个协议**——`dx serve` 与自建
-server 在这一层完全等价。这也是「自家 CLI 只当编排者、补丁仍由 dx 编译」这条路可行的原因。
+server 在这一层完全等价。
+
+> **但别急着自建补丁编译器**：把 `dx tools hotpatch` 当成「外部可调的补丁编译器」这条路，
+> 在 Windows 上实测走不通（`undefined symbol: main`，见 P12）。原因是补丁链接用的是
+> msvc 参数（`/DLL /EXPORT:main`）配 lld-link，两者不兼容。眼下真正可用的组合仍是
+> **`dx serve --hot-patch` 自己那一套**：自有 CLI 若想接管，桌面档就 spawn 它当子进程，
+> 只做参数拼装、日志转发与端口管理，协议和补丁都交给它。`connect_at` 的价值在于
+> 「哪天换成自己的 server，应用侧一行都不用改」，而不是现在就绕开 dx。
 
 ### 3.3 应用 crate 还要两处配置（独立项目尤其容易漏）
 
@@ -237,6 +244,10 @@ dx 对「内容相同、只改 mtime」的写入会按内容判重跳过，`touc
 
 说明时间花在补丁产物构建 + 跳板表生成上，不是链接。应用层没有可调参数。
 
+> 注意别把这条读成「那我把 lld 去掉」：`linker = "rust-lld"` 虽然不加速，却是 `dx serve`
+> 在这台机器上能构建成功的前提（去掉后 Fat 构建的 proc-macro 链接报 `LNK1104`，而同样的代码
+> `cargo build` 能过）。详见 P12 末尾。
+
 ### P8 非 Windows 平台未验证，且没有重绘钩子 —— ❌ 未解
 
 `repair_stack_probe_thunks` 是 `target_os = "windows"` 专属；`set_redraw_hook` 只有
@@ -260,6 +271,35 @@ dx 只对 `--bin` 所属的包打补丁。改 `rgpui`、`rgpui-markdown` 这些�
 平台构造时无条件注册 `set_redraw_hook`，release 下 `connect()` 是空实现，这个钩子永远不会被调用，
 但它把闭包、`Arc`、`PostMessageW` 投递代码一起带进了发布产物：实测 **+19,968 B（+0.15%）**。
 现按 `cfg(debug_assertions)` 门控，release 下不再注册，差距降到 **+512 B（+0.004%）**。
+
+### P12 `dx tools hotpatch` 在 Windows 上跑不通 —— ❌ 未解（外部组件）
+
+想绕开 `dx serve`、用 `dx tools hotpatch` 当「外部补丁编译器」时，实测直接失败：
+
+```
+12.75s ERROR Failed to generate patch: rust-lld: error: <root>: undefined symbol: main
+```
+
+接口本身是对的，问题在最后一步链接：
+
+| 环节 | 实测 |
+|---|---|
+| `dx build --fat-binary --json-output` | stdout 是 JSONL 日志；`json` 字段里 `BuildsFinished.client` 才是 `StructuredBuildArtifacts`（`assets` / `cwd` / `exe` / `link_args` / `rustc_args` / `rustc_envs`，实测 153 KB、696 个 rustc_args、395 个 link_args） |
+| `--aslr-reference` | 只吃**十进制**，写 `0x...` 报 `invalid digit found in string` |
+| `dx tools hotpatch < artifacts.json` | 解析成功，随后在补丁链接阶段崩：`undefined symbol: main` |
+
+根因是参数方言不匹配：`select_linker()` 在 msvc 下返回 rustup 的 `lld-link`，而
+`thin_link_args` 的 msvc 分支传的是 link.exe 语法（`/DLL`、`/EXPORT:main`、`/PDBALTPATH:…`），
+lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖只会更糟——dx 的
+`use_dx_linker` 会把 linker 换成 `dx.exe` 自举，再踩 `/LIBPATH:C:\Program Files\…` 未加引号，
+报 `LNK1104: cannot open file 'Files\Microsoft.obj'`。
+
+**顺带一个反向的坑**：把项目 `.cargo/config.toml` 里的 `linker = "rust-lld"` 删掉（改用默认
+`link.exe`）会让 `dx serve` 的 Fat 构建失败——proc-macro 的 cdylib 链接报 `LNK1104`，
+而**同一份代码 `cargo build` 却能过**，说明是 dx 自举链接路径与 link.exe 的组合问题。
+所以那个配置项别随手删（它确实不加速，但删了会坏构建）。
+
+结论：补丁编译暂时只能由 `dx serve --hot-patch` 完成（spawn 它），或等 dx 修上游 msvc 补丁链接。
 
 这条也说明：判断「release 有没有代价」不能只看 feature 名，要看**有没有未被 cfg 掉的注册点**。
 
@@ -293,6 +333,11 @@ dx 只对 `--bin` 所属的包打补丁。改 `rgpui`、`rgpui-markdown` 这些�
    顺带覆盖 `__chkstk` 之外的序言形态（如 `sub rsp` 前的其它寄存器依赖），减少未来踩坑。
 7. **库级热更**（研究性）：把 render 的边界埋点扩展到库 crate 的公共入口，
    让「改 rgpui 内部实现」也有机会生效，越过 P9。成本高，需先解决跨 crate 的跳板表覆盖。
+8. **绕开 dx 的补丁通道**：`connect_at` 已让应用侧与 dx 解耦（见 §3.2），剩下的只差一个
+   「把 `StructuredBuildArtifacts` 变成 `jump_table`」的编译器——目前只有 dx 内部有，
+   `dx tools hotpatch` 在 Windows 上又坏着（P12）。可行的低成本做法是 spawn `dx serve`
+   当子进程；成本高的做法是 vendor `build/patch.rs`（1655 行符号处理 + 桩生成）。
+   在 dx 上游修好 msvc 补丁链接之前，不建议自己重写。
 
 ## 10. 排错速查
 
