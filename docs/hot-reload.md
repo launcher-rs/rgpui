@@ -1,0 +1,254 @@
+# 框架级热更新（实验性）
+
+> 分支：`research/hot-reload` ｜ 状态：可用，但**只覆盖一类改动**（函数体），且局限在 tip crate
+> 本文汇总用法、实测数据、优势、边界、已知问题与优化候选，是这条线的唯一权威文档。
+
+## 1. 它是什么
+
+基于 `dx`（dioxus-cli）的 devserver + `subsecond` 的**函数级机器码补丁**：保存源码后，
+dx 增量编译出一个只含改动函数的 dylib，进程把它加载进来，把旧函数的入口重定向到新函数体。
+
+进程不重启、实体（Entity）不重建、窗口不关闭，所以**界面状态、滚动位置、输入框内容、计数全保留**。
+
+这与此前被移除的三个原型方案不是一回事，别混：
+
+| 方案 | 做法 | 结局 |
+|---|---|---|
+| 数据帧热更新 | 只换渲染数据，代码不变 | 改逻辑要重启，价值低 |
+| ABI 换库 | 编译新 dylib 替换旧库 | 类型一变就崩 |
+| 热替换视图模块 | 用动态模块换整个视图 | 边界太窄、状态易丢 |
+| **本文这套** | subsecond 函数级补丁 + 框架边界埋点 | 保留 |
+
+## 2. 四块拼图（谁在做什么）
+
+| 组件 | 位置 | 职责 |
+|---|---|---|
+| 边界埋点 | `crates/rgpui/src/view.rs` `AnyView::render` | 把视图 render 的调用点交给 `subsecond::HotFn::current(..).call(..)`，让跳板表能重定向到补丁函数；`not(hot-reload)` 或发布构建直接调用原函数，零开销 |
+| 连接器 | `crates/rgpui/src/hot_reload.rs` | 读 `DIOXUS_DEVSERVER_IP/PORT`，连 devserver，过滤 `for_pid == 本进程` 的补丁，`apply_patch` |
+| 栈探测修复 | `crates/rgpui/src/view.rs` `repair_stack_probe_thunks()` | Windows 专属：改写补丁 dylib 里的 `__chkstk` 跳板（根因见 §6 P1） |
+| 自动重绘 | `hot_reload.rs` `request_redraw` + `crates/rgpui-windows/src/platform.rs` | 补丁在 devserver 线程装载，那里拿不到 `&mut App`，改用平台注册的「任意线程可调用」钩子，向每个窗口 `PostMessageW(WM_GPUI_FORCE_UPDATE_WINDOW)` |
+
+装载顺序是固定的，不能换：
+
+```
+apply_patch  →  repair_stack_probe_thunks  →  request_redraw
+```
+
+少了第二步，栈帧 > 4KB 的补丁函数在下次 render 的序言就崩；少了第三步，界面停在旧画面上，
+非要动一下鼠标才刷新。
+
+## 3. 怎么用
+
+### 3.1 应用侧（最小改动，两条）
+
+```toml
+[dependencies]
+rgpui = { path = "…/crates/rgpui", default-features = false, features = ["hot-reload"] }
+```
+
+```rust
+application().run(|cx: &mut App| {
+    rgpui::theme::init(cx);              // 你的现有初始化
+    rgpui::hot_reload::connect();        // ← 必须显式调用，且在 open_window 之前
+    cx.open_window(…);
+});
+```
+
+`connect()` 在非调试构建、未开 feature、无 devserver 环境变量时都是**空操作**，可以长期留在代码里。
+
+### 3.2 应用 crate 还要两处配置（独立项目尤其容易漏）
+
+```toml
+[features]
+# dx 的 --features 作用于 --package（你的包），所以必须自己转发一次
+hot-reload = ["rgpui/hot-reload"]
+
+[profile.rgpui-hot]
+inherits = "dev"    # 必须保住 debug_assertions：subsecond 只在调试构建下换补丁
+debug = 0           # 砍掉完整调试信息，缩短补丁链接
+incremental = true
+```
+
+自定义 profile 只能写在 **workspace 根**的 Cargo.toml（独立 crate 就是它自己）。
+
+### 3.3 启动
+
+```bash
+dx serve --hot-patch --platform server --open false \
+  --addr 127.0.0.1 --port 9911 \
+  --package <包名> --bin <bin名> \
+  --features hot-reload --profile rgpui-hot
+```
+
+仓库里已封好：`bash scripts/rgpui-dev.sh <bin> [port]`（默认包 `showcase`，用于本仓库示例）。
+脱离本仓库的项目照抄 `run.sh`，改 `--package` / `--bin` 两个地方即可。
+需要 `dioxus-cli`（本机实测 0.8.0-alpha.4 可用），**不需要 `Dioxus.toml`**。
+
+### 3.4 判断是否通了
+
+```
+[rgpui-hot] 已连接 devserver 127.0.0.1:9911，编辑函数体保存即热更新
+```
+
+没有这一行 → feature 没转发、dx 没注入环境变量，或端口不通。
+
+## 4. 实测数据
+
+| 场景 | 数据 |
+|---|---|
+| 无热更新：冷构建（showcase） | 6m16s；改一行增量重建 47s **且要重启，状态全丢** |
+| 热更新：showcase 首次补丁 | 630.43s 装载，`Hot-patching took 30759ms`，跳板改写 **29 处**（映射条目 3059） |
+| 热更新：showcase 第二次补丁 | 722.69s 装载，`took 28120ms`，仍 29 处，界面自动变（两个不同状态各一张截图） |
+| 热更新：独立小项目（`rgpui_ceshi`，200 行 bin） | 补丁 `took 6189~7019ms`，**保存→装载 5.6s**，跳板 9 处（映射条目 700） |
+| 独立项目首次全量编译 | 复用 rgpui `target` 时 243s；之后改 rustflags 全量重建 553s |
+| 独立项目 bin 重建（非补丁） | 16s |
+
+结论：**补丁耗时随 tip crate 体积线性涨**（小项目 6s，showcase 28s），不取决于依赖规模。
+
+无热更新与热更新的边际差异，就是「47s + 重启丢状态」对「6~28s + 状态全留」。
+
+## 5. 优势
+
+- **状态零丢失**：进程、实体、窗口都不重建，改 render 的排版/文案/逻辑时不用重新点回现场。
+- **改动生效范围不受限**：函数体里可以改布局、改颜色、改判断、改字符串、改数字，
+  跳板表连 rodata 重定位一起处理（实测改中文字符串字面量也能生效）。
+- **零发布风险**：`not(hot-reload)` 与发布构建下是直接函数调用，`subsecond` 不参与，无额外开销；
+  代码可以长期保留，不需要为它加任何条件编译。
+- **接入成本低**：应用侧两条（feature + `connect()`），框架侧不需要改业务代码。
+- **不需要 `Dioxus.toml`、不需要改 crate 结构**，普通 `cargo` 工程直接 `dx serve --hot-patch`。
+
+## 6. 已知问题（含根因与现状）
+
+### P1 `__chkstk` 跳板吃掉 `rax`，补丁函数必崩 —— ✅ 已修（Windows）
+
+dx 生成的补丁 dylib 把所有跨镜像调用写成 `48 b8 <imm64>; ff e0`（`movabs rax,<绝对地址>; jmp rax`）。
+这个跳板的 8 字节立即数**不在 `.reloc` 表里**（实测 708 个跳板 0 个被覆盖），`apply_patch` 只平移
+`JumpTable::map`，管不到它们。而 Windows x64 栈帧 > 4KB 的函数序言是
+
+```
+push rbp; mov eax, <帧大小>; call __chkstk; sub rsp, rax
+```
+
+`__chkstk` 的入参就在 `rax`——跳板先把它换成函数地址，探测长度变成 `0x7ff7…`，一路踩爆 guard page。
+**跳板地址完全正确也照样崩**，问题不是地址，是寄存器被占用。
+
+修法：扫 `.text` 里 `mov eax,<帧大小>; call <thunk>` 形态的栈探测点，把 thunk 原地改写成
+`ff 25 02 00 00 00`（`jmp qword ptr [rip+2]`）+ 原立即数作为数据槽，不触碰任何通用寄存器；
+必须在 `apply_patch` 之后、下次 `render` 之前做。栈帧 < 4KB 的函数不探测，不受影响，
+所以「小函数能热更、大函数一改就崩」是这个问题最典型的表现。
+
+### P2 用 `#[ctor]` 自动连接会递归爆栈 —— ✅ 已改为显式 `connect()`
+
+补丁 dylib 里也链接了 `rgpui`，被 `libloading` 加载时会把 ctor 一并执行，于是在 `apply_patch`
+的调用栈里再次连接 devserver 并递归。必须由应用在启动时显式调用一次。
+
+### P3 事件驱动：补丁装好了界面不动 —— ✅ 已修
+
+rgpui 只在有事件时重绘。补丁在 devserver 回调线程装载，那里既没有 `&mut App` 也投不了框架事件，
+于是「代码是新的、画面是旧的，动一下鼠标才刷新」。现由平台注册可从任意线程调用的钩子，
+装载成功后直接投递强制重绘消息。
+
+### P4 跳板按立即数去重会漏改 —— ✅ 已修
+
+早期按立即数值去重，同一目标地址的多处跳板只改一处（实测只改 3 处），仍然崩。
+改为**按 thunk 位置去重**后一次改全 29 处。这条教训适用于任何「按值去重机器码」的补丁工具。
+
+### P5 保存一次可能触发多轮补丁，看起来「迟几拍」 —— ❌ 未解
+
+编辑器若在一次保存里写多次内容（先写 `main.rs.tmp-<pid>` 再改名、或保存后自动格式化再存一次），
+dx 会把每次内容变化都当成一轮补丁，各 6~7s 且**串行**处理。日志里表现为连续多条
+`Hot-patching: src\main.rs.tmp-xxxx took …`，用户观感就是「慢几个节拍」，中间还可能短暂闪回旧内容。
+
+现状：dx 侧没有忽略规则可配；缓解手段只有关掉编辑器的 formatOnSave、避免连按保存。
+dx 对「内容相同、只改 mtime」的写入会按内容判重跳过，`touch` 不会触发补丁。
+
+### P6 没有编辑守卫，改了不该改的东西会静默失效 —— ❌ 未解
+
+改类型、结构体字段、函数签名、`static`、新增函数/模块、跨 crate 调用，都不会生效，而且**没有报错**。
+表现为「保存了、日志说装载了、界面没变」。目前只能靠文档约定，见 §9 优化候选第 1 条。
+
+### P7 单轮补丁 6~7s 是 dx 侧固定成本 —— ❌ 未解
+
+实测换链接器无效：
+
+| 链接器 | 补丁耗时 |
+|---|---|
+| 默认 `link.exe` | 6523ms / 6198ms |
+| `rust-lld` | 7019ms / 6189ms |
+
+说明时间花在补丁产物构建 + 跳板表生成上，不是链接。应用层没有可调参数。
+
+### P8 非 Windows 平台未验证，且没有重绘钩子 —— ❌ 未解
+
+`repair_stack_probe_thunks` 是 `target_os = "windows"` 专属；`set_redraw_hook` 只有
+`crates/rgpui-windows` 注册。macOS / Linux 上补丁能装载，但 `request_redraw()` 返回 `false`，
+日志会提示「平台未注册重绘钩子，需动一下窗口才会刷新界面」。macOS 还需单独确认
+mach-o 侧是否存在类似 P1 的跳板寄存器问题。
+
+### P9 只 patch tip crate —— 设计边界
+
+dx 只对 `--bin` 所属的包打补丁。改 `rgpui`、`rgpui-markdown` 这些库里的代码**不生效**，
+必须重启。反过来讲，这也是为什么框架侧的埋点必须放在库 crate 里而不能指望热更：
+库代码本身是不可 patch 的，它的作用只是把「调用点」暴露给跳板表。
+
+### P10 失败可观测性弱 —— 部分缓解
+
+补丁失败、跳板改写 0 处、重绘钩子缺失，目前都是 `eprintln!("[rgpui-hot] …")` 打到 stderr
+（dx 把它标成 ERROR 行）。没有结构化状态、没有 UI 提示，也没有「补丁版本号」可以确认当前跑的是哪一版。
+
+## 7. 硬边界（不是 bug，是方案本身）
+
+- 只有**函数体**能改。
+- 只有**tip crate** 能改。
+- 状态必须放 `Entity`，不能放 `static` 或自建缓存视图结构，否则补丁后内存布局对不上。
+- 发布构建（`--release`）与未开 feature 的构建，整条链路是空实现。
+
+## 8. 风险与回退
+
+- 补丁机制失败时**不会损坏磁盘上的源码**，最坏情况是进程崩掉，重新 `run.sh` 即可。
+- 崩溃现场可通过「改动是否包含 > 4KB 栈帧的函数」快速判断是否回到 P1 类问题。
+- 出问题想彻底甩掉：去掉 `--features hot-reload` 就是普通 dev 构建，行为与没有这个 feature 一致。
+
+## 9. 候选优化（按收益/成本排序）
+
+1. **编辑守卫（收益最高）**：保存时用 `syn` 解析新旧源码，比对签名、类型、`static`、trait impl，
+   命中 P6 的禁区就在 dx 编译前拦下并打印「这项改动需要重启」。能消灭最难受的一类静默失效，
+   工作量集中在一个「diff 两个 AST 的声明层」的工具上。
+2. **补丁合并 / 去抖**：在 dx 之外加一层，把短时间内的多次内容变化合成一次补丁，
+   直接消掉 P5 的多轮串行。若 dx 侧改动受限，可以在本地 wrapper 里做。
+3. **macOS / Linux 的重绘钩子**：在 `rgpui-macos` / `rgpui-linux` 里照 `platform.rs` 的写法注册
+   `set_redraw_hook`，并在 macOS 上确认是否存在同类跳板寄存器污染。这让 P8 从「不支持」变「支持」。
+4. **补丁耗时剖析**：在 dx 的补丁管线里分段计时（cargo 增量编译 / 跳板表生成 / dylib 链接），
+   确认 6s 的真正分布。现在只能确定「不是链接器」。
+5. **可观测性**：把补丁编号、装载耗时、跳板改写数做成可查询状态（`hot_reload::status()`），
+   并在调试窗口角标显示当前补丁号，解决 P10「不知道跑的是哪版」。
+6. **跳板修复通用化**：把「扫描并改写不碰寄存器的间接跳转」抽成工具函数，
+   顺带覆盖 `__chkstk` 之外的序言形态（如 `sub rsp` 前的其它寄存器依赖），减少未来踩坑。
+7. **库级热更**（研究性）：把 render 的边界埋点扩展到库 crate 的公共入口，
+   让「改 rgpui 内部实现」也有机会生效，越过 P9。成本高，需先解决跨 crate 的跳板表覆盖。
+
+## 10. 排错速查
+
+| 日志 | 含义 | 动作 |
+|---|---|---|
+| 无 `已连接 devserver` | 通道没建立 | 查 feature 转发、`connect()` 位置、端口 |
+| `devserver … 不可达` | 环境变量在但连不上 | dx 没起来 / 端口被占 |
+| `热补丁已装载` 但界面不变 | 平台没钩子，或改的是禁区 | 看下一行是否 `需动一下窗口`；查 P6 |
+| `未发现需要修复的栈探测跳板` | 补丁函数栈帧都 < 4KB，正常 | 无需处理 |
+| `栈探测跳板已改写 N 处` | 正常 | N 为 0 以外都说明有 >4KB 函数被补丁 |
+| 补丁后立即崩溃（无 panic 文本） | 疑似 P1 类问题复发 | 检查是否新平台/新序言形态 |
+| `补丁装载失败：…` | `apply_patch` 返回错误 | 多为跳板表与当前进程不匹配，重启 |
+| 连续多条 `took …ms` | 一次编辑触发多轮（P5） | 关 formatOnSave，别连按保存 |
+
+## 11. 代码位置
+
+| 内容 | 文件 |
+|---|---|
+| 连接、装载、重绘钩子 | `crates/rgpui/src/hot_reload.rs` |
+| render 边界埋点、栈探测修复 | `crates/rgpui/src/view.rs` |
+| 非 hot-reload 的空实现桩 | `crates/rgpui/src/rgpui.rs` |
+| Windows 钩子注册与消息处理 | `crates/rgpui-windows/src/platform.rs`、`events.rs` |
+| feature 定义 | `crates/rgpui/Cargo.toml`（`hot-reload = ["dep:subsecond", "dep:dioxus-devtools"]`） |
+| 专用 profile | 根 `Cargo.toml`（`[profile.rgpui-hot]`） |
+| 启动脚本 | `scripts/rgpui-dev.sh` |
+| 独立项目样板 | `E:\code\rgpui_code\rgpui_ceshi`（仓库外，含 `run.sh`、`.cargo/config.toml`） |
