@@ -45,6 +45,11 @@
 //! 后过滤出发给本进程的补丁并装载。普通 `cargo run`（无 devserver）下这些
 //! 环境变量不存在，连接逻辑静默跳过，不影响正常运行。
 //!
+//! 不想依赖 dx 的变量名时，用 [`connect_at`] 直接给地址，或设
+//! `RGPUI_DEVSERVER_ADDR`（优先级高于 dx 的两个变量）。自建 devserver 只要
+//! 满足两条即可：路径为 `/_dioxus` 的 WebSocket，以及下发
+//! `{"HotReload":{"jump_table":…,"for_pid":<目标进程>}}` 形状的消息。
+//!
 //! 不能用 `#[ctor]` 自动连接：补丁 dylib 里也链接了本 crate，dylib 被加载时
 //! 会执行 ctor，在 `apply_patch` 的调用栈里再次连接并递归，表现为栈溢出。
 
@@ -86,12 +91,56 @@ pub fn request_redraw() -> bool {
 ///
 /// 应用在启动时显式调用一次即可（内部带一次性保护，重复调用无副作用）。
 /// 在非调试构建或未启用 `hot-reload` feature 时是空操作。
+///
+/// 地址来源按优先级：`RGPUI_DEVSERVER_ADDR` → dx 注入的
+/// `DIOXUS_DEVSERVER_IP` / `DIOXUS_DEVSERVER_PORT`。两者都没有时静默跳过。
 pub fn connect() {
     #[cfg(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm")))]
-    imp::connect_once();
+    {
+        if let Some((endpoint, addr)) = imp::endpoint_from_env() {
+            imp::connect_once(endpoint, addr);
+        }
+    }
     #[cfg(not(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm"))))]
     {
         // 空实现：发布构建或未开启 feature 时不做任何连接。
+    }
+}
+
+/// 连接**指定地址**的 devserver，供自有 server 或非 dx 启动方式使用。
+///
+/// 接受三种写法，其余归一化成 devtools 期望的 `ws://host:port/_dioxus`：
+///
+/// ```text
+/// connect_at("127.0.0.1:9911");                    // 只给 host:port
+/// connect_at("ws://127.0.0.1:9911");               // 给 scheme，缺 path
+/// connect_at("ws://127.0.0.1:9911/_dioxus");       // 完整
+/// ```
+///
+/// 返回值表示**是否发起了连接**（地址可解析），不代表已经连上：
+/// 真实连通性是异步的（内部另起线程），可用 [`is_connected`] 查询。
+/// 未开启 `hot-reload` feature 或发布构建下恒为 `false`。
+///
+/// 与 [`connect`] 共用一次性保护：先调用者生效，后调用者被忽略。
+pub fn connect_at(endpoint: impl AsRef<str>) -> bool {
+    #[cfg(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm")))]
+    {
+        let raw = endpoint.as_ref();
+        match imp::normalize(raw) {
+            Some((endpoint, addr)) => {
+                imp::connect_once(endpoint, addr);
+                true
+            }
+            None => {
+                eprintln!("[rgpui-hot] 地址无法解析：{raw}（期望 host:port 或 ws://host:port/_dioxus）");
+                false
+            }
+        }
+    }
+    #[cfg(not(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm"))))]
+    {
+        let _ = endpoint;
+        false
     }
 }
 
@@ -111,7 +160,7 @@ pub fn is_connected() -> bool {
 
 #[cfg(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm")))]
 mod imp {
-    use std::net::SocketAddr;
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
     use std::sync::Once;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -120,18 +169,16 @@ mod imp {
     pub(super) static CONNECTED: AtomicBool = AtomicBool::new(false);
     static CONNECT_ONCE: Once = Once::new();
 
-    /// 进程启动时连接 devserver。dx 注入的环境变量不存在时静默跳过。
+    /// 连接指定 endpoint。只有拿到可解析的地址时才会消耗一次性保护，
+    /// 因此「先 `connect()` 但因无环境变量跳过」不会挡住后续的 `connect_at()`。
     ///
     /// 注意：**不要**用 `#[ctor]` 自动执行。补丁 dylib 里也链接了本 crate，
     /// dylib 被 `libloading` 加载时会把 ctor 一并执行，导致在 `apply_patch`
     /// 的调用栈里再次连接 devserver 并触发递归，表现为补丁装载瞬间栈溢出。
     /// 因此改由应用在启动时显式调用一次 [`crate::hot_reload::connect`]。
-    pub(super) fn connect_once() {
+    pub(super) fn connect_once(endpoint: String, addr: SocketAddr) {
         CONNECT_ONCE.call_once(|| {
-            let Some(addr) = devserver_addr() else {
-                return;
-            };
-            if std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_err() {
+            if TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_err() {
                 eprintln!(
                     "[rgpui-hot] devserver {addr} 不可达，编辑不会触发热补丁（普通 cargo run 可忽略）"
                 );
@@ -140,7 +187,7 @@ mod imp {
             let pid = std::process::id();
             // SAFETY: dx 的补丁是针对本进程 ASLR 基址链接的；rune 的做法是
             // 靠语法守卫只放行函数体改动，我们沿用同样的边界约束（见模块文档）。
-            dioxus_devtools::connect(move |msg| {
+            dioxus_devtools::connect_at(endpoint, move |msg| {
                 if let dioxus_devtools::DevserverMsg::HotReload(msg) = msg
                     && let Some(table) = msg.jump_table
                     && msg.for_pid == Some(pid)
@@ -180,9 +227,94 @@ mod imp {
         });
     }
 
-    fn devserver_addr() -> Option<SocketAddr> {
+    /// 从环境变量取 endpoint。自有变量优先；`RGPUI_DEVSERVER_ADDR` 若设了但
+    /// 解析失败，直接放弃而不回退到 dx——显式配置写错时应该在日志里看得见。
+    pub(super) fn endpoint_from_env() -> Option<(String, SocketAddr)> {
+        if let Ok(raw) = std::env::var("RGPUI_DEVSERVER_ADDR") {
+            if raw.trim().is_empty() {
+                return None;
+            }
+            let parsed = normalize(&raw);
+            if parsed.is_none() {
+                eprintln!(
+                    "[rgpui-hot] RGPUI_DEVSERVER_ADDR 无法解析：{raw}（期望 host:port 或 ws://host:port/_dioxus）"
+                );
+            }
+            return parsed;
+        }
         let ip = std::env::var("DIOXUS_DEVSERVER_IP").ok()?;
         let port = std::env::var("DIOXUS_DEVSERVER_PORT").ok()?;
-        format!("{ip}:{port}").parse::<SocketAddr>().ok()
+        normalize(&format!("{ip}:{port}"))
+    }
+
+    /// 归一化地址为 devtools 期望的 `ws://host:port/_dioxus`，并解析出探测用的 socket 地址。
+    ///
+    /// 用户随手写的查询串会被剥掉：devtools 自己会追加
+    /// `?aslr_reference=…&build_id=…&pid=…`，两套 query 拼在一起会解析失败。
+    pub(super) fn normalize(raw: &str) -> Option<(String, SocketAddr)> {
+        let raw = raw.trim();
+        let raw = raw.split_once('?').map_or(raw, |(head, _)| head);
+        if raw.is_empty() {
+            return None;
+        }
+        let (scheme, rest) = match raw.split_once("://") {
+            Some((scheme, rest)) => (scheme, rest),
+            None => ("ws", raw),
+        };
+        if scheme != "ws" && scheme != "wss" {
+            return None;
+        }
+        let (authority, path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, path),
+            None => (rest, ""),
+        };
+        let addr = resolve(authority)?;
+        let path = if path.is_empty() { "_dioxus" } else { path };
+        Some((format!("{scheme}://{authority}/{path}"), addr))
+    }
+
+    /// 解析 `host:port`：先按字面量，再查 DNS（支持 `localhost`）。
+    fn resolve(authority: &str) -> Option<SocketAddr> {
+        if let Ok(addr) = authority.parse::<SocketAddr>() {
+            return Some(addr);
+        }
+        authority.to_socket_addrs().ok()?.next()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::normalize;
+
+        #[test]
+        fn normalize_accepts_three_forms() {
+            let want = "ws://127.0.0.1:9911/_dioxus";
+            for raw in [
+                "127.0.0.1:9911",
+                "ws://127.0.0.1:9911",
+                "ws://127.0.0.1:9911/",
+                "ws://127.0.0.1:9911/_dioxus",
+                "  127.0.0.1:9911  ",
+            ] {
+                let (endpoint, addr) = normalize(raw).expect(raw);
+                assert_eq!(endpoint, want, "输入 {raw}");
+                assert_eq!(addr.port(), 9911, "输入 {raw}");
+            }
+        }
+
+        #[test]
+        fn normalize_strips_query_and_keeps_path() {
+            let (endpoint, _) = normalize("ws://127.0.0.1:9911/_dioxus?pid=1").expect("可解析");
+            assert_eq!(endpoint, "ws://127.0.0.1:9911/_dioxus");
+
+            let (endpoint, _) = normalize("127.0.0.1:9911/custom").expect("可解析");
+            assert_eq!(endpoint, "ws://127.0.0.1:9911/custom");
+        }
+
+        #[test]
+        fn normalize_rejects_invalid() {
+            for raw in ["", "   ", "http://127.0.0.1:9911", "127.0.0.1", "ws:///x"] {
+                assert!(normalize(raw).is_none(), "输入 {raw} 不该通过");
+            }
+        }
     }
 }

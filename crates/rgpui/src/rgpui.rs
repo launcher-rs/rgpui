@@ -429,6 +429,10 @@ pub mod hot_reload {
     /// 空实现：未启用 `hot-reload` feature，不连接 devserver。
     pub fn connect() {}
     /// 空实现：未启用 `hot-reload` feature，永远返回 `false`。
+    pub fn connect_at(_endpoint: impl AsRef<str>) -> bool {
+        false
+    }
+    /// 空实现：未启用 `hot-reload` feature，永远返回 `false`。
     pub fn is_connected() -> bool {
         false
     }

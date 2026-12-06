@@ -60,7 +60,39 @@ application().run(|cx: &mut App| {
 > 会**永远**带这个 feature，`cargo build --release` 也甩不掉，开关等于失效。
 > 开关只走下面 `[features]` 的转发，默认关闭。（这条是实测踩出来的，见 §4.2。）
 
-### 3.2 应用 crate 还要两处配置（独立项目尤其容易漏）
+### 3.2 换掉 dx 的地址来源（自有 CLI / 自建 server）
+
+`connect()` 的地址默认取自 dx 注入的环境变量。要让自家 CLI 接管，有两条路，
+不必再伪装成 `DIOXUS_DEVSERVER_IP` / `DIOXUS_DEVSERVER_PORT`：
+
+```rust
+// 方式一：代码里直接给地址。三种写法都接受，内部归一化成
+// ws://host:port/_dioxus（aslr_reference / build_id / pid 这串 query 由 devtools 自己拼）。
+rgpui::hot_reload::connect_at("127.0.0.1:9911");
+```
+
+```bash
+# 方式二：环境变量。优先级高于 dx 的两个变量。
+RGPUI_DEVSERVER_ADDR=127.0.0.1:9911 ./my_app
+```
+
+`connect_at` 返回 `bool`，含义是**地址是否可解析**，不代表已经连上——真实连通性是
+异步的（内部另起线程），要确认请看 `is_connected()`。它与 `connect()` 共用一次性保护，
+先调用者生效。`RGPUI_DEVSERVER_ADDR` 设了但写错时**不会**静默回退到 dx，
+会在 stderr 打一行 `无法解析`——显式配置错了应该看得见。
+
+服务端侧只要满足两条契约，应用侧一行都不用改：
+
+| 要求 | 值 |
+|---|---|
+| 端点 | WebSocket，路径 `/_dioxus`（query 随意，客户端会带 `aslr_reference` / `build_id` / `pid`） |
+| 消息 | 文本帧 JSON：`{"HotReload":{"jump_table":{…},"for_pid":<目标 pid>}}` |
+
+`jump_table` 就是 `subsecond` 的 `JumpTable` 的 JSON 形式；`for_pid` 与本进程不符的消息
+会被应用直接丢弃。换句话说，**这套客户端不认 dx，只认这个协议**——`dx serve` 与自建
+server 在这一层完全等价。这也是「自家 CLI 只当编排者、补丁仍由 dx 编译」这条路可行的原因。
+
+### 3.3 应用 crate 还要两处配置（独立项目尤其容易漏）
 
 ```toml
 [features]
@@ -75,7 +107,7 @@ incremental = true
 
 自定义 profile 只能写在 **workspace 根**的 Cargo.toml（独立 crate 就是它自己）。
 
-### 3.3 启动
+### 3.4 启动
 
 ```bash
 dx serve --hot-patch --platform server --open false \
@@ -88,7 +120,7 @@ dx serve --hot-patch --platform server --open false \
 脱离本仓库的项目照抄 `run.sh`，改 `--package` / `--bin` 两个地方即可。
 需要 `dioxus-cli`（本机实测 0.8.0-alpha.4 可用），**不需要 `Dioxus.toml`**。
 
-### 3.4 判断是否通了
+### 3.5 判断是否通了
 
 ```
 [rgpui-hot] 已连接 devserver 127.0.0.1:9911，编辑函数体保存即热更新
@@ -267,6 +299,7 @@ dx 只对 `--bin` 所属的包打补丁。改 `rgpui`、`rgpui-markdown` 这些�
 | 日志 | 含义 | 动作 |
 |---|---|---|
 | 无 `已连接 devserver` | 通道没建立 | 查 feature 转发、`connect()` 位置、端口 |
+| `RGPUI_DEVSERVER_ADDR 无法解析` | 自建地址写错（显式配置不静默回退） | 改成 `host:port` 或 `ws://host:port/_dioxus` |
 | `devserver … 不可达` | 环境变量在但连不上 | dx 没起来 / 端口被占 |
 | `热补丁已装载` 但界面不变 | 平台没钩子，或改的是禁区 | 看下一行是否 `需动一下窗口`；查 P6 |
 | `未发现需要修复的栈探测跳板` | 补丁函数栈帧都 < 4KB，正常 | 无需处理 |
