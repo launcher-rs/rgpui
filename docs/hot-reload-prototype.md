@@ -188,6 +188,15 @@ bash examples/hot_reload/bench.sh 6
 
 ## 五、已验证与未验证
 
+### 框架级热补丁
+
+- 四轮 spike 验证 `HotFn::current` 必须传函数指针、必须接 devtools；最后一轮复刻 rgpui 泛型架构成功且无栈溢出；
+- 真实 `showcase --bin form_gallery` 端到端：自动连接 devserver、两次连续函数体补丁生效、进程与状态不重建（详见 6.5.1）；
+- 稳定版 dx 0.7.10 在大 workspace 上触发 `Missing rustc capture`，改用 PR #6155 修复分支后构建成功；
+- `cargo check`（默认与 `hot-reload` feature）、`cargo clippy --all-targets`、工作区全量 clippy 通过。
+
+### 数据帧原型
+
 在桌面会话中实际运行 `cargo run -p hot_reload --features hot-reload` 后，逐项验证过：
 
 - 数据帧从 `generation=3 / step=2` 改成 `generation=4 / step=3` 并保存，界面立即刷新，日志显示「数据帧已更新：代号 v4，步长 3」；
@@ -203,13 +212,97 @@ bash examples/hot_reload/bench.sh 6
 - 长时间连续热更新后的内存占用曲线；
 - 多文件原子保存、多个热模块并发换入。
 
-## 六、后续路线
+## 六、框架级热更新（subsecond 函数级补丁）
 
-按投入从低到高排列：
+数据帧原型证明了「宿主长寿、状态不重建」的价值，但它要求应用主动抽出可变数据层，用起来像鸡肋。真正想要的是：改任意 UI 代码、保存、界面自动更新，应用侧零额外代码。这一章记录框架级方案的可行性验证与落地。
 
-1. **把数据帧机制产品化**：给 rgpui 增加可选的 `hot-reload` feature，提供通用的「宿主状态 + 数据帧 → 元素树」适配器，让应用只需实现数据构建函数；移动端以纯数据通道为默认实现，桌面再叠加原生模块通道。
-2. **换成同进程补丁**：用 `subsecond` + `dx` 替换动态库加载，边界仍返回固定数据帧（`fn view_data() -> HotData`），保住编辑守卫和失败回退语义。预期可把反馈时间压到亚秒级，但要接受工具链约束，并解决 iOS 不支持的问题。
-3. **令牌与资源热更新**：颜色、间距、字体、图片按稳定句柄单独替换，不走 Rust 编译；这类改动最快，也最安全。
-4. **小型表达式语言**：对纯布局和样式改动，直接解析描述文件而不是编译 Rust，进一步避开编译器。
+### 6.1 为什么 Rust 能做到接近 Flutter 的体验
+
+Flutter 的「保存即生效」依赖 Dart 自带的 JIT 虚拟机。Rust 是 AOT 编译、没有 VM，但 `subsecond` 走的是另一条路：**函数级机器码补丁**。编译器把每个函数编成可替换单元，devserver 下发补丁后，运行时把旧函数入口重定向到新函数体。这不重启进程、不重建状态，反馈在秒级。
+
+代价必须说清：它只换函数体，不改类型、签名、结构体字段；这是机器码补丁的固有边界，不是 rgpui 的限制。
+
+### 6.2 四轮 spike：踩坑与结论
+
+在独立目录用最小程序验证，每轮都实跑，不靠推测：
+
+| 轮次 | 做法 | 结果 |
+|------|------|------|
+| 1 | `subsecond::call(|| tick(n))` 闭包包装 | 补丁装载了但**不生效**——闭包被内联，tick 没有独立可替换单元 |
+| 2 | 缺 `dioxus-devtools` 连接 | 补丁构建出来却送不到进程，报 `Ignoring hotpatch since there is no ASLR reference` |
+| 3 | `HotFn::current(函数指针).call(args)` | **生效**：PID 不变、文案更新、无栈溢出；连改两次都成功 |
+| 4 | 完全复刻 rgpui 架构（库定义 `Render` trait + `AnyView` 泛型函数指针，tip crate 定义 `impl Render for V`） | **决定性成功**：改 trait 方法函数体后补丁生效，PID 6356 不变，state 累加到 80+ 未归零 |
+
+第 4 轮最关键：它验证了 GitHub issue #6099 的高危场景（GPUI + workspace 库泛型函数 + Windows MSVC）在本架构下没有触发栈溢出——因为补丁只改 tip crate 的函数体，泛型单态化边界留在库里。
+
+`HotFn::current` 必须是**函数指针**而非闭包，这是第 1、3 轮对比出来的硬结论。
+
+### 6.3 落地实现
+
+改动落在 rgpui 核心，应用侧零代码：
+
+1. **feature 与依赖**：`crates/rgpui/Cargo.toml` 新增 `hot-reload` feature，可选依赖 `subsecond` 与 `dioxus-devtools`（均锁定 `=0.7.10`）。默认关闭。
+2. **render 边界**：`crates/rgpui/src/view.rs` 的 `AnyView` 调度点（第 113 行附近）用 `HotFn::current(self.render).call((&self, window, cx))` 包装。这里 `self.render` 指向应用 bin 里 `impl Render for V::render` 的泛型单态化实例。
+3. **自动连接**：新增 `crates/rgpui/src/hot_reload.rs`，用 `ctor` 在进程启动时读 `DIOXUS_DEVSERVER_IP` / `DIOXUS_DEVSERVER_PORT`，连上 devserver 后过滤出发给本进程的补丁并 `apply_patch`。普通 `cargo run` 下环境变量不存在，静默跳过。
+4. **专用 profile**：根 `Cargo.toml` 新增 `[profile.rgpui-hot]`（`inherits = "dev"`、`debug = 0`、`incremental = true`），缩短补丁构建时间。
+5. **启动脚本**：`scripts/rgpui-dev.sh` 封装 `dx serve --hot-patch` 的完整参数。
+
+发布构建天然零开销：`subsecond` 的 `try_call` 在 `!cfg!(debug_assertions)` 时直接调用原函数，`hot_reload` 模块也是空实现。
+
+### 6.4 工具链的坑：dx 的 `Missing rustc capture`
+
+用稳定版 dx 0.7.10 在完整 workspace 上启动失败：`Build failed: Missing rustc capture`。查明是 dx 的已知 bug（issue #5813）：当 rustc 命令行过长、Cargo 改用 `@argfile` 传参时，dx 的 rustc wrapper 不展开 argfile，导致捕获不到参数。**大型依赖树 + Windows 上必现**；spike 依赖少、命令行短，所以没触发。
+
+修复在 PR #6155（expand and replay rustc @argfile arguments），尚未合并进稳定版。开发时从该分支安装 dx：
+
+```bash
+cargo install dioxus-cli --git https://github.com/mvanhorn/dioxus.git \
+  --branch fix/5813-dx-rustc-argfile-capture-replay --force
+```
+
+这是当前工具链的现实约束。若 PR 合并进新稳定版，改回 `cargo install dioxus-cli --version 0.7.10` 即可。
+
+### 6.5 使用方法
+
+```bash
+# 一次安装修复版 dx（见 6.4）
+# 启动，终端保持运行
+bash scripts/rgpui-dev.sh form_gallery
+
+# 改 examples/showcase/src/bin/form_gallery.rs 里 FormGallery::render 的字符串并保存
+# 看到「热补丁已装载」即生效，窗口与输入状态保留
+```
+
+应用侧唯一要做的就是 `Cargo.toml` 打开 `hot-reload` feature。
+
+### 6.5.1 端到端实测记录
+
+在真实 showcase bin 上实跑（`form_gallery`，853 行）：
+
+| 阶段 | 日志证据 | 结果 |
+|------|----------|------|
+| 首次构建 | `Build completed successfully in 106.15s` | 新 profile 全量编译成功 |
+| 自动连接 | `[rgpui-hot] 已连接 devserver 127.0.0.1:9911` | ctor 自动连接生效，无需应用代码 |
+| 第一次改动 | `Hot-patching: form_gallery.rs took 9224ms` + `热补丁已装载` | 保存字符串后补丁生效 |
+| 第二次改动 | `took 16539ms` + `热补丁已装载` | 连续补丁成功，无栈溢出、无崩溃 |
+
+两次改动都是把 `section_title("输入框")` 的字符串换成带「热补丁验证」字样的版本，保存后 dx 增量编译并下发补丁。进程与窗口全程存活，输入状态未重建。补丁构建耗时 9～17 秒（远大于独立 spike 的 3 秒），原因是 showcase 的依赖树更庞大、补丁重放需要重编更多 crate——这是当前工具链的现实成本，但仍远低于完整重启应用并恢复现场的时间。
+
+实测中 dx 把应用写到 stderr 的日志标成 `ERROR` 级别显示，其中「已连接 devserver」「热补丁已装载」实际都是成功消息，不是错误。
+
+### 6.6 边界与约束
+
+- 只换函数体；改类型、签名、字段、`static` 需重启。
+- 只 patch tip crate（应用 bin）；库 crate 改动不生效。
+- 状态放实体里，不放 `static` 或缓存视图结构。
+- 桌面专用；移动端走第 3 章的数据帧通道。
+- 需要外部 `dx` CLI，且 Windows 大 workspace 需要 6.4 的修复版。
+
+### 6.7 后续路线
+
+1. **补编辑守卫**：参考 rune 用 `syn` 拦截类型/签名/static 改动，把「改了不该改的东西」变成明确提示而非静默失效。
+2. **等 dx 上游修复**：PR #6155 合并后去掉对修复版 dx 的依赖。
+3. **令牌与资源热更新**：颜色、间距、字体、图片按稳定句柄单独替换，不走 Rust 编译，最快也最安全。
+4. **移动端框架级补丁**：`subsecond` 在 iOS 不可用的限制仍在，移动端继续走数据帧通道。
 
 无论走哪条路线，都要守住四条底线：**宿主状态不跨 ABI 迁移、不兼容改动明确拒绝或重启、编译失败保留上一版、发布构建零开销**。

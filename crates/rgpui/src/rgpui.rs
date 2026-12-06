@@ -418,6 +418,22 @@ pub use fast::FrameStatsSnapshot;
 /// 视图系统 - 定义 View trait 和窗口视图的生命周期管理
 mod view;
 
+/// 框架级热更新（实验性，feature 门控）—— dx devserver 连接与补丁装载。
+/// 默认构建不参与编译；启用 `hot-reload` feature 后进程启动时自动连接。
+#[cfg(feature = "hot-reload")]
+pub mod hot_reload;
+
+/// 未启用 `hot-reload` feature 时提供同名的空操作 API，方便应用无条件引用。
+#[cfg(not(feature = "hot-reload"))]
+pub mod hot_reload {
+    /// 空实现：未启用 `hot-reload` feature，不连接 devserver。
+    pub fn connect() {}
+    /// 空实现：未启用 `hot-reload` feature，永远返回 `false`。
+    pub fn is_connected() -> bool {
+        false
+    }
+}
+
 /// 帧率节流 - 失焦 / 温控两档省电帧间隔的判定（窗口内部使用）
 mod frame_throttle;
 

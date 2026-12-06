@@ -561,5 +561,13 @@ lto = true
 codegen-units = 1
 strip = true
 
+# 框架级热更新专用 profile（配合 `dx serve --hot-patch --profile rgpui-hot`）：
+# 继承 dev 的 debug_assertions（subsecond 只在调试构建下换入补丁），关掉完整
+# 调试信息以加快链接、开启增量编译以缩短补丁构建时间。普通构建不受影响。
+[profile.rgpui-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
 
 

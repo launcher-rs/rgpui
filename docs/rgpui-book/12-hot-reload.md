@@ -1,50 +1,86 @@
 # 热更新（实验功能）
 
-rgpui 正在试验一套**可选、仅调试构建生效**的热更新机制。它解决的问题很具体：改界面代码时，不必重新编译并重启整个应用，也不用手动恢复现场。
+rgpui 提供两套实验性的热更新机制，都是**可选、仅调试构建生效**：
 
-## 基本思路
+| 方案 | 改什么 | 生效方式 | 适用 |
+|------|--------|----------|------|
+| **框架级热补丁**（推荐） | 应用 bin 里 `Render::render` 的函数体 | 机器码补丁，进程与状态不重建 | 桌面开发，改任意 UI 代码 |
+| 数据帧原型（早期） | 指定的小模块 / 数据文件 | 动态库换入或纯文本解析 | 需要移动端通道的场景 |
 
-热更新把职责切成两半：
+## 框架级热补丁
 
-- **宿主**：持有窗口、事件循环、GPU 资源和应用状态，负责把数据翻译成 rgpui 元素树；
-- **热模块**：只返回一段固定格式的纯数据，例如标题、颜色、步长，以及一个处理点击的小函数。
+这是想要的效果：改界面代码、保存、界面自动更新，不用重新编译整个应用，也不用手动恢复现场。
 
-两者之间只传递定长字节帧，不传递 rgpui 的视图、实体或元素。这样热模块可以单独、快速地重新编译，而不会把整个框架重新链接进动态库。
+### 原理
 
-原型提供两条通道：
+框架在视图渲染的统一调度点（`AnyView` 的函数指针）埋入 `subsecond` 补丁边界，进程启动时连接 `dx` devserver。保存代码后，dx 只增量编译应用 bin（tip crate），把新函数体作为机器码补丁下发；框架把旧函数地址重定向到新实现。**进程不重启，实体状态不重建**。
 
-- **原生模块通道**：桌面调试构建中监听 `examples/hot_reload_view/src/lib.rs`，自动增量编译并校验后换入；
-- **纯数据通道**：监听 `examples/hot_reload/assets/hot_frame.txt`，只解析文本、不编译也不加载原生代码。iOS / Android 调试构建走这条通道，文件由开发机通过 `adb push` 或局域网调试服务推送到应用工作目录。数据帧优先于原生模块的描述。
+### 开启方法
 
-## 运行示例
+应用侧不需要写任何代码，只需三步：
+
+1. 在 `Cargo.toml` 打开 feature：
+
+   ```toml
+   [dependencies]
+   rgpui = { version = "1.8.6", features = ["hot-reload"] }
+   ```
+
+2. 安装 `dx` 0.7.10（需要支持大依赖树的 argfile 修复版，见设计文档）：
+
+   ```bash
+   cargo install dioxus-cli --version 0.7.10 --locked --force
+   ```
+
+3. 用热补丁模式启动（仓库里已封装好脚本）：
+
+   ```bash
+   bash scripts/rgpui-dev.sh form_gallery
+   # 或指定 bin 与端口：bash scripts/rgpui-dev.sh core_gallery 9912
+   ```
+
+   脚本等价于：
+
+   ```bash
+   dx serve --hot-patch --platform server --open false \
+     --package showcase --bin form_gallery \
+     --features hot-reload --profile rgpui-hot
+   ```
+
+启动后编辑 `examples/showcase/src/bin/form_gallery.rs` 里 `FormGallery::render` 的字符串并保存，终端看到「热补丁已装载」即生效。
+
+### 边界与约束
+
+- 只有**函数体**改动能热补丁。改类型、函数签名、结构体字段、`static` 变量需要重启。
+- 只 patch 应用 bin（tip crate）里的函数；库 crate 里的改动不会生效。
+- 状态放在实体（[Entity]）里，不要放在 `static` 或缓存的视图结构中，否则补丁后内存布局对不上。
+- 只支持桌面；iOS / Android 走下面数据帧原型的纯数据通道。
+- 依赖外部 `dx` CLI，且大型 workspace 在 Windows 上需要修复版 dx（见设计文档）。
+- 发布构建（`--release`）中补丁边界直接调用原函数，**零额外开销**。
+
+## 数据帧原型（早期方案）
+
+`examples/hot_reload` 演示了不依赖 `subsecond` 的轻量方案：宿主持有状态，热模块只返回固定格式的纯数据帧。
 
 ```bash
 cargo run -p hot_reload --features hot-reload
 ```
 
-窗口打开后，改 `examples/hot_reload_view/src/lib.rs` 的 `generation` / 颜色 / 标题，或把 `reduce` 里的步长从 1 改成 2：界面与点击行为都会变化，宿主里的计数器和窗口不会重建。
+两条通道：
 
-也可以直接改 `examples/hot_reload/assets/hot_frame.txt`（例如 `generation=3` → `generation=4`、`step=2` → `step=3`），无需编译即可刷新。数据帧是 `key=value` 文本，支持 `generation`、`step`、`accent`、`title`、`hint`，`#` 开头的是注释。
+- **原生模块通道**：监听 `examples/hot_reload_view/src/lib.rs`，增量编译小动态库并校验后换入（桌面调试构建）；
+- **纯数据通道**：监听 `examples/hot_reload/assets/hot_frame.txt`，只解析 `key=value` 文本，不编译。iOS / Android 调试构建走这条通道。
 
-不打开窗口也能自检：
+无界面自检：`cargo run -p hot_reload --features hot-reload -- --verify`。
 
-```bash
-cargo run -p hot_reload --features hot-reload -- --verify
-```
-
-如果新代码或新数据帧校验失败，窗口会保持上一版界面并显示错误摘要。
+若新代码或数据帧校验失败，窗口保持上一版界面并显示错误摘要。
 
 ## 发布构建
 
-热更新默认关闭，必须显式启用 `hot-reload` feature；即使启用了，发布构建也会走空实现，不启动监听线程、不加载动态库、不产生额外运行时开销：
+热更新默认关闭，必须显式启用 `hot-reload` feature；即使启用了，发布构建也不连接 devserver、不加载动态库、不产生额外运行时开销：
 
 ```bash
-cargo build -p hot_reload --release
+cargo build -p showcase --bin form_gallery --release
 ```
 
-## 当前边界
-
-- 只能热替换「数据帧」和简单处理逻辑，不能替换类型定义、函数签名、窗口代码或框架本身；
-- 这类变化需要重启应用，并由业务侧自己负责状态快照；
-- 真机移动端只验证了通道隔离与编译，未在设备上实跑；
-- 这是实验原型，完整设计依据、实测数据与验证记录见 `docs/hot-reload-prototype.md`。
+完整设计依据、实测数据与验证记录见 `docs/hot-reload-prototype.md`。

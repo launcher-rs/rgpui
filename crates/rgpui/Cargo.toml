@@ -221,6 +221,11 @@ webview-inspector = ["webview", "wry/devtools"]
 # 宏生成代码所需的运行时。它复用测试平台的线程调度器与假 HTTP 客户端，
 # 因此隐含 `test-support`；普通构建不编译 criterion 与这些测试支撑代码。
 bench = ["dep:criterion", "test-support", "input-latency-histogram"]
+# 框架级热更新（实验性）：在视图 render 调度点埋 subsecond 函数级补丁边界，
+# 并用 dioxus-devtools 接收 dx devserver 下发的补丁。默认关闭；仅在调试构建
+# （debug_assertions）下真正换入补丁，发布构建中 subsecond 直接调用原函数，
+# 零额外开销。需要配合 `dx serve --hot-patch --profile rgpui-hot` 使用。
+hot-reload = ["dep:subsecond", "dep:dioxus-devtools"]
 
 [lib]
 path = "src/rgpui.rs"
@@ -258,6 +263,9 @@ rand.workspace = true
 raw-window-handle.workspace = true
 regex.workspace = true
 rustc-hash.workspace = true
+# 热更新（可选，仅 hot-reload feature）：函数级补丁边界与 devserver 连接。
+subsecond = { version = "=0.7.10", optional = true }
+dioxus-devtools = { version = "=0.7.10", optional = true }
 resvg = { version = "0.50.0", default-features = false, features = [
     "text",
     "system-fonts",

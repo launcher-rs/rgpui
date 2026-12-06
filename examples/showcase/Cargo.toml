@@ -54,6 +54,8 @@ editor = [
     "dep:lsp-types",
 ]
 inspector = ["rgpui/inspector"]
+# 框架级热更新（实验性）：透传给 rgpui 核心，配合 dx 使用。
+hot-reload = ["rgpui/hot-reload"]
 
 # ---------- 8 个 gallery bin ----------
 [[bin]]

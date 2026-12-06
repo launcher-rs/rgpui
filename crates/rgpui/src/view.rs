@@ -111,7 +111,18 @@ impl View for AnyView {
     }
 
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        (self.render)(&self, window, cx)
+        // 框架级热更新边界（feature 门控）：`self.render` 是指向应用 bin 里
+        // `impl Render for V::render` 泛型单态化实例的函数指针。subsecond 的
+        // jump table 会把旧地址重定向到补丁后的函数体；进程与实体状态不变。
+        // 发布构建走 else 分支，直接调用原函数，零额外开销。
+        #[cfg(all(feature = "hot-reload", debug_assertions))]
+        {
+            subsecond::HotFn::current(self.render).call((&self, window, cx))
+        }
+        #[cfg(not(all(feature = "hot-reload", debug_assertions)))]
+        {
+            (self.render)(&self, window, cx)
+        }
     }
 }
 
