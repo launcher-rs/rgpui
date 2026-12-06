@@ -225,6 +225,30 @@ impl WindowsPlatform {
             HICON::default()
         };
 
+        // 热更新补丁在 devserver 的回调线程上装载，那里拿不到 `&mut App`。
+        // 注册一个可从任意线程调用的钩子：向每个窗口投递强制重绘消息，
+        // 事件循环被唤醒后就会用补丁后的新代码重绘。非热更新场景不会调用它，
+        // 唯一代价是构造平台时多存一个闭包。
+        {
+            let windows = Arc::downgrade(&raw_window_handles);
+            rgpui::hot_reload::set_redraw_hook(move || {
+                let Some(windows) = windows.upgrade() else {
+                    return;
+                };
+                for hwnd in windows.read().iter() {
+                    unsafe {
+                        PostMessageW(
+                            Some(hwnd.as_raw()),
+                            WM_GPUI_FORCE_UPDATE_WINDOW,
+                            WPARAM(validation_number),
+                            LPARAM(0),
+                        )
+                        .log_err();
+                    }
+                }
+            });
+        }
+
         Ok(Self {
             inner,
             handle,

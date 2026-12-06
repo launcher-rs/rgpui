@@ -826,6 +826,8 @@ fn run() {
         // 表单与向导依赖主题、输入子系统的按键绑定。
         rgpui::theme::init(cx);
         rgpui::input_ui::init(cx);
+        // 显式连接热更新通道（替代 dylib 里会重复执行的 ctor）。
+        rgpui::hot_reload::connect();
 
         let bounds = Bounds::centered(None, size(px(960.0), px(760.0)), cx);
         cx.open_window(

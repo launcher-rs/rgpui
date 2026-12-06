@@ -111,7 +111,18 @@ impl View for AnyView {
     }
 
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        (self.render)(&self, window, cx)
+        // 框架级热更新边界（feature 门控）：`self.render` 是指向应用 bin 里
+        // `impl Render for V::render` 泛型单态化实例的函数指针。subsecond 的
+        // jump table 会把旧地址重定向到补丁后的函数体；进程与实体状态不变。
+        // 发布构建走 else 分支，直接调用原函数，零额外开销。
+        #[cfg(all(feature = "hot-reload", debug_assertions))]
+        {
+            subsecond::HotFn::current(self.render).call((&self, window, cx))
+        }
+        #[cfg(not(all(feature = "hot-reload", debug_assertions)))]
+        {
+            (self.render)(&self, window, cx)
+        }
     }
 }
 
@@ -169,6 +180,198 @@ impl std::fmt::Debug for AnyWeakView {
             .field("entity_id", &self.entity.entity_id)
             .finish_non_exhaustive()
     }
+}
+
+/// 修复补丁 dylib 里的 `__chkstk` 调用跳板（仅 Windows + 热更新）。
+///
+/// ## 根因
+///
+/// dx/subsecond 生成的增量 dylib 把所有跨镜像调用写成
+/// `movabs rax, <绝对地址>; jmp rax` 跳板。这些跳板的 8 字节立即数
+/// **不在 PE 的 `.reloc` 重定位表里**（实测 708 个跳板，0 个被覆盖），
+/// `apply_patch` 只平移 `JumpTable::map` 里的地址，管不到它们。
+///
+/// 更要命的是这个跳板**先占用 `rax` 再跳转**。而 Windows x64 上栈帧超过 4KB 的
+/// 函数序言是 `push rbp; mov eax, <帧大小>; call __chkstk; sub rsp, rax`——
+/// `__chkstk` 的入参就在 `rax` 里。于是它收到的是一个函数地址（`0x7ff7...`），
+/// 一路探测踩爆栈的 guard page。实测跳板地址完全正确也照样崩：问题不是地址，
+/// 是寄存器被吃掉了。
+///
+/// - 栈帧 > 4KB：序言调用 `__chkstk`，必崩；
+/// - 栈帧 < 4KB：序言只 `sub rsp, imm`，不探测，正常跑。
+///
+/// ## 修复方式
+///
+/// 扫 dylib `.text` 里 `mov eax, <帧大小>; call <thunk>` 形态的栈探测点，把 thunk
+/// 原地改写成**不触碰任何通用寄存器**的内存间接跳转
+/// `ff 25 02 00 00 00`（`jmp qword ptr [rip+2]`），原立即数原样保留在其后作为
+/// 数据槽。必须在 `apply_patch` 之后、下一次 `render` 之前调用。
+///
+/// 返回改写的跳板数；无法修复时返回 0（调用方不应视为致命错误）。
+#[cfg(all(feature = "hot-reload", debug_assertions, target_os = "windows"))]
+pub(crate) fn repair_stack_probe_thunks() -> usize {
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use std::collections::HashMap;
+    use windows::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualProtect,
+        VirtualQuery,
+    };
+
+    unsafe fn query(addr: usize) -> Option<MEMORY_BASIC_INFORMATION> {
+        if addr < 0x10000 {
+            return None;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let written = unsafe {
+            VirtualQuery(
+                Some(addr as *const c_void),
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        (written != 0).then_some(info)
+    }
+
+    let Some(table) = (unsafe { subsecond::get_jump_table() }) else {
+        return 0;
+    };
+
+    // 宿主镜像基址：`aslr_reference` 是本进程 `main` 的地址。
+    let host_base =
+        unsafe { query(table.aslr_reference as usize) }.map(|info| info.AllocationBase as usize);
+
+    // 补丁 dylib 基址：在 map 的「新地址」里投票，取不属于宿主镜像的那个分配基址。
+    let mut votes: HashMap<usize, usize> = HashMap::new();
+    for value in table.map.values() {
+        let Some(info) = (unsafe { query(*value as usize) }) else {
+            continue;
+        };
+        let base = info.AllocationBase as usize;
+        if Some(base) != host_base {
+            *votes.entry(base).or_insert(0) += 1;
+        }
+    }
+    let Some((base, vote_count)) = votes.into_iter().max_by_key(|(_, count)| *count) else {
+        return 0;
+    };
+
+    // PE 解析：定位 `.text` 节。
+    let mut text = (0usize, 0usize);
+    unsafe {
+        let dos = base as *const u8;
+        let pe_off = *(dos.add(0x3c) as *const u32) as usize;
+        let pe = dos.add(pe_off);
+        let section_count = *(pe.add(6) as *const u16) as usize;
+        let optional_size = *(pe.add(20) as *const u16) as usize;
+        let section = pe.add(24 + optional_size);
+        for index in 0..section_count {
+            let entry = section.add(index * 40);
+            let name = std::slice::from_raw_parts(entry, 8);
+            if name.starts_with(b".text") {
+                let size = *(entry.add(8) as *const u32) as usize;
+                let rva = *(entry.add(12) as *const u32) as usize;
+                text = (base + rva, size);
+            }
+        }
+    }
+    let (text_start, text_size) = text;
+    if text_size < 16 {
+        eprintln!("[rgpui-hot] 未找到补丁 dylib 的 .text 节");
+        return 0;
+    }
+    let code = unsafe { std::slice::from_raw_parts(text_start as *const u8, text_size) };
+
+    // 扫 `mov eax,<frame>`（b8 + imm32）+ `call rel32`，且 call 目标是
+    // `48 b8 <imm64> ff e0` 跳板 —— 即 `__chkstk` 调用点。
+    // 按**位置**去重：多个调用点共用同一跳板时只记一次，但不同跳板即使
+    // 立即数相同也必须各改一次。
+    let mut hits: Vec<(usize, u64, u32)> = Vec::new();
+    let mut index = 0usize;
+    while index + 15 <= code.len() {
+        if code[index] == 0xb8 && code[index + 5] == 0xe8 {
+            let frame = u32::from_le_bytes([
+                code[index + 1],
+                code[index + 2],
+                code[index + 3],
+                code[index + 4],
+            ]);
+            let rel = i32::from_le_bytes([
+                code[index + 6],
+                code[index + 7],
+                code[index + 8],
+                code[index + 9],
+            ]) as isize;
+            let slot = index as isize + 10 + rel;
+            if slot > 0 && (slot as usize) + 12 <= code.len() {
+                let slot = slot as usize;
+                if code[slot] == 0x48
+                    && code[slot + 1] == 0xb8
+                    && code[slot + 10] == 0xff
+                    && code[slot + 11] == 0xe0
+                    && !hits.iter().any(|(existing, _, _)| *existing == slot)
+                {
+                    let imm = u64::from_le_bytes(code[slot + 2..slot + 10].try_into().unwrap());
+                    hits.push((slot, imm, frame));
+                }
+            }
+        }
+        index += 1;
+    }
+    if hits.is_empty() {
+        return 0;
+    }
+
+    let mut old_protect = PAGE_PROTECTION_FLAGS(0);
+    let writable = unsafe {
+        VirtualProtect(
+            text_start as *const c_void,
+            text_size,
+            PAGE_EXECUTE_READWRITE,
+            &mut old_protect,
+        )
+        .is_ok()
+    };
+    if !writable {
+        eprintln!("[rgpui-hot] 无法改写 dylib .text（VirtualProtect 失败）");
+        return 0;
+    }
+    // 原地把 `movabs rax, <imm64>; jmp rax`（12 字节 + 4 字节对齐填充）改写成：
+    //
+    //   ff 25 02 00 00 00   jmp qword ptr [rip+2]   ; rip = thunk+6，+2 → thunk+8
+    //   00 00               对齐填充
+    //   <imm64>             数据槽（原立即数原样保留）
+    //
+    // 改成内存间接跳转后不触碰任何通用寄存器，`eax` 得以原样传给 `__chkstk`。
+    let mut patched = 0usize;
+    for (slot, imm, _) in &hits {
+        let mut bytes = [0u8; 16];
+        bytes[..6].copy_from_slice(&[0xff, 0x25, 0x02, 0x00, 0x00, 0x00]);
+        bytes[8..].copy_from_slice(&imm.to_le_bytes());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                (text_start + slot) as *mut u8,
+                bytes.len(),
+            );
+        }
+        patched += 1;
+    }
+    let mut ignored = PAGE_PROTECTION_FLAGS(0);
+    let _ = unsafe {
+        VirtualProtect(
+            text_start as *const c_void,
+            text_size,
+            old_protect,
+            &mut ignored,
+        )
+    };
+    // x86/x64 的指令缓存与数据缓存一致，改写代码段后不需要额外 flush。
+
+    eprintln!(
+        "[rgpui-hot] 栈探测跳板已改写 {patched} 处（dylib_base={base:#x}，映射条目 {vote_count} 条）"
+    );
+    patched
 }
 
 mod any_view {
