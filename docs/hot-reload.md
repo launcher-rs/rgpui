@@ -211,9 +211,13 @@ cargo run -q -p rgpui-hot-guard -- watch --src examples/showcase/src
 ```bash
 cargo build -p rgpui-dev
 cd <你的应用目录>
-CARGO_TARGET_DIR=../rgpui/target \
-  ../rgpui/target/debug/rgpui-dev.exe serve --bin <应用 bin> --port 9913
+../rgpui/target/debug/rgpui-dev.exe serve --bin <应用 bin> --port 9913 \
+  --target-dir ../rgpui/target
 ```
+
+`--target-dir` 等价 `CARGO_TARGET_DIR`，所有会构建的子命令（`build` / `link-probe` /
+`link-dll` / `patch` / `serve`）都支持。`--no-spawn` 则不代管应用进程：结构改动时
+只重建基线并等手动重启的应用重新连接，不会擅自替你起一个。
 
 它做四件事：胖构建（垫片抓链接参数并留 `.o`）→ 复制 exe/pdb 成 `.rgpui/` 基线
 并从副本启动应用 → 起最小 devserver（收 `?aslr_reference&pid`，按 pid 下发

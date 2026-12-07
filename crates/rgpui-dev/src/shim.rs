@@ -106,6 +106,9 @@ pub fn probe(opts: &ProbeOptions) -> Result<Probe> {
     }
     cmd.args(["--profile", &opts.profile]);
     cmd.args(["--features", &opts.features]);
+    if let Some(dir) = &opts.target_dir {
+        cmd.arg("--target-dir").arg(dir);
+    }
 
     // -C linker 会被 rustc 原样交给链接阶段。用 encoded 形式避免路径含空格时被切开。
     let mut rustflags: Vec<String> = match std::env::var("CARGO_ENCODED_RUSTFLAGS") {
@@ -201,6 +204,8 @@ pub struct ProbeOptions {
     pub bin: Option<String>,
     pub profile: String,
     pub features: String,
+    /// 显式指定 cargo 的 target 目录（等价 `--target-dir`）。
+    pub target_dir: Option<PathBuf>,
     /// 显式指定的真链接器（不给就让垫片自己找 MSVC）。
     pub real_linker: Option<PathBuf>,
     /// 让垫片把链接用的 `.o` 复制出来（rustc 之后会删掉临时目录）。

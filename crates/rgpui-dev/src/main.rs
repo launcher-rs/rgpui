@@ -10,7 +10,7 @@
 //! rgpui-dev link-dll   [--bin <名字>] [--out patch.dll] [--extra <参数>]
 //! rgpui-dev patch      [--bin <名字>] [--out patch.dll] [--exe <旧 exe>] [--aslr-reference N]
 //! rgpui-dev jump       --patch <patch.dll> --exe <旧 exe> [--out jump.json]
-//! rgpui-dev serve      [--bin <名字>] [--port 9898] [--src <目录>]
+//! rgpui-dev serve      [--bin <名字>] [--port 9898] [--src <目录>] [--target-dir <目录>]
 //! ```
 
 mod devserver;
@@ -55,6 +55,7 @@ fn cmd_build(args: Vec<String>) -> Result<()> {
         bin: None,
         profile: "rgpui-hot".into(),
         features: "hot-reload".into(),
+        target_dir: None,
         passthrough: Vec::new(),
     };
 
@@ -65,6 +66,9 @@ fn cmd_build(args: Vec<String>) -> Result<()> {
             "--bin" => opts.bin = Some(take(&mut rest, "--bin")?),
             "--profile" => opts.profile = take(&mut rest, "--profile")?,
             "--features" => opts.features = take(&mut rest, "--features")?,
+            "--target-dir" => {
+                opts.target_dir = Some(PathBuf::from(take(&mut rest, "--target-dir")?))
+            }
             "--" => {
                 opts.passthrough.extend(rest.by_ref());
             }
@@ -154,6 +158,7 @@ fn cmd_link_probe(args: Vec<String>) -> Result<()> {
         bin: None,
         profile: "rgpui-hot".into(),
         features: "hot-reload".into(),
+        target_dir: None,
         real_linker: None,
         keep_objects: false,
     };
@@ -166,6 +171,9 @@ fn cmd_link_probe(args: Vec<String>) -> Result<()> {
             "--bin" => opts.bin = Some(take(&mut rest, "--bin")?),
             "--profile" => opts.profile = take(&mut rest, "--profile")?,
             "--features" => opts.features = take(&mut rest, "--features")?,
+            "--target-dir" => {
+                opts.target_dir = Some(PathBuf::from(take(&mut rest, "--target-dir")?))
+            }
             "--real-linker" => {
                 opts.real_linker = Some(PathBuf::from(take(&mut rest, "--real-linker")?))
             }
@@ -233,6 +241,7 @@ fn cmd_link_dll(args: Vec<String>) -> Result<()> {
         bin: None,
         profile: "rgpui-hot".into(),
         features: "hot-reload".into(),
+        target_dir: None,
         real_linker: None,
         keep_objects: true,
     };
@@ -246,6 +255,9 @@ fn cmd_link_dll(args: Vec<String>) -> Result<()> {
             "--bin" => opts.bin = Some(take(&mut rest, "--bin")?),
             "--profile" => opts.profile = take(&mut rest, "--profile")?,
             "--features" => opts.features = take(&mut rest, "--features")?,
+            "--target-dir" => {
+                opts.target_dir = Some(PathBuf::from(take(&mut rest, "--target-dir")?))
+            }
             "--real-linker" => {
                 opts.real_linker = Some(PathBuf::from(take(&mut rest, "--real-linker")?))
             }
@@ -332,6 +344,7 @@ fn cmd_patch(args: Vec<String>) -> Result<()> {
         bin: None,
         profile: "rgpui-hot".into(),
         features: "hot-reload".into(),
+        target_dir: None,
         real_linker: None,
         keep_objects: true,
     };
@@ -346,6 +359,9 @@ fn cmd_patch(args: Vec<String>) -> Result<()> {
             "--bin" => opts.bin = Some(take(&mut rest, "--bin")?),
             "--profile" => opts.profile = take(&mut rest, "--profile")?,
             "--features" => opts.features = take(&mut rest, "--features")?,
+            "--target-dir" => {
+                opts.target_dir = Some(PathBuf::from(take(&mut rest, "--target-dir")?))
+            }
             "--real-linker" => {
                 opts.real_linker = Some(PathBuf::from(take(&mut rest, "--real-linker")?))
             }
@@ -477,6 +493,7 @@ fn cmd_serve(args: Vec<String>) -> Result<()> {
         bin: None,
         profile: "rgpui-hot".into(),
         features: "hot-reload".into(),
+        target_dir: None,
         port: 9898,
         src: Vec::new(),
         interval: std::time::Duration::from_millis(400),
@@ -491,6 +508,9 @@ fn cmd_serve(args: Vec<String>) -> Result<()> {
             "--bin" => opts.bin = Some(take(&mut rest, "--bin")?),
             "--profile" => opts.profile = take(&mut rest, "--profile")?,
             "--features" => opts.features = take(&mut rest, "--features")?,
+            "--target-dir" => {
+                opts.target_dir = Some(PathBuf::from(take(&mut rest, "--target-dir")?))
+            }
             "--port" => opts.port = take(&mut rest, "--port")?.parse()?,
             "--src" => opts.src.push(PathBuf::from(take(&mut rest, "--src")?)),
             "--exe" => opts.exe = Some(PathBuf::from(take(&mut rest, "--exe")?)),
@@ -540,7 +560,8 @@ fn print_help() {
          serve：一条命令跑完整条热补丁链路——胖构建、起 devserver、起应用、盯源码、\n\
          编补丁、下发。应用启动时会连 `RGPUI_DEVSERVER_ADDR`；改函数体保存即生效。\n\
          --port 默认 9898；--src 可多次指定要盯的目录（默认 ./src）；\n\
-         --exe 跳过首次胖构建，直接用它当基线；--no-spawn 不代管应用进程。\n\n\
+         --exe 跳过首次胖构建，直接用它当基线；--no-spawn 不代管应用进程。\n\
+         所有会构建的子命令都接受 --target-dir <目录>（等价 CARGO_TARGET_DIR）。\n\n\
          Ctrl+C 退出后应用进程不会被带走，需要手动关窗口。"
     );
 }

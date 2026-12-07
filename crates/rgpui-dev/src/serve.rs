@@ -45,6 +45,8 @@ pub struct Options {
     pub bin: Option<String>,
     pub profile: String,
     pub features: String,
+    /// 显式指定 cargo 的 target 目录（等价 `--target-dir`）。
+    pub target_dir: Option<PathBuf>,
     pub port: u16,
     pub src: Vec<PathBuf>,
     pub interval: Duration,
@@ -208,6 +210,10 @@ fn prepare_baseline(opts: &Options, state: &Path, force_build: bool) -> Result<(
     std::fs::copy(&source, &exe).with_context(|| format!("复制不了 {}", source.display()))?;
     std::fs::copy(&source_pdb, &pdb)
         .with_context(|| format!("复制不了 {}", source_pdb.display()))?;
+    // 早失败胜过干等 120 秒：客户端靠导出表里的 `main` 取 ASLR 基准，缺了它
+    // 上报的 aslr_reference 就是 0，补丁链路从根上断掉。
+    jump::main_export_rva(&exe)
+        .with_context(|| format!("基线 {} 不能当热更新基线", exe.display()))?;
     Ok((exe, pdb))
 }
 
@@ -327,7 +333,12 @@ fn restart_app(
     root: &Path,
     app: &mut Option<Child>,
 ) -> Result<()> {
-    let old_pid = app.as_ref().map(|child| child.id());
+    // `--no-spawn` 时没有子进程可查，但外部应用仍可能连着旧基线；
+    // 这里把它的 pid 也记下来，重启后等连接时排除掉。
+    let old_pid = app
+        .as_ref()
+        .map(|child| child.id())
+        .or_else(|| server.patchable().and_then(|client| client.pid));
     if let Some(child) = app.as_mut() {
         if cfg!(windows) {
             let _ = Command::new("taskkill")
@@ -344,7 +355,11 @@ fn restart_app(
 
     let (exe, _) = prepare_baseline(opts, state, true)?;
     println!("[serve] 新基线：{}", exe.display());
-    *app = Some(spawn_app(&exe, server, root)?);
+    if opts.no_spawn {
+        println!("[serve] --no-spawn：不代管应用；请手动重启应用以接上新基线");
+    } else {
+        *app = Some(spawn_app(&exe, server, root)?);
+    }
     match wait_for_client(server, app, Duration::from_secs(120), old_pid) {
         Some(client) => println!("[serve] 已重启并接上：{}", client.summary()),
         None => eprintln!("[serve] 重启后 120 秒没等到应用连接"),
@@ -358,6 +373,7 @@ fn probe_options(opts: &Options) -> shim::ProbeOptions {
         bin: opts.bin.clone(),
         profile: opts.profile.clone(),
         features: opts.features.clone(),
+        target_dir: opts.target_dir.clone(),
         real_linker: None,
         keep_objects: true,
     }

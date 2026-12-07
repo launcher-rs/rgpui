@@ -17,6 +17,8 @@ pub struct Options {
     pub bin: Option<String>,
     pub profile: String,
     pub features: String,
+    /// 显式指定 cargo 的 target 目录（等价 `--target-dir`）。
+    pub target_dir: Option<PathBuf>,
     /// 额外透传给 cargo 的参数（比如 `--locked`）。
     pub passthrough: Vec<String>,
 }
@@ -38,6 +40,9 @@ pub fn build(opts: &Options) -> Result<Artifact> {
     }
     cmd.args(["--profile", &opts.profile]);
     cmd.args(["--features", &opts.features]);
+    if let Some(dir) = &opts.target_dir {
+        cmd.arg("--target-dir").arg(dir);
+    }
     cmd.args(&opts.passthrough);
     // 只看 stdout（JSON），stderr 直接透出——编译错误要让人看见。
     cmd.stdout(Stdio::piped());

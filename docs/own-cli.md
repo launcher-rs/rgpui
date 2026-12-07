@@ -16,6 +16,33 @@
   于是渲染走不到真正的窗口。
 - 因此实施顺序是「先易后难」，且每一步都能单独自证（见 §4）。
 
+## 0.1 运行方式与预检
+
+一条命令跑完整链路（S4/S5 已落地）：
+
+```bash
+cargo build -p rgpui-dev
+cd <你的应用目录>
+../rgpui/target/debug/rgpui-dev.exe serve --bin <应用 bin> --port 9913 \
+  --target-dir ../rgpui/target
+```
+
+`--target-dir` 与 `CARGO_TARGET_DIR` 等价，`build` / `link-probe` / `link-dll` /
+`patch` / `serve` 都接受。默认端口是 9898，测试应用写死 9913 时要显式给。
+`--no-spawn` 表示不代管应用进程；结构改动仍会重建基线、等待手动重启的应用重连，
+但不会替你起应用（也不会杀掉外部应用）。
+
+启动时会打三条预检，命中的都是「白等一场构建」或「补丁根本收不到」：
+
+| 检查 | 怎么报 |
+|---|---|
+| `[profile.<name>]` 是否 `inherits = "dev"` | 不是就告警（丢 `debug_assertions`，埋点被 cfg 掉） |
+| `[features] hot-reload` 是否转发到 `rgpui/hot-reload` | 没转发就告警（应用侧埋点全是空实现） |
+| 基线 exe 是否导出 `main` | 读导出表失败就报错退出（`aslr_reference` 会变成 0） |
+
+都是告警而非硬拦：有些项目故意用别的 profile 名或自己注入 feature。导出 `main`
+在基线复制后立即校验，省得干等 120 秒连接超时。
+
 ## 1. dx 到底做了五件事
 
 | # | 环节 | dx 里的位置 | 我们复用什么 |
@@ -182,9 +209,8 @@ stub 本身就给这个符号造了跳板，它出现在补丁 PDB 里是正确�
 
 ```bash
 cd E:/code/rgpui_code/rgpui_ceshi
-CARGO_TARGET_DIR=../rgpui/target \
-  E:/code/rgpui_code/rgpui/target/debug/rgpui-dev.exe serve \
-  --bin hot_reload_test --port 9913
+E:/code/rgpui_code/rgpui/target/debug/rgpui-dev.exe serve \
+  --bin hot_reload_test --port 9913 --target-dir ../rgpui/target
 ```
 
 - 首次胖构建 6m23s（换链接器导致依赖全量重编一次）；之后每次补丁 12~18s。
