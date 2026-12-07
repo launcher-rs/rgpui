@@ -5928,6 +5928,7 @@ impl Window {
             self.dispatch_ime_event(ime_event, cx);
         } else if let Some(touch_event) = event.touch_event() {
             // 触摸转鼠标：让 on_click 等鼠标监听器在触摸设备上也能响应。
+            // 移动端额外把单指拖动转换为滚动事件，避免内容只能点不能滑。
             let position = touch_event.position;
             match touch_event.phase {
                 TouchPhase::Started => {
@@ -5942,13 +5943,30 @@ impl Window {
                     self.dispatch_mouse_event(&mouse_down, cx, dom_keys.as_deref());
                 }
                 TouchPhase::Moved => {
-                    let mouse_move = MouseMoveEvent {
-                        position,
-                        pressed_button: Some(MouseButton::Left),
-                        modifiers: Modifiers::default(),
-                    };
+                    let previous = self.mouse_position;
                     self.mouse_position = position;
-                    self.dispatch_mouse_event(&mouse_move, cx, dom_keys.as_deref());
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        let delta = point(position.x - previous.x, position.y - previous.y);
+                        if f32::from(delta.x).abs() > 1.0 || f32::from(delta.y).abs() > 1.0 {
+                            let scroll = crate::ScrollWheelEvent {
+                                position,
+                                delta: crate::ScrollDelta::Pixels(delta),
+                                modifiers: Modifiers::default(),
+                                touch_phase: TouchPhase::Moved,
+                            };
+                            self.dispatch_mouse_event(&scroll, cx, dom_keys.as_deref());
+                        }
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    {
+                        let mouse_move = MouseMoveEvent {
+                            position,
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers: Modifiers::default(),
+                        };
+                        self.dispatch_mouse_event(&mouse_move, cx, dom_keys.as_deref());
+                    }
                 }
                 TouchPhase::Ended => {
                     let mouse_up = MouseUpEvent {
