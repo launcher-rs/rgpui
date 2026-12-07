@@ -196,7 +196,7 @@ fn guess_mime_type(name: &str) -> &'static str {
 
 #[cfg(target_os = "android")]
 fn create_saf_document(suggested_name: &str) -> std::result::Result<Option<String>, String> {
-    use jni::objects::{JObject, JValue};
+    use jni::objects::JValue;
 
     super::bridge::with_env(|env| {
         let activity = super::bridge::activity(env)?;
