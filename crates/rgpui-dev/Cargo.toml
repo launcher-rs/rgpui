@@ -1,0 +1,19 @@
+[package]
+name = "rgpui-dev"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "自研开发服务 CLI：接管构建、符号表与后续补丁编译，替代 dx serve"
+
+[[bin]]
+name = "rgpui-dev"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+# msvc PDB 解析：补丁的跳板表需要「符号名 → RVA」映射（见 docs/own-cli.md §1）
+pdb = "0.8"
+
+[lints]
+workspace = true

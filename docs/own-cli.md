@@ -1,0 +1,107 @@
+# 自研 CLI 替代 dx：实现蓝图
+
+目标：把 `dx serve --hot-patch` 从依赖链里拿掉，用我们自己的 CLI 完成
+「构建 → 起应用 → 监听 → 编译补丁 → 下发 → 生效」整条链路。
+
+本文只讲**要做哪些事、每一件在 dx 里对应哪段代码、我们怎么验证**。
+现状与用法见 `hot-reload.md`；本文是实施地图。
+
+## 0. 结论先放这
+
+- 整条链路可以自研，**没有必须依赖闭源/不可复现的环节**：dx 用到的 PDB 解析、
+  跳板表生成、补丁下发，全部是公开 crate（`pdb`、`object`）能做的事。
+- 真正的难点集中在**一个文件**：`create_undefined_symbol_stub`（dx 的 `build/patch.rs:852`，约 410 行）。
+  它负责把「补丁 DLL 里引用、但补丁 DLL 不包含」的符号（std、平台库、未改动的 rgpui 代码）
+  定义成**运行中进程里的绝对地址**。没有它，补丁要么链接失败，要么把 std / 平台静态量复制一份，
+  于是渲染走不到真正的窗口。
+- 因此实施顺序是「先易后难」，且每一步都能单独自证（见 §4）。
+
+## 1. dx 到底做了五件事
+
+| # | 环节 | dx 里的位置 | 我们复用什么 |
+|---|---|---|---|
+| 1 | **胖构建**：正常 `cargo build` 出 exe，并留下每个 crate 的 rustc/链接参数 | `build/request.rs::cargo_build`、`builder.rs` | 直接用 cargo，自研只需 `--message-format=json` 定位产物 |
+| 2 | **符号表**：从 exe 的 PDB 取 `名字 → RVA` | `build/patch.rs:150` 起（`HotpatchModuleCache::create`） | `pdb` crate 自己解析，约 80 行 |
+| 3 | **thin 构建**：重新编译 tip crate，取 `.rcgu.o` + 链接参数 | `build/link.rs::compile_workspace_hotpatch` | 关键技巧见 §2 |
+| 4 | **stub.o**：把未定义符号定义成运行中地址（`aslr_reference + 旧 RVA`） | `build/patch.rs::create_undefined_symbol_stub` | **需要重写**，COFF 对象格式，约 400 行 |
+| 5 | **补丁下发**：跳板表 + devserver | `build/patch.rs::create_windows_jump_table`、`serve/` | 跳板表 ~60 行；devserver 我们自己定协议 |
+
+补丁在应用侧怎么被应用，`rgpui` 已经做完（`subsecond::apply_patch` + `connect_at` 解耦），
+**这一半不用动**。
+
+## 2. 关键技巧：让 rustc 自己把链接参数递给我们
+
+dx 用一个 rustc wrapper 记录每个 crate 的 `-C link-arg`，再自己拼链接命令行。
+稳定版 rustc 没有 `-Z print-link-args`（实测报错，提示已移除），所以**不要**走「解析 rustc 参数」这条路。
+
+更省事的等价做法：**把自己塞成链接器**。
+
+```text
+RUSTFLAGS=-C linker=<我们的 shim>
+cargo build --profile rgpui-hot --features hot-reload --bin <app>
+```
+
+rustc 会把**最终链接命令的全部参数**（所有 `.rcgu.o`、`.rlib`、`-L`、系统库、`/OUT:`）
+原样交给 shim。shim 有两种模式：
+
+| 模式 | 做什么 |
+|---|---|
+| `fat` | 记下参数（作为后续 thin 链接的基线），原样转给真正的 `link.exe` |
+| `patch` | 把 `/OUT:a.exe` 换成 `/DLL /OUT:patch.dll`，追加 `stub.o`，转给 `link.exe` |
+
+好处：cargo 的增量编译、依赖解析、`--extern` 全部保持原样，我们不重写任何 rustc 参数推导；
+坏处：需要在 `RUSTFLAGS` 里塞路径（用 `--config` 或环境变量，不动用户仓库配置）。
+
+## 3. 跳板表与下发
+
+`subsecond_types::JumpTable` 只要四个字段：
+
+```rust
+lib: PathBuf,          // 补丁 DLL
+map: AddressMap,       // 旧进程里的地址 → 新 DLL 里的 RVA
+aslr_reference: u64,   // 旧 exe 的 main 地址
+new_base_address: u64, // 新 DLL 的 main RVA
+```
+
+生成方式（Windows，照 `create_windows_jump_table`）：读两个 PDB（exe 的、patch 的），
+按符号名 join，产 `map`。这一段是 dx 那 1655 行里最干净的部分，约 60 行可复现。
+
+下发协议目前是我们自己的：`rgpui` 侧 `connect_at(endpoint)` 已支持任意 `host:port`，
+所以可以**完全不用 dx 的 `/_dioxus` 协议**——自己定一个最简 JSON：
+
+```json
+{"type":"patch","lib":"C:/.../patch-123.dll","map":[[1234,5678],...],"aslr_reference":140700000,"new_base_address":8192}
+```
+
+应用侧收到后调 `subsecond::apply_patch`，再 `invalidate` 整窗重绘。
+
+## 4. 分阶段与验证方式
+
+每一步都必须能自证，否则不做。
+
+| 阶段 | 内容 | 自证方式 |
+|---|---|---|
+| **S1** | 胖构建 + PDB 符号表（`crates/rgpui-dev` 的 `build` / `symbols`） | 打印符号数、`main` 的 RVA、`Render::render` 这类热点函数能被找到 |
+| **S2** | 链接 shim：fat 模式抓参数，patch 模式产出 DLL | 同一个 app 能产出 `.dll` + `.pdb`，`dumpbin` 级别信息（或 `object` crate）能看到函数符号 |
+| **S3** | stub.o：未定义符号 → 绝对地址 | DLL 能 `LoadLibrary` 成功，且不引入第二份 std |
+| **S4** | 跳板表 + 自建 devserver + 应用侧 apply | 改 `const VERSION` 保存 → 窗口文字变化，且日志无 panic |
+| **S5** | 收编 `rgpui-hot-guard dev` 的预检/重启逻辑，删掉对 dx 的 spawn | 卸载 dx 后 `rgpui-dev` 仍能完成一次补丁 |
+
+S1/S2 可以先做，S3 是真正的工作量。
+
+## 5. 已知坑（都是踩过的）
+
+- **`dx tools hotpatch` 在 Windows 不可用**：它内部 `select_linker()` 在 msvc 下返回 rustup 的
+  `lld-link`，却仍按 `link.exe` 语法传 `/DLL /EXPORT:main /PDBALTPATH:…`，报 `undefined symbol: main`。
+  自研时**直接用 `link.exe`**，别用 lld-link。
+- 删掉 `.cargo/config.toml` 里的 `linker = "rust-lld"` 会让 dx 的 Fat 构建 LNK1104 失败（cargo build 却能过）。
+  自研 CLI 走 shim 后不再受这个配置影响。
+- 补丁 DLL 加载后如果「界面不变但进程没崩」，多半是**符号绑定到了 DLL 自己的副本**而不是运行进程（S3 没做对）。
+- `debug = 0` 的 profile 仍然产出 PDB（msvc 的 publics-only），否则 `pdb` 解析拿不到符号。
+- 补丁只能改函数体和 `const` 的值；改结构必须重建（见 `hot-reload.md` P6）。
+
+## 6. 不做的事
+
+- 不复刻 dx 的 wasm / Android / iOS 分支——先在 Windows 桌面跑通。
+- 不实现 hot-**reload**（CSS/asset 那种），只做 Rust 函数级 hot-patch。
+- 不 vendor `dioxus-cli`（无 lib target，1655+2212+1409 行且强绑 dioxus 配置体系）。

@@ -5,6 +5,7 @@
   `rgpui-book/`（11 章教程，含 `10-component-picker.md` 组件速查；由 `.github/workflows/docs.yml` 发布到 GitHub Pages）、`web-dom-backend-usage.md`（Web DOM 后端用法指南）、
   `retained-mode.md`（保留模式：实验分支的行为变化、实测收益与应用层契约）、
   `hot-reload.md`（框架级热更新：用法、实测数据、优势/边界、已知问题与优化候选）、
+  `own-cli.md`（自研 CLI 替代 dx 的实现蓝图：五环节拆解、链接 shim 技巧、分阶段验证方式）、
   `utf8-slice-safety.md`（UTF-8 切片安全：中文 panic 事故与规范）、
   `editor-input-guide.md`（`Input` 与 `EditorInput` 使用指南：各自适用场景、区别与选用）、
   `migration-guide-from-rgpui-component.md`（旧 `rgpui-component` / `rgpui-tokio` / `rgpui-ui` 用户迁移指南）、

@@ -5,6 +5,7 @@ members = [
     "crates/rgpui",
     "crates/rgpui-3d",
     "crates/rgpui-character",
+    "crates/rgpui-dev",
     "crates/rgpui-dom",
     "crates/rgpui-hot-guard",
     "crates/rgpui-linux",
