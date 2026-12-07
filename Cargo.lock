@@ -6653,8 +6653,10 @@ dependencies = [
  "anyhow",
  "object 0.39.1",
  "pdb",
+ "rgpui-hot-guard",
  "serde",
  "serde_json",
+ "toml 1.2.2+spec-1.1.0",
  "tungstenite",
 ]
 

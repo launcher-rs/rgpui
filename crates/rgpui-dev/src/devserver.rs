@@ -115,6 +115,17 @@ impl Server {
             .find(|client| client.is_patchable())
     }
 
+    /// 主动忘掉某个 pid 的连接（应用被杀后写线程可能还阻塞在 channel 上，
+    /// 要等下一次 send 失败才会摘除；重启时不能等那一下）。
+    pub fn forget(&self, pid: u32) -> usize {
+        let Ok(mut clients) = self.clients.lock() else {
+            return 0;
+        };
+        let before = clients.len();
+        clients.retain(|_, client| client.info.pid != Some(pid));
+        before - clients.len()
+    }
+
     /// 给指定 pid 下发一段文本；`None` 表示发给所有已连接客户端。
     ///
     /// 返回真的写进去了几个连接。写的失败会在对应连接线程里触发摘除。

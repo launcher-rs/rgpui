@@ -130,7 +130,7 @@ new_base_address: u64, // 新 DLL 的 main RVA
 | **S2** ✅ | 链接 shim：fat 模式抓参数，patch 模式产出 DLL | 同一个 app 能产出 `.dll` + `.pdb`，符号可枚举 |
 | **S3** ✅ | stub.o：未定义符号 → 绝对地址（`rgpui-dev patch`） | 补丁 DLL 能链出来，且不带第二份 std |
 | **S4** ✅ | 跳板表 + 自建 devserver + 应用侧 apply（`rgpui-dev serve`） | 改 `const VERSION` 保存 → 窗口文字变化，且日志无 panic（见 §4.3） |
-| **S5** ⏳ | 收编 `rgpui-hot-guard` 的结构判定与自动重启 | `serve` 已不依赖 dx；但结构改动目前只打印补丁失败，还没自动重启 |
+| **S5** ✅ | 收编 `rgpui-hot-guard` 的结构判定与自动重启 | 保存时打印判定；结构改动杀进程树、重胖构建、起新基线并重连（见 §4.4） |
 
 ### 4.1 S2 实测：为什么会产出 28 MB 的「补丁」
 
@@ -201,6 +201,23 @@ CARGO_TARGET_DIR=../rgpui/target \
 rgpui-dev symbols --exe .rgpui/patch.dll --pdb .rgpui/patch.pdb --filter main
 rgpui-dev jump --patch .rgpui/patch.dll --exe .rgpui/app.exe
 ```
+
+### 4.4 S5 实测：结构改动自动重启（2026-12-07）
+
+同一条 `serve` 命令里连续三次保存：
+
+1. `VERSION 13 → 14`：判定「只改内容」→ thin 补丁，569 条跳板，进程不变；
+2. 新增 `const EXTRA`：日志 `↻ 常量 EXTRA：新增（要重建，实体状态会丢）`，
+   杀进程树 → 重新胖构建 → 新基线 `app.exe` → 新 pid 连接（`15328 → 10076`）；
+3. 重启后再改 `VERSION 13 → 14`：补丁照常装载、跳板改写 8 处、进程仍存活。
+
+两个实现细节：
+
+- 判定复用 `rgpui-hot-guard` 的 `analyze` / `diff`（syn 结构/内容双指纹），
+  只给「函数体/常量值」出补丁；解析失败（编辑中间态）就跳过这次 tick。
+- 重启时主动 `Server::forget(old_pid)`：被杀客户端的写线程还阻塞在 channel 上，
+  要等下一次 send 失败才摘除；不 forget 的话「等新连接」会立刻命中旧记录，
+  下发到已死进程（实测出现过一次，已修）。
 
 ## 5. 已知坑（都是踩过的）
 

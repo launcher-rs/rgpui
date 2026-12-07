@@ -18,18 +18,20 @@
 //! PDB；cargo 之后怎么重写 `target/` 里的 exe 都跟运行中的进程无关。副作用是基线布局
 //! 从此固定，跳板表里的旧 RVA 一直有效——这正是我们想要的。
 //!
-//! # 还没做的（下一步）
+//! # 结构改动怎么办
 //!
-//! - 判定「结构改动 → 重启」：现在任何改动都尝试打补丁，链接/装载失败会打印出来但不重启。
-//!   收编 `rgpui-hot-guard` 的指纹判定后，改签名/字段会走「杀进程重起」，而不是送到
-//!   应用里在 `view type must match` 上 abort。
+//! 保存时用 `rgpui-hot-guard` 的 syn 双指纹判定：只有函数体/常量值变化才出补丁；
+//! 新增/删除条目、改签名/字段/`static` 走「杀进程树 → 重新胖构建 → 起新基线」。
+//! 这样不会把结构改动送进应用、在 `view type must match` 上 abort（P6）。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use rgpui_hot_guard::{Analysis, Report, analyze, diff};
 
 use crate::devserver::{ClientInfo, Server};
 use crate::jump;
@@ -57,12 +59,14 @@ pub fn run(opts: Options) -> Result<()> {
     let state = root.join(".rgpui");
     std::fs::create_dir_all(&state).with_context(|| format!("建不了 {}", state.display()))?;
 
+    preflight(&opts, &root);
+
     // 先起服务再起应用：应用的 connect() 只探测一次，服务没起来就直接放弃了。
     let bind: SocketAddr = SocketAddr::from(([127, 0, 0, 1], opts.port));
     let server = Server::start(bind)?;
     println!("[serve] devserver 监听 ws://{}/_dioxus", server.addr());
 
-    let (baseline_exe, _) = prepare_baseline(&opts, &state)?;
+    let (baseline_exe, _) = prepare_baseline(&opts, &state, false)?;
     println!("[serve] 基线：{}", baseline_exe.display());
 
     let mut app = if opts.no_spawn {
@@ -72,7 +76,7 @@ pub fn run(opts: Options) -> Result<()> {
     };
 
     println!("[serve] 等应用连接（它需要调 rgpui::hot_reload::connect()）……");
-    let client = wait_for_client(&server, &mut app, Duration::from_secs(120));
+    let client = wait_for_client(&server, &mut app, Duration::from_secs(120), None);
     match client {
         Some(client) => println!("[serve] 已接上：{}", client.summary()),
         None => eprintln!(
@@ -87,9 +91,11 @@ pub fn run(opts: Options) -> Result<()> {
         opts.src.clone()
     };
     let mut watcher = Watcher::new(dirs.clone())?;
+    let mut fingerprints = fingerprint_baseline(&dirs);
     println!(
-        "[serve] 盯 {} 个目录：{}",
+        "[serve] 盯 {} 个目录（{} 个源码文件）：{}",
         dirs.len(),
+        fingerprints.len(),
         dirs.iter()
             .map(|dir| dir.display().to_string())
             .collect::<Vec<_>>()
@@ -123,6 +129,40 @@ pub fn run(opts: Options) -> Result<()> {
         }
 
         println!("\n[serve] 检测到改动：{}", watch::describe(&changed));
+        let mut report = Report::default();
+        for path in &changed {
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(path) else {
+                continue; // 编辑器写到一半，下次 tick 再看
+            };
+            let Ok(new) = analyze(&source) else {
+                continue; // 语法中间态（比如刚打了半个括号）
+            };
+            let old = fingerprints
+                .entry(path.clone())
+                .or_insert_with(|| analyze("").expect("空源码可解析"));
+            merge_report(&mut report, diff(old, &new));
+            *old = new;
+        }
+        if report.needs_restart() {
+            for change in &report.structural {
+                println!(
+                    "  ↻ {}：{}（要重建，实体状态会丢）",
+                    change.slot.display(),
+                    change.verb
+                );
+            }
+            if let Err(error) = restart_app(&opts, &state, &server, &root, &mut app) {
+                eprintln!("[serve] 重启失败：{error:#}");
+            }
+            continue;
+        }
+        if report.is_silent() {
+            println!("[serve] 内容没变，跳过（多半是编辑器保存时的临时写入）");
+            continue;
+        }
         let Some(client) = server.patchable() else {
             eprintln!("[serve] 跳过：没有可补丁的应用（未连接，或 aslr_reference 为 0）");
             continue;
@@ -137,11 +177,14 @@ pub fn run(opts: Options) -> Result<()> {
 /// 把「运行中的那份 exe/pdb」定下来。
 ///
 /// 给了 `--exe` 就直接复制它；否则先跑一次胖构建。
-fn prepare_baseline(opts: &Options, state: &Path) -> Result<(PathBuf, PathBuf)> {
+fn prepare_baseline(opts: &Options, state: &Path, force_build: bool) -> Result<(PathBuf, PathBuf)> {
     let source = match &opts.exe {
-        Some(exe) => exe.clone(),
-        None => {
-            println!("[serve] 首次胖构建（抓链接参数，之后复用）……");
+        Some(exe) if !force_build => exe.clone(),
+        _ => {
+            println!(
+                "[serve] {}胖构建（抓链接参数，之后复用）……",
+                if force_build { "重新" } else { "首次" }
+            );
             let probe = shim::probe(&probe_options(opts))?;
             let main = probe
                 .main_link(opts.bin.as_deref())
@@ -184,10 +227,14 @@ fn wait_for_client(
     server: &Server,
     app: &mut Option<Child>,
     timeout: Duration,
+    exclude_pid: Option<u32>,
 ) -> Option<ClientInfo> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Some(client) = server.patchable() {
+        if let Some(client) = server
+            .patchable()
+            .filter(|client| client.pid != exclude_pid)
+        {
             return Some(client);
         }
         if let Some(child) = app.as_mut()
@@ -198,6 +245,111 @@ fn wait_for_client(
         std::thread::sleep(Duration::from_millis(100));
     }
     None
+}
+
+/// 启动前给几句人话预检。只警告不拦：有些项目故意不用标准 profile 名。
+fn preflight(opts: &Options, root: &Path) {
+    let manifest = root.join("Cargo.toml");
+    let Ok(text) = std::fs::read_to_string(&manifest) else {
+        eprintln!("[preflight] 读不了 {}，跳过清单检查", manifest.display());
+        return;
+    };
+    let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(&text) else {
+        eprintln!("[preflight] {} 解析失败，跳过清单检查", manifest.display());
+        return;
+    };
+
+    match table
+        .get("profile")
+        .and_then(|profiles| profiles.get(&opts.profile))
+        .and_then(|profile| profile.get("inherits"))
+        .and_then(toml::Value::as_str)
+    {
+        Some("dev") => {}
+        other => eprintln!(
+            "[preflight] [profile.{}] 的 inherits = {other:?}，不是 dev；\n\
+             \x20 热补丁埋点依赖 debug_assertions，构建出来可能收不到补丁",
+            opts.profile
+        ),
+    }
+
+    let forwarded = table
+        .get("features")
+        .and_then(|features| features.get("hot-reload"))
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .any(|item| item == "rgpui/hot-reload" || item.ends_with("/hot-reload"))
+        })
+        .unwrap_or(false);
+    if !forwarded {
+        eprintln!(
+            "[preflight] [features] hot-reload 没转发给 rgpui；\n\
+             \x20 应用里 #![cfg(feature = \"hot-reload\")] 的埋点全部是空实现"
+        );
+    }
+
+    // exe 导出 main 是 subsecond 的运行时基准，早发现胜过等应用连上来才发现。
+    if let Some(exe) = &opts.exe
+        && let Err(error) = jump::main_export_rva(exe)
+    {
+        eprintln!("[preflight] {}: {error}", exe.display());
+    }
+}
+
+/// 建一份「当前源码的结构指纹」，之后每次改动只跟它比增量。
+fn fingerprint_baseline(dirs: &[PathBuf]) -> HashMap<PathBuf, Analysis> {
+    watch::rust_files(dirs)
+        .into_iter()
+        .filter_map(|path| {
+            let source = std::fs::read_to_string(&path).ok()?;
+            let analysis = analyze(&source).ok()?;
+            Some((path, analysis))
+        })
+        .collect()
+}
+
+fn merge_report(into: &mut Report, more: Report) {
+    into.structural.extend(more.structural);
+    into.bodies.extend(more.bodies);
+}
+
+/// 结构改动：杀掉进程树 → 重新胖构建新基线 → 起新应用 → 等它连上来。
+///
+/// 不能只发补丁：新增/删除条目和改签名会改内存布局，应用侧在
+/// `view type must match` 上 panic（P6）；也不能原地覆盖运行中的 exe（Windows 锁文件）。
+fn restart_app(
+    opts: &Options,
+    state: &Path,
+    server: &Server,
+    root: &Path,
+    app: &mut Option<Child>,
+) -> Result<()> {
+    let old_pid = app.as_ref().map(|child| child.id());
+    if let Some(child) = app.as_mut() {
+        if cfg!(windows) {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &child.id().to_string()])
+                .output();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    *app = None;
+    if let Some(pid) = old_pid {
+        server.forget(pid);
+    }
+
+    let (exe, _) = prepare_baseline(opts, state, true)?;
+    println!("[serve] 新基线：{}", exe.display());
+    *app = Some(spawn_app(&exe, server, root)?);
+    match wait_for_client(server, app, Duration::from_secs(120), old_pid) {
+        Some(client) => println!("[serve] 已重启并接上：{}", client.summary()),
+        None => eprintln!("[serve] 重启后 120 秒没等到应用连接"),
+    }
+    Ok(())
 }
 
 fn probe_options(opts: &Options) -> shim::ProbeOptions {

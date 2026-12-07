@@ -25,6 +25,10 @@ object = { version = "0.39", features = ["write"] }
 serde = { workspace = true, features = ["derive"] }
 # 自建 devserver 的 WebSocket 服务端（只用到握手 + 写帧，不需要异步运行时）
 tungstenite = "0.28"
+# 编辑守卫的 syn 结构/内容双指纹：判定「能补丁」还是「必须重启」
+rgpui-hot-guard = { path = "../rgpui-hot-guard" }
+# 启动预检：读项目 Cargo.toml 的 profile / feature 转发
+toml.workspace = true
 
 [lints]
 workspace = true

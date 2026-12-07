@@ -99,6 +99,16 @@ fn collect(dir: &Path, out: &mut BTreeMap<PathBuf, SystemTime>) {
     }
 }
 
+/// 当前所有 `.rs` 文件（守卫建指纹基线用）。
+pub fn rust_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = scan(dirs)
+        .into_keys()
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    files.sort();
+    files
+}
+
 /// 给用户看的一句话：最多列 3 个文件名。
 pub fn describe(changed: &[PathBuf]) -> String {
     let names: Vec<String> = changed
