@@ -3468,14 +3468,18 @@ impl Window {
         // 按“当前帧是否有获焦的文字输入处理器”做状态切换，而不只看焦点路径变化：
         // 页面切换/控件卸载时焦点路径可能以意外方式变化，状态式判断更稳；同时用
         // `soft_keyboard_visible` 去重，避免每帧重复 JNI 调用。
+        // 焦点路径变化但仍在文字输入上（如切换输入框）时也要重新 show，
+        // 覆盖系统返回键收起键盘后再次点选输入框的场景。
         let wants_keyboard = !current_focus_path.is_empty() && has_input_handler;
-        if wants_keyboard != self.soft_keyboard_visible {
-            if wants_keyboard {
+        if wants_keyboard {
+            let focus_changed = previous_focus_path != current_focus_path;
+            if !self.soft_keyboard_visible || focus_changed {
                 self.platform_window.show_soft_keyboard();
-            } else {
-                self.platform_window.hide_soft_keyboard();
+                self.soft_keyboard_visible = true;
             }
-            self.soft_keyboard_visible = wants_keyboard;
+        } else if self.soft_keyboard_visible {
+            self.platform_window.hide_soft_keyboard();
+            self.soft_keyboard_visible = false;
         }
         let mut focus_before_listeners = self.focus;
 
