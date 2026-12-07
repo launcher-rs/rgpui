@@ -301,6 +301,8 @@ pub unsafe extern "C" fn Java_launcher_rgpui_RgpuiInputActivity_nativeKeyboardHe
         0.0
     };
     super::set_keyboard_height(height);
+    // 软键盘显隐会改变可用内容高度：触发一次 resize 让布局重算。
+    WINDOW_RESIZED_PENDING.store(true, Ordering::Relaxed);
 }
 
 /// BACK 键 DOWN 已处理标记（配对的 UP 沿用决定，防收键盘顺带退出）。
@@ -544,6 +546,10 @@ fn drain_pending_lifecycle(app: &AndroidApp) {
         if let Some(platform) = locked_platform() {
             if let Some(window) = platform.primary_window() {
                 window.handle_resize();
+                // 键盘显隐不改变物理尺寸，handle_resize 可能早退；补发一次尺寸回调，
+                // 让框架按新的 content_size（扣除键盘高度）重算布局。
+                window.notify_resize();
+                frame_source::schedule_frame();
                 let rect = app.content_rect();
                 window.update_safe_area_from_content_rect(
                     rect.left,

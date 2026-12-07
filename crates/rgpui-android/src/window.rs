@@ -293,7 +293,8 @@ impl AndroidWindow {
 
     /// 触发尺寸回调（存量尺寸重发一遍，供 surface 重建后对齐布局；仅真机）。
     #[cfg(target_os = "android")]
-    fn notify_resize(&self) {
+    /// 重发尺寸回调（物理尺寸变化或键盘显隐导致可用内容高度变化时使用）。
+    pub(crate) fn notify_resize(&self) {
         let (width, height, scale) = {
             let state = self.state.lock();
             (state.width, state.height, state.scale_factor)
@@ -996,7 +997,14 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        self.bounds().size
+        let mut size = self.bounds().size;
+        // 软键盘弹出时缩小可用内容高度，避免底部输入框被键盘遮挡。
+        let keyboard = crate::keyboard_height();
+        if keyboard > 0.0 {
+            let adjusted = f32::from(size.height) - keyboard;
+            size.height = px(adjusted.max(0.0));
+        }
+        size
     }
 
     fn resize(&mut self, _size: Size<Pixels>) {
@@ -1265,20 +1273,21 @@ impl PlatformWindow for AndroidPlatformWindow {
                 unsafe { std::mem::transmute(callback) };
             let send_callback = Arc::new(Mutex::new(send_callback));
             self.window.on_resize(Box::new(move |device_size, scale| {
+                let logical_w = device_size.width.0 as f32 / scale;
+                let mut logical_h = device_size.height.0 as f32 / scale;
+                // 软键盘占用底部区域：缩小逻辑高度，让输入框布局到键盘上方。
+                let keyboard = crate::keyboard_height();
+                if keyboard > 0.0 {
+                    logical_h = (logical_h - keyboard).max(0.0);
+                }
                 log::info!(
-                    "resize 回调：设备 {}×{} scale={scale} → 逻辑 {}×{}",
+                    "resize 回调：设备 {}×{} scale={scale} → 逻辑 {}×{}（键盘 {keyboard}dp）",
                     device_size.width.0,
                     device_size.height.0,
-                    device_size.width.0 as f32 / scale,
-                    device_size.height.0 as f32 / scale,
+                    logical_w,
+                    logical_h,
                 );
-                send_callback.lock()(
-                    size(
-                        px(device_size.width.0 as f32 / scale),
-                        px(device_size.height.0 as f32 / scale),
-                    ),
-                    scale,
-                );
+                send_callback.lock()(size(px(logical_w), px(logical_h)), scale);
             }));
         }
         #[cfg(not(target_os = "android"))]
