@@ -14,6 +14,11 @@
 #   - 只改应用 bin（tip crate）里 Render::render 的函数体；改类型/签名/静态变量需重启
 #
 # 启动后编辑并保存 bin 源码，dx 会增量编译并下发函数级补丁，窗口与实体状态不重建。
+#
+# 想提前知道「这次保存能不能出补丁」，另开一个终端跑编辑守卫：
+#   cargo run -q -p rgpui-hot-guard -- --src examples/showcase/src
+# 改签名/字段/static/增删条目时它会直接说「不能热补丁，按 r 重建」，
+# 否则 dx 会照样发补丁，然后应用在 view type must match 上 panic 退出。
 
 set -euo pipefail
 

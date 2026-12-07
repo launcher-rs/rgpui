@@ -6661,6 +6661,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgpui-hot-guard"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "rgpui-linux"
 version = "1.9.0"
 dependencies = [

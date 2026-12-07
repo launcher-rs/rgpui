@@ -135,6 +135,32 @@ dx serve --hot-patch --platform server --open false \
 
 没有这一行 → feature 没转发、dx 没注入环境变量，或端口不通。
 
+### 3.6 另开一个终端：编辑守卫
+
+「这次保存到底能不能出补丁」不用猜，也别靠翻日志倒推：
+
+```bash
+# 终端 A
+bash scripts/rgpui-dev.sh form_gallery
+# 终端 B（只读文件、只打印，随时可关）
+cargo run -q -p rgpui-hot-guard -- --src examples/showcase/src
+```
+
+守卫用 `syn` 解析保存前后的 AST，按条目名比对「结构指纹」（签名、字段、泛型、属性、`static`）
+和「内容指纹」（函数体、`const` 的值、trait 默认实现）：
+
+| 你改了什么 | 守卫输出 | 实际发生 |
+|---|---|---|
+| 函数体、`const` 的值 | `✅ 只改了函数体或常量值 → 会出热补丁` | 几秒后 `热补丁已装载`，实体状态不丢 |
+| 签名、结构体字段、`static`、增删条目 | `⚠️ 这次改动不能热补丁` + 具体是哪一条 | dx **仍然**发补丁，装载后应用 panic 退出（见 P6） |
+| 注释、空行、格式化 | 不打印 | 出补丁但界面无变化 |
+
+`const` 的**值**算内容而不是结构，是刻意的：`const VERSION: u32 = 6` 改成 7 会被内联进函数体，
+这是目前最可靠的补丁自检方式；把它算成结构，守卫就会对唯一可靠的验证路径天天误报。
+
+判定是启发式的，最终以 dx 日志里的 `热补丁已装载` 为准。`--once` 只做一次基线扫描并打印
+「几个文件、几个条目」，用来确认目录盯对了（`examples/showcase/src` 是 8 个文件 / 1633 个条目）。
+
 ## 4. 实测数据
 
 ### 4.1 开发期：热更新 vs 不热更新
@@ -228,10 +254,32 @@ dx 会把每次内容变化都当成一轮补丁，各 6~7s 且**串行**处理�
 现状：dx 侧没有忽略规则可配；缓解手段只有关掉编辑器的 formatOnSave、避免连按保存。
 dx 对「内容相同、只改 mtime」的写入会按内容判重跳过，`touch` 不会触发补丁。
 
-### P6 没有编辑守卫，改了不该改的东西会静默失效 —— ❌ 未解
+### P6 改结构体会 panic 退出，而且不会被自动重建 —— ✅ 已解（编辑守卫）
 
-改类型、结构体字段、函数签名、`static`、新增函数/模块、跨 crate 调用，都不会生效，而且**没有报错**。
-表现为「保存了、日志说装载了、界面没变」。目前只能靠文档约定，见 §9 优化候选第 1 条。
+热补丁只能替换函数体。改签名、结构体字段、`static`、新增/删除条目时，dx **不会**退化成全量重建，
+而是照旧把补丁发下来；补丁装载成功，紧接着应用在内置的类型断言上 panic：
+
+```text
+ 67.83s  ERROR [rgpui-hot] 热补丁已装载
+ 67.83s  ERROR thread 'main' panicked at crates/rgpui/src/view.rs:22:19: view type must match
+ 67.95s  ERROR thread caused non-unwinding panic. aborting.
+ 68.26s  ERROR Application [server] exited with error: exit code: 0xc0000409
+```
+
+`dx serve` 自己还活着，只有应用死了，得按 `r` 重建。「给结构体加一个字段、顺手补一句初始化」
+这种最普通的重构就会命中——比原先记录的「静默失效」更严重。
+
+现在由 `rgpui-hot-guard` 在保存时提前说清（§3.6）：结构指纹变了就指出是哪一条，并提示按 `r`。
+实测对照（`rgpui_ceshi`，dx 0.8.0-alpha.4，同一个进程里连续两次保存）：
+
+| 保存内容 | 守卫 | dx 实际 |
+|---|---|---|
+| `const VERSION: u32` 9 → 10 | ✅ 会出热补丁 | `Hot-patching: src\main.rs took 8108ms` → `热补丁已装载` → `已请求整窗重绘` |
+| `struct HotTest` 加 `touched: bool`（含初始化） | ⚠️ 改字段/变体：结构体 HotTest | `took 9498ms` → 装载 → `view type must match` → abort 退出 |
+
+一次改动拆成两次保存（先加字段、再补初始化）时，第二次的判定是「只改了 `HotTest::new` 的函数体 → 会出补丁」，
+这句在语义上没错（重建后确实可补丁），但读者容易误会；守卫会在 20 秒内附一句
+「N 秒前那次保存触发了重启，dx 可能还在重建」。
 
 ### P7 单轮补丁 6~7s 是 dx 侧固定成本 —— ❌ 未解
 
@@ -305,7 +353,8 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 
 ## 7. 硬边界（不是 bug，是方案本身）
 
-- 只有**函数体**能改。
+- 只有**函数体**和 `const` 的值能改。改签名 / 字段 / `static` / 增删条目，dx 照样会发补丁，
+  后果是补丁装载后应用 panic 退出（P6），必须重建。
 - 只有**tip crate** 能改。
 - 状态必须放 `Entity`，不能放 `static` 或自建缓存视图结构，否则补丁后内存布局对不上。
 - 发布构建（`--release`）与未开 feature 的构建，整条链路是空实现（实测差异见 §4.2）。
@@ -318,9 +367,8 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 
 ## 9. 候选优化（按收益/成本排序）
 
-1. **编辑守卫（收益最高）**：保存时用 `syn` 解析新旧源码，比对签名、类型、`static`、trait impl，
-   命中 P6 的禁区就在 dx 编译前拦下并打印「这项改动需要重启」。能消灭最难受的一类静默失效，
-   工作量集中在一个「diff 两个 AST 的声明层」的工具上。
+1. ~~**编辑守卫**~~ —— ✅ 已实现：`crates/rgpui-hot-guard`（`syn` 解析 + 结构/内容双指纹，
+   见 §3.6 与 P6）。还能继续做的是「把判定接进启动器，命中禁区时只重建一次而不是发坏补丁」。
 2. **补丁合并 / 去抖**：在 dx 之外加一层，把短时间内的多次内容变化合成一次补丁，
    直接消掉 P5 的多轮串行。若 dx 侧改动受限，可以在本地 wrapper 里做。
 3. **macOS / Linux 的重绘钩子**：在 `rgpui-macos` / `rgpui-linux` 里照 `platform.rs` 的写法注册
@@ -350,6 +398,8 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 | `未发现需要修复的栈探测跳板` | 补丁函数栈帧都 < 4KB，正常 | 无需处理 |
 | `栈探测跳板已改写 N 处` | 正常 | N 为 0 以外都说明有 >4KB 函数被补丁 |
 | 补丁后立即崩溃（无 panic 文本） | 疑似 P1 类问题复发 | 检查是否新平台/新序言形态 |
+| `panicked at … view type must match` | 改了类型/字段/`static`（P6） | 按 `r` 重建；先跑 `rgpui-hot-guard` 预判 |
+| `Application [server] exited … 0xc0000409` | 同上，panic 无法展开被 abort | 同上 |
 | `补丁装载失败：…` | `apply_patch` 返回错误 | 多为跳板表与当前进程不匹配，重启 |
 | 连续多条 `took …ms` | 一次编辑触发多轮（P5） | 关 formatOnSave，别连按保存 |
 
@@ -364,4 +414,5 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 | feature 定义 | `crates/rgpui/Cargo.toml`（`hot-reload = ["dep:subsecond", "dep:dioxus-devtools"]`） |
 | 专用 profile | 根 `Cargo.toml`（`[profile.rgpui-hot]`） |
 | 启动脚本 | `scripts/rgpui-dev.sh` |
+| 编辑守卫 | `crates/rgpui-hot-guard/src/lib.rs`（结构/内容双指纹）、`src/main.rs`（轮询与提示） |
 | 独立项目样板 | `E:\code\rgpui_code\rgpui_ceshi`（仓库外，含 `run.sh`、`.cargo/config.toml`） |

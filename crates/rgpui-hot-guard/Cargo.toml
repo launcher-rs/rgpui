@@ -1,0 +1,21 @@
+[package]
+name = "rgpui-hot-guard"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "热更新编辑守卫：保存时判定这次改动能不能出补丁"
+
+[[bin]]
+name = "rgpui-hot-guard"
+path = "src/main.rs"
+
+[lib]
+name = "rgpui_hot_guard"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+syn.workspace = true
+
+[lints]
+workspace = true
