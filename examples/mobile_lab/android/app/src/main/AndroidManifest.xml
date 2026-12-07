@@ -3,17 +3,23 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- 按需增减：网络 / 通知等权限在 M3 包生态接入时再加 -->
-    <!-- <uses-permission android:name="android.permission.INTERNET" /> -->
-    <!-- 振动器（普通权限，声明即授）：cx.vibrate 用 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 振动器（普通权限，声明即授）。 -->
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- Android 13+ 通知权限（cx.show_notification 触发） -->
+    <!-- Android 13+ 通知权限。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 麦克风/定位/媒体读取（用于权限演示；相机权限不要声明，否则会拦截 ACTION_IMAGE_CAPTURE 委托）。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
     <application
         android:label="MobileLab"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false"
         android:supportsRtl="true"
         android:resizeableActivity="true">

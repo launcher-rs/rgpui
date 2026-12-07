@@ -223,7 +223,7 @@ impl MobileLab {
                             .text_color(rgb(0xffffff))
                             .child("剪贴板 / 文本"),
                     )
-                    .child(Input::new(&text_input).w_full())
+                    .child(Input::new(&text_input).w_full().text_color(rgb(0x111111)))
                     .child(
                         div()
                             .flex()
@@ -809,7 +809,7 @@ impl MobileLab {
                             .text_color(rgb(0xffffff))
                             .child("写入内容（用于写读探针）"),
                     )
-                    .child(Input::new(&text_input).w_full())
+                    .child(Input::new(&text_input).w_full().text_color(rgb(0x111111)))
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -939,7 +939,7 @@ impl MobileLab {
             .child(
                 div().flex().flex_col().gap(px(8.0)).p(px(12.0)).rounded(px(10.0)).bg(rgb(0x111827))
                     .child(div().text_size(px(13.0)).text_color(rgb(0xffffff)).child("链接 / 外部应用"))
-                    .child(Input::new(&url_input).w_full())
+                    .child(Input::new(&url_input).w_full().text_color(rgb(0x111111)))
                     .child(div().flex().flex_row().gap(px(8.0)).flex_wrap()
                         .child(action_button("net-open-url", "打开链接", rgb(0x2563eb), cx.listener(|this, _, _, cx| {
                             let url = this.url_input.read(cx).value().to_string();
