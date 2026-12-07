@@ -71,6 +71,18 @@ public final class RgpuiImagePicker {
             intent.setType("image/*");
         }
 
+        // 相机不可用（无相机 App / 无硬件）时给出明确提示，而不是静默"没反应"。
+        if (source == SOURCE_CAMERA
+                && intent.resolveActivity(activity.getPackageManager()) == null) {
+            android.util.Log.e("RgpuiImagePicker", "No activity handles ACTION_IMAGE_CAPTURE");
+            try {
+                android.widget.Toast.makeText(activity, "未找到可用的相机应用",
+                        android.widget.Toast.LENGTH_LONG).show();
+            } catch (Exception ignored) {
+            }
+            return null;
+        }
+
         ArrayList<String> result = launchPicker(activity, intent);
         if (captureFile != null) {
             // ACTION_IMAGE_CAPTURE + EXTRA_OUTPUT: result intent 通常无 URI，照片写入 output 文件。

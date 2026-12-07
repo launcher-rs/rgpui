@@ -119,6 +119,13 @@ fn android_main(app: android_activity::AndroidApp) {
 - `minSdk` 不在 manifest 写，在 `app/build.gradle.kts` 的 `minSdk = 26`。
 - 权限按需加（`INTERNET` 等），M1 示例零权限；M3 包生态用到时再加，
   加一个权限就要在文档里写清用途（上架审核要求）。
+- **相机拍照不要声明 `CAMERA` 权限**：`cx.prompt_for_images(ImagePickSource::Camera)`
+  走系统相机（`ACTION_IMAGE_CAPTURE` 委托拍摄）。Android 9+ 上，一旦应用在
+  manifest 声明了 `android.permission.CAMERA` 却没在运行时授予，系统会以
+  `Permission Denial ... with revoked permission android.permission.CAMERA`
+  直接拒绝拉起相机，表现为“点拍照没反应”。委托拍摄时权限由系统相机 App 自己处理，
+  删掉该声明即可；确实要用 Camera2 直出时才声明并自行申请。
+- `RgpuiPickerActivity` 启动选择器失败时会弹 Toast 说明原因，不再静默当作取消。
 
 ## 5. Gradle 工程全解
 
@@ -467,6 +474,8 @@ adb logcat -d | Select-String 'rukit|rgpui|FATAL|panic'
 | `RgpuiPermissions.java` | 权限查询/请求 JNI 桥接 |
 | `RgpuiPermissionActivity.java` | 透明 Activity，接收权限回调 |
 | `RgpuiPathPicker.java` | SAF 文档/目录选择 Activity |
+| `RgpuiImagePicker.java` | 相册多选/拍照 JNI 桥接（`content://` 落盘到缓存） |
+| `RgpuiPickerActivity.java` | 透明代理 Activity，转发 `startActivityForResult` 结果 |
 | `RgpuiNotifications.java` | 通知渠道/显示 JNI 桥接 |
 
 这些文件**由 rgpui 框架维护**，应用不应把业务逻辑写进去。

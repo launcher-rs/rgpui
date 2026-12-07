@@ -62,6 +62,14 @@ public class RgpuiPickerActivity extends Activity {
                 startActivityForResult(sPendingIntent, REQUEST_CODE);
             } catch (Exception e) {
                 android.util.Log.e("RgpuiPicker", "Failed to start picker intent", e);
+                // 把失败原因提示给用户，避免"点了没反应/像取消"的静默体验。
+                try {
+                    android.widget.Toast.makeText(
+                            this,
+                            "无法启动选择器：" + e.getLocalizedMessage(),
+                            android.widget.Toast.LENGTH_LONG).show();
+                } catch (Exception ignored) {
+                }
                 mWaitingForResult = false;
                 deliverResult(null);
                 finish();
