@@ -18,6 +18,14 @@
 //!
 //! 起来以后 `Watch` 在主循环里跟着跑，保存时直接给判定（见 [`crate::watch`]）。
 //!
+//! # 为什么本进程要替 dx 重建
+//!
+//! 判定为「不能热补丁」时，dx 仍会把补丁发下来，装载后应用在 `view type must match`
+//! 上 panic 并 abort（实测 exit code `0xc0000409`）。dx 自己有个 `r` 键能做重建，
+//! 但本进程给 dx 传了 `--interactive false`（否则 dx 的全屏 TUI 会盖掉这里的输出），
+//! 而 `dioxus-cli` 在非交互分支里 `Output::wait()` 直接 `pending()`——键盘事件一个都不读。
+//! 外面也没有开关能在构建途中撤销一次补丁，所以只能杀进程树再重起：见 [`restart_dx`]。
+//!
 //! # 为什么不自己编译补丁
 //!
 //! 补丁机器码由 dx 的补丁编译器产出（增量 cargo + 链接 dylib + 抽 jump table，
@@ -148,12 +156,14 @@ pub fn run(opts: Options) -> Result<()> {
     println!("$ dx {}", args.join(" "));
     println!(
         "冷启动会全量编译（实测数分钟）；之后每次保存只增量编译 tip crate。\n\
-         只改函数体或 const 的值才出补丁，改签名/字段/static/增删条目要重启（实测会 panic 退出）。\n"
+         只改函数体或 const 的值才出补丁；改签名/字段/static/增删条目时会自动重启 dx 重建（窗口重起、实体状态会丢）。\n"
     );
 
     let mut watch = Watch::new(src_dirs, opts.interval)?;
+    // dev 里没有人能按 r（dx 收到 --interactive false 后不读键盘），所以由本进程替它重建。
+    watch.set_auto_restart(true);
     watch.print_baseline();
-    println!("等待保存...（本进程把 stdin 原样交给 dx，r 键重建、Ctrl+C 退出都照常可用）\n");
+    println!("等待保存...（Ctrl+C 退出；判定为「不能补丁」时本进程会重启 dx 做干净重建）\n");
 
     if opts.dry_run {
         println!("--dry-run：只做预检与命令行解析，不启动 dx。");
@@ -161,8 +171,12 @@ pub fn run(opts: Options) -> Result<()> {
     }
 
     let mut child = spawn_dx(&args)?;
+    println!("dx 已启动（pid {}）\n", child.id());
     loop {
-        watch.tick()?;
+        if watch.tick()? {
+            restart_dx(&mut child, &args, &opts.addr, opts.port)?;
+            continue;
+        }
         if let Some(status) = child.try_wait()? {
             println!("\ndx 已退出（{status}），热更新会话结束");
             break;
@@ -172,8 +186,54 @@ pub fn run(opts: Options) -> Result<()> {
     Ok(())
 }
 
+/// 检测到「不能补丁」的结构性改动时，杀掉 dx 并重起一次，改走干净重建。
+///
+/// 为什么不是「让 dx 别发这次补丁」：补丁的编译与下发全在 `dioxus-cli` 内部
+/// （无 lib target，`dx tools hotpatch` 在 Windows 又选错链接器），外部没有任何
+/// 开关能在构建途中取消一次补丁。杀进程树是唯一可靠的阻断方式——顺带杀掉它
+/// 拉起的应用，于是重起的 dx 从零构建、不存在可补丁的对照镜像。
+fn restart_dx(child: &mut Child, args: &[String], addr: &str, port: u16) -> Result<()> {
+    println!("\n→ 重启 dx：这些改动发成补丁会让应用 panic 退出（view type must match → abort）");
+    crate::proc::kill_tree(child);
+    // 杀掉之后必须回收，否则句柄一直挂着。
+    let _ = child.wait();
+
+    if !wait_port_free(addr, port, Duration::from_secs(5)) {
+        println!("  ⚠️  {addr}:{port} 仍被占用，新 dx 可能绑不上；必要时 taskkill /F /IM dx.exe");
+    }
+
+    let new = spawn_dx(args)?;
+    println!(
+        "→ dx 已重启（pid {}），正在干净重建；窗口会重新起来，实体状态会丢\n",
+        new.id()
+    );
+    *child = new;
+    Ok(())
+}
+
+/// 等 devserver 端口释放；等到返回 true，超时返回 false（不阻塞重启）。
+fn wait_port_free(addr: &str, port: u16, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        let socket = format!("{addr}:{port}")
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut sockets| sockets.next());
+        let Some(socket) = socket else {
+            return true;
+        };
+        if TcpStream::connect_timeout(&socket, Duration::from_millis(200)).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 fn spawn_dx(args: &[String]) -> Result<Child> {
-    // stdin 交给用户：dx 的 r / Ctrl+C 都从终端读。
+    // stdout/stderr 直通，本进程的判定也和 dx 日志打到同一屏。
+    // stdin 保留继承只为 Ctrl+C；dx 收到 `--interactive false` 后不读键盘事件
+    // （`Output::wait()` 直接 pending），所以这里没有「按 r 重建」这回事。
     Ok(Command::new("dx")
         .args(args)
         .stdin(Stdio::inherit())

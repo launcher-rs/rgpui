@@ -35,6 +35,13 @@ pub struct Watch {
     interval: Duration,
     state: BTreeMap<PathBuf, Entry>,
     ctx: Ctx,
+    /// `dev` 模式把它设成 true：判定「不能补丁」时本进程会重启 dx，提示文案要跟着变。
+    ///
+    /// 这个开关不是风格问题：`dev` 给 dx 传了 `--interactive false`（否则 dx 的
+    /// 全屏 TUI 会盖掉守卫自己的输出），而 dx 在该模式下 `Output::wait()` 直接
+    /// `pending()`，键盘事件一个都不读——「按 r 重建」在 dev 里是**失效**的，
+    /// 只能由我们替它重建。
+    auto_restart: bool,
 }
 
 impl Watch {
@@ -50,11 +57,17 @@ impl Watch {
             dirs,
             interval,
             ctx: Ctx::default(),
+            auto_restart: false,
         })
     }
 
     pub fn interval(&self) -> Duration {
         self.interval
+    }
+
+    /// 交给 [`crate::launch`] 打开：判定为「不能补丁」时由调用方重启 dx。
+    pub fn set_auto_restart(&mut self, on: bool) {
+        self.auto_restart = on;
     }
 
     /// 打印「盯了几个目录、几个文件、几个条目」，用来确认盯对了地方。
@@ -75,12 +88,12 @@ impl Watch {
         }
     }
 
-    /// 扫一遍，把变化打印出来。
-    pub fn tick(&mut self) -> Result<()> {
+    /// 扫一遍，把变化打印出来；返回「这次变化需要整窗重建」。
+    pub fn tick(&mut self) -> Result<bool> {
         let next = scan(&self.dirs)?;
-        report(&self.state, &next, &mut self.ctx);
+        let restart = report(&self.state, &next, &mut self.ctx, self.auto_restart);
         self.state = next;
-        Ok(())
+        Ok(restart)
     }
 }
 
@@ -126,7 +139,14 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn report(before: &BTreeMap<PathBuf, Entry>, after: &BTreeMap<PathBuf, Entry>, ctx: &mut Ctx) {
+/// 打印一轮增量；返回「是否需要整窗重建」。
+fn report(
+    before: &BTreeMap<PathBuf, Entry>,
+    after: &BTreeMap<PathBuf, Entry>,
+    ctx: &mut Ctx,
+    auto_restart: bool,
+) -> bool {
+    let mut restart = false;
     for (path, new) in after {
         let Some(old) = before.get(path) else {
             println!(
@@ -135,6 +155,7 @@ fn report(before: &BTreeMap<PathBuf, Entry>, after: &BTreeMap<PathBuf, Entry>, c
                 format_args!("新增文件 {} → 需要重启", shown(path))
             );
             ctx.last_restart = Some(Instant::now());
+            restart = true;
             continue;
         };
         if old.mtime == new.mtime {
@@ -146,7 +167,7 @@ fn report(before: &BTreeMap<PathBuf, Entry>, after: &BTreeMap<PathBuf, Entry>, c
                 if report.is_silent() {
                     continue;
                 }
-                print_file_report(path, &report, ctx);
+                restart |= print_file_report(path, &report, ctx, auto_restart);
             }
             (Some(_), None) => println!(
                 "{} {}",
@@ -176,11 +197,14 @@ fn report(before: &BTreeMap<PathBuf, Entry>, after: &BTreeMap<PathBuf, Entry>, c
                 marker(false),
                 format_args!("删除文件 {} → 需要重启", shown(path))
             );
+            restart = true;
         }
     }
+    restart
 }
 
-fn print_file_report(path: &Path, report: &Report, ctx: &mut Ctx) {
+/// 打印单文件判定；返回「需要整窗重建」。
+fn print_file_report(path: &Path, report: &Report, ctx: &mut Ctx, auto_restart: bool) -> bool {
     if report.is_patchable() {
         let names = report
             .bodies
@@ -208,7 +232,7 @@ fn print_file_report(path: &Path, report: &Report, ctx: &mut Ctx) {
                 );
             }
         }
-        return;
+        return false;
     }
 
     println!(
@@ -230,9 +254,14 @@ fn print_file_report(path: &Path, report: &Report, ctx: &mut Ctx) {
     }
     println!(
         "     {}",
-        "→ 在 dx 里按 r 重建（实体状态会丢）；不重建直接跑，实测会 panic 退出（view type must match → abort）"
+        if auto_restart {
+            "→ 由本进程重启 dx 做一次干净重建（实体状态会丢）；若绕过本进程直接收补丁，实测会 panic 退出（view type must match → abort）"
+        } else {
+            "→ 需要整窗重建：dev 模式会自动重启 dx；交互模式的 dx 里可按 r（dev 为不遮自己的输出给 dx 传了 --interactive false，此时 r 无效）；不重建就收补丁会 panic 退出"
+        }
     );
     ctx.last_restart = Some(Instant::now());
+    true
 }
 
 fn marker(ok: bool) -> &'static str {
@@ -245,4 +274,64 @@ fn shown(path: &Path) -> String {
         .unwrap_or(path)
         .display()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Watch;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rgpui-guard-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        let mut file = std::fs::File::create(path).expect("创建文件");
+        file.write_all(text.as_bytes()).expect("写文件");
+        file.sync_all().expect("落盘");
+    }
+
+    /// 落盘后 mtime 必须变，否则 tick 会以为没改动；给文件系统一点时间。
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    /// 端到端验一遍「判定 → tick 返回值」的接线：dev 就是靠它决定要不要重启 dx。
+    #[test]
+    fn tick_reports_restart_only_for_structural_edits() {
+        let dir = temp_dir();
+        let file = dir.join("main.rs");
+        write(&file, "struct S { a: u32 }\nfn f() -> u32 { 1 }\n");
+
+        let mut watch = Watch::new(vec![dir.clone()], Duration::from_millis(50)).expect("建基线");
+        watch.set_auto_restart(true);
+
+        settle();
+        write(&file, "struct S { a: u32 }\nfn f() -> u32 { 2 }\n");
+        assert!(
+            !watch.tick().expect("扫第一轮"),
+            "只改函数体：不该触发重启（dx 自己发补丁）"
+        );
+
+        settle();
+        write(&file, "struct S { a: u32, b: u32 }\nfn f() -> u32 { 2 }\n");
+        assert!(
+            watch.tick().expect("扫第二轮"),
+            "改结构体字段：必须触发重启（不重启就是坏补丁 → 应用 abort）"
+        );
+
+        settle();
+        write(
+            &file,
+            "// 只是加一行注释\nstruct S { a: u32, b: u32 }\nfn f() -> u32 { 2 }\n",
+        );
+        assert!(!watch.tick().expect("扫第三轮"), "只改注释：不该触发重启");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

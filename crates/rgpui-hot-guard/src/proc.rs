@@ -105,7 +105,10 @@ fn drain_pipe(pipe: Option<Box<dyn Read + Send>>) -> mpsc::Receiver<Vec<u8>> {
 }
 
 /// 杀掉子进程及其所有后代。
-fn kill_tree(child: &mut std::process::Child) {
+///
+/// `dev` 模式也直接用它做「干净重建」：杀 dx 会连带杀掉它拉起的应用进程，
+/// 于是重启后的 dx 是从零开始构建、不存在可补丁的对照镜像。
+pub fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         // taskkill 自己理论上也可能卡（句柄异常），套一层超时兜底。

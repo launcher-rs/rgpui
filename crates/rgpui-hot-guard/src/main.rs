@@ -124,7 +124,8 @@ fn run_watch(args: Vec<String>) -> Result<()> {
     }
     println!("等待保存...\n");
     loop {
-        watch.tick()?;
+        // watch 模式下没人能替 dx 重建，判定结果只是一句提示，重启留给用户。
+        let _ = watch.tick()?;
         std::thread::sleep(watch.interval());
     }
 }

@@ -161,7 +161,7 @@ cargo run -q -p rgpui-hot-guard -- dev --bin form_gallery --package showcase
 | 你改了什么 | 守卫输出 | 实际发生 |
 |---|---|---|
 | 函数体、`const` 的值 | `✅ 只改了函数体或常量值 → 会出热补丁` | 几秒后 `热补丁已装载`，实体状态不丢 |
-| 签名、结构体字段、`static`、增删条目 | `⚠️ 这次改动不能热补丁` + 具体是哪一条 | dx **仍然**发补丁，装载后应用 panic 退出（见 P6） |
+| 签名、结构体字段、`static`、增删条目 | `⚠️ 这次改动不能热补丁` + 具体是哪一条 | `dev` 当场重启 dx 做干净重建（实测 27.7s 重起、应用自动回来）；不用 `dev` 时才是坏补丁 → panic 退出（见 P6） |
 | 注释、空行、格式化 | 不打印 | 出补丁但界面无变化 |
 
 同一条命令、同一个进程里的实测（`rgpui_ceshi`）：
@@ -172,8 +172,25 @@ cargo run -q -p rgpui-hot-guard -- dev --bin form_gallery --package showcase
 308.00s ERROR [rgpui-hot] 热补丁已装载
 ```
 
-改结构体字段时，同一终端会先出 `⚠️ 改字段/变体：结构体 HotTest`，比 dx 发补丁早 6~15 秒，
-随后就是 P6 里的 `exit code: 0xc0000409`。
+改结构体字段时，同一终端会先出 `⚠️ 改字段/变体：结构体 HotTest`，然后**当场重启 dx**：
+
+```text
+⚠️  src\main.rs → 这次改动不能热补丁（dx 照样会发补丁，但补丁和应用的内存布局对不上）：
+     · 改字段/变体：结构体 HotTest
+     → 由本进程重启 dx 做一次干净重建（实体状态会丢）…
+
+→ 重启 dx：这些改动发成补丁会让应用 panic 退出（view type must match → abort）
+→ dx 已重启（pid 18264），正在干净重建；窗口会重新起来，实体状态会丢
+
+ 30.93s  INFO Build completed successfully in 27.70s, launching app! 💫
+ 34.89s ERROR [rgpui-hot] 已连接 devserver 127.0.0.1:9913，编辑函数体保存即热更新
+```
+
+重启后的新会话照常能收补丁（继续把 `VERSION` 12 → 13：`took 7288ms` → `热补丁已装载`）。
+
+拦补丁的窗口只有 6~15 秒，而「不发这次补丁」在 dx 外部没有任何开关可用，所以手段只能是
+杀进程树再重起：`Output::wait()` 在 `--interactive false` 下直接 `pending()`，
+dx 自己那个 `r` 键在这里**收不到**（`dioxus-cli` 只在交互分支里读键盘事件）。
 
 也可以只跑守卫、和已经在跑的 `dx serve` 并排（`watch` 是默认模式）：
 
@@ -280,7 +297,7 @@ dx 会把每次内容变化都当成一轮补丁，各 6~7s 且**串行**处理�
 现状：dx 侧没有忽略规则可配；缓解手段只有关掉编辑器的 formatOnSave、避免连按保存。
 dx 对「内容相同、只改 mtime」的写入会按内容判重跳过，`touch` 不会触发补丁。
 
-### P6 改结构体会 panic 退出，而且不会被自动重建 —— ✅ 已解（编辑守卫）
+### P6 改结构体会 panic 退出 —— ✅ 已解（编辑守卫 + 自动重启）
 
 热补丁只能替换函数体。改签名、结构体字段、`static`、新增/删除条目时，dx **不会**退化成全量重建，
 而是照旧把补丁发下来；补丁装载成功，紧接着应用在内置的类型断言上 panic：
@@ -292,16 +309,20 @@ dx 对「内容相同、只改 mtime」的写入会按内容判重跳过，`touc
  68.26s  ERROR Application [server] exited with error: exit code: 0xc0000409
 ```
 
-`dx serve` 自己还活着，只有应用死了，得按 `r` 重建。「给结构体加一个字段、顺手补一句初始化」
-这种最普通的重构就会命中——比原先记录的「静默失效」更严重。
+`dx serve` 自己还活着，只有应用死了。救它的办法是重建，但 `r` 只在 dx 的**交互模式**下有效；
+`dev` 为了不让 dx 的全屏 TUI 盖掉守卫输出给 dx 传了 `--interactive false`，此时键盘事件一个都不读
+（`dioxus-cli` 的非交互分支直接 `pending()`）。所以 `dev` 改由自己动手：判定为结构改动就杀进程树、
+重起 dx，改走干净重建（§3.6）。
 
-现在由 `rgpui-hot-guard` 在保存时提前说清（§3.6）：结构指纹变了就指出是哪一条，并提示按 `r`。
-实测对照（`rgpui_ceshi`，dx 0.8.0-alpha.4，同一个进程里连续两次保存）：
+判定的价值不只是「提醒一句」，是**提前拦掉一次应用 abort**。实测对照（`rgpui_ceshi`，dx 0.8.0-alpha.4）：
 
-| 保存内容 | 守卫 | dx 实际 |
+| 保存内容 | 守卫 | dev 实际做的 |
 |---|---|---|
-| `const VERSION: u32` 9 → 10 | ✅ 会出热补丁 | `Hot-patching: src\main.rs took 8108ms` → `热补丁已装载` → `已请求整窗重绘` |
-| `struct HotTest` 加 `touched: bool`（含初始化） | ⚠️ 改字段/变体：结构体 HotTest | `took 9498ms` → 装载 → `view type must match` → abort 退出 |
+| `const VERSION: u32` 11 → 12 | ✅ 会出热补丁 | `Hot-patching: src\main.rs took 7866ms` → `热补丁已装载` → `已请求整窗重绘` |
+| `struct HotTest` 加 `touched: bool`（含初始化） | ⚠️ 改字段/变体：结构体 HotTest | 重启 dx → `Build completed in 27.70s` → 应用重新连上；日志里没有 `view type must match`、没有 `0xc0000409` |
+| 重启后再改 `VERSION` 12 → 13 | ✅ 会出热补丁 | `took 7288ms` → `热补丁已装载`（新会话照常工作） |
+
+对照：不经过 `dev` 直接让 dx 收这次结构改动，就是上面那段 `took 9498ms` → 装载 → abort 的日志。
 
 一次改动拆成两次保存（先加字段、再补初始化）时，第二次的判定是「只改了 `HotTest::new` 的函数体 → 会出补丁」，
 这句在语义上没错（重建后确实可补丁），但读者容易误会；守卫会在 20 秒内附一句
@@ -379,8 +400,8 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 
 ## 7. 硬边界（不是 bug，是方案本身）
 
-- 只有**函数体**和 `const` 的值能改。改签名 / 字段 / `static` / 增删条目，dx 照样会发补丁，
-  后果是补丁装载后应用 panic 退出（P6），必须重建。
+- 只有**函数体**和 `const` 的值能改。改签名 / 字段 / `static` / 增删条目必须整窗重建：
+  `dev` 检测到这类改动会自己重启 dx（P6），绕过它直接收补丁会让应用 panic 退出。
 - 只有**tip crate** 能改。
 - 状态必须放 `Entity`，不能放 `static` 或自建缓存视图结构，否则补丁后内存布局对不上。
 - 发布构建（`--release`）与未开 feature 的构建，整条链路是空实现（实测差异见 §4.2）。
@@ -395,23 +416,23 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 
 1. ~~**编辑守卫**~~ —— ✅ 已实现：`crates/rgpui-hot-guard`（`syn` 解析 + 结构/内容双指纹，
    见 §3.6 与 P6），并已收成一体启动器 `rgpui-hot-guard dev`（预检 + dx + 判定）。
-2. **在补丁发出前拦住它（新，收益明确）**：守卫判定结构变化时，dx 还要再花 6~15 秒才把补丁
-   编译完下发，这段窗口足够做干预——最小可行版本是当场结束这一轮 dx 的补丁构建并让它改走
-   全量重建，应用就还在跑旧代码而不是被 panic 打断。难点是「不让它变成第二次编译风暴」
-   （连续保存会反复触发），需要和 dx 的重建节奏对齐。
-2. **补丁合并 / 去抖**：在 dx 之外加一层，把短时间内的多次内容变化合成一次补丁，
+2. ~~**在补丁发出前拦住它**~~ —— ✅ 已实现：判定为结构改动时 `dev` 杀进程树并重起 dx，
+   改走干净重建（§3.6 / P6，实测 27.7s 重起、无 abort）。唯一没解决的是「成分」——
+   重启是整窗重建，不能只重建受影响的部分；连续保存会连续触发重启，目前靠
+   `RESTART_REMINDER`（20s）给第二次保存加提示来缓解。
+3. **补丁合并 / 去抖**：在 dx 之外加一层，把短时间内的多次内容变化合成一次补丁，
    直接消掉 P5 的多轮串行。若 dx 侧改动受限，可以在本地 wrapper 里做。
-3. **macOS / Linux 的重绘钩子**：在 `rgpui-macos` / `rgpui-linux` 里照 `platform.rs` 的写法注册
+4. **macOS / Linux 的重绘钩子**：在 `rgpui-macos` / `rgpui-linux` 里照 `platform.rs` 的写法注册
    `set_redraw_hook`，并在 macOS 上确认是否存在同类跳板寄存器污染。这让 P8 从「不支持」变「支持」。
-4. **补丁耗时剖析**：在 dx 的补丁管线里分段计时（cargo 增量编译 / 跳板表生成 / dylib 链接），
+5. **补丁耗时剖析**：在 dx 的补丁管线里分段计时（cargo 增量编译 / 跳板表生成 / dylib 链接），
    确认 6s 的真正分布。现在只能确定「不是链接器」。
-5. **可观测性**：把补丁编号、装载耗时、跳板改写数做成可查询状态（`hot_reload::status()`），
+6. **可观测性**：把补丁编号、装载耗时、跳板改写数做成可查询状态（`hot_reload::status()`），
    并在调试窗口角标显示当前补丁号，解决 P10「不知道跑的是哪版」。
-6. **跳板修复通用化**：把「扫描并改写不碰寄存器的间接跳转」抽成工具函数，
+7. **跳板修复通用化**：把「扫描并改写不碰寄存器的间接跳转」抽成工具函数，
    顺带覆盖 `__chkstk` 之外的序言形态（如 `sub rsp` 前的其它寄存器依赖），减少未来踩坑。
-7. **库级热更**（研究性）：把 render 的边界埋点扩展到库 crate 的公共入口，
+8. **库级热更**（研究性）：把 render 的边界埋点扩展到库 crate 的公共入口，
    让「改 rgpui 内部实现」也有机会生效，越过 P9。成本高，需先解决跨 crate 的跳板表覆盖。
-8. **绕开 dx 的补丁通道**：`connect_at` 已让应用侧与 dx 解耦（见 §3.2），剩下的只差一个
+9. **绕开 dx 的补丁通道**：`connect_at` 已让应用侧与 dx 解耦（见 §3.2），剩下的只差一个
    「把 `StructuredBuildArtifacts` 变成 `jump_table`」的编译器——目前只有 dx 内部有，
    `dx tools hotpatch` 在 Windows 上又坏着（P12）。可行的低成本做法是 spawn `dx serve`
    当子进程；成本高的做法是 vendor `build/patch.rs`（1655 行符号处理 + 桩生成）。
@@ -428,8 +449,9 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 | `未发现需要修复的栈探测跳板` | 补丁函数栈帧都 < 4KB，正常 | 无需处理 |
 | `栈探测跳板已改写 N 处` | 正常 | N 为 0 以外都说明有 >4KB 函数被补丁 |
 | 补丁后立即崩溃（无 panic 文本） | 疑似 P1 类问题复发 | 检查是否新平台/新序言形态 |
-| `panicked at … view type must match` | 改了类型/字段/`static`（P6） | 按 `r` 重建；先跑 `rgpui-hot-guard` 预判 |
+| `panicked at … view type must match` | 改了类型/字段/`static`（P6） | 用 `dev` 跑，它会在保存时自动重启；绕过 `dev` 才需要手工重建 |
 | `Application [server] exited … 0xc0000409` | 同上，panic 无法展开被 abort | 同上 |
+| `→ 重启 dx：…` / `dx 已重启（pid …）` | 结构改动的正常收尾（不是故障） | 等一次重建（实测 27s 上下），窗口会重新起来 |
 | `补丁装载失败：…` | `apply_patch` 返回错误 | 多为跳板表与当前进程不匹配，重启 |
 | 连续多条 `took …ms` | 一次编辑触发多轮（P5） | 关 formatOnSave，别连按保存 |
 
@@ -445,5 +467,5 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 | 专用 profile | 根 `Cargo.toml`（`[profile.rgpui-hot]`） |
 | 启动脚本 | `scripts/rgpui-dev.sh` |
 | 编辑守卫 | `crates/rgpui-hot-guard/src/lib.rs`（结构/内容双指纹） |
-| 守卫的两种模式 | `crates/rgpui-hot-guard/src/watch.rs`（盯目录）、`src/launch.rs`（预检 + 起 dx）、`src/proc.rs`（带超时的探测命令） |
+| 守卫的两种模式 | `crates/rgpui-hot-guard/src/watch.rs`（盯目录 + `auto_restart` 判定）、`src/launch.rs`（预检 + 起 dx + `restart_dx` 干净重建）、`src/proc.rs`（带超时的探测命令、杀进程树） |
 | 独立项目样板 | `E:\code\rgpui_code\rgpui_ceshi`（仓库外，含 `run.sh`、`.cargo/config.toml`） |

@@ -15,10 +15,11 @@
 #
 # 启动后编辑并保存 bin 源码，dx 会增量编译并下发函数级补丁，窗口与实体状态不重建。
 #
-# 想提前知道「这次保存能不能出补丁」，另开一个终端跑编辑守卫：
-#   cargo run -q -p rgpui-hot-guard -- --src examples/showcase/src
-# 改签名/字段/static/增删条目时它会直接说「不能热补丁，按 r 重建」，
-# 否则 dx 会照样发补丁，然后应用在 view type must match 上 panic 退出。
+# 想提前知道「这次保存能不能出补丁」，改用一体启动器（预检 + 起 dx + 判定 + 自动重建）：
+#   cargo run -q -p rgpui-hot-guard -- dev --package showcase --bin form_gallery
+# 它判定为结构改动（签名/字段/static/增删条目）时会自动重启 dx 做干净重建；
+# 而本脚本给 dx 传了 --interactive false，dx 在该模式下不读键盘，r 键无效，
+# 直接收补丁的话应用会在 view type must match 上 panic 退出。
 
 set -euo pipefail
 
