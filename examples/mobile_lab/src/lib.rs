@@ -1015,8 +1015,6 @@ impl Render for MobileLab {
             .overflow_hidden()
             .bg(rgb(0x0b1220))
             .text_color(rgb(0xffffff))
-            // 避免与 Android 系统状态栏/导航栏重合（简易 safe-area padding）。
-            .pt(px(28.0))
             .child(self.render_header(&window_info))
             .child(
                 div()
@@ -1067,8 +1065,7 @@ impl Render for MobileLab {
                             )),
                         ),
                 )
-                .child(nav)
-                .pb(px(28.0));
+                .child(nav);
         }
         root
     }
