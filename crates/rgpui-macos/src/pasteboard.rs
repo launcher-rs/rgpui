@@ -372,8 +372,17 @@ mod tests {
         foundation::{NSArray, NSData},
     };
     use std::ffi::c_void;
+    use std::sync::Mutex;
 
     use rgpui::{ClipboardEntry, ClipboardItem, ClipboardString, ImageFormat};
+
+    // NSPasteboard 走全局 pasteboard server，即便 unique name 在并行测试里也会串扰：
+    // 实测 test_read_external_path 读到了另一个测试的 "/some file with spaces.txt"。
+    // 这几个测试强制串行；poison 时取回 guard，不让一个 panic 拖垮后续用例。
+    static PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+    fn lock_pasteboard() -> std::sync::MutexGuard<'static, ()> {
+        PASTEBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     use super::*;
 
@@ -408,6 +417,7 @@ mod tests {
 
     #[test]
     fn test_string() {
+        let _guard = lock_pasteboard();
         let pasteboard = Pasteboard::unique();
         assert_eq!(pasteboard.read(), None);
 
@@ -442,6 +452,7 @@ mod tests {
 
     #[test]
     fn test_read_external_path() {
+        let _guard = lock_pasteboard();
         let pasteboard = Pasteboard::unique();
 
         unsafe {
@@ -472,6 +483,7 @@ mod tests {
 
     #[test]
     fn test_read_external_paths_with_spaces() {
+        let _guard = lock_pasteboard();
         let pasteboard = Pasteboard::unique();
         let paths = ["/some file with spaces.txt"];
 
@@ -491,6 +503,7 @@ mod tests {
 
     #[test]
     fn test_read_multiple_external_paths() {
+        let _guard = lock_pasteboard();
         let pasteboard = Pasteboard::unique();
         let paths = ["/file.txt", "/image.png"];
 
@@ -523,6 +536,7 @@ mod tests {
 
     #[test]
     fn test_read_image() {
+        let _guard = lock_pasteboard();
         let pasteboard = Pasteboard::unique();
 
         // 最小的有效 PNG：1x1 透明像素
