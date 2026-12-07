@@ -984,6 +984,7 @@ impl Render for MobileLab {
             LabPage::Network => self.render_network(cx).into_any_element(),
         };
 
+        let keyboard_visible = keyboard_height_dp() > 0.0;
         let nav = BottomNav::new("mobile-lab-nav")
             .items([
                 BottomNavItem::new("system", IconName::Info, "系统"),
@@ -1007,7 +1008,7 @@ impl Render for MobileLab {
                 cx.notify();
             }));
 
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .size_full()
@@ -1044,8 +1045,10 @@ impl Render for MobileLab {
                             )),
                     )
                     .child(self.render_logs()),
-            )
-            .child(
+            );
+        // 键盘弹出时隐藏底部导航/FAB，避免被键盘顶起占用空间。
+        if !keyboard_visible {
+            root = root.child(
                 div()
                     .flex()
                     .flex_row()
@@ -1059,8 +1062,10 @@ impl Render for MobileLab {
                             },
                         )),
                     ),
-            )
-            .child(nav)
+            );
+            root = root.child(nav);
+        }
+        root
     }
 }
 
