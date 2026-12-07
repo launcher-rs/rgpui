@@ -132,6 +132,8 @@ pub fn run(opts: Options) -> Result<()> {
 
         println!("\n[serve] 检测到改动：{}", watch::describe(&changed));
         let mut report = Report::default();
+        // 指纹先算不提交：链接/下发失败时保留旧指纹，下一次保存才能重试同一次改动。
+        let mut updates = Vec::new();
         for path in &changed {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
@@ -146,7 +148,7 @@ pub fn run(opts: Options) -> Result<()> {
                 .entry(path.clone())
                 .or_insert_with(|| analyze("").expect("空源码可解析"));
             merge_report(&mut report, diff(old, &new));
-            *old = new;
+            updates.push((path.clone(), new));
         }
         if report.needs_restart() {
             for change in &report.structural {
@@ -156,8 +158,9 @@ pub fn run(opts: Options) -> Result<()> {
                     change.verb
                 );
             }
-            if let Err(error) = restart_app(&opts, &state, &server, &root, &mut app) {
-                eprintln!("[serve] 重启失败：{error:#}");
+            match restart_app(&opts, &state, &server, &root, &mut app) {
+                Ok(()) => commit_fingerprints(&mut fingerprints, updates),
+                Err(error) => eprintln!("[serve] 重启失败：{error:#}（指纹保留，下次保存会重试）"),
             }
             continue;
         }
@@ -170,9 +173,19 @@ pub fn run(opts: Options) -> Result<()> {
             continue;
         };
         match rebuild_and_send(&opts, &state, &server, client) {
-            Ok(()) => {}
-            Err(error) => eprintln!("[serve] 补丁失败：{error:#}"),
+            Ok(()) => commit_fingerprints(&mut fingerprints, updates),
+            Err(error) => eprintln!("[serve] 补丁失败：{error:#}（指纹保留，下次保存会重试）"),
         }
+    }
+}
+
+/// 只有真的生效（补丁下发 / 结构重启）才推进指纹。
+fn commit_fingerprints(
+    fingerprints: &mut HashMap<PathBuf, Analysis>,
+    updates: Vec<(PathBuf, Analysis)>,
+) {
+    for (path, analysis) in updates {
+        fingerprints.insert(path, analysis);
     }
 }
 
@@ -459,8 +472,9 @@ fn payload(table: &jump::JumpTable, pid: Option<u32>) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::payload;
+    use super::{commit_fingerprints, payload};
     use crate::jump::JumpTable;
+    use rgpui_hot_guard::analyze;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -482,5 +496,23 @@ mod tests {
         assert_eq!(body["jump_table"]["lib"], "C:/x/patch.dll");
         assert_eq!(body["jump_table"]["aslr_reference"], 0x1000);
         assert_eq!(body["jump_table"]["map"]["4096"], 0x2000);
+    }
+
+    /// 回归：补丁/重启失败后指纹不能推进，否则同一份改动再保存会被当成「没变化」。
+    #[test]
+    fn failed_patch_keeps_fingerprint_for_retry() {
+        let path = PathBuf::from("src/main.rs");
+        let old = analyze("const VERSION: u32 = 13;\nfn main() {}\n").expect("旧源码可解析");
+        let new = analyze("const VERSION: u32 = 14;\nfn main() {}\n").expect("新源码可解析");
+        let mut fingerprints = std::collections::HashMap::from([(path.clone(), old)]);
+
+        // 第一次尝试失败：不提交。
+        assert!(!rgpui_hot_guard::diff(&fingerprints[&path], &new).is_silent());
+        // 下一次保存仍然看得出改动。
+        assert!(!rgpui_hot_guard::diff(&fingerprints[&path], &new).is_silent());
+
+        // 成功后提交，再比才是「没变化」。
+        commit_fingerprints(&mut fingerprints, vec![(path.clone(), new.clone())]);
+        assert!(rgpui_hot_guard::diff(&fingerprints[&path], &new).is_silent());
     }
 }

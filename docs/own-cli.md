@@ -255,6 +255,8 @@ rgpui-dev jump --patch .rgpui/patch.dll --exe .rgpui/app.exe
 - 补丁 DLL 加载后如果「界面不变但进程没崩」，多半是**符号绑定到了 DLL 自己的副本**而不是运行进程（S3 没做对）。
 - `debug = 0` 的 profile 仍然产出 PDB（msvc 的 publics-only），否则 `pdb` 解析拿不到符号。
 - 补丁只能改函数体和 `const` 的值；改结构必须重建（见 `hot-reload.md` P6）。
+- 指纹只在补丁下发或结构重启**成功后**提交：链接失败时保留旧指纹，下次保存会重试；
+  否则一次失败会让同一份改动永远被判成「没变化」。
 
 ## 6. 不做的事
 
