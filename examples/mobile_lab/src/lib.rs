@@ -131,16 +131,7 @@ impl MobileLab {
                     .child("暂无日志，点击上方按钮开始测试。"),
             );
         } else {
-            for line in self
-                .logs
-                .iter()
-                .rev()
-                .take(12)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
+            for line in self.logs.iter().cloned() {
                 col = col.child(
                     div()
                         .text_size(px(11.0))
@@ -162,9 +153,15 @@ impl MobileLab {
                 div()
                     .text_size(px(12.0))
                     .text_color(rgb(0x93c5fd))
-                    .child("日志"),
+                    .child("日志（可滚动）"),
             )
-            .child(col)
+            .child(
+                div()
+                    .id("mobile-lab-log-scroll")
+                    .max_h(px(220.0))
+                    .overflow_y_scrollbar()
+                    .child(col),
+            )
     }
 
     /// 渲染系统页。
