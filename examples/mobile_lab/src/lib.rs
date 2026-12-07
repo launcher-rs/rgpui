@@ -90,7 +90,7 @@ impl MobileLab {
     }
 
     /// 渲染顶部标题。
-    fn render_header(&self) -> impl IntoElement {
+    fn render_header(&self, window_info: &str) -> impl IntoElement {
         let platform = target_platform();
         div()
             .flex()
@@ -111,6 +111,12 @@ impl MobileLab {
                     .text_size(px(12.0))
                     .text_color(rgb(0x9ca3af))
                     .child(format!("平台: {} | 页面: {}", platform, self.page.title())),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0x6ee7b7))
+                    .child(window_info.to_string()),
             )
     }
 
@@ -254,11 +260,70 @@ impl MobileLab {
                             ))
                             .child(action_button(
                                 "sys-keyboard",
-                                "键盘",
+                                "显示键盘",
                                 rgb(0x7c3aed),
                                 cx.listener(|this, _, _, cx| {
                                     show_keyboard();
                                     this.log("已请求显示软键盘（移动端）", cx);
+                                }),
+                            ))
+                            .child(action_button(
+                                "sys-hide-keyboard",
+                                "收起键盘",
+                                rgb(0x6b7280),
+                                cx.listener(|this, _, _, cx| {
+                                    hide_keyboard();
+                                    this.log("已请求收起软键盘（移动端）", cx);
+                                }),
+                            ))
+                            .child(action_button(
+                                "sys-kbd-height",
+                                "键盘高度",
+                                rgb(0x0f766e),
+                                cx.listener(|this, _, _, cx| {
+                                    let h = keyboard_height_dp();
+                                    this.log(format!("keyboard_height={h:.1}dp"), cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .flex_wrap()
+                            .child(action_button(
+                                "sys-appearance",
+                                "外观/路径",
+                                rgb(0x334155),
+                                cx.listener(|this, _, _, cx| {
+                                    let appearance = cx.window_appearance();
+                                    let app_path = cx
+                                        .app_path()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_else(|e| format!("err:{e}"));
+                                    this.log(
+                                        format!("appearance={appearance:?} app_path={app_path}"),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(action_button(
+                                "sys-chrome-dark",
+                                "深色系统栏",
+                                rgb(0x111827),
+                                cx.listener(|this, _, _, cx| {
+                                    apply_system_chrome(false);
+                                    this.log("已请求深色系统栏（Android）", cx);
+                                }),
+                            ))
+                            .child(action_button(
+                                "sys-chrome-light",
+                                "浅色系统栏",
+                                rgb(0xd1d5db),
+                                cx.listener(|this, _, _, cx| {
+                                    apply_system_chrome(true);
+                                    this.log("已请求浅色系统栏（Android）", cx);
                                 }),
                             )),
                     ),
@@ -897,8 +962,21 @@ impl MobileLab {
 }
 
 impl Render for MobileLab {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.page;
+        let viewport = window.viewport_size();
+        let scale = window.scale_factor();
+        let bounds = window.bounds();
+        let window_info = format!(
+            "viewport={:.0}x{:.0} scale={:.2} bounds=({:.0},{:.0},{:.0},{:.0})",
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+            scale,
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        );
         let content = match page {
             LabPage::System => self.render_system(cx).into_any_element(),
             LabPage::Files => self.render_files(cx).into_any_element(),
@@ -935,7 +1013,7 @@ impl Render for MobileLab {
             .size_full()
             .bg(rgb(0x0b1220))
             .text_color(rgb(0xffffff))
-            .child(self.render_header())
+            .child(self.render_header(&window_info))
             .child(
                 div()
                     .id("mobile-lab-scroll")
@@ -1043,13 +1121,22 @@ fn permission_text(status: PermissionStatus) -> &'static str {
 
 /// 打开主窗口（桌面与移动端共用）。
 pub fn open_main_window(cx: &mut App) {
+    let _keys = cx.observe_keystrokes(|event, _, _| {
+        log::info!(
+            "keystroke: key={} modifiers={:?}",
+            event.keystroke.key,
+            event.keystroke.modifiers
+        );
+    });
+    _keys.detach();
+
     cx.open_window(rgpui::WindowOptions::default(), |window, cx| {
         let url_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com"));
         let text_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入文本（剪贴板/文件探针）"));
         cx.new(|_cx| MobileLab {
             page: LabPage::System,
-            logs: vec!["MobileLab 已启动".to_string()],
+            logs: vec!["MobileLab 已启动（可观察键盘/IME/文件/权限等基础能力）".to_string()],
             url_input,
             text_input,
             tap_count: 0,
@@ -1065,6 +1152,49 @@ pub fn open_main_window(cx: &mut App) {
 fn show_keyboard() {
     #[cfg(target_os = "android")]
     rgpui_android::show_keyboard();
+}
+
+/// 收起软键盘（仅 Android 真机；桌面端为空操作）。
+fn hide_keyboard() {
+    #[cfg(target_os = "android")]
+    rgpui_android::hide_keyboard();
+}
+
+/// 读取当前软键盘高度（dp，未展开为 0）。
+fn keyboard_height_dp() -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        return rgpui_android::keyboard_height();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0.0
+    }
+}
+
+/// 设置系统栏样式（仅 Android 真机）。
+fn apply_system_chrome(light: bool) {
+    #[cfg(target_os = "android")]
+    {
+        let style = if light {
+            rgpui_android::SystemChromeStyle {
+                status_bar_color: Some(0xF3F4F6),
+                status_bar_style: rgpui_android::StatusBarContentStyle::Dark,
+                navigation_bar_color: Some(0xF3F4F6),
+            }
+        } else {
+            rgpui_android::SystemChromeStyle {
+                status_bar_color: Some(0x101418),
+                status_bar_style: rgpui_android::StatusBarContentStyle::Light,
+                navigation_bar_color: Some(0x101418),
+            }
+        };
+        rgpui_android::set_system_chrome(&style);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = light;
+    }
 }
 
 // ── Android 入口 ─────────────────────────────────────────────────────────────
