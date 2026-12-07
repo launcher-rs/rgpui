@@ -128,7 +128,7 @@ pub fn run(opts: Options) -> Result<()> {
         check_connect_call(&target),
         check_port(&opts.addr, opts.port),
     ];
-    checks.sort_by(|a, b| b.level.cmp(&a.level));
+    checks.sort_by_key(|check| std::cmp::Reverse(check.level));
 
     let mut failed = false;
     println!("rgpui 热更新：预检");
