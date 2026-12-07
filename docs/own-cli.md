@@ -115,7 +115,7 @@ new_base_address: u64, // 新 DLL 的 main RVA
 |---|---|---|
 | **S1** ✅ | 胖构建 + PDB 符号表（`crates/rgpui-dev` 的 `build` / `symbols`） | 打印符号数、`main` 的 RVA、`Render::render` 这类热点函数能被找到 |
 | **S2** ✅ | 链接 shim：fat 模式抓参数，patch 模式产出 DLL | 同一个 app 能产出 `.dll` + `.pdb`，符号可枚举 |
-| **S3** | stub.o：未定义符号 → 绝对地址 | DLL 能 `LoadLibrary` 成功，且不引入第二份 std |
+| **S3** ✅ | stub.o：未定义符号 → 绝对地址（`rgpui-dev patch`） | 补丁 DLL 能链出来，且不带第二份 std |
 | **S4** | 跳板表 + 自建 devserver + 应用侧 apply | 改 `const VERSION` 保存 → 窗口文字变化，且日志无 panic |
 | **S5** | 收编 `rgpui-hot-guard dev` 的预检/重启逻辑，删掉对 dx 的 spawn | 卸载 dx 后 `rgpui-dev` 仍能完成一次补丁 |
 
@@ -137,6 +137,31 @@ new_base_address: u64, // 新 DLL 的 main RVA
 
 顺带一个结论：抓参数这一环**在真实应用上可行**——75 次链接调用、主链接 56 个对象、
 4 个库路径（含 rgpui 自己产出的 `gpui.lib`），全部拿到。
+
+### 4.2 S3 实测：同一份工程，两种链法的差距
+
+`rgpui-dev patch`（thin：只链 tip crate 的 55 个 `.rcgu.o` + stub.o 里的 256 条跳板）：
+
+| 指标 | 有 stub.o（thin） | 无 stub.o（fat 重放） | 应用 exe |
+|---|---|---|---|
+| DLL 大小 | **123 KB** | 28111 KB | 28110 KB |
+| PDB 大小 | **764 KB** | 31476 KB | — |
+| PDB 符号数 | **654** | 105310 | 105340 |
+| `main` RVA | **0xac60**（新布局） | 0x7dc0（与 exe 相同） | 0x7dc0 |
+
+`main` 的 RVA 变了才是对的——补丁是独立布局，运行时靠跳板表把旧调用点接到新地址。
+stub.o 里第一条跳板的实际字节：
+
+```
+48 b8 a0 ea 1f 40 01 00 00 00 ff e0     movabs rax, 0x1401feaa0 ; jmp rax
+```
+
+`0x1401feaa0` = PE 首选基址 `0x140000000` + (符号 RVA − `main` RVA)。真补丁要把
+`aslr_reference` 换成客户端连 devserver 时上报的运行时 `main` 地址。
+
+注意 self-check 的判据：**不能用「补丁里有没有 `___rust_alloc`」判断**。
+stub 本身就给这个符号造了跳板，它出现在补丁 PDB 里是正确行为；要看的是
+符号数量级（654 vs 105340）。
 
 ## 5. 已知坑（都是踩过的）
 

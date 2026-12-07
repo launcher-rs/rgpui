@@ -52,7 +52,12 @@ fn run() -> Result<(), String> {
 
     let real = resolve_real_linker()?;
     let forwarded = match mode.as_str() {
-        "patch" => rewrite_for_patch(&args, &log_dir)?,
+        "patch" => {
+            let rewritten = rewrite_for_patch(&args, &log_dir)?;
+            // 改写后的参数单独存一份：核对了才敢相信 `/DLL`、`/PDB` 真的生效。
+            let _ = fs::write(log_dir.join("rewritten-argv.txt"), format_argv(&rewritten));
+            rewritten
+        }
         _ => args.clone(),
     };
 
@@ -318,9 +323,17 @@ fn rewrite_for_patch(args: &[OsString], log_dir: &Path) -> Result<Vec<OsString>,
         let _ = fs::create_dir_all(dir);
     }
 
-    let mut out: Vec<OsString> = Vec::with_capacity(args.len() + 6);
+    // PDB 用 `patch.pdb` 而不是 `patch.dll.pdb`：`with_extension` 的语义要和
+    // 调用方（thin 补丁的自证逻辑）一致。
+    let pdb = dll.with_extension("pdb");
+
+    let mut out: Vec<OsString> = Vec::with_capacity(args.len() + 8);
     out.push("/DLL".into());
     out.push(format!("/OUT:{}", dll.display()).into());
+    // 一定要 PDB：跳板表靠「符号名 → RVA」，没有 PDB 这条链路就断了。
+    // 自己拼参数时（thin 补丁）原始命令行里没有 /DEBUG，这里统一补上。
+    out.push("/DEBUG".into());
+    out.push(format!("/PDB:{}", pdb.display()).into());
     // `/EXPORT:main` 是 dx 同款的锚点：没有它，`/OPT:REF` 会把没人引用的函数全丢掉，
     // 补丁 DLL 里就一个函数都不剩（实测：hello 变成 0 个符号）。导出 main 之后
     // 「main → 被它调用的函数」整棵调用树都被保留。
@@ -341,9 +354,9 @@ fn rewrite_for_patch(args: &[OsString], log_dir: &Path) -> Result<Vec<OsString>,
         if lower.starts_with("/subsystem:") || lower.starts_with("-subsystem:") {
             continue;
         }
-        // PDB 跟着 DLL 走，否则会覆盖 exe 的 PDB（符号表就废了）。
+        // PDB 已经在上面统一指定过（跟 DLL 同名），原命令里的直接丢掉，
+        // 否则会覆盖 exe 的 PDB——符号表就废了。
         if lower.starts_with("/pdb:") || lower.starts_with("-pdb:") {
-            out.push(format!("/PDB:{}.pdb", dll.display()).into());
             continue;
         }
         // rustc 把 natvis 也写在同一个临时目录里，事后再链就找不到（LNK1104）。

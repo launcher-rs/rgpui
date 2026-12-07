@@ -6,11 +6,15 @@
 //! rgpui-dev build      [--bin <名字>] [--profile rgpui-hot] [--features hot-reload]
 //! rgpui-dev symbols    --exe <exe 路径> [--filter render]
 //! rgpui-dev link-probe [--bin <名字>] [--real-linker <link.exe>] [--dump]
+//! rgpui-dev link-dll   [--bin <名字>] [--out patch.dll] [--extra <参数>]
+//! rgpui-dev patch      [--bin <名字>] [--out patch.dll] [--exe <旧 exe>] [--aslr-reference N]
 //! ```
 
 mod fat;
 mod shim;
+mod stub;
 mod symbols;
+mod thin;
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +31,7 @@ fn main() -> Result<()> {
         "symbols" => cmd_symbols(args),
         "link-probe" => cmd_link_probe(args),
         "link-dll" => cmd_link_dll(args),
+        "patch" => cmd_patch(args),
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
@@ -300,6 +305,109 @@ fn file_kb(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len() / 1024).unwrap_or(0)
 }
 
+fn cmd_patch(args: Vec<String>) -> Result<()> {
+    let mut opts = shim::ProbeOptions {
+        package: None,
+        bin: None,
+        profile: "rgpui-hot".into(),
+        features: "hot-reload".into(),
+        real_linker: None,
+        keep_objects: true,
+    };
+    let mut out: Option<PathBuf> = None;
+    let mut exe: Option<PathBuf> = None;
+    let mut aslr: Option<u64> = None;
+
+    let mut rest = args.into_iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--package" => opts.package = Some(take(&mut rest, "--package")?),
+            "--bin" => opts.bin = Some(take(&mut rest, "--bin")?),
+            "--profile" => opts.profile = take(&mut rest, "--profile")?,
+            "--features" => opts.features = take(&mut rest, "--features")?,
+            "--real-linker" => {
+                opts.real_linker = Some(PathBuf::from(take(&mut rest, "--real-linker")?))
+            }
+            "--out" => out = Some(PathBuf::from(take(&mut rest, "--out")?)),
+            "--exe" => exe = Some(PathBuf::from(take(&mut rest, "--exe")?)),
+            "--aslr-reference" => {
+                let raw = take(&mut rest, "--aslr-reference")?;
+                aslr = Some(parse_u64(&raw)?);
+            }
+            other => anyhow::bail!("不认识的参数：{other}（--help 看用法）"),
+        }
+    }
+
+    let probe = shim::probe(&opts)?;
+    let main = probe
+        .main_link(opts.bin.as_deref())
+        .context("没有抓到应用 exe 的链接命令")?;
+    let dll = out.unwrap_or_else(|| main.output.with_file_name("patch.dll"));
+
+    println!(
+        "\nthin 补丁：{}（只含 tip crate 的对象 + stub.o）",
+        dll.display()
+    );
+    let outcome = thin::run(
+        &probe,
+        main,
+        &thin::Options {
+            dll,
+            exe,
+            aslr_reference: aslr,
+        },
+    )?;
+
+    println!(
+        "\n结果：{}",
+        if outcome.success {
+            "链接成功"
+        } else {
+            "链接失败"
+        }
+    );
+    println!(
+        "  tip 对象 {} 个 · 缺失符号 {} 个 · stub 解析 {} 个",
+        outcome.tip_objects, outcome.missing, outcome.resolved
+    );
+    if outcome.dll.is_file() {
+        println!(
+            "  dll : {}（{} KB）",
+            outcome.dll.display(),
+            file_kb(&outcome.dll)
+        );
+    }
+    match &outcome.pdb {
+        Some(pdb) => {
+            println!("  pdb : {}（{} KB）", pdb.display(), file_kb(pdb));
+            // 自证：符号数量级。自带一份 std 时会和应用 exe 持平（实测 105310 vs 105226）。
+            let exe_pdb = outcome.exe.with_extension("pdb");
+            match thin::symbol_counts(pdb, &exe_pdb) {
+                Ok((patch, exe)) if patch * 4 < exe => {
+                    println!("  ✅ 符号 {patch} 个，远少于 exe 的 {exe} 个（没带 std 副本）")
+                }
+                Ok((patch, exe)) => {
+                    println!("  ⚠️ 符号 {patch} 个，和 exe 的 {exe} 个同量级（可能又拖了一份 std）")
+                }
+                Err(error) => println!("  （符号数对比失败：{error}）"),
+            }
+        }
+        None => println!("  pdb : 没有产出"),
+    }
+    println!("  stub: {}", outcome.stub.display());
+    Ok(())
+}
+
+fn parse_u64(raw: &str) -> Result<u64> {
+    let text = raw.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Ok(u64::from_str_radix(hex, 16).with_context(|| format!("看不懂的十六进制：{raw}"))?)
+    } else {
+        text.parse::<u64>()
+            .with_context(|| format!("看不懂的数字：{raw}"))
+    }
+}
+
 fn take(rest: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     rest.next().with_context(|| format!("{flag} 需要一个值"))
 }
@@ -315,7 +423,11 @@ fn print_help() {
          build：调 cargo 构建并打印 exe / pdb 位置（用 --message-format=json 定位，不猜目录）。\n\
          symbols：解析 PDB 的「符号名 → RVA」，打印总数、main 的 RVA 和匹配子串的符号。\n\
          link-probe：把自带的链接垫片塞进 `-C linker`，抓一次完整链接命令并解析成\n\
-         对象文件 / 库 / 库路径。--dump 打印全部参数。\n\n\
-         后续阶段（薄构建 / stub.o / 跳板表 / devserver）见 docs/own-cli.md。"
+         对象文件 / 库 / 库路径。--dump 打印全部参数。\n\
+         link-dll：把抓到的命令原样重放成 DLL（会带一份完整 std，仅作对照）。\n\
+         patch：只链 tip crate 的对象 + stub.o，产出真正可用的补丁 DLL。\n\
+         --aslr-reference 是运行时 `main` 的绝对地址（十进制或 0x 十六进制）；\n\
+         不给则用 exe 的首选加载基址，只能用于离线验证。\n\n\
+         后续阶段（跳板表 / devserver）见 docs/own-cli.md。"
     );
 }
