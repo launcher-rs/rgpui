@@ -1015,6 +1015,8 @@ impl Render for MobileLab {
             .overflow_hidden()
             .bg(rgb(0x0b1220))
             .text_color(rgb(0xffffff))
+            // 避免与 Android 系统状态栏/导航栏重合（简易 safe-area padding）。
+            .pt(px(28.0))
             .child(self.render_header(&window_info))
             .child(
                 div()
@@ -1049,22 +1051,24 @@ impl Render for MobileLab {
             );
         // 键盘弹出时隐藏底部导航/FAB，避免被键盘顶起占用空间。
         if !keyboard_visible {
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .child(
-                        Fab::new("mobile-lab-fab", IconName::Plus).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.log("FAB 点击：可用于快速新建/测试动作", cx);
-                            },
-                        )),
-                    ),
-            );
-            root = root.child(nav);
+            root = root
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .px(px(16.0))
+                        .py(px(8.0))
+                        .child(
+                            Fab::new("mobile-lab-fab", IconName::Plus).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.log("FAB 点击：可用于快速新建/测试动作", cx);
+                                },
+                            )),
+                        ),
+                )
+                .child(nav)
+                .pb(px(28.0));
         }
         root
     }
