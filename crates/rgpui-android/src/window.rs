@@ -1445,6 +1445,19 @@ impl PlatformWindow for AndroidPlatformWindow {
         }
     }
 
+    fn show_soft_keyboard(&self) {
+        // 文字输入获焦时由核心调用；Android 走自家 `RgpuiInputActivity.showKeyboard`
+        // （挂输入视图 + 聚焦 + 弹系统输入法）。
+        #[cfg(target_os = "android")]
+        super::bridge::show_keyboard_android(crate::KeyboardType::Default);
+    }
+
+    fn hide_soft_keyboard(&self) {
+        // 焦点离开文字输入时由核心调用；桌面/主机桩不编译这段。
+        #[cfg(target_os = "android")]
+        super::bridge::hide_keyboard_android();
+    }
+
     fn get_title(&self) -> String {
         self.title.clone()
     }

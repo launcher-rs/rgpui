@@ -3417,6 +3417,9 @@ impl Window {
         // paint_range indices remain valid for reuse_paint on the next frame.
         // Search backwards to find the last Some entry, since reuse_paint may
         // have copied None slots from the previous frame. (Fixes #50456)
+        // 先记下本帧是否存在获焦的文字输入处理器：`take()` 之后槽位会变 None，
+        // 焦点切换时靠这个标志决定弹/收软键盘（移动端）。
+        let has_input_handler = self.next_frame.input_handlers.iter().any(Option::is_some);
         if let Some(input_handler) = self
             .next_frame
             .input_handlers
@@ -3458,6 +3461,16 @@ impl Window {
         );
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
+        // 移动端：文字输入获焦/失焦时同步软键盘显隐（桌面平台是空操作）。
+        // 只在焦点路径真正变化时触发，避免每帧重复 `showSoftInput` 与用户
+        // 手动收起较劲；焦点落到非文字控件时一并收起。
+        if previous_focus_path != current_focus_path {
+            if !current_focus_path.is_empty() && has_input_handler {
+                self.platform_window.show_soft_keyboard();
+            } else {
+                self.platform_window.hide_soft_keyboard();
+            }
+        }
         let mut focus_before_listeners = self.focus;
 
         if previous_focus_path != current_focus_path

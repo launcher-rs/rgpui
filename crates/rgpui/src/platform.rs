@@ -1439,6 +1439,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// 更新输入法（IME）候选框的位置。
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
+    /// 请求显示软键盘（移动端文字输入获焦时由核心调用；桌面平台默认无操作）。
+    fn show_soft_keyboard(&self) {}
+
+    /// 收起软键盘（焦点离开文字输入时由核心调用；桌面平台默认无操作）。
+    fn hide_soft_keyboard(&self) {}
+
     /// 播放系统提示音。
     fn play_system_bell(&self) {}
 
