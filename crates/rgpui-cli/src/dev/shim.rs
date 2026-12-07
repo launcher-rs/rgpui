@@ -362,16 +362,16 @@ pub fn link_dll(shim: &Path, opts: &LinkDllOptions) -> Result<LinkDllOutcome> {
     })
 }
 
-/// 垫片 exe 与当前 exe 同目录：`cargo build -p rgpui-dev` 会一起产出。
+/// 垫片 exe 与当前 exe 同目录：`cargo build -p rgpui-cli` 会一起产出。
 pub fn locate_shim() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("拿不到自己的路径")?;
     let dir = exe.parent().context("exe 没有父目录")?;
-    let candidate = dir.join(format!("rgpui-dev-linker{}", std::env::consts::EXE_SUFFIX));
+    let candidate = dir.join(format!("rgpui-linker{}", std::env::consts::EXE_SUFFIX));
     if candidate.is_file() {
         return Ok(candidate);
     }
     bail!(
-        "找不到垫片 {}（先 `cargo build -p rgpui-dev` 把两个 bin 都编出来）",
+        "找不到垫片 {}（先 `cargo build -p rgpui-cli` 把 bin 都编出来）",
         candidate.display()
     )
 }

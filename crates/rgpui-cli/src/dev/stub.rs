@@ -18,7 +18,7 @@ use object::read::{Object as _, ObjectSymbol as _};
 use object::write::{Object, StandardSection, Symbol, SymbolSection};
 use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
 
-use crate::symbols::SymbolTable;
+use crate::dev::symbols::SymbolTable;
 
 /// 从一个对象文件里读出未定义/已定义符号。
 pub fn collect_object(

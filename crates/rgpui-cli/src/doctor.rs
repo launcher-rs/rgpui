@@ -1,60 +1,18 @@
 use anyhow::Result;
-use console::style;
 
-struct Check {
-    name: &'static str,
-    ok: bool,
-    detail: String,
-    fix: Option<String>,
-}
+use crate::platform::Check;
 
-pub fn run() -> Result<()> {
-    println!("{}", style("检查 rgpui 移动端开发环境...\n").bold().cyan());
-
-    let checks = vec![
-        // 1. JDK
+/// Android 环境检查的所有项；由 `rgpui android doctor` 与顶层汇总共同调用。
+pub fn checks() -> Result<Vec<Check>> {
+    Ok(vec![
         check_jdk(),
-        // 2. ANDROID_HOME
         check_android_home(),
-        // 3. NDK
         check_ndk(),
-        // 4. Rust target
         check_rust_target(),
-        // 5. cargo-ndk
         check_cargo_ndk(),
-        // 6. llvm-strip
         check_llvm_strip(),
-        // 7. 设备连接
         check_device(),
-    ];
-
-    let mut all_ok = true;
-    for c in &checks {
-        let icon = if c.ok {
-            style("  ✅").green()
-        } else {
-            all_ok = false;
-            style("  ❌").red()
-        };
-        println!("{} {} {}", icon, c.name, style(&c.detail).dim());
-        if let Some(fix) = &c.fix {
-            println!("     {} {}", style("→").yellow(), style(fix).dim());
-        }
-    }
-
-    println!();
-    if all_ok {
-        println!("{}", style("全部通过！可以开始移动开发。").bold().green());
-    } else {
-        println!(
-            "{}",
-            style("部分检查未通过，请按上方建议修复后重试。")
-                .bold()
-                .red()
-        );
-    }
-
-    Ok(())
+    ])
 }
 
 /// 探测型命令的超时。环境检查里的命令都是「快进快出」的版本查询，
@@ -87,27 +45,20 @@ fn check_jdk() -> Check {
                 || out.contains("24")
                 || out.contains("25");
             if ver {
-                Check {
-                    name,
-                    ok: true,
-                    detail: extract_version(&out),
-                    fix: None,
-                }
+                Check::ok(name, extract_version(&out))
             } else {
-                Check {
+                Check::fail(
                     name,
-                    ok: false,
-                    detail: extract_version(&out),
-                    fix: Some("安装 JDK 17+: winget install Microsoft.OpenJDK.17".into()),
-                }
+                    extract_version(&out),
+                    "安装 JDK 17+: winget install Microsoft.OpenJDK.17",
+                )
             }
         }
-        None => Check {
+        None => Check::fail(
             name,
-            ok: false,
-            detail: "未找到".into(),
-            fix: Some("安装 JDK 17+: winget install Microsoft.OpenJDK.17".into()),
-        },
+            "未找到",
+            "安装 JDK 17+: winget install Microsoft.OpenJDK.17",
+        ),
     }
 }
 
@@ -142,37 +93,27 @@ fn check_android_home() -> Check {
                     missing.push("build-tools;34.0.0");
                 }
                 if missing.is_empty() {
-                    Check {
-                        name,
-                        ok: true,
-                        detail: path,
-                        fix: None,
-                    }
+                    Check::ok(name, path)
                 } else {
-                    Check {
+                    Check::fail(
                         name,
-                        ok: false,
-                        detail: format!("{} (缺少: {})", path, missing.join(", ")),
-                        fix: Some(format!("sdkmanager \"{}\"", missing.join("\" \""))),
-                    }
+                        format!("{} (缺少: {})", path, missing.join(", ")),
+                        format!("sdkmanager \"{}\"", missing.join("\" \"")),
+                    )
                 }
             } else {
-                Check {
+                Check::fail(
                     name,
-                    ok: false,
-                    detail: format!("{} (目录不存在)", path),
-                    fix: Some("安装 Android SDK 或设置正确的 ANDROID_HOME".into()),
-                }
+                    format!("{} (目录不存在)", path),
+                    "安装 Android SDK 或设置正确的 ANDROID_HOME",
+                )
             }
         }
-        Err(_) => Check {
+        Err(_) => Check::fail(
             name,
-            ok: false,
-            detail: "未设置".into(),
-            fix: Some(
-                "$env:ANDROID_HOME = \"C:\\Users\\<you>\\AppData\\Local\\Android\\Sdk\"".into(),
-            ),
-        },
+            "未设置",
+            "$env:ANDROID_HOME = \"C:\\Users\\<you>\\AppData\\Local\\Android\\Sdk\"",
+        ),
     }
 }
 
@@ -224,55 +165,29 @@ fn check_ndk() -> Check {
                         .map(|v| v.trim().to_string())
                 })
                 .unwrap_or_else(|| "unknown".into());
-            Check {
-                name,
-                ok: true,
-                detail: format!("{} (v{})", path, version),
-                fix: None,
-            }
+            Check::ok(name, format!("{} (v{})", path, version))
         }
-        None => Check {
+        None => Check::fail(
             name,
-            ok: false,
-            detail: "未找到".into(),
-            fix: Some("sdkmanager \"ndk;27.0.12077973\" 或设置 ANDROID_NDK_HOME".into()),
-        },
+            "未找到",
+            "sdkmanager \"ndk;27.0.12077973\" 或设置 ANDROID_NDK_HOME",
+        ),
     }
 }
 
 fn check_rust_target() -> Check {
     let name = "Rust target (aarch64-linux-android)";
     match run_cmd_trim("rustup", &["target", "list", "--installed"]) {
-        Some(out) if out.contains("aarch64-linux-android") => Check {
-            name,
-            ok: true,
-            detail: "已安装".into(),
-            fix: None,
-        },
-        _ => Check {
-            name,
-            ok: false,
-            detail: "未安装".into(),
-            fix: Some("rustup target add aarch64-linux-android".into()),
-        },
+        Some(out) if out.contains("aarch64-linux-android") => Check::ok(name, "已安装"),
+        _ => Check::fail(name, "未安装", "rustup target add aarch64-linux-android"),
     }
 }
 
 fn check_cargo_ndk() -> Check {
     let name = "cargo-ndk";
     match run_cmd_trim("cargo", &["ndk", "--version"]) {
-        Some(out) => Check {
-            name,
-            ok: true,
-            detail: out,
-            fix: None,
-        },
-        None => Check {
-            name,
-            ok: false,
-            detail: "未安装".into(),
-            fix: Some("cargo install cargo-ndk".into()),
-        },
+        Some(out) => Check::ok(name, out),
+        None => Check::fail(name, "未安装", "cargo install cargo-ndk"),
     }
 }
 
@@ -297,48 +212,35 @@ fn check_llvm_strip() -> Check {
                 ))
             };
             if strip.exists() {
-                Check {
-                    name,
-                    ok: true,
-                    detail: strip.to_string_lossy().to_string(),
-                    fix: None,
-                }
+                Check::ok(name, strip.to_string_lossy().to_string())
             } else {
-                Check {
+                Check::fail(
                     name,
-                    ok: false,
-                    detail: format!("{} (不存在)", strip.display()),
-                    fix: Some("更新 NDK 或检查安装完整性".into()),
-                }
+                    format!("{} (不存在)", strip.display()),
+                    "更新 NDK 或检查安装完整性",
+                )
             }
         }
-        None => Check {
-            name,
-            ok: false,
-            detail: "依赖 NDK，NDK 未找到".into(),
-            fix: Some("先安装 NDK".into()),
-        },
+        None => Check::fail(name, "依赖 NDK，NDK 未找到", "先安装 NDK"),
     }
 }
 
 fn check_device() -> Check {
     let name = "设备连接";
     let Some(_adb) = crate::adb::find_adb() else {
-        return Check {
+        return Check::fail(
             name,
-            ok: false,
-            detail: "adb 未找到".into(),
-            fix: Some("安装 platform-tools 或设置 ANDROID_HOME".into()),
-        };
+            "adb 未找到",
+            "安装 platform-tools 或设置 ANDROID_HOME",
+        );
     };
     // find_adb 已经过了，这里拿不到输出就只可能是「命令跑了但不肯返回」。
     let Some(out) = crate::adb::adb_output(&["devices"]) else {
-        return Check {
+        return Check::fail(
             name,
-            ok: false,
-            detail: "adb 无响应（探测超时 5s）".into(),
-            fix: Some("先 adb kill-server 再 adb devices 自查；设备 USB 半连接时拔插一次".into()),
-        };
+            "adb 无响应（探测超时 5s）",
+            "先 adb kill-server 再 adb devices 自查；设备 USB 半连接时拔插一次",
+        );
     };
     let devices: Vec<&str> = out
         .lines()
@@ -346,23 +248,17 @@ fn check_device() -> Check {
         .filter(|l| l.contains('\t') && l.contains("device"))
         .collect();
     if devices.is_empty() {
-        Check {
+        Check::fail(
             name,
-            ok: false,
-            detail: "无设备连接".into(),
-            fix: Some("开启 USB 调试并连接设备，然后 adb devices 确认".into()),
-        }
+            "无设备连接",
+            "开启 USB 调试并连接设备，然后 adb devices 确认",
+        )
     } else {
         let detail = devices
             .iter()
             .map(|l| l.split('\t').next().unwrap_or("?"))
             .collect::<Vec<_>>()
             .join(", ");
-        Check {
-            name,
-            ok: true,
-            detail,
-            fix: None,
-        }
+        Check::ok(name, detail)
     }
 }

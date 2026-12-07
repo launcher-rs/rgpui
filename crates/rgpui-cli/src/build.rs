@@ -39,7 +39,7 @@ pub fn run(release: bool, cfg: &Config) -> Result<()> {
         "-t".to_string(),
         abi.clone(),
         "-P".to_string(),
-        platform_api.clone(),
+        platform_api,
         "-o".to_string(),
         "android/app/src/main/jniLibs".to_string(),
         "build".to_string(),
@@ -48,7 +48,7 @@ pub fn run(release: bool, cfg: &Config) -> Result<()> {
         ndk_args.push("--release".to_string());
     }
     ndk_args.push("-p".to_string());
-    ndk_args.push(name.clone());
+    ndk_args.push(name);
 
     let status = Command::new("cargo")
         .args(&ndk_args)

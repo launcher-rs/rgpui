@@ -1,16 +1,16 @@
-//! `rgpui-dev`：自研开发服务 CLI，目标是把 `dx serve --hot-patch` 从依赖链里拿掉。
+//! `rgpui dev`：自研开发服务（把 `dx serve --hot-patch` 从依赖链里拿掉）的实现。
 //!
 //! 现状：S1 胖构建 + 符号表；S2 链接垫片；S3 thin 补丁 + stub.o；S4 跳板表 + devserver。
 //! 完整地图见 `docs/own-cli.md`。
 //!
 //! ```text
-//! rgpui-dev build      [--bin <名字>] [--profile rgpui-hot] [--features hot-reload]
-//! rgpui-dev symbols    --exe <exe 路径> [--filter render]
-//! rgpui-dev link-probe [--bin <名字>] [--real-linker <link.exe>] [--dump]
-//! rgpui-dev link-dll   [--bin <名字>] [--out patch.dll] [--extra <参数>]
-//! rgpui-dev patch      [--bin <名字>] [--out patch.dll] [--exe <旧 exe>] [--aslr-reference N]
-//! rgpui-dev jump       --patch <patch.dll> --exe <旧 exe> [--out jump.json]
-//! rgpui-dev serve      [--bin <名字>] [--port 9898] [--src <目录>] [--target-dir <目录>]
+//! rgpui dev build      [--bin <名字>] [--profile rgpui-hot] [--features hot-reload]
+//! rgpui dev symbols    --exe <exe 路径> [--filter render]
+//! rgpui dev link-probe [--bin <名字>] [--real-linker <link.exe>] [--dump]
+//! rgpui dev link-dll   [--bin <名字>] [--out patch.dll] [--extra <参数>]
+//! rgpui dev patch      [--bin <名字>] [--out patch.dll] [--exe <旧 exe>] [--aslr-reference N]
+//! rgpui dev jump       --patch <patch.dll> --exe <旧 exe> [--out jump.json]
+//! rgpui dev serve      [--bin <名字>] [--port 9898] [--src <目录>] [--target-dir <目录>]
 //! ```
 
 mod devserver;
@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-fn main() -> Result<()> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+/// 主 CLI 的 `rgpui dev` 子命令把原样参数透传进来（`dev` 本身已被 clap 吃掉）。
+pub fn run(mut args: Vec<String>) -> Result<()> {
     let mode = args.first().cloned().unwrap_or_else(|| "help".into());
     if !args.is_empty() {
         args.remove(0);
@@ -102,7 +102,7 @@ fn cmd_symbols(args: Vec<String>) -> Result<()> {
         }
     }
 
-    let exe = exe.context("需要 --exe（或先跑 `rgpui-dev build`）")?;
+    let exe = exe.context("需要 --exe（或先跑 `rgpui dev build`）")?;
     let pdb = pdb
         .or_else(|| {
             let sibling = exe.with_extension("pdb");
@@ -542,12 +542,12 @@ fn take(rest: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
 
 fn print_help() {
     println!(
-        "rgpui-dev —— 自研开发服务 CLI（替代 dx 的第 1 步：胖构建 + 符号表）\n\n\
+        "rgpui dev —— 自研开发服务（替代 dx 的第 1 步：胖构建 + 符号表）\n\n\
          用法：\n  \
-           rgpui-dev build   [--bin <名字>] [--package <包>] [--profile rgpui-hot] \
+           rgpui dev build   [--bin <名字>] [--package <包>] [--profile rgpui-hot] \
          [--features hot-reload] [-- <cargo 参数>]\n  \
-           rgpui-dev symbols --exe <exe 路径> [--pdb <pdb 路径>] [--filter <子串>] [--limit N]\n  \
-           rgpui-dev link-probe [--bin <名字>] [--package <包>] [--profile rgpui-hot] [--real-linker <link.exe>] [--dump]\n\n\
+           rgpui dev symbols --exe <exe 路径> [--pdb <pdb 路径>] [--filter <子串>] [--limit N]\n  \
+           rgpui dev link-probe [--bin <名字>] [--package <包>] [--profile rgpui-hot] [--real-linker <link.exe>] [--dump]\n\n\
          build：调 cargo 构建并打印 exe / pdb 位置（用 --message-format=json 定位，不猜目录）。\n\
          symbols：解析 PDB 的「符号名 → RVA」，打印总数、main 的 RVA 和匹配子串的符号。\n\
          link-probe：把自带的链接垫片塞进 `-C linker`，抓一次完整链接命令并解析成\n\

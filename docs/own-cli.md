@@ -21,9 +21,9 @@
 一条命令跑完整链路（S4/S5 已落地）：
 
 ```bash
-cargo build -p rgpui-dev
+cargo build -p rgpui-cli
 cd <你的应用目录>
-../rgpui/target/debug/rgpui-dev.exe serve --bin <应用 bin> --port 9913 \
+../rgpui/target/debug/rgpui.exe dev serve --bin <应用 bin> --port 9913 \
   --target-dir ../rgpui/target
 ```
 
@@ -81,7 +81,7 @@ rustc 会把**最终链接命令的全部参数**（所有 `.rcgu.o`、`.rlib`�
 
 ### 2.1 三个「不做就抓不到」的实测细节
 
-这三条都是踩出来的，代码在 `crates/rgpui-dev/src/bin/linker.rs`：
+这三条都是踩出来的，代码在 `crates/rgpui-cli/src/bin/rgpui-linker.rs`：
 
 | 现象 | 根因 | 对策 |
 |---|---|---|
@@ -113,7 +113,7 @@ new_base_address: u64, // 新 DLL 的 main RVA
 {"HotReload":{"templates":[],"assets":[],"ms_elapsed":0,"jump_table":{…},"for_build_id":null,"for_pid":1234}}
 ```
 
-`crates/rgpui-dev/src/devserver.rs` 是它的最小实现（每连接一个只写线程，
+`crates/rgpui-cli/src/dev/devserver.rs` 是它的最小实现（每连接一个只写线程，
 读 query 里的 `pid` / `aslr_reference`，按 pid 下发）。应用侧收到后调
 `subsecond::apply_patch`，再请求整窗重绘——这一半 `rgpui` 早已做完。
 
@@ -153,10 +153,10 @@ new_base_address: u64, // 新 DLL 的 main RVA
 
 | 阶段 | 内容 | 自证方式 |
 |---|---|---|
-| **S1** ✅ | 胖构建 + PDB 符号表（`crates/rgpui-dev` 的 `build` / `symbols`） | 打印符号数、`main` 的 RVA、`Render::render` 这类热点函数能被找到 |
+| **S1** ✅ | 胖构建 + PDB 符号表（`crates/rgpui-cli` 的 `dev` 模块的 `build` / `symbols`） | 打印符号数、`main` 的 RVA、`Render::render` 这类热点函数能被找到 |
 | **S2** ✅ | 链接 shim：fat 模式抓参数，patch 模式产出 DLL | 同一个 app 能产出 `.dll` + `.pdb`，符号可枚举 |
-| **S3** ✅ | stub.o：未定义符号 → 绝对地址（`rgpui-dev patch`） | 补丁 DLL 能链出来，且不带第二份 std |
-| **S4** ✅ | 跳板表 + 自建 devserver + 应用侧 apply（`rgpui-dev serve`） | 改 `const VERSION` 保存 → 窗口文字变化，且日志无 panic（见 §4.3） |
+| **S3** ✅ | stub.o：未定义符号 → 绝对地址（`rgpui dev patch`） | 补丁 DLL 能链出来，且不带第二份 std |
+| **S4** ✅ | 跳板表 + 自建 devserver + 应用侧 apply（`rgpui dev serve`） | 改 `const VERSION` 保存 → 窗口文字变化，且日志无 panic（见 §4.3） |
 | **S5** ✅ | 收编 `rgpui-hot-guard` 的结构判定与自动重启 | 保存时打印判定；结构改动杀进程树、重胖构建、起新基线并重连（见 §4.4） |
 
 ### 4.1 S2 实测：为什么会产出 28 MB 的「补丁」
@@ -180,7 +180,7 @@ new_base_address: u64, // 新 DLL 的 main RVA
 
 ### 4.2 S3 实测：同一份工程，两种链法的差距
 
-`rgpui-dev patch`（thin：只链 tip crate 的 55 个 `.rcgu.o` + stub.o 里的 256 条跳板）：
+`rgpui dev patch`（thin：只链 tip crate 的 55 个 `.rcgu.o` + stub.o 里的 256 条跳板）：
 
 | 指标 | 有 stub.o（thin） | 无 stub.o（fat 重放） | 应用 exe |
 |---|---|---|---|
@@ -203,13 +203,13 @@ stub.o 里第一条跳板的实际字节：
 stub 本身就给这个符号造了跳板，它出现在补丁 PDB 里是正确行为；要看的是
 符号数量级（654 vs 105340）。
 
-### 4.3 S4 实测：`rgpui-dev serve` 端到端（2026-12-07）
+### 4.3 S4 实测：`rgpui dev serve` 端到端（2026-12-07）
 
 在 `rgpui_ceshi` 上跑一条命令（不用 dx）：
 
 ```bash
 cd E:/code/rgpui_code/rgpui_ceshi
-E:/code/rgpui_code/rgpui/target/debug/rgpui-dev.exe serve \
+E:/code/rgpui_code/rgpui/target/debug/rgpui.exe dev serve \
   --bin hot_reload_test --port 9913 --target-dir ../rgpui/target
 ```
 
@@ -224,8 +224,8 @@ E:/code/rgpui_code/rgpui/target/debug/rgpui-dev.exe serve \
 同理，程序化判定锚点的命令：
 
 ```bash
-rgpui-dev symbols --exe .rgpui/patch.dll --pdb .rgpui/patch.pdb --filter main
-rgpui-dev jump --patch .rgpui/patch.dll --exe .rgpui/app.exe
+rgpui dev symbols --exe .rgpui/patch.dll --pdb .rgpui/patch.pdb --filter main
+rgpui dev jump --patch .rgpui/patch.dll --exe .rgpui/app.exe
 ```
 
 ### 4.4 S5 实测：结构改动自动重启（2026-12-07）

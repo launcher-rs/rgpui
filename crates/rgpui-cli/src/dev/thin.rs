@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::shim::{self, LinkCommand};
-use crate::stub;
-use crate::symbols;
+use crate::dev::shim::{self, LinkCommand};
+use crate::dev::stub;
+use crate::dev::symbols;
 
 /// msvc 下 thin 链接固定要的系统库（照 dx 的 `thin_link_args`）。
 const SYSTEM_LIBS: [&str; 8] = [
@@ -97,7 +97,7 @@ pub fn run(probe: &shim::Probe, main: &LinkCommand, opts: &Options) -> Result<Ou
         aslr_reference,
         missing: &missing,
         // 和跳板表用同一个锚点：导出表的 main RVA（可能与 PDB 不同）。
-        main_rva: Some(crate::jump::main_export_rva(&exe)?),
+        main_rva: Some(crate::dev::jump::main_export_rva(&exe)?),
     })?;
 
     let stub_path = opts.dll.with_file_name("stub.o");

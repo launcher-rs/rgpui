@@ -204,14 +204,14 @@ cargo run -q -p rgpui-hot-guard -- watch --src examples/showcase/src
 判定是启发式的，最终以 dx 日志里的 `热补丁已装载` 为准。`--once` 只做一次基线扫描并打印
 「几个文件、几个条目」，用来确认目录盯对了（`examples/showcase/src` 是 8 个文件 / 1633 个条目）。
 
-### 3.7 不依赖 dx：`rgpui-dev serve`（S4，2026-12-07 实测通过）
+### 3.7 不依赖 dx：`rgpui dev serve`（S4，2026-12-07 实测通过）
 
 自研 CLI 已经能把整条链路接起来，不需要 `dx serve --hot-patch`：
 
 ```bash
-cargo build -p rgpui-dev
+cargo build -p rgpui-cli
 cd <你的应用目录>
-../rgpui/target/debug/rgpui-dev.exe serve --bin <应用 bin> --port 9913 \
+../rgpui/target/debug/rgpui.exe dev serve --bin <应用 bin> --port 9913 \
   --target-dir ../rgpui/target
 ```
 
@@ -460,7 +460,7 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
    顺带覆盖 `__chkstk` 之外的序言形态（如 `sub rsp` 前的其它寄存器依赖），减少未来踩坑。
 8. **库级热更**（研究性）：把 render 的边界埋点扩展到库 crate 的公共入口，
    让「改 rgpui 内部实现」也有机会生效，越过 P9。成本高，需先解决跨 crate 的跳板表覆盖。
-9. ~~**绕开 dx 的补丁通道**~~ —— ✅ 已实现：`rgpui-dev serve`（§3.7）自己完成
+9. ~~**绕开 dx 的补丁通道**~~ —— ✅ 已实现：`rgpui dev serve`（§3.7）自己完成
    构建、stub、跳板表和下发，端到端窗口文字变更已实测。剩下的只是 S5：把编辑守卫的
    结构判定与自动重启从 dx 路径搬过来。
 
@@ -492,7 +492,7 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 | feature 定义 | `crates/rgpui/Cargo.toml`（`hot-reload = ["dep:subsecond", "dep:dioxus-devtools"]`） |
 | 专用 profile | 根 `Cargo.toml`（`[profile.rgpui-hot]`） |
 | 启动脚本（dx 路径） | `scripts/rgpui-dev.sh` |
-| 自研 CLI（S1~S4） | `crates/rgpui-dev/src/{main,fat,symbols,shim,stub,thin,jump,devserver,watch,serve}.rs`；垫片 `src/bin/linker.rs` |
+| 自研 CLI（S1~S4） | `crates/rgpui-cli/src/dev/{mod,fat,symbols,shim,stub,thin,jump,devserver,watch,serve}.rs`；垫片 `src/bin/rgpui-linker.rs`（统一 CLI：bin `rgpui`，热更新走 `rgpui dev`） |
 | 自研 CLI 蓝图与实测 | `docs/own-cli.md` |
 | 编辑守卫 | `crates/rgpui-hot-guard/src/lib.rs`（结构/内容双指纹） |
 | 守卫的两种模式 | `crates/rgpui-hot-guard/src/watch.rs`（盯目录 + `auto_restart` 判定）、`src/launch.rs`（预检 + 起 dx + `restart_dx` 干净重建）、`src/proc.rs`（带超时的探测命令、杀进程树） |

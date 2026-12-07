@@ -25,7 +25,7 @@
 //!
 //! ```bash
 //! # 1) 自研 CLI（不依赖 dx）：构建 + 起应用 + 监听 + 下发一条龙
-//! rgpui-dev serve --bin your_app --port 9913
+//! rgpui dev serve --bin your_app --port 9913
 //!
 //! # 2) dx 热补丁模式（旧路径，见仓库根目录 scripts/rgpui-dev.sh）
 //! dx serve --hot-patch --platform server --package your_app \

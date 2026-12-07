@@ -7,7 +7,6 @@ members = [
     "crates/rgpui-android",
     "crates/rgpui-character",
     "crates/rgpui-cli",
-    "crates/rgpui-dev",
     "crates/rgpui-dom",
     "crates/rgpui-hot-guard",
     "crates/rgpui-ios",

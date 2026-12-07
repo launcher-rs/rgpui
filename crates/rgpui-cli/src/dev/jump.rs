@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::symbols::SymbolTable;
+use crate::dev::symbols::SymbolTable;
 
 /// 与 `subsecond_types::JumpTable` 的字段一一对应（自己定义是为了不把 CLI 绑到运行时 crate）。
 #[derive(serde::Serialize)]
@@ -89,7 +89,7 @@ pub fn main_export_rva(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::windows;
-    use crate::symbols::SymbolTable;
+    use crate::dev::symbols::SymbolTable;
     use std::collections::HashMap;
     use std::path::Path;
 

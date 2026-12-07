@@ -1,13 +1,9 @@
 [package]
 name = "rgpui-cli"
-version = "1.4.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 publish = false
-description = "rgpui 移动端开发 CLI：环境检查 / 项目创建 / 一键构建部署"
-
-[[bin]]
-name = "rgpui"
-path = "src/main.rs"
+description = "rgpui 统一开发 CLI：多平台构建/部署 + 热更新"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -16,3 +12,26 @@ console = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 dirs = "6.0"
+
+# ---- 热更新（原 rgpui-dev）----
+serde_json.workspace = true
+# msvc PDB 解析：补丁的跳板表需要「符号名 → RVA」映射（见 docs/own-cli.md §1）
+pdb = "0.8"
+# 读 tip 对象的符号表、写 stub.o（COFF）
+object = { version = "0.39", features = ["write"] }
+# 自建 devserver 的 WebSocket 服务端（只用握手 + 写帧，不需要异步运行时）
+tungstenite = "0.28"
+# 编辑守卫的 syn 结构/内容双指纹：判定「能补丁」还是「必须重启」
+rgpui-hot-guard = { path = "../rgpui-hot-guard" }
+
+[[bin]]
+name = "rgpui"
+path = "src/main.rs"
+
+# 链接器垫片：rustc 的 `-C linker` 指向它，它记录参数再转发（见 src/bin/rgpui-linker.rs）。
+[[bin]]
+name = "rgpui-linker"
+path = "src/bin/rgpui-linker.rs"
+
+[lints]
+workspace = true

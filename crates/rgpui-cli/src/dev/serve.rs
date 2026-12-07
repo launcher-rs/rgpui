@@ -33,12 +33,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use rgpui_hot_guard::{Analysis, Report, analyze, diff};
 
-use crate::devserver::{ClientInfo, Server};
-use crate::jump;
-use crate::shim;
-use crate::symbols;
-use crate::thin;
-use crate::watch::{self, Watcher};
+use crate::dev::devserver::{ClientInfo, Server};
+use crate::dev::jump;
+use crate::dev::shim;
+use crate::dev::symbols;
+use crate::dev::thin;
+use crate::dev::watch::{self, Watcher};
 
 pub struct Options {
     pub package: Option<String>,
@@ -473,7 +473,7 @@ fn payload(table: &jump::JumpTable, pid: Option<u32>) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::{commit_fingerprints, payload};
-    use crate::jump::JumpTable;
+    use crate::dev::jump::JumpTable;
     use rgpui_hot_guard::analyze;
     use std::collections::BTreeMap;
     use std::path::PathBuf;

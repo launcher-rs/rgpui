@@ -5,21 +5,39 @@
 
 ## 目标
 
-为 rgpui 移动端开发提供一站式 CLI 工具，将 20+ 文件的手动配置和多步构建流程自动化为单命令操作；同时管理框架胶水文件的生成与同步，避免应用项目手工复制漂移。
+为 rgpui 提供**统一的一站式 CLI**：多平台（Android / iOS / Windows / Linux / macOS）环境检查、
+构建与部署，以及桌面热更新；将 NDK/SDK 的多步配置自动化为单命令操作，同时管理框架胶水文件
+的生成与同步，避免应用项目手工复制漂移。
+
+> **2026-12-07 架构调整**：原 `rgpui-cli`（移动端）与 `rgpui-dev`（热更新）已合并为单一 crate
+> `crates/rgpui-cli`，统一 bin `rgpui`。命令按平台分组，热更新收进 `rgpui dev`。
+> 平台通过 `Platform` trait 接入（`src/platform.rs`），注册表在 `src/platforms/mod.rs`——
+> **新增平台 = 加一个模块 + 注册一行**，命令树由 clap builder 动态生成。
 
 ## 子命令
 
-### 已实现
+### 顶层公共命令
 
 ```bash
-cargo rgpui doctor                              # 环境检查
-cargo rgpui new <name> [--package-prefix P] [--branch B]  # 创建项目
-cargo rgpui build [--release] [--abi ABI] [--no-strip]    # 构建
-cargo rgpui install [--release] [--abi ABI] [--no-strip]  # 构建 + 安装
-cargo rgpui run [--release] [--abi ABI] [--no-strip]      # 构建 + 安装 + 启动 + logcat
-cargo rgpui config show                          # 显示生效配置
-cargo rgpui config init                          # 生成 rgpui.toml
+rgpui doctor [platform]              # 环境检查；不指定平台则检查全部（android/ios/windows/linux/macos）
+rgpui new <name> [--package-prefix P] [--branch B]  # 创建项目
+rgpui config show                    # 显示生效配置
+rgpui config init                    # 生成 rgpui.toml
+rgpui dev <子命令>                   # 桌面热更新（serve / patch / symbols / jump ...，见 docs/own-cli.md）
 ```
+
+### 平台命令（按平台分组）
+
+```bash
+rgpui android doctor | build [--release] [--target ABI] | run | install | init | sync
+rgpui ios     doctor | build | run          # build/run 规划中，doctor 已可用
+rgpui windows doctor | build [--release] [--target triple] | run
+rgpui linux   doctor | build [--release] [--target triple] | run
+rgpui macos   doctor | build [--release] [--target triple] | run
+```
+
+> 兼容说明：旧文档里的 `cargo rgpui build/install/run`（不带平台）统一改为
+> `cargo rgpui android build/install/run`。
 
 ### 已实现（基础）
 
