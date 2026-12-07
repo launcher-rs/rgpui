@@ -153,7 +153,7 @@ fn cmd_link_probe(args: Vec<String>) -> Result<()> {
     println!("抓到 {} 次链接：", probe.commands.len());
     for (index, cmd) in probe.commands.iter().enumerate() {
         let main = probe
-            .main_link()
+            .main_link(opts.bin.as_deref())
             .map(|m| std::ptr::eq(m, cmd))
             .unwrap_or(false);
         println!(
@@ -164,7 +164,7 @@ fn cmd_link_probe(args: Vec<String>) -> Result<()> {
         );
     }
 
-    let Some(main) = probe.main_link() else {
+    let Some(main) = probe.main_link(opts.bin.as_deref()) else {
         anyhow::bail!("抓到 {} 次链接，但没有一次输出 .exe", probe.commands.len());
     };
 
@@ -230,7 +230,9 @@ fn cmd_link_dll(args: Vec<String>) -> Result<()> {
     }
 
     let probe = shim::probe(&opts)?;
-    let main = probe.main_link().context("没有抓到应用 exe 的链接命令")?;
+    let main = probe
+        .main_link(opts.bin.as_deref())
+        .context("没有抓到应用 exe 的链接命令")?;
 
     // 默认输出放在原 exe 旁边，名字叫 patch.dll。
     let dll = out.unwrap_or_else(|| main.output.with_file_name("patch.dll"));

@@ -41,13 +41,44 @@ pub struct LinkCommand {
 }
 
 impl Probe {
-    /// 只对「输出是 exe、且 objs 最多」的那次链接感兴趣——那是应用的最终链接，
-    /// 其余是 build script / proc macro 自己的。
-    pub fn main_link(&self) -> Option<&LinkCommand> {
-        self.commands
-            .iter()
-            .filter(|cmd| cmd.output.extension().and_then(|e| e.to_str()) == Some("exe"))
+    /// 挑出「应用自己的最终链接」。
+    ///
+    /// 不能只按 obj 数量挑：实测真实应用里 `build_script_build.exe` 有 100 个 obj，
+    /// 目标应用只有 56 个，按数量会选错。所以先用 bin 名精确匹配，退而排除
+    /// build script / proc macro（它们都在 `build/<pkg>-<hash>/out/` 下且名字带哈希）。
+    pub fn main_link(&self, bin: Option<&str>) -> Option<&LinkCommand> {
+        let exes = || {
+            self.commands
+                .iter()
+                .filter(|cmd| cmd.output.extension().and_then(|e| e.to_str()) == Some("exe"))
+        };
+        if let Some(bin) = bin {
+            let exact = exes()
+                .filter(|cmd| cmd.output.file_stem().and_then(|s| s.to_str()) == Some(bin))
+                .max_by_key(|cmd| cmd.objects.len());
+            if exact.is_some() {
+                return exact;
+            }
+        }
+        exes()
+            .filter(|cmd| {
+                let stem = cmd
+                    .output
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                stem != "build_script_build" && !looks_hashed(&stem)
+            })
             .max_by_key(|cmd| cmd.objects.len())
+            .or_else(|| exes().max_by_key(|cmd| cmd.objects.len()))
+    }
+}
+
+/// `foo-1a2b3c4d5e6f7890` 这种名字是 cargo 给 build script / proc macro 的产物。
+fn looks_hashed(name: &str) -> bool {
+    match name.rsplit_once('-') {
+        Some((_, tail)) => tail.len() == 16 && tail.chars().all(|c| c.is_ascii_hexdigit()),
+        None => false,
     }
 }
 
@@ -177,9 +208,20 @@ fn persist_objects(src: &Path) -> Option<PathBuf> {
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::create_dir_all(&dest).ok()?;
     let mut kept = 0;
-    for entry in std::fs::read_dir(src).ok()?.flatten() {
-        if std::fs::copy(entry.path(), dest.join(entry.file_name())).is_ok() {
-            kept += 1;
+    // 源目录是 `keep/<seq>/`：按批次原样搬过去，避免同名 obj 互相覆盖。
+    for batch in std::fs::read_dir(src).ok()?.flatten() {
+        let batch_dir = dest.join(batch.file_name());
+        if std::fs::create_dir_all(&batch_dir).is_err() {
+            continue;
+        }
+        for entry in std::fs::read_dir(batch.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if std::fs::copy(entry.path(), batch_dir.join(entry.file_name())).is_ok() {
+                kept += 1;
+            }
         }
     }
     if kept == 0 {
@@ -193,6 +235,25 @@ fn persist_objects(src: &Path) -> Option<PathBuf> {
 pub fn retarget_argv(argv_file: &Path, objects: &Path) -> Result<PathBuf> {
     let text = std::fs::read_to_string(argv_file)
         .with_context(|| format!("读不到 argv：{}", argv_file.display()))?;
+    // 同一次构建里每批链接的 obj 分在不同子目录（`objs/<seq>/`）。
+    let seq: String = argv_file
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+        .strip_prefix("argv-")
+        .map(|rest| rest.chars().take_while(|c| c.is_ascii_digit()).collect())
+        .unwrap_or_default();
+    let batch = if seq.is_empty() {
+        objects.to_path_buf()
+    } else {
+        let dir = objects.join(&seq);
+        if dir.is_dir() {
+            dir
+        } else {
+            objects.to_path_buf()
+        }
+    };
+
     let mut out = String::new();
     let mut swapped = 0;
     for line in text.lines() {
@@ -208,7 +269,7 @@ pub fn retarget_argv(argv_file: &Path, objects: &Path) -> Result<PathBuf> {
         let lower = inner.to_ascii_lowercase();
         let is_object = lower.ends_with(".o") || lower.ends_with(".obj");
         let replacement = is_object
-            .then(|| Path::new(&inner).file_name().map(|n| objects.join(n)))
+            .then(|| Path::new(&inner).file_name().map(|n| batch.join(n)))
             .flatten()
             .filter(|path| path.is_file());
         let value = match replacement {

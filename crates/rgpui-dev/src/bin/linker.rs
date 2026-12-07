@@ -58,8 +58,9 @@ fn run() -> Result<(), String> {
 
     // rustc 在链接结束后就把临时对象目录删掉（`build/<pkg>-<hash>/out/rustcXXXX/`），
     // 于是「先抓参数、事后再链接」必然 LNK1181。想留下 obj 只能在**这一刻**复制。
+    // 按序号分子目录：`symbols.o` 这类名字在每次链接里都会出现，同目录放会互相覆盖。
     if let Some(keep) = std::env::var_os("RGPUI_SHIM_KEEP") {
-        keep_objects(&args, Path::new(&keep));
+        keep_objects(&args, &Path::new(&keep).join(format!("{seq:03}")));
     }
 
     let mut link = Command::new(&real);
@@ -343,6 +344,11 @@ fn rewrite_for_patch(args: &[OsString], log_dir: &Path) -> Result<Vec<OsString>,
         // PDB 跟着 DLL 走，否则会覆盖 exe 的 PDB（符号表就废了）。
         if lower.starts_with("/pdb:") || lower.starts_with("-pdb:") {
             out.push(format!("/PDB:{}.pdb", dll.display()).into());
+            continue;
+        }
+        // rustc 把 natvis 也写在同一个临时目录里，事后再链就找不到（LNK1104）。
+        // 它只影响调试器的可视化，补丁 DLL 不需要。
+        if lower.starts_with("/natvis:") || lower.starts_with("-natvis:") {
             continue;
         }
         out.push(arg.clone());
