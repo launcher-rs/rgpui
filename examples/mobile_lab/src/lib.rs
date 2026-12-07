@@ -964,11 +964,13 @@ impl Render for MobileLab {
         let viewport = window.viewport_size();
         let scale = window.scale_factor();
         let bounds = window.bounds();
+        let keyboard_h = keyboard_height_dp();
         let window_info = format!(
-            "viewport={:.0}x{:.0} scale={:.2} bounds=({:.0},{:.0},{:.0},{:.0})",
+            "viewport={:.0}x{:.0} scale={:.2} kb={:.0}dp bounds=({:.0},{:.0},{:.0},{:.0})",
             f32::from(viewport.width),
             f32::from(viewport.height),
             scale,
+            keyboard_h,
             f32::from(bounds.origin.x),
             f32::from(bounds.origin.y),
             f32::from(bounds.size.width),
@@ -982,7 +984,7 @@ impl Render for MobileLab {
         };
 
         // dp 阈值避免误判（键盘收起时应为 0）。
-        let keyboard_visible = keyboard_height_dp() > 80.0;
+        let keyboard_visible = keyboard_height_dp() > 120.0;
         let nav = BottomNav::new("mobile-lab-nav")
             .items([
                 BottomNavItem::new("system", IconName::Info, "系统"),
