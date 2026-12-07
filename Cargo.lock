@@ -6653,6 +6653,7 @@ dependencies = [
  "anyhow",
  "object 0.39.1",
  "pdb",
+ "serde",
  "serde_json",
 ]
 

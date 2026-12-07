@@ -11,6 +11,7 @@
 //! ```
 
 mod fat;
+mod jump;
 mod shim;
 mod stub;
 mod symbols;
@@ -32,6 +33,7 @@ fn main() -> Result<()> {
         "link-probe" => cmd_link_probe(args),
         "link-dll" => cmd_link_dll(args),
         "patch" => cmd_patch(args),
+        "jump" => cmd_jump(args),
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
@@ -395,6 +397,55 @@ fn cmd_patch(args: Vec<String>) -> Result<()> {
         None => println!("  pdb : 没有产出"),
     }
     println!("  stub: {}", outcome.stub.display());
+    Ok(())
+}
+
+fn cmd_jump(args: Vec<String>) -> Result<()> {
+    let mut patch: Option<PathBuf> = None;
+    let mut exe: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+
+    let mut rest = args.into_iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--patch" => patch = Some(PathBuf::from(take(&mut rest, "--patch")?)),
+            "--exe" => exe = Some(PathBuf::from(take(&mut rest, "--exe")?)),
+            "--out" => out = Some(PathBuf::from(take(&mut rest, "--out")?)),
+            other => anyhow::bail!("不认识的参数：{other}（--help 看用法）"),
+        }
+    }
+
+    let patch = patch.context("需要 --patch（补丁 DLL 路径）")?;
+    let exe = exe.context("需要 --exe（旧 exe 路径，用来读它的 PDB）")?;
+
+    let patch_pdb = patch.with_extension("pdb");
+    let exe_pdb = exe.with_extension("pdb");
+    println!("旧 exe 符号表：{}", exe_pdb.display());
+    let old = symbols::load(&exe_pdb)?;
+    println!("补丁符号表  ：{}", patch_pdb.display());
+    let new = symbols::load(&patch_pdb)?;
+
+    let table = jump::windows(&patch, &old, &new)?;
+    println!(
+        "\n跳板 {} 条（旧 {} / 新 {} 个符号）",
+        table.map.len(),
+        old.symbols.len(),
+        new.symbols.len()
+    );
+    println!(
+        "aslr_reference（旧 main RVA）= 0x{:x}；new_base_address（补丁 main RVA）= 0x{:x}",
+        table.aslr_reference, table.new_base_address
+    );
+    println!("样例：");
+    for (old_rva, new_rva) in table.map.iter().take(3) {
+        println!("  0x{old_rva:08x} → 0x{new_rva:08x}");
+    }
+
+    if let Some(path) = out {
+        let json = serde_json::to_string_pretty(&table)?;
+        std::fs::write(&path, json).with_context(|| format!("写不了 {}", path.display()))?;
+        println!("\n已写出：{}", path.display());
+    }
     Ok(())
 }
 

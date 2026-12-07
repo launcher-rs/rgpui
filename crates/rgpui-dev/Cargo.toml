@@ -21,6 +21,8 @@ serde_json.workspace = true
 pdb = "0.8"
 # 读 tip 对象的符号表、写 stub.o（COFF）——S3 的两半都靠它
 object = { version = "0.39", features = ["write"] }
+# 跳板表要序列化成 json 发给应用侧
+serde = { workspace = true, features = ["derive"] }
 
 [lints]
 workspace = true
