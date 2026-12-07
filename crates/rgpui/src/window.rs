@@ -1262,6 +1262,8 @@ pub struct Window {
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    /// 上一帧是否已因文字输入获焦请求过软键盘（移动端去重，避免每帧重复 JNI 调用）。
+    soft_keyboard_visible: bool,
     /// 每次焦点移动时递增。用于在焦点变化时使待处理的键盘激活状态失效。
     pub(crate) focus_generation: u64,
     pending_input: Option<PendingInput>,
@@ -2246,6 +2248,7 @@ impl Window {
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            soft_keyboard_visible: false,
             focus_generation: 0,
             pending_input: None,
             pending_modifier: ModifierState::default(),
@@ -3462,14 +3465,17 @@ impl Window {
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         // 移动端：文字输入获焦/失焦时同步软键盘显隐（桌面平台是空操作）。
-        // 只在焦点路径真正变化时触发，避免每帧重复 `showSoftInput` 与用户
-        // 手动收起较劲；焦点落到非文字控件时一并收起。
-        if previous_focus_path != current_focus_path {
-            if !current_focus_path.is_empty() && has_input_handler {
+        // 按“当前帧是否有获焦的文字输入处理器”做状态切换，而不只看焦点路径变化：
+        // 页面切换/控件卸载时焦点路径可能以意外方式变化，状态式判断更稳；同时用
+        // `soft_keyboard_visible` 去重，避免每帧重复 JNI 调用。
+        let wants_keyboard = !current_focus_path.is_empty() && has_input_handler;
+        if wants_keyboard != self.soft_keyboard_visible {
+            if wants_keyboard {
                 self.platform_window.show_soft_keyboard();
             } else {
                 self.platform_window.hide_soft_keyboard();
             }
+            self.soft_keyboard_visible = wants_keyboard;
         }
         let mut focus_before_listeners = self.focus;
 
