@@ -1,16 +1,18 @@
 //! `rgpui-dev`：自研开发服务 CLI，目标是把 `dx serve --hot-patch` 从依赖链里拿掉。
 //!
-//! 现状（S1）：胖构建 + 符号表。完整实施地图见 `docs/own-cli.md`。
+//! 现状：S1 胖构建 + 符号表；S2 链接垫片（抓参数 / 尝试出 DLL）。完整地图见 `docs/own-cli.md`。
 //!
 //! ```text
-//! rgpui-dev build   [--bin <名字>] [--profile rgpui-hot] [--features hot-reload]
-//! rgpui-dev symbols --exe <exe 路径> [--filter render]
+//! rgpui-dev build      [--bin <名字>] [--profile rgpui-hot] [--features hot-reload]
+//! rgpui-dev symbols    --exe <exe 路径> [--filter render]
+//! rgpui-dev link-probe [--bin <名字>] [--real-linker <link.exe>] [--dump]
 //! ```
 
 mod fat;
+mod shim;
 mod symbols;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -23,6 +25,8 @@ fn main() -> Result<()> {
     match mode.as_str() {
         "build" => cmd_build(args),
         "symbols" => cmd_symbols(args),
+        "link-probe" => cmd_link_probe(args),
+        "link-dll" => cmd_link_dll(args),
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
@@ -118,6 +122,182 @@ fn cmd_symbols(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn cmd_link_probe(args: Vec<String>) -> Result<()> {
+    let mut opts = shim::ProbeOptions {
+        package: None,
+        bin: None,
+        profile: "rgpui-hot".into(),
+        features: "hot-reload".into(),
+        real_linker: None,
+        keep_objects: false,
+    };
+    let mut dump = false;
+
+    let mut rest = args.into_iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--package" => opts.package = Some(take(&mut rest, "--package")?),
+            "--bin" => opts.bin = Some(take(&mut rest, "--bin")?),
+            "--profile" => opts.profile = take(&mut rest, "--profile")?,
+            "--features" => opts.features = take(&mut rest, "--features")?,
+            "--real-linker" => {
+                opts.real_linker = Some(PathBuf::from(take(&mut rest, "--real-linker")?))
+            }
+            "--dump" => dump = true,
+            other => anyhow::bail!("不认识的参数：{other}（--help 看用法）"),
+        }
+    }
+
+    let probe = shim::probe(&opts)?;
+    println!("\n垫片 {}", probe.shim.display());
+    println!("抓到 {} 次链接：", probe.commands.len());
+    for (index, cmd) in probe.commands.iter().enumerate() {
+        let main = probe
+            .main_link()
+            .map(|m| std::ptr::eq(m, cmd))
+            .unwrap_or(false);
+        println!(
+            "  [{}] {}{}",
+            index + 1,
+            cmd.summary(),
+            if main { "  ← 主链接" } else { "" }
+        );
+    }
+
+    let Some(main) = probe.main_link() else {
+        anyhow::bail!("抓到 {} 次链接，但没有一次输出 .exe", probe.commands.len());
+    };
+
+    println!("\n主链接：{}", main.output.display());
+    println!(
+        "对象文件 {} 个，库 {} 个，库路径 {} 个",
+        main.objects.len(),
+        main.libs.len(),
+        main.libdirs.len()
+    );
+    println!("\n库（出现次数前 8）：");
+    for (lib, count) in shim::lib_histogram(main).iter().take(8) {
+        println!("  ×{count:<3} {lib}");
+    }
+    println!("\n对象文件（前 5）：");
+    for object in main.objects.iter().take(5) {
+        println!("  {}", object.display());
+    }
+    println!("\n库路径（前 5）：");
+    for dir in main.libdirs.iter().take(5) {
+        println!("  {}", dir.display());
+    }
+    if dump {
+        println!(
+            "\n全部参数（{} 条）：",
+            main.flags.len() + main.objects.len() + main.libs.len()
+        );
+        for flag in &main.flags {
+            println!("  {flag}");
+        }
+    } else {
+        println!("\n（加 --dump 看完整参数列表）");
+    }
+    Ok(())
+}
+
+fn cmd_link_dll(args: Vec<String>) -> Result<()> {
+    let mut opts = shim::ProbeOptions {
+        package: None,
+        bin: None,
+        profile: "rgpui-hot".into(),
+        features: "hot-reload".into(),
+        real_linker: None,
+        keep_objects: true,
+    };
+    let mut out: Option<PathBuf> = None;
+    let mut extra: Option<String> = None;
+
+    let mut rest = args.into_iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--package" => opts.package = Some(take(&mut rest, "--package")?),
+            "--bin" => opts.bin = Some(take(&mut rest, "--bin")?),
+            "--profile" => opts.profile = take(&mut rest, "--profile")?,
+            "--features" => opts.features = take(&mut rest, "--features")?,
+            "--real-linker" => {
+                opts.real_linker = Some(PathBuf::from(take(&mut rest, "--real-linker")?))
+            }
+            "--out" => out = Some(PathBuf::from(take(&mut rest, "--out")?)),
+            "--extra" => extra = Some(take(&mut rest, "--extra")?),
+            other => anyhow::bail!("不认识的参数：{other}（--help 看用法）"),
+        }
+    }
+
+    let probe = shim::probe(&opts)?;
+    let main = probe.main_link().context("没有抓到应用 exe 的链接命令")?;
+
+    // 默认输出放在原 exe 旁边，名字叫 patch.dll。
+    let dll = out.unwrap_or_else(|| main.output.with_file_name("patch.dll"));
+    println!(
+        "\n用抓到的 {} 个对象重放成 DLL：{}",
+        main.objects.len(),
+        dll.display()
+    );
+    if main
+        .libs
+        .iter()
+        .any(|lib| lib.to_lowercase().contains("libstd-"))
+    {
+        println!(
+            "  注意：这份参数里带着 std 的 rlib，链出来的 DLL 会包含**第二份 std**——\n\
+            \x20 补丁要能生效，S3 必须换成「只留 tip crate 的 .rcgu.o + stub.o」。"
+        );
+    }
+
+    // rustc 已经删掉临时对象目录：改用先前复制出来的持久副本。
+    let argv_file = match &probe.objects_dir {
+        Some(objects) => shim::retarget_argv(&main.argv_file, objects)?,
+        None => {
+            println!("  注意：这次没留下对象文件副本（构建是增量命中的），重放只能用原路径");
+            main.argv_file.clone()
+        }
+    };
+
+    let outcome = shim::link_dll(
+        &probe.shim,
+        &shim::LinkDllOptions {
+            argv_file,
+            dll,
+            real_linker: opts.real_linker,
+            extra,
+        },
+    )?;
+
+    println!(
+        "\n结果：{}",
+        if outcome.success {
+            "链接成功"
+        } else {
+            "链接失败"
+        }
+    );
+    if outcome.dll.is_file() {
+        println!(
+            "  dll : {}（{} KB）",
+            outcome.dll.display(),
+            file_kb(&outcome.dll)
+        );
+    }
+    match &outcome.pdb {
+        Some(pdb) => println!("  pdb : {}（{} KB）", pdb.display(), file_kb(pdb)),
+        None => println!("  pdb : 没有产出"),
+    }
+    if let Some(path) = &outcome.rewritten {
+        println!("  改写后参数：{}", path.display());
+    }
+    Ok(())
+}
+
+fn file_kb(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len() / 1024).unwrap_or(0)
+}
+
 fn take(rest: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     rest.next().with_context(|| format!("{flag} 需要一个值"))
 }
@@ -128,9 +308,12 @@ fn print_help() {
          用法：\n  \
            rgpui-dev build   [--bin <名字>] [--package <包>] [--profile rgpui-hot] \
          [--features hot-reload] [-- <cargo 参数>]\n  \
-           rgpui-dev symbols --exe <exe 路径> [--pdb <pdb 路径>] [--filter <子串>] [--limit N]\n\n\
+           rgpui-dev symbols --exe <exe 路径> [--pdb <pdb 路径>] [--filter <子串>] [--limit N]\n  \
+           rgpui-dev link-probe [--bin <名字>] [--package <包>] [--profile rgpui-hot] [--real-linker <link.exe>] [--dump]\n\n\
          build：调 cargo 构建并打印 exe / pdb 位置（用 --message-format=json 定位，不猜目录）。\n\
-         symbols：解析 PDB 的「符号名 → RVA」，打印总数、main 的 RVA 和匹配子串的符号。\n\n\
+         symbols：解析 PDB 的「符号名 → RVA」，打印总数、main 的 RVA 和匹配子串的符号。\n\
+         link-probe：把自带的链接垫片塞进 `-C linker`，抓一次完整链接命令并解析成\n\
+         对象文件 / 库 / 库路径。--dump 打印全部参数。\n\n\
          后续阶段（薄构建 / stub.o / 跳板表 / devserver）见 docs/own-cli.md。"
     );
 }

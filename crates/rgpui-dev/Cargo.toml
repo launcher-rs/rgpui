@@ -9,6 +9,11 @@ description = "自研开发服务 CLI：接管构建、符号表与后续补丁�
 name = "rgpui-dev"
 path = "src/main.rs"
 
+# 链接器垫片：rustc 的 `-C linker` 指向它，它记录参数再转发（见 src/bin/linker.rs）。
+[[bin]]
+name = "rgpui-dev-linker"
+path = "src/bin/linker.rs"
+
 [dependencies]
 anyhow.workspace = true
 serde_json.workspace = true
