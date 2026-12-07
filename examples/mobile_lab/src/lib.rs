@@ -984,7 +984,8 @@ impl Render for MobileLab {
             LabPage::Network => self.render_network(cx).into_any_element(),
         };
 
-        let keyboard_visible = keyboard_height_dp() > 0.0;
+        // dp 阈值避免误判（键盘收起时应为 0）。
+        let keyboard_visible = keyboard_height_dp() > 80.0;
         let nav = BottomNav::new("mobile-lab-nav")
             .items([
                 BottomNavItem::new("system", IconName::Info, "系统"),
