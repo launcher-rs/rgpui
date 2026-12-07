@@ -123,6 +123,11 @@ pub fn probe(opts: &ProbeOptions) -> Result<Probe> {
     cmd.env_remove("RUSTFLAGS");
     cmd.env("RGPUI_SHIM_LOG", &log_dir);
     cmd.env("RGPUI_SHIM_MODE", "fat");
+    // 照 dx 的胖构建参数：导出 `main` 给 `subsecond::aslr_reference()` 当运行时基准，
+    // `/HIGHENTROPYVA:NO` 把 exe 和补丁 DLL 都压在 32 位地址空间内（dx 的注释：
+    // "Prevent alsr from overflowing 32 bits"）。垫片只对 `.exe` 输出追加，
+    // proc-macro 的 dll 不受影响。
+    cmd.env("RGPUI_SHIM_EXTRA", "/EXPORT:main /HIGHENTROPYVA:NO");
     let keep_dir = opts
         .keep_objects
         .then(|| std::env::temp_dir().join(format!("rgpui-shim-objs-{}", std::process::id())));

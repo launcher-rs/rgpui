@@ -21,7 +21,21 @@ pub struct SymbolTable {
     pub data: usize,
 }
 
+/// 只读 public 符号——dx 的补丁侧跳板表用的就是这一份。
+///
+/// Data 符号（静态变量、vtable、导入指针）不能进跳板表：subsecond 的 map 会被当成
+/// 「旧函数地址 → 新函数地址」查，一旦某个名字两边一边是函数一边是数据，调用就会
+/// 跳进非代码地址，表现为补丁装载成功、下一帧渲染直接 access violation。
+pub fn load_publics(pdb_path: &Path) -> Result<SymbolTable> {
+    load_inner(pdb_path, false)
+}
+
+/// public + data：旧 exe 的 stub 要用数据符号算绝对地址。
 pub fn load(pdb_path: &Path) -> Result<SymbolTable> {
+    load_inner(pdb_path, true)
+}
+
+fn load_inner(pdb_path: &Path, include_data: bool) -> Result<SymbolTable> {
     let file = std::fs::File::open(pdb_path)
         .with_context(|| format!("打不开 PDB：{}", pdb_path.display()))?;
     let mut pdb = pdb::PDB::open(file).context("PDB 格式无法解析（是不是别的编译器产的？）")?;
@@ -40,12 +54,12 @@ pub fn load(pdb_path: &Path) -> Result<SymbolTable> {
                     symbols.insert(info.name.to_string().to_string(), rva.0 as u64);
                 }
             }
-            // 数据符号单独记：补丁的 stub 需要区分「函数」和「变量」，
-            // 现在先只统计，S3 会用到。
             Ok(pdb::SymbolData::Data(info)) => {
                 data += 1;
-                if let Some(rva) = info.offset.to_rva(&address_map) {
-                    symbols.insert(info.name.to_string().to_string(), rva.0 as u64);
+                if include_data {
+                    if let Some(rva) = info.offset.to_rva(&address_map) {
+                        symbols.insert(info.name.to_string().to_string(), rva.0 as u64);
+                    }
                 }
             }
             _ => {}
@@ -57,6 +71,29 @@ pub fn load(pdb_path: &Path) -> Result<SymbolTable> {
         publics,
         data,
     })
+}
+
+/// 同一个名字在 PDB 里可能有多条 public 记录；`load` 的 HashMap 只留最后一条，
+/// 排查「导出地址与 PDB 地址对不上」时要把它们全列出来。
+pub fn all_named(pdb_path: &Path, wanted: &str) -> Result<Vec<(String, u64)>> {
+    let file = std::fs::File::open(pdb_path)
+        .with_context(|| format!("打不开 PDB：{}", pdb_path.display()))?;
+    let mut pdb = pdb::PDB::open(file).context("PDB 格式无法解析")?;
+    let global = pdb.global_symbols().context("读 global symbols 失败")?;
+    let address_map = pdb.address_map().context("读 section 布局失败")?;
+    let mut found = Vec::new();
+    let mut iter = global.iter();
+    while let Ok(Some(symbol)) = iter.next() {
+        if let Ok(pdb::SymbolData::Public(info)) = symbol.parse() {
+            let name = info.name.to_string().to_string();
+            if name == wanted {
+                if let Some(rva) = info.offset.to_rva(&address_map) {
+                    found.push((name, rva.0 as u64));
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 impl SymbolTable {

@@ -58,8 +58,12 @@ fn run() -> Result<(), String> {
             let _ = fs::write(log_dir.join("rewritten-argv.txt"), format_argv(&rewritten));
             rewritten
         }
-        _ => args.clone(),
+        _ => append_fat_extra(&args),
     };
+
+    // 记下真正转发给 link.exe 的参数（含 fat 模式追加的 /EXPORT:main 等），
+    // 便于核对「参数确实进了链接器」而不是只看垫片自己的记录。
+    let _ = fs::write(log_dir.join("forwarded-argv.txt"), format_argv(&forwarded));
 
     // rustc 在链接结束后就把临时对象目录删掉（`build/<pkg>-<hash>/out/rustcXXXX/`），
     // 于是「先抓参数、事后再链接」必然 LNK1181。想留下 obj 只能在**这一刻**复制。
@@ -259,6 +263,38 @@ fn apply_env(cmd: &mut Command, env_file: &Path) {
     }
 }
 
+/// fat 模式也要能追加参数：`RGPUI_SHIM_EXTRA` 里的 `/EXPORT:main` 是热更新的锚点，
+/// `/HIGHENTROPYVA:NO` 是 dx 的胖构建同款参数（把 ASLR 限制在 32 位内）。
+///
+/// `subsecond::aslr_reference()` 在 Windows 上用
+/// `GetProcAddress(GetModuleHandle(NULL), "main")` 取运行时基准——exe 不导出 `main`
+/// 就返回 0，客户端上报 0 后 stub 没法算绝对地址，整条热补丁链路直接失效。
+///
+/// 只对输出是 `.exe` 的链接追加：proc-macro / build script 的 `cdylib` 里没有 `main`，
+/// 硬塞 `/EXPORT:main` 会链接失败。
+fn append_fat_extra(args: &[OsString]) -> Vec<OsString> {
+    let mut out = args.to_vec();
+    let Ok(extra) = std::env::var("RGPUI_SHIM_EXTRA") else {
+        return out;
+    };
+    if extra.trim().is_empty() {
+        return out;
+    }
+    let is_exe = args.iter().any(|arg| {
+        let text = arg.to_string_lossy().to_ascii_lowercase();
+        // 响应文件里的路径可能带引号：`/OUT:"C:\a b\x.exe"`。
+        let text = text.trim().trim_matches('"');
+        (text.starts_with("/out:") || text.starts_with("-out:")) && text.ends_with(".exe")
+    });
+    if !is_exe {
+        return out;
+    }
+    for token in extra.split_whitespace() {
+        out.push(token.into());
+    }
+    out
+}
+
 /// 把参数里的 `.o` / `.obj` 复制到 `keep` 目录（保留文件名）。
 ///
 /// 重名基本不会发生：rustc 的 `.rcgu.o` 带 crate 名与哈希。真撞了就覆盖——
@@ -338,6 +374,10 @@ fn rewrite_for_patch(args: &[OsString], log_dir: &Path) -> Result<Vec<OsString>,
     // 补丁 DLL 里就一个函数都不剩（实测：hello 变成 0 个符号）。导出 main 之后
     // 「main → 被它调用的函数」整棵调用树都被保留。
     out.push("/EXPORT:main".into());
+    // 增量链接会给每个函数插一层 `e9 rel32` 跳板，连 `__chkstk` 也不例外。
+    // 框架的 repair_stack_probe_thunks 只认「call rel32 直接落到 48 b8 … ff e0」，
+    // 多这一层就修不到，补丁函数栈帧 > 4KB 时必栈溢出（实测 0xc0000409）。
+    out.push("/INCREMENTAL:NO".into());
     // 固定 ASLR 行为，跳板表要算「预期基址」。
     out.push("/HIGHENTROPYVA:NO".into());
 

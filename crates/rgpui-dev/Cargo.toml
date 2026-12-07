@@ -23,6 +23,8 @@ pdb = "0.8"
 object = { version = "0.39", features = ["write"] }
 # 跳板表要序列化成 json 发给应用侧
 serde = { workspace = true, features = ["derive"] }
+# 自建 devserver 的 WebSocket 服务端（只用到握手 + 写帧，不需要异步运行时）
+tungstenite = "0.28"
 
 [lints]
 workspace = true

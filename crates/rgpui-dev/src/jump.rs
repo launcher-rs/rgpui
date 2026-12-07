@@ -29,13 +29,18 @@ pub struct JumpTable {
     pub ifunc_count: u64,
 }
 
-pub fn windows(patch: &Path, old: &SymbolTable, new: &SymbolTable) -> Result<JumpTable> {
-    let new_base_address = new
-        .get("main")
-        .context("补丁 PDB 里没有 `main`（补丁会用 /EXPORT:main 保锚，缺它说明链错了）")?;
-    let aslr_reference = old
-        .get("main")
-        .context("旧 exe 的 PDB 里没有 `main`，跳板表无法建立基准")?;
+pub fn windows(
+    patch: &Path,
+    old: &SymbolTable,
+    new: &SymbolTable,
+    aslr_reference: u64,
+    new_base_address: u64,
+) -> Result<JumpTable> {
+    anyhow::ensure!(
+        aslr_reference > 0 && new_base_address > 0,
+        "跳板表的两个锚点必须是 PE 导出表里 main 的 RVA（实测链接器可能生成导出跳板，\n\
+         与 PDB 里的 main 不同；subsecond 用 GetProcAddress/导出地址算偏移，不能用 PDB 值）"
+    );
 
     let mut map = BTreeMap::new();
     for (name, new_rva) in &new.symbols {
@@ -51,6 +56,34 @@ pub fn windows(patch: &Path, old: &SymbolTable, new: &SymbolTable) -> Result<Jum
         new_base_address,
         ifunc_count: 0,
     })
+}
+
+/// `main` 在 PE **导出表**里的 RVA。
+///
+/// 这是 subsecond 计算 ASLR 偏移时用的锚点：客户端
+/// `GetProcAddress(GetModuleHandle(NULL), "main")` 拿到的是导出地址，加载补丁后
+/// `lib.get::<*const ()>(b"main")` 拿到的也是导出地址。因此跳板表里的两个锚点必须
+/// 取导出表的 RVA——实测 link.exe 会为 `/EXPORT:main` 生成额外跳板：
+/// 补丁 PDB 里 `main` 是 0xac60，导出表却是 0x1695，差 0x95cb。用 PDB 值会让
+/// 所有新函数地址整体偏移，补丁装载成功但下一帧渲染直接 access violation。
+pub fn main_export_rva(path: &Path) -> Result<u64> {
+    use object::read::Object as _;
+
+    let bytes = std::fs::read(path).with_context(|| format!("读不了 {}", path.display()))?;
+    let file = object::File::parse(bytes.as_slice())
+        .with_context(|| format!("{} 不是可解析的 PE", path.display()))?;
+    // object 的 PE 导出地址是 VA（含 ImageBase），而跳板表要的是 RVA。
+    let base = file.relative_address_base();
+    file.exports()?
+        .into_iter()
+        .find(|export| export.name() == b"main")
+        .map(|export| export.address() - base)
+        .with_context(|| {
+            format!(
+                "{} 没有导出 `main`（胖构建/补丁链接都要 /EXPORT:main）",
+                path.display()
+            )
+        })
 }
 
 #[cfg(test)]
@@ -77,7 +110,8 @@ mod tests {
     fn joins_by_symbol_name() {
         let old = table(&[("main", 0x1000), ("_keep", 0x2000), ("_gone", 0x3000)]);
         let new = table(&[("main", 0x800), ("_keep", 0x900), ("_added", 0xa00)]);
-        let table = windows(Path::new("patch.dll"), &old, &new).expect("建表");
+        // 锚点由 PE 导出表提供（这里直接用测试值），不再从 PDB 猜。
+        let table = windows(Path::new("patch.dll"), &old, &new, 0x1000, 0x800).expect("建表");
 
         assert_eq!(table.aslr_reference, 0x1000);
         assert_eq!(table.new_base_address, 0x800);

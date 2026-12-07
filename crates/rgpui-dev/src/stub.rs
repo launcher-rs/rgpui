@@ -72,6 +72,9 @@ pub struct StubOptions<'a> {
     pub aslr_reference: u64,
     /// 需要提供地址的符号。
     pub missing: &'a BTreeSet<String>,
+    /// 旧 exe 导出表里 `main` 的 RVA。给了就优先用它（与客户端上报的运行时地址同源）；
+    /// 不给就从 PDB 的 `main` 取（离线验证够用）。
+    pub main_rva: Option<u64>,
 }
 
 pub struct StubReport {
@@ -85,11 +88,15 @@ pub struct StubReport {
 pub fn build(opts: StubOptions<'_>) -> Result<StubReport> {
     let mut obj = Object::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little);
 
-    // 旧 exe 里 `main` 的 RVA：ASLR 偏移 = 运行时 main 地址 - 静态 main RVA。
-    let main_rva = opts
-        .symbols
-        .get("main")
-        .context("旧 exe 的符号表里没有 `main`，无法换算 ASLR 偏移")?;
+    // ASLR 偏移 = 运行时 main 地址 - 静态 main RVA。两个地址都得来自导出表，
+    // 因为客户端GetProcAddress 拿到的是导出地址（PDB 里的 main 可能是另一个符号）。
+    let main_rva = match opts.main_rva {
+        Some(rva) => rva,
+        None => opts
+            .symbols
+            .get("main")
+            .context("旧 exe 的符号表里没有 `main`，无法换算 ASLR 偏移")?,
+    };
     let aslr_reference = opts.aslr_reference;
     anyhow::ensure!(
         aslr_reference >= main_rva,
@@ -184,6 +191,7 @@ mod tests {
             symbols: &symbols,
             aslr_reference: 0x1_4000_1000, // 静态 main RVA 0x1000 → 偏移 0x1_4000_0000
             missing: &missing,
+            main_rva: None,
         })
         .expect("生成 stub");
         assert_eq!(report.resolved, 1);
@@ -211,6 +219,7 @@ mod tests {
             symbols: &symbols,
             aslr_reference: 0x1000,
             missing: &missing,
+            main_rva: None,
         })
         .expect("生成 stub");
         assert_eq!(report.resolved, 1);
@@ -235,6 +244,7 @@ mod tests {
             symbols: &symbols,
             aslr_reference: 0x1000,
             missing: &missing,
+            main_rva: None,
         })
         .expect("生成 stub");
         assert_eq!(report.resolved, 0);

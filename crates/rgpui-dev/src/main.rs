@@ -1,6 +1,7 @@
 //! `rgpui-dev`：自研开发服务 CLI，目标是把 `dx serve --hot-patch` 从依赖链里拿掉。
 //!
-//! 现状：S1 胖构建 + 符号表；S2 链接垫片（抓参数 / 尝试出 DLL）。完整地图见 `docs/own-cli.md`。
+//! 现状：S1 胖构建 + 符号表；S2 链接垫片；S3 thin 补丁 + stub.o；S4 跳板表 + devserver。
+//! 完整地图见 `docs/own-cli.md`。
 //!
 //! ```text
 //! rgpui-dev build      [--bin <名字>] [--profile rgpui-hot] [--features hot-reload]
@@ -8,14 +9,19 @@
 //! rgpui-dev link-probe [--bin <名字>] [--real-linker <link.exe>] [--dump]
 //! rgpui-dev link-dll   [--bin <名字>] [--out patch.dll] [--extra <参数>]
 //! rgpui-dev patch      [--bin <名字>] [--out patch.dll] [--exe <旧 exe>] [--aslr-reference N]
+//! rgpui-dev jump       --patch <patch.dll> --exe <旧 exe> [--out jump.json]
+//! rgpui-dev serve      [--bin <名字>] [--port 9898] [--src <目录>]
 //! ```
 
+mod devserver;
 mod fat;
 mod jump;
+mod serve;
 mod shim;
 mod stub;
 mod symbols;
 mod thin;
+mod watch;
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +40,7 @@ fn main() -> Result<()> {
         "link-dll" => cmd_link_dll(args),
         "patch" => cmd_patch(args),
         "jump" => cmd_jump(args),
+        "serve" => cmd_serve(args),
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
@@ -115,6 +122,18 @@ fn cmd_symbols(args: Vec<String>) -> Result<()> {
     match table.get("main") {
         Some(rva) => println!("main: RVA 0x{rva:x}（跳板表的 aslr_reference 基准）"),
         None => println!("main: ⚠️ 没找到 `main` 符号，跳板表没法建（检查 /DEBUG 与 publics）"),
+    }
+    if let Ok(all) = symbols::all_named(&pdb, "main") {
+        if all.len() > 1 {
+            println!(
+                "  ⚠️ PDB 里有 {} 条 main：{}",
+                all.len(),
+                all.iter()
+                    .map(|(_, rva)| format!("0x{rva:x}"))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            );
+        }
     }
 
     let hits = table.matching(&filter);
@@ -423,9 +442,12 @@ fn cmd_jump(args: Vec<String>) -> Result<()> {
     println!("旧 exe 符号表：{}", exe_pdb.display());
     let old = symbols::load(&exe_pdb)?;
     println!("补丁符号表  ：{}", patch_pdb.display());
-    let new = symbols::load(&patch_pdb)?;
+    let new = symbols::load_publics(&patch_pdb)?;
 
-    let table = jump::windows(&patch, &old, &new)?;
+    // 锚点取 PE 导出表而不是 PDB：link.exe 会给 /EXPORT:main 生成跳板，两者可能不同。
+    let aslr_reference = jump::main_export_rva(&exe)?;
+    let new_base_address = jump::main_export_rva(&patch)?;
+    let table = jump::windows(&patch, &old, &new, aslr_reference, new_base_address)?;
     println!(
         "\n跳板 {} 条（旧 {} / 新 {} 个符号）",
         table.map.len(),
@@ -433,7 +455,7 @@ fn cmd_jump(args: Vec<String>) -> Result<()> {
         new.symbols.len()
     );
     println!(
-        "aslr_reference（旧 main RVA）= 0x{:x}；new_base_address（补丁 main RVA）= 0x{:x}",
+        "aslr_reference（旧 exe 导出 main RVA）= 0x{:x}；new_base_address（补丁导出 main RVA）= 0x{:x}",
         table.aslr_reference, table.new_base_address
     );
     println!("样例：");
@@ -447,6 +469,41 @@ fn cmd_jump(args: Vec<String>) -> Result<()> {
         println!("\n已写出：{}", path.display());
     }
     Ok(())
+}
+
+fn cmd_serve(args: Vec<String>) -> Result<()> {
+    let mut opts = serve::Options {
+        package: None,
+        bin: None,
+        profile: "rgpui-hot".into(),
+        features: "hot-reload".into(),
+        port: 9898,
+        src: Vec::new(),
+        interval: std::time::Duration::from_millis(400),
+        exe: None,
+        no_spawn: false,
+    };
+
+    let mut rest = args.into_iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--package" => opts.package = Some(take(&mut rest, "--package")?),
+            "--bin" => opts.bin = Some(take(&mut rest, "--bin")?),
+            "--profile" => opts.profile = take(&mut rest, "--profile")?,
+            "--features" => opts.features = take(&mut rest, "--features")?,
+            "--port" => opts.port = take(&mut rest, "--port")?.parse()?,
+            "--src" => opts.src.push(PathBuf::from(take(&mut rest, "--src")?)),
+            "--exe" => opts.exe = Some(PathBuf::from(take(&mut rest, "--exe")?)),
+            "--interval" => {
+                opts.interval =
+                    std::time::Duration::from_millis(take(&mut rest, "--interval")?.parse()?)
+            }
+            "--no-spawn" => opts.no_spawn = true,
+            other => anyhow::bail!("不认识的参数：{other}（--help 看用法）"),
+        }
+    }
+
+    serve::run(opts)
 }
 
 fn parse_u64(raw: &str) -> Result<u64> {
@@ -478,7 +535,12 @@ fn print_help() {
          link-dll：把抓到的命令原样重放成 DLL（会带一份完整 std，仅作对照）。\n\
          patch：只链 tip crate 的对象 + stub.o，产出真正可用的补丁 DLL。\n\
          --aslr-reference 是运行时 `main` 的绝对地址（十进制或 0x 十六进制）；\n\
-         不给则用 exe 的首选加载基址，只能用于离线验证。\n\n\
-         后续阶段（跳板表 / devserver）见 docs/own-cli.md。"
+         不给则用 exe 的首选加载基址，只能用于离线验证。\n\
+         jump：读旧 exe 与补丁的 PDB，按符号名 join 出跳板表（可 --out 存成 JSON）。\n\
+         serve：一条命令跑完整条热补丁链路——胖构建、起 devserver、起应用、盯源码、\n\
+         编补丁、下发。应用启动时会连 `RGPUI_DEVSERVER_ADDR`；改函数体保存即生效。\n\
+         --port 默认 9898；--src 可多次指定要盯的目录（默认 ./src）；\n\
+         --exe 跳过首次胖构建，直接用它当基线；--no-spawn 不代管应用进程。\n\n\
+         Ctrl+C 退出后应用进程不会被带走，需要手动关窗口。"
     );
 }

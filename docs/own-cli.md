@@ -78,14 +78,27 @@ new_base_address: u64, // 新 DLL 的 main RVA
 生成方式（Windows，照 `create_windows_jump_table`）：读两个 PDB（exe 的、patch 的），
 按符号名 join，产 `map`。这一段是 dx 那 1655 行里最干净的部分，约 60 行可复现。
 
-下发协议目前是我们自己的：`rgpui` 侧 `connect_at(endpoint)` 已支持任意 `host:port`，
-所以可以**完全不用 dx 的 `/_dioxus` 协议**——自己定一个最简 JSON：
+下发协议沿用 `dioxus_devtools` 的消息形状（不用改应用侧）：`rgpui` 侧
+`connect_at(endpoint)` 已支持任意 `host:port`，自建 server 只需接受
+`ws://host:port/_dioxus?aslr_reference=…&build_id=…&pid=…` 并下发：
 
 ```json
-{"type":"patch","lib":"C:/.../patch-123.dll","map":[[1234,5678],...],"aslr_reference":140700000,"new_base_address":8192}
+{"HotReload":{"templates":[],"assets":[],"ms_elapsed":0,"jump_table":{…},"for_build_id":null,"for_pid":1234}}
 ```
 
-应用侧收到后调 `subsecond::apply_patch`，再 `invalidate` 整窗重绘。
+`crates/rgpui-dev/src/devserver.rs` 是它的最小实现（每连接一个只写线程，
+读 query 里的 `pid` / `aslr_reference`，按 pid 下发）。应用侧收到后调
+`subsecond::apply_patch`，再请求整窗重绘——这一半 `rgpui` 早已做完。
+
+### 3.2 三个「对照 dx 源码才发现的」锚点坑
+
+这三个都踩过，且症状都是「补丁装载成功、下一帧崩溃」或「跳过去的代码全是旧版」：
+
+| 现象 | 根因 | 对策 |
+|---|---|---|
+| exe 不导出 `main`，客户端上报 `aslr_reference=0` | `subsecond::aslr_reference()` 用 `GetProcAddress(GetModuleHandle(NULL), "main")` | 垫片 fat 模式对 `.exe` 追加 `/EXPORT:main`（dx 同款）；**不对 dll 追加**，否则 proc-macro 链接失败 |
+| 补丁装载成功但下一帧 access violation | 链接器为 `/EXPORT:main` 生成了跳板：补丁 PDB 里 `main` 是 `0xac60`，导出表却是 `0x1695`（差 `0x95cb`）；subsecond 算偏移用的是导出地址 | 跳板表的 `aslr_reference` / `new_base_address` 一律取 **PE 导出表**里 `main` 的 RVA（`object` 的 `exports()` 给的是 VA，要减 `ImageBase`）；stub 的 ASLR 偏移也用同一个锚点 |
+| 补丁装载成功但栈溢出（`thread 'main' has overflowed its stack`） | 增量链接给 `__chkstk` 也插了 `e9 rel32` 跳板，框架的 `repair_stack_probe_thunks` 只认「call 直接落到 `48 b8 … ff e0`」 | thin 链接追加 `/INCREMENTAL:NO`；实测可识别的栈探测点从 0 变成 45，装载后改写 8 处，窗口正常刷新 |
 
 ### 3.1 stub.o 的配方（S3 的核心，已按 dx 源码逐段确认）
 
@@ -116,8 +129,8 @@ new_base_address: u64, // 新 DLL 的 main RVA
 | **S1** ✅ | 胖构建 + PDB 符号表（`crates/rgpui-dev` 的 `build` / `symbols`） | 打印符号数、`main` 的 RVA、`Render::render` 这类热点函数能被找到 |
 | **S2** ✅ | 链接 shim：fat 模式抓参数，patch 模式产出 DLL | 同一个 app 能产出 `.dll` + `.pdb`，符号可枚举 |
 | **S3** ✅ | stub.o：未定义符号 → 绝对地址（`rgpui-dev patch`） | 补丁 DLL 能链出来，且不带第二份 std |
-| **S4** | 跳板表 + 自建 devserver + 应用侧 apply | 改 `const VERSION` 保存 → 窗口文字变化，且日志无 panic |
-| **S5** | 收编 `rgpui-hot-guard dev` 的预检/重启逻辑，删掉对 dx 的 spawn | 卸载 dx 后 `rgpui-dev` 仍能完成一次补丁 |
+| **S4** ✅ | 跳板表 + 自建 devserver + 应用侧 apply（`rgpui-dev serve`） | 改 `const VERSION` 保存 → 窗口文字变化，且日志无 panic（见 §4.3） |
+| **S5** ⏳ | 收编 `rgpui-hot-guard` 的结构判定与自动重启 | `serve` 已不依赖 dx；但结构改动目前只打印补丁失败，还没自动重启 |
 
 ### 4.1 S2 实测：为什么会产出 28 MB 的「补丁」
 
@@ -162,6 +175,32 @@ stub.o 里第一条跳板的实际字节：
 注意 self-check 的判据：**不能用「补丁里有没有 `___rust_alloc`」判断**。
 stub 本身就给这个符号造了跳板，它出现在补丁 PDB 里是正确行为；要看的是
 符号数量级（654 vs 105340）。
+
+### 4.3 S4 实测：`rgpui-dev serve` 端到端（2026-12-07）
+
+在 `rgpui_ceshi` 上跑一条命令（不用 dx）：
+
+```bash
+cd E:/code/rgpui_code/rgpui_ceshi
+CARGO_TARGET_DIR=../rgpui/target \
+  E:/code/rgpui_code/rgpui/target/debug/rgpui-dev.exe serve \
+  --bin hot_reload_test --port 9913
+```
+
+- 首次胖构建 6m23s（换链接器导致依赖全量重编一次）；之后每次补丁 12~18s。
+- 应用自动连上：`aslr_reference 0x7ff729547dc0`、`pid 14232`；握手时那一条
+  `Handshake not finished` 是 `connect()` 的第一次 TCP 探测，不是故障。
+- `VERSION 19 → 20` 保存后：跳板 569 条、补丁 DLL 78 KB、下发 9113 字节；
+  应用日志 `热补丁已装载` → `栈探测跳板已改写 8 处` → `已请求整窗重绘，保存即见`。
+- **窗口截图确认标题变成 `热更新测试台123 · v20`，输入框里的字和点击数没丢，进程没重启。**
+- `/INCREMENTAL:NO` 前后对比：DLL 123 KB → 78 KB，可识别栈探测点 0 → 45。
+
+同理，程序化判定锚点的命令：
+
+```bash
+rgpui-dev symbols --exe .rgpui/patch.dll --pdb .rgpui/patch.pdb --filter main
+rgpui-dev jump --patch .rgpui/patch.dll --exe .rgpui/app.exe
+```
 
 ## 5. 已知坑（都是踩过的）
 
