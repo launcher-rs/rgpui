@@ -66,6 +66,18 @@ android {
     }
 }
 
+configurations.all {
+    resolutionStrategy {
+        // androidx 传递依赖会拉入旧版 kotlin-stdlib-jdk7/8，与 kotlin-stdlib 1.8+ 冲突。
+        force("org.jetbrains.kotlin:kotlin-stdlib:1.8.22")
+        force("org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22")
+        force("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22")
+    }
+}
+
 dependencies {
     implementation("androidx.core:core:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.media:media:1.7.0")
 }
