@@ -1,12 +1,19 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
+
+use crate::proc::output_with_timeout;
+
+/// 探测类 adb 调用的超时。`adb devices` 在设备半连接 / adb server 端口被占用时会
+/// 永久阻塞，没有超时就会把整个 `rgpui doctor` 挂住（实测踩过）。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 查找 adb 可执行文件路径：先查 PATH，再查 ANDROID_HOME/platform-tools。
 /// 找不到返回 None。
 pub fn find_adb() -> Option<String> {
     // 1. PATH 中直接可用（which 式探测）
-    if let Ok(output) = Command::new("adb").arg("version").output()
-        && output.status.success()
+    if let Some(output) = output_with_timeout("adb", &["version"], Duration::from_secs(3))
+        && output.success()
     {
         return Some("adb".to_string());
     }
@@ -30,11 +37,13 @@ pub fn run_adb(args: &[&str]) -> anyhow::Result<bool> {
     Ok(status.success())
 }
 
-/// 执行 adb 命令并捕获 stdout（trim 后）。失败或找不到返回 None。
+/// 执行探测型 adb 命令并捕获 stdout（trim 后）。失败、找不到或超时返回 None。
+///
+/// 带 [`PROBE_TIMEOUT`]：只给「快进快出」的查询用，不要用它跑 install / logcat。
 pub fn adb_output(args: &[&str]) -> Option<String> {
     let adb = find_adb()?;
-    let output = Command::new(&adb).args(args).output().ok()?;
-    if output.status.success() {
+    let output = output_with_timeout(&adb, args, PROBE_TIMEOUT)?;
+    if output.success() {
         String::from_utf8(output.stdout)
             .ok()
             .map(|s| s.trim().to_string())

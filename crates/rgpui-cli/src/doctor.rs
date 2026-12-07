@@ -57,21 +57,18 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+/// 探测型命令的超时。环境检查里的命令都是「快进快出」的版本查询，
+/// 正常几十毫秒就返回；卡住不返回时宁可报「未检测到」，也不能让 doctor 挂死。
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn run_cmd(cmd: &str, args: &[&str]) -> Option<String> {
-    std::process::Command::new(cmd)
-        .args(args)
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                // 部分工具（如 `java -version`）把版本信息打到 stderr，一并合并后再判断。
-                let mut out = String::from_utf8_lossy(&o.stdout).into_owned();
-                out.push_str(&String::from_utf8_lossy(&o.stderr));
-                Some(out)
-            } else {
-                None
-            }
-        })
+    let out = crate::proc::output_with_timeout(cmd, args, PROBE_TIMEOUT)?;
+    if out.success() {
+        // 部分工具（如 `java -version`）把版本信息打到 stderr，一并合并后再判断。
+        Some(out.merged())
+    } else {
+        None
+    }
 }
 
 fn run_cmd_trim(cmd: &str, args: &[&str]) -> Option<String> {
@@ -326,12 +323,21 @@ fn check_llvm_strip() -> Check {
 
 fn check_device() -> Check {
     let name = "设备连接";
-    let Some(out) = crate::adb::adb_output(&["devices"]) else {
+    let Some(_adb) = crate::adb::find_adb() else {
         return Check {
             name,
             ok: false,
             detail: "adb 未找到".into(),
             fix: Some("安装 platform-tools 或设置 ANDROID_HOME".into()),
+        };
+    };
+    // find_adb 已经过了，这里拿不到输出就只可能是「命令跑了但不肯返回」。
+    let Some(out) = crate::adb::adb_output(&["devices"]) else {
+        return Check {
+            name,
+            ok: false,
+            detail: "adb 无响应（探测超时 5s）".into(),
+            fix: Some("先 adb kill-server 再 adb devices 自查；设备 USB 半连接时拔插一次".into()),
         };
     };
     let devices: Vec<&str> = out

@@ -5,6 +5,7 @@ mod config;
 mod doctor;
 mod install;
 mod new;
+mod proc;
 mod run;
 
 use clap::{Parser, Subcommand};
