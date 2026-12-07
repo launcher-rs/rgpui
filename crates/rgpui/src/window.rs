@@ -34,19 +34,20 @@ use crate::{
     Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-    Hsla, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke,
-    KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite,
-    MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
-    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet,
-    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
-    TextRenderingMode, TextStyle, TextStyleRefinement, TransformationMatrix, Underline,
-    UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls,
-    WindowDecorations, WindowKind, WindowOptions, WindowParams, WindowTextSystem, point,
-    prelude::*, profiler, px, root::Root, size, transparent_black,
+    Hsla, ImeEvent, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
+    MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent,
+    PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render,
+    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab, SystemWindowTabController,
+    TabStopMap, TaffyLayoutEngine, Task, TextRenderingMode, TextStyle, TextStyleRefinement,
+    TouchPhase, TransformationMatrix, Underline, UnderlineStyle, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
+    WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, profiler, px, root::Root,
+    size, transparent_black,
 };
 
 use crate::collections::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -1261,6 +1262,8 @@ pub struct Window {
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    /// 上一帧是否已因文字输入获焦请求过软键盘（移动端去重，避免每帧重复 JNI 调用）。
+    soft_keyboard_visible: bool,
     /// 每次焦点移动时递增。用于在焦点变化时使待处理的键盘激活状态失效。
     pub(crate) focus_generation: u64,
     pending_input: Option<PendingInput>,
@@ -2245,6 +2248,7 @@ impl Window {
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            soft_keyboard_visible: false,
             focus_generation: 0,
             pending_input: None,
             pending_modifier: ModifierState::default(),
@@ -3416,6 +3420,9 @@ impl Window {
         // paint_range indices remain valid for reuse_paint on the next frame.
         // Search backwards to find the last Some entry, since reuse_paint may
         // have copied None slots from the previous frame. (Fixes #50456)
+        // 先记下本帧是否存在获焦的文字输入处理器：`take()` 之后槽位会变 None，
+        // 焦点切换时靠这个标志决定弹/收软键盘（移动端）。
+        let has_input_handler = self.next_frame.input_handlers.iter().any(Option::is_some);
         if let Some(input_handler) = self
             .next_frame
             .input_handlers
@@ -3457,6 +3464,23 @@ impl Window {
         );
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
+        // 移动端：文字输入获焦/失焦时同步软键盘显隐（桌面平台是空操作）。
+        // 按“当前帧是否有获焦的文字输入处理器”做状态切换，而不只看焦点路径变化：
+        // 页面切换/控件卸载时焦点路径可能以意外方式变化，状态式判断更稳；同时用
+        // `soft_keyboard_visible` 去重，避免每帧重复 JNI 调用。
+        // 焦点路径变化但仍在文字输入上（如切换输入框）时也要重新 show，
+        // 覆盖系统返回键收起键盘后再次点选输入框的场景。
+        let wants_keyboard = !current_focus_path.is_empty() && has_input_handler;
+        if wants_keyboard {
+            let focus_changed = previous_focus_path != current_focus_path;
+            if !self.soft_keyboard_visible || focus_changed {
+                self.platform_window.show_soft_keyboard();
+                self.soft_keyboard_visible = true;
+            }
+        } else if self.soft_keyboard_visible {
+            self.platform_window.hide_soft_keyboard();
+            self.soft_keyboard_visible = false;
+        }
         let mut focus_before_listeners = self.focus;
 
         if previous_focus_path != current_focus_path
@@ -5727,6 +5751,20 @@ impl Window {
         false
     }
 
+    /// 应用输入法组合事件到当前聚焦的输入框（移动端 `InputConnection` 通道）。
+    ///
+    /// 照 `dispatch_keystroke` 的 take/restore 模式：无聚焦输入框时直接丢弃。
+    pub fn dispatch_ime_event(&mut self, event: &ImeEvent, cx: &mut App) {
+        let Some(mut input_handler) = self.platform_window.take_input_handler() else {
+            log::debug!("ime：无聚焦输入框，丢弃 {event:?}");
+            return;
+        };
+        log::debug!("ime：应用 {event:?}");
+        input_handler.apply_ime_event(event, self, cx);
+        self.platform_window.set_input_handler(input_handler);
+        cx.propagate_event = false;
+    }
+
     /// 返回操作的按键绑定字符串，用于在 UI 中显示。使用最高优先级
     /// 的操作绑定（最后添加到键映射的绑定）。
     pub fn keystroke_text_for(&self, action: &dyn Action) -> String {
@@ -5878,6 +5916,7 @@ impl Window {
                 }
             },
             PlatformInput::Touch(touch) => PlatformInput::Touch(touch),
+            PlatformInput::Ime(ime) => PlatformInput::Ime(ime),
             PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
@@ -5885,6 +5924,63 @@ impl Window {
             self.dispatch_mouse_event(any_mouse_event, cx, dom_keys.as_deref());
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
+        } else if let Some(ime_event) = event.ime_event() {
+            self.dispatch_ime_event(ime_event, cx);
+        } else if let Some(touch_event) = event.touch_event() {
+            // 触摸转鼠标：让 on_click 等鼠标监听器在触摸设备上也能响应。
+            // 移动端额外把单指拖动转换为滚动事件，避免内容只能点不能滑。
+            let position = touch_event.position;
+            match touch_event.phase {
+                TouchPhase::Started => {
+                    let mouse_down = MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    };
+                    self.mouse_position = position;
+                    self.dispatch_mouse_event(&mouse_down, cx, dom_keys.as_deref());
+                }
+                TouchPhase::Moved => {
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    let previous = self.mouse_position;
+                    self.mouse_position = position;
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        let delta = point(position.x - previous.x, position.y - previous.y);
+                        if f32::from(delta.x).abs() > 1.0 || f32::from(delta.y).abs() > 1.0 {
+                            let scroll = crate::ScrollWheelEvent {
+                                position,
+                                delta: crate::ScrollDelta::Pixels(delta),
+                                modifiers: Modifiers::default(),
+                                touch_phase: TouchPhase::Moved,
+                            };
+                            self.dispatch_mouse_event(&scroll, cx, dom_keys.as_deref());
+                        }
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    {
+                        let mouse_move = MouseMoveEvent {
+                            position,
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers: Modifiers::default(),
+                        };
+                        self.dispatch_mouse_event(&mouse_move, cx, dom_keys.as_deref());
+                    }
+                }
+                TouchPhase::Ended => {
+                    let mouse_up = MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    };
+                    self.mouse_position = position;
+                    self.dispatch_mouse_event(&mouse_up, cx, dom_keys.as_deref());
+                }
+                TouchPhase::Cancelled => {}
+            }
         }
 
         if self.invalidator.update_count() > update_count_before {

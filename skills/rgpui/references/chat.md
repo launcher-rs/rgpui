@@ -62,13 +62,13 @@ let state = cx.new(|_| {
 
 **Attachments**（`attachments.rs:119`）：`new(Vec<AttachmentItem>)`（`:128`）、`on_remove`（`:136`）。
 `AttachmentItem`（`:10`）：`new(name)`（`:19`）、`size(SharedString)`（`:27`）。
-`FileCard`（`:35`）：`new(AttachmentItem)`（`:46`）、`on_remove`（`:55`）。
+`FileCard`（`:35`）：`new(AttachmentItem)`（`:46`）、`id(impl Into<SharedString>)`（`:59`，设置按钮 ID 前缀，避免多实例冲突）、`on_remove`（`:68`）。
 
-**Sources**（`sources.rs:35`）：`new(Vec<SourceItem>)`（`:46`）、`on_open`（`:55`）。
+**Sources**（`sources.rs:35`）：`new(Vec<SourceItem>)`（`:46`）、`id(impl Into<SharedString>)`（`:59`，设置元素 ID 前缀，避免多实例冲突）、`on_open`（`:65`）。
 `SourceItem`（`:10`）：`new(title)`（`:19`）、`url(SharedString)`（`:27`）。
 
-**Actions**（`actions.rs:23`）：`new()`（`:32`）、`actions(Vec<MessageAction>)`（`:44`）、
-`on_action`（`:50`）。`MessageAction`（`:10`）：`Copy`/`Like`/`Dislike`/`Retry`。
+**Actions**（`actions.rs:23`）：`new()`（`:32`）、`id(impl Into<SharedString>)`（`:47`，设置按钮 ID 前缀，避免多实例冲突）、`actions(Vec<MessageAction>)`（`:53`）、
+`on_action`（`:59`）。`MessageAction`（`:10`）：`Copy`/`Like`/`Dislike`/`Retry`。
 
 ## MessageScroller / Bubble / Marker
 

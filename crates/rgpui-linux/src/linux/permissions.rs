@@ -54,6 +54,11 @@ impl LinuxPermissions {
             PermissionType::Accessibility => check_accessibility(),
             PermissionType::ScreenCapture => check_screen_capture(),
             PermissionType::InputMonitoring => check_input_monitoring(),
+            PermissionType::Notification
+            | PermissionType::Camera
+            | PermissionType::Microphone
+            | PermissionType::Location
+            | PermissionType::PhotoLibrary => PermissionStatus::Unavailable,
         }
     }
 
@@ -63,7 +68,7 @@ impl LinuxPermissions {
     /// 的实现，屏幕捕获的授权发生在真正创建门户会话的那一刻。
     /// 所以这里只报告当前状态并给出用户能照着做的指引，不假装已经拿到授权。
     pub fn request_permission(permission: PermissionType) {
-        let status = Self.query_permission(permission);
+        let status = Self::new().query_permission(permission);
         log::info!("Linux 没有应用侧权限弹窗，{permission:?} 当前状态: {status:?}");
         match permission {
             PermissionType::Accessibility => log::info!(
@@ -76,6 +81,15 @@ impl LinuxPermissions {
             PermissionType::InputMonitoring => log::info!(
                 "X11 会话的全局按键监听无需授权；Wayland 会话要求合成器提供 global-shortcuts 门户"
             ),
+            PermissionType::Notification => {
+                log::info!("通知权限在 Linux 桌面通常由桌面环境/通知服务管理，无统一运行时弹窗")
+            }
+            PermissionType::Camera
+            | PermissionType::Microphone
+            | PermissionType::Location
+            | PermissionType::PhotoLibrary => {
+                log::info!("该权限在 Linux 暂无统一运行时授权入口，请由宿主/桌面环境侧处理")
+            }
         }
     }
 }

@@ -72,7 +72,7 @@ pub fn derive_app_context(input: TokenStream) -> TokenStream {
             fn as_mut<'y, 'z, T>(
                 &'y mut self,
                 handle: &'z rgpui::Entity<T>,
-            ) -> rgpui::GpuiBorrow<'y, T>
+            ) -> rgpui::RgpuiBorrow<'y, T>
             where
                 T: 'static,
             {

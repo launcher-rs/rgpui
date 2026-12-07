@@ -24,6 +24,23 @@ pub struct CompositorGpuHint {
     pub device_id: u32,
 }
 
+/// 实例标志：允许软件驱动，同时绕开 Android 模拟器 Vulkan 驱动的调试命名崩溃。
+#[cfg(not(target_family = "wasm"))]
+fn instance_flags() -> wgpu::InstanceFlags {
+    let base =
+        wgpu::InstanceFlags::default() | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
+    #[cfg(target_os = "android")]
+    {
+        // Android 模拟器的 vulkan.ranchu 在 vk_common_SetDebugUtilsObjectNameEXT
+        // 里 SIGSEGV；丢弃 HAL label 即可绕开，不影响绘制结果，也保留其余校验。
+        let mut flags = base;
+        flags.insert(wgpu::InstanceFlags::DISCARD_HAL_LABELS);
+        flags
+    }
+    #[cfg(not(target_os = "android"))]
+    base
+}
+
 impl WgpuContext {
     #[cfg(not(target_family = "wasm"))]
     pub fn new(
@@ -53,8 +70,7 @@ impl WgpuContext {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             // 与窗口路径同理：不开这个标志，Mesa 软件驱动会被直接过滤掉
-            flags: wgpu::InstanceFlags::default()
-                | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER,
+            flags: instance_flags(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display: None,
@@ -248,8 +264,7 @@ impl WgpuContext {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             // 允许暴露未通过 Vulkan 一致性测试的驱动（如 Mesa lavapipe/llvmpipe 软件渲染），
             // 否则在无独立显卡的虚拟机上会枚举不到任何适配器
-            flags: wgpu::InstanceFlags::default()
-                | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER,
+            flags: instance_flags(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display: Some(display),

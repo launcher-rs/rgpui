@@ -9,7 +9,9 @@
   `utf8-slice-safety.md`（UTF-8 切片安全：中文 panic 事故与规范）、
   `editor-input-guide.md`（`Input` 与 `EditorInput` 使用指南：各自适用场景、区别与选用）、
   `migration-guide-from-rgpui-component.md`（旧 `rgpui-component` / `rgpui-tokio` / `rgpui-ui` 用户迁移指南）、
-  `migration-guide-1.2-to-1.3.md`（1.2→1.3 迁移指南，回调签名统一为主）。
+  `migration-guide-1.2-to-1.3.md`（1.2→1.3 迁移指南，回调签名统一为主）、
+  `mobile/`（移动端开发：Android 接入、iOS 接线、`cargo rgpui` CLI 使用指南与开发计划；
+  跨版本持续演进，不随单一版本归档）。
 - **历史过程**：`history/` —— 已落地的战略、规划与调研文档（如上游切割、UI 库重组、DOM 后端规划）。
   仅供追溯，内容可能已过期， release 内容以 `CHANGELOG.md` 为准。
 

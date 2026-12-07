@@ -1489,6 +1489,9 @@ impl InputState {
         self.blink_cursor.update(cx, |cursor, cx| {
             cursor.start(cx);
         });
+        // 移动端：用户显式聚焦输入框时请求软键盘。
+        // 这也覆盖了“系统返回键收起后再次点击同一输入框（焦点路径未变）”的场景。
+        window.platform_window.show_soft_keyboard();
     }
 
     /// 刷新输入，使下次渲染重新准备文本，而不仅是重绘。
@@ -2003,6 +2006,9 @@ impl InputState {
                 self.core.ime_marked_range = None;
             }
         }
+
+        // 移动端：点击输入框时也请求软键盘（覆盖系统返回键收起后再次点击同一输入框的场景）。
+        window.platform_window.show_soft_keyboard();
 
         self.selecting = true;
         let offset = self.index_for_mouse_position(event.position);

@@ -239,6 +239,24 @@ pub enum PermissionType {
     ///
     /// 用于监听键盘和鼠标输入事件（如全局快捷键、输入记录等）。
     InputMonitoring,
+
+    /// 通知权限（Notification）
+    ///
+    /// 用于发送系统通知。在 Android 13+ 对应 POST_NOTIFICATIONS 运行时权限；
+    /// 桌面平台通常无独立运行时权限开关。
+    Notification,
+
+    /// 相机权限（Camera）
+    Camera,
+
+    /// 麦克风权限（Microphone）
+    Microphone,
+
+    /// 定位权限（Location）
+    Location,
+
+    /// 相册/媒体库权限（Photo / Media Library）
+    PhotoLibrary,
 }
 
 /// 网络状态
@@ -380,6 +398,10 @@ pub trait Platform: 'static {
     /// 这是 fire-and-forget 调用：各平台异步启动外部程序，失败只记日志，
     /// 调用方无法从此方法得知是否成功（部分平台会回退到门户 API）。
     fn open_url(&self, url: &str);
+    /// 触发一次短振动（移动端触觉反馈；桌面端无操作）。
+    fn vibrate(&self, duration_ms: u64);
+    /// 读取电池状态（移动端实装；桌面端恒为未知）。
+    fn battery_status(&self) -> BatteryStatus;
     /// 注册 URL scheme 回调，当应用通过自定义 URL scheme 打开时触发。
     ///
     /// 各平台从各自的系统入口派发：macOS 由 AppKit 的 `application:openURLs:` 调用；
@@ -389,17 +411,37 @@ pub trait Platform: 'static {
     /// 注册自定义 URL scheme（如 `myapp://`），使系统将该 scheme 的 URL 分发到本应用。
     fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
 
-    /// 打开文件选择对话框，返回用户选择的文件路径列表。
+    /// 打开文件选择对话框，返回用户选择的路径列表。
+    ///
+    /// 返回 [`PickedPath`]：本地路径可直接作为文件系统路径使用；Android SAF
+    /// 无法映射的目录 URI 会以 `content://` 形式返回，可用
+    /// [`PickedPath::is_content_uri`] 判断。
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>>;
-    /// 打开文件保存对话框，返回用户指定的保存路径。
+    ) -> oneshot::Receiver<Result<Option<Vec<PickedPath>>>>;
+
+    /// 打开图片选择/拍照流程（移动端优先）。
+    ///
+    /// 默认实现返回“不支持”；平台可按能力覆盖（Android 使用系统相册/相机）。
+    fn prompt_for_images(
+        &self,
+        options: ImagePickOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PickedPath>>>> {
+        let _ = options;
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Err(anyhow::anyhow!("当前平台暂不支持图片选择")));
+        rx
+    }
+    /// 打开文件保存对话框，返回用户指定的保存目标。
+    ///
+    /// 调用方应写入 [`SavePath::path`]，完成后调用 [`SavePath::commit`]。
+    /// 普通文件系统路径的 `commit` 是 no-op；Android SAF 等环境会在 `commit` 时导出。
     fn prompt_for_new_path(
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
+    ) -> oneshot::Receiver<Result<Option<SavePath>>>;
     /// 文件选择对话框是否支持同时选择文件和目录。
     fn can_select_mixed_files_and_dirs(&self) -> bool;
     /// 在系统文件管理器中显示（reveal）指定路径。
@@ -408,6 +450,18 @@ pub trait Platform: 'static {
     fn reveal_path(&self, path: &Path);
     /// 使用系统默认应用打开指定路径。
     fn open_with_system(&self, path: &Path);
+
+    /// 列出目录条目。
+    ///
+    /// 对本地文件系统路径使用 `std::fs::read_dir`；Android 上对 `content://`
+    /// tree/document URI 使用 `ContentResolver`/`DocumentsContract`。
+    fn list_directory(&self, path: &Path) -> oneshot::Receiver<Result<Vec<DirectoryEntry>>>;
+
+    /// 读取文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    fn read_file(&self, path: &Path) -> oneshot::Receiver<Result<Vec<u8>>>;
+
+    /// 写入文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    fn write_file(&self, path: &Path, contents: Vec<u8>) -> oneshot::Receiver<Result<()>>;
 
     /// 注册应用退出时的回调。
     fn on_quit(&self, callback: Box<dyn FnMut()>);
@@ -1385,6 +1439,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// 更新输入法（IME）候选框的位置。
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
+    /// 请求显示软键盘（移动端文字输入获焦时由核心调用；桌面平台默认无操作）。
+    fn show_soft_keyboard(&self) {}
+
+    /// 收起软键盘（焦点离开文字输入时由核心调用；桌面平台默认无操作）。
+    fn hide_soft_keyboard(&self) {}
+
     /// 播放系统提示音。
     fn play_system_bell(&self) {}
 
@@ -1894,12 +1954,103 @@ impl From<TileId> for etagere::AllocId {
     }
 }
 
-/// 平台输入处理器，封装异步窗口上下文和文本输入回调，处理选区、标记文本等 IME 操作。
+/// 输入处理器快照：供移动端输入法查询光标上下文（UTF-16 偏移）。
+///
+/// Java `InputConnection.getTextBeforeCursor` 等查询必须同步返回，而文本在
+/// native 线程的 `InputHandler` 里；native 侧据此生成快照、单向推给 Java，
+/// Java 查询读本地缓存，避免 Java UI 线程阻塞等 native（ANR + 死锁）。
+#[derive(Clone, Debug, Default)]
+pub struct ImeSnapshot {
+    /// 聚焦输入框全文（UTF-8 字符串，偏移按 UTF-16 计）。
+    pub text: String,
+    /// 选区起点（UTF-16 偏移）。
+    pub selection_start: usize,
+    /// 选区终点（UTF-16 偏移）。
+    pub selection_end: usize,
+    /// 组合串起点（UTF-16 偏移，无组合为 None）。
+    pub marked_start: Option<usize>,
+    /// 组合串终点（UTF-16 偏移）。
+    pub marked_end: Option<usize>,
+}
+
+/// 输入法编辑器（IME）组合事件（移动端 `InputConnection` / 桌面 IME 统一通道）。
+#[derive(Clone, Debug)]
+pub enum ImeEvent {
+    /// 提交确定文本（替换当前选区）。
+    Commit(String),
+    /// 设置组合串（未确认，下划线显示）。
+    SetComposing {
+        /// 组合串文本。
+        text: String,
+        /// IME 的 `newCursor` 语义（>0 相对组合尾 -1，<=0 相对组合头）。
+        cursor: i32,
+    },
+    /// 结束组合（确认当前组合串）。
+    FinishComposing,
+    /// 删除光标前后文本（UTF-16 单位，超界由实现钳制）。
+    DeleteSurrounding {
+        /// 光标前删除数。
+        before: i32,
+        /// 光标后删除数。
+        after: i32,
+    },
+    /// 输入法移动光标/选区（Android `InputConnection.setSelection`）。
+    /// 偏移以 UTF-16 单元计。
+    SetSelection {
+        /// 选区起点。
+        start: usize,
+        /// 选区终点。
+        end: usize,
+    },
+    /// 请求把当前输入框状态写入共享槽（Android IME 查询用）。
+    ///
+    /// 由原生事件线程经 `handle_ime` 投递，在持有 `&mut Window`/`&mut App` 的
+    /// 上下文里读取 `InputHandler`，结果写回槽；调用方只在此线程读取，
+    /// Java 侧不阻塞等待。
+    Snapshot(std::sync::Arc<parking_lot::Mutex<Option<ImeSnapshot>>>),
+}
+
+/// 计算 IME 删除的 UTF-16 范围，端点向外对齐到字符边界，避免劈开代理对。
+///
+/// Android 的 `deleteSurroundingText` 以 UTF-16 单元计数；emoji 等增补平面
+/// 字符占两个单元，直接相减/相加可能落在代理对中间，删出无效字符串。
+fn ime_deletion_range(
+    text: &str,
+    selection: ops::Range<usize>,
+    before: usize,
+    after: usize,
+) -> ops::Range<usize> {
+    let mut boundaries = vec![0usize];
+    for ch in text.chars() {
+        let next = boundaries.last().copied().unwrap_or(0) + ch.len_utf16();
+        boundaries.push(next);
+    }
+    let last = boundaries.len() - 1;
+    let start_offset = selection.start.saturating_sub(before);
+    let end_offset = selection
+        .end
+        .saturating_add(after)
+        .min(boundaries.last().copied().unwrap_or(0));
+    // 起点向下取整到字符边界，终点向上取整，宁可多删一个完整字符也不劈开。
+    let start_index = boundaries
+        .partition_point(|offset| *offset <= start_offset)
+        .saturating_sub(1);
+    let end_index = boundaries.partition_point(|offset| *offset < end_offset);
+    boundaries[start_index]..boundaries[end_index.min(last)]
+}
+
+/// 把输入法给出的选区端点钳到文档长度并规整方向。
+fn ime_selection_range(start: usize, end: usize, len: usize) -> ops::Range<usize> {
+    let start = start.min(len);
+    let end = end.min(len);
+    if start <= end { start..end } else { end..start }
+}
+
+/// 平台输入处理器：持有窗口异步上下文与核心输入处理器。
 pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
 }
-
 impl PlatformInputHandler {
     /// 创建新的输入处理器。
     pub fn new(cx: AsyncWindowContext, handler: Box<dyn InputHandler>) -> Self {
@@ -1993,6 +2144,98 @@ impl PlatformInputHandler {
     /// 直接分发文本输入（绕过 IME 组合流程）。
     pub fn dispatch_input(&mut self, input: &str, window: &mut Window, cx: &mut App) {
         self.handler.replace_text_in_range(None, input, window, cx);
+    }
+
+    /// 直接应用 IME 组合事件（调用方已持有 `window`/`cx` 时用，如窗口事件分发内部；
+    /// 不经过 `AsyncWindowContext::update`，在 App 已借出时后者会静默失败）。
+    pub fn apply_ime_event(&mut self, event: &ImeEvent, window: &mut Window, cx: &mut App) {
+        match event {
+            ImeEvent::Snapshot(slot) => {
+                let mut snapshot = ImeSnapshot {
+                    text: self
+                        .handler
+                        .text_for_range(0..usize::MAX, &mut None, window, cx)
+                        .unwrap_or_default(),
+                    ..ImeSnapshot::default()
+                };
+                if let Some(selection) = self.handler.selected_text_range(false, window, cx) {
+                    snapshot.selection_start = selection.range.start;
+                    snapshot.selection_end = selection.range.end;
+                }
+                if let Some(marked) = self.handler.marked_text_range(window, cx) {
+                    snapshot.marked_start = Some(marked.start);
+                    snapshot.marked_end = Some(marked.end);
+                }
+                *slot.lock() = Some(snapshot);
+            }
+            ImeEvent::Commit(text) => {
+                self.handler.replace_text_in_range(None, text, window, cx);
+            }
+            ImeEvent::SetComposing { text, cursor } => {
+                let composing_len = text.encode_utf16().count();
+                // 组合锚点取当前选区头；`newCursor` 语义：>0 相对组合尾 -1，
+                // <=0 相对组合头（Android `setComposingText` 文档）。
+                let anchor = self
+                    .handler
+                    .selected_text_range(false, window, cx)
+                    .map(|selection| selection.range.start)
+                    .unwrap_or(0);
+                let caret = if *cursor > 0 {
+                    anchor + composing_len.saturating_sub(1) + *cursor as usize
+                } else {
+                    anchor.saturating_sub(cursor.unsigned_abs() as usize)
+                };
+                let caret = caret.min(anchor + composing_len);
+                self.handler.replace_and_mark_text_in_range(
+                    None,
+                    text,
+                    Some(caret..caret),
+                    window,
+                    cx,
+                );
+            }
+            ImeEvent::SetSelection { start, end } => {
+                // 端点钳到文档 UTF-16 长度，避免输入法给出越界选区。
+                let len = self
+                    .handler
+                    .text_length_utf16(window, cx)
+                    .or_else(|| {
+                        self.handler
+                            .text_for_range(0..usize::MAX, &mut None, window, cx)
+                            .map(|text| text.encode_utf16().count())
+                    })
+                    .unwrap_or(usize::MAX);
+                self.handler.set_selected_text_range(
+                    ime_selection_range(*start, *end, len),
+                    window,
+                    cx,
+                );
+            }
+            ImeEvent::FinishComposing => {
+                self.handler.unmark_text(window, cx);
+            }
+            ImeEvent::DeleteSurrounding { before, after } => {
+                if let Some(selection) = self.handler.selected_text_range(false, window, cx) {
+                    if let Some(text) =
+                        self.handler
+                            .text_for_range(0..usize::MAX, &mut None, window, cx)
+                    {
+                        // 直接按 UTF-16 数字减法会劈开 emoji 的代理对，留下无效
+                        // 的半个字符。把端点向外对齐到字符边界（移植自 gpui-mobile）。
+                        let range = ime_deletion_range(
+                            &text,
+                            selection.range,
+                            (*before).max(0) as usize,
+                            (*after).max(0) as usize,
+                        );
+                        if range.start < range.end {
+                            self.handler
+                                .replace_text_in_range(Some(range), "", window, cx);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 计算 IME 候选框的屏幕位置（基于标记文本范围和选区位置）。
@@ -2546,6 +2789,27 @@ pub enum TextRenderingMode {
     Grayscale,
 }
 
+/// 图片选择来源。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImagePickSource {
+    /// 相册/图库。
+    #[default]
+    Gallery,
+    /// 相机拍摄。
+    Camera,
+}
+
+/// 图片选择选项。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImagePickOptions {
+    /// 来源（相册/相机）。
+    pub source: ImagePickSource,
+    /// 是否允许多选（相机通常忽略）。
+    pub multiple: bool,
+    /// 相机是否优先前置。
+    pub front_camera: bool,
+}
+
 /// 文件对话框提示可配置的选项
 #[derive(Clone, Debug)]
 pub struct PathPromptOptions {
@@ -2557,6 +2821,167 @@ pub struct PathPromptOptions {
     pub multiple: bool,
     /// 选择路径时显示给用户的提示文本
     pub prompt: Option<SharedString>,
+}
+
+/// `prompt_for_new_path` 的保存目标。
+///
+/// 桌面平台通常直接返回普通文件系统路径；Android SAF 等环境可能无法把
+/// `content://` URI 暴露为可写 `PathBuf`，此时返回一个临时可写路径，并在
+/// [`commit`](Self::commit) 时把内容导出到用户选择的位置。
+pub struct SavePath {
+    path: PathBuf,
+    commit: Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>>,
+}
+
+impl SavePath {
+    /// 创建普通文件系统路径目标（提交为 no-op）。
+    pub fn local(path: PathBuf) -> Self {
+        Self { path, commit: None }
+    }
+
+    /// 创建“先写入临时路径，完成后提交导出”的目标。
+    pub fn with_commit(
+        path: PathBuf,
+        commit: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) -> Self {
+        Self {
+            path,
+            commit: Some(Box::new(commit)),
+        }
+    }
+
+    /// 调用方应写入的路径。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 消费并返回调用方应写入的路径。
+    pub fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    /// 提交保存。普通路径目标为 no-op；SAF 导出目标会把临时文件写回用户选择的位置。
+    pub fn commit(self) -> anyhow::Result<()> {
+        if let Some(commit) = self.commit {
+            commit()?;
+        }
+        Ok(())
+    }
+
+    /// 将字节写入目标路径并提交。适合“生成内容后一次性保存”的场景。
+    pub fn save(self, bytes: impl AsRef<[u8]>) -> anyhow::Result<()> {
+        std::fs::write(&self.path, bytes.as_ref())?;
+        self.commit()
+    }
+
+    /// 是否需要显式提交。
+    pub fn needs_commit(&self) -> bool {
+        self.commit.is_some()
+    }
+}
+
+impl std::fmt::Debug for SavePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavePath")
+            .field("path", &self.path)
+            .field("needs_commit", &self.commit.is_some())
+            .finish()
+    }
+}
+
+/// `prompt_for_paths` 返回的已选路径。
+///
+/// 大多数平台返回本地文件系统路径。Android SAF 在无法映射为文件系统路径时
+/// 可能返回 `content://` URI（例如非 primary/home provider 的目录选择）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedPath {
+    path: PathBuf,
+}
+
+impl PickedPath {
+    /// 创建本地文件系统路径。
+    pub fn local(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// 返回路径（可能是本地路径或 `content://` URI 字符串）。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 消费并返回路径。
+    pub fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    /// 是否为 `content://` URI（Android SAF 无法映射为本地路径时）。
+    pub fn is_content_uri(&self) -> bool {
+        self.path
+            .to_str()
+            .is_some_and(|s| s.starts_with("content://"))
+    }
+}
+
+impl AsRef<Path> for PickedPath {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl From<PathBuf> for PickedPath {
+    fn from(path: PathBuf) -> Self {
+        Self::local(path)
+    }
+}
+
+impl From<PickedPath> for PathBuf {
+    fn from(value: PickedPath) -> Self {
+        value.path
+    }
+}
+
+/// 目录条目（用于 [`Platform::list_directory`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    /// 条目路径或 content:// URI。
+    pub path: PickedPath,
+    /// 显示名称。
+    pub name: String,
+    /// 是否为目录。
+    pub is_dir: bool,
+}
+
+/// 列出本地文件系统目录条目（桌面平台/回退实现）。
+pub fn local_list_directory(path: &Path) -> Result<Vec<DirectoryEntry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        entries.push(DirectoryEntry {
+            path: PickedPath::local(entry.path()),
+            name,
+            is_dir: file_type.is_dir(),
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(entries)
+}
+
+/// 读取本地文件字节（桌面平台/回退实现）。
+pub fn local_read_file(path: &Path) -> Result<Vec<u8>> {
+    Ok(std::fs::read(path)?)
+}
+
+/// 写入本地文件字节（桌面平台/回退实现）。
+pub fn local_write_file(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, contents)?;
+    Ok(())
 }
 
 /// 提示样式类型
@@ -2936,6 +3361,25 @@ impl ClipboardItem {
     /// RTF 富负载（[`ClipboardFormat::RTF`]）的文本。
     pub fn rtf(&self) -> Option<&str> {
         self.format(ClipboardFormat::RTF)?.text()
+    }
+}
+
+/// 电池状态（移动端 `BatteryManager` 读数；桌面端恒为未知）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatteryStatus {
+    /// 电量百分比（0–100；读不到时为 `None`）。
+    pub level_percent: Option<u8>,
+    /// 是否正在充电（含已充满）。
+    pub charging: bool,
+}
+
+impl BatteryStatus {
+    /// 未知状态（桌面端/读取失败的回退值）。
+    pub fn unknown() -> Self {
+        Self {
+            level_percent: None,
+            charging: false,
+        }
     }
 }
 
@@ -3520,5 +3964,31 @@ mod tests {
     #[test]
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
+    }
+}
+
+#[cfg(test)]
+mod ime_deletion_tests {
+    use super::{ime_deletion_range, ime_selection_range};
+
+    #[test]
+    fn ime_delete_never_splits_surrogate_pair() {
+        // "你😀好" 的 UTF-16 边界是 0,1,3,4；😀 占 1..3。
+        assert_eq!(ime_deletion_range("你😀好", 3..3, 1, 0), 1..3);
+        assert_eq!(ime_deletion_range("你😀好", 1..1, 0, 1), 1..3);
+        // 超长删除钳制到全文
+        assert_eq!(ime_deletion_range("你😀好", 0..0, 99, 99), 0..4);
+        // 普通 BMP 字符按单元删除
+        assert_eq!(ime_deletion_range("abc", 2..2, 1, 1), 1..3);
+    }
+
+    #[test]
+    fn ime_selection_clamps_and_normalizes() {
+        assert_eq!(ime_selection_range(2, 5, 10), 2..5);
+        // 输入法可能给出反向选区，规整为 start <= end。
+        assert_eq!(ime_selection_range(5, 2, 10), 2..5);
+        // 越界端点钳到文档 UTF-16 长度。
+        assert_eq!(ime_selection_range(1, 99, 4), 1..4);
+        assert_eq!(ime_selection_range(99, 1, 4), 1..4);
     }
 }

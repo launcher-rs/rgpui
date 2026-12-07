@@ -5,6 +5,9 @@
 // 测试代码由根目录 `clippy.toml` 的 `allow-*-in-tests` 放行。
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod mobile;
+
+pub use mobile::{DEFAULT_PLATFORM, TargetPlatform, target_platform};
 pub use rgpui::Platform;
 
 use std::rc::Rc;
@@ -69,6 +72,16 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     {
         let _ = headless;
         Rc::new(rgpui_web::WebPlatform::new(true))
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        rgpui_android::current_platform(headless)
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        rgpui_ios::current_platform(headless)
     }
 }
 

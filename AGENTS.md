@@ -41,11 +41,13 @@ examples/               # 17 个示例 crate（同根 workspace；showcase 为�
 ```bash
 cargo check --workspace            # 日常检查（比 build 快）
 cargo run -p <pkg>                 # 运行示例；showcase 加 --bin，如 -p image_showcase --bin image
-cargo test --workspace             # 所有测试
+cargo test --workspace             # 全量测试（CI/合并前按需跑）
 cargo test -p rgpui                # 单包测试
 cargo clippy -p <pkg> --all-targets -- -D warnings   # 提交前对改动包执行
 cargo fmt --all                    # 提交前格式化
 ```
+
+**测试范围原则**：开发/调试时只测受影响的 crate、模块或示例，不默认跑全量 `--workspace`。优先 `cargo test -p <pkg>`、`cargo test -p <pkg> <test_name>`、`cargo check -p <pkg> --target ...` 等精确命令；只有在改动跨 crate、合并前或 CI 需要时才扩大范围。Android/模拟器验证同理，优先构建和启动受影响的示例/应用，不重复全量构建无关目标。
 
 ## Clippy 规则
 
@@ -120,9 +122,12 @@ feature **统一**到一份并集，例如 `examples/image_showcase` 启用 `rgp
   版本开发分支（如 `feat/1.2.0`）上直接提交推送，**不为合入版本分支开中间 PR**；
   版本分支完成后再开一个 PR 合入 main。
 - `gh pr create / merge --squash`；CI 全绿再合并；等 CI 时不要反复 push 刷运行。
-- CI（`.github/workflows/ci.yml`）：三平台矩阵，跑 fmt（逐库）+ clippy
- （`--workspace --all-targets -D warnings`）+ check + test；同分支 push/PR 共用
-  concurrency 组，后触发自动取消先触发的。
+- CI（`.github/workflows/ci.yml`）：三平台矩阵，跑 clippy
+  （`--workspace --all-targets -D warnings`）+ check + test；fmt 已移到平台无关的
+  `hygiene` job 只跑一次；另有 `wasm`（nightly + wasm32 类型检查）、`mobile-android`
+  （ubuntu，Android target check + 移动端主机单测 + APK 组装）与 `mobile-ios`
+  （macOS，iOS target check，`psm` 构建脚本依赖 `xcrun`）；
+  同分支 push/PR 共用 concurrency 组，后触发自动取消先触发的。
 
 ## 跨平台注意
 
@@ -162,7 +167,7 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libglib2.0-dev
 | 表单 | `form/` | `Form`、`Field`、`FieldBuilder`、`Questionnaire`、`QuestionnaireState`、`QuestionStep`、`QuestionnaireEvent` |
 | 差异查看器 | `components/diff.rs`（`diff` feature） | `DiffState`、`DiffView`、`DiffLine`、`DiffLineKind` |
 | 输入 | `input_ui/` | `Input`、`MaskedInput`、`NumberInput`、`PasswordInput`、`TextArea`；`InputState::reveal_offset/reveal_range`、`TextDecorationCollection`、`Debouncer` |
-| 编辑器 | `input_ui/editor/`（`editor` feature 门控，蕴含 `lsp`） | `EditorState`（包 `Entity<InputState>` 编排外壳 + 大纲缓存；透传 `set_value`/`reveal_*`/`set_read_only`/`set_line_comment_prefix`/`set_highlighter`/`goto_symbol`）、`Editor`（消费 `EditorState` 实体 + 粘性大纲顶栏 + 状态行）；行操作/多光标/自动闭合/括号匹配/当前行（`impl InputState`）；LSP 接线（`lsp_attach.rs`：provider 注入 + 防抖 + 诊断下划线 + 格式化 `request_formatting` + 重命名 `request_rename` + 定义/引用 `goto_definition`/`find_references` + 签名提示 `request_signature_help` + 同符号高亮 `request_document_highlights` + 语义高亮 `request_semantic_tokens`）+ 片段（`snippets.rs`：子集解析 + 会话跳转）+ 行内提示（`inlay_hints.rs`：provider + 防抖 + paint overlay）+ 粘性顶栏（`sticky_scroll.rs`）+ 多语言注册表（`highlight::{register_highlighter,highlighter_for}` + `set_language`；内置语言包按 `tree-sitter-<语言>` feature 门控：Rust/JSON/TOML/javascript/typescript(+tsx)/python/bash/go/c/cpp/c_sharp/java/ruby/php/css/html/yaml）+ 自定义 gutter（`gutter.rs`：具名 provider 注册/开关 + overlay，见 `docs/1.2.0/1.2.0-dev-plan.md` §M）；stdio LSP 传输（`lsp/stdio.rs`：子进程 + JSON-RPC）、Minimap（`minimap.rs`：缩略+跳转）、Vim（`vim.rs`：三态）、CodeLens（`codelens.rs`：行上透镜）、标尺+括号彩虹（`rulers`/`bracket_rainbow`）、JSON+TOML grammar（`tree_sitter.rs`）、extensions+on_edit 表（`extensions.rs`） |
+| 编辑器 | `input_ui/editor/`（`editor` feature 门控，蕴含 `lsp`） | `EditorState`（包 `Entity<InputState>` 编排外壳 + 大纲缓存；透传 `set_value`/`reveal_*`/`set_read_only`/`set_line_comment_prefix`/`set_highlighter`/`goto_symbol`）、`Editor`（消费 `EditorState` 实体 + 粘性大纲顶栏 + 状态行）；行操作/多光标/自动闭合/括号匹配/当前行（`impl InputState`）；LSP 接线（`lsp_attach.rs`：provider 注入 + 防抖 + 诊断下划线 + 格式化 `request_formatting` + 重命名 `request_rename` + 定义/引用 `goto_definition`/`find_references` + 签名提示 `request_signature_help` + 同符号高亮 `request_document_highlights` + 语义高亮 `request_semantic_tokens`）+ 片段（`snippets.rs`：子集解析 + 会话跳转）+ 行内提示（`inlay_hints.rs`：provider + 防抖 + paint overlay）+ 粘性顶栏（`sticky_scroll.rs`）+ 多语言注册表（`highlight::{register_highlighter,highlighter_for}` + `set_language`；内置语言包按 `tree-sitter-<语言>` feature 门控：Rust/JSON/TOML/javascript/typescript(+tsx)/python/bash/go/c/cpp/c_sharp/java/ruby/php/css/html/yaml）+ 自定义 gutter（`gutter.rs`：具名 provider 注册/开关 + overlay；stdio LSP 传输（`lsp/stdio.rs`：子进程 + JSON-RPC）、Minimap（`minimap.rs`：缩略+跳转）、Vim（`vim.rs`：三态）、CodeLens（`codelens.rs`：行上透镜）、标尺+括号彩虹（`rulers`/`bracket_rainbow`）、JSON+TOML grammar（`tree_sitter.rs`）、extensions+on_edit 表（`extensions.rs`） |
 | 菜单 | `menu/` | `PopupMenu`、`ContextMenu`、`DropdownMenu`、`Popconfirm`、`MenuBar`、`HoverCard`、`Notification`、`Toast`、`NativeMenu`/`NativeMenuItem`（OS 原生弹出菜单，`Window::show_native_menu`） |
 | 对话框 | `dialog/` | `Dialog`、`AlertDialog`、`DialogHeader/Content/Footer`、`FocusTrapElement` |
 | 列表/表格/标签页 | `list/`、`table/`、`tabs/` | `List`、`VirtualList`、`UniformList`/`uniform_list`、`DataTable`（表格语义：根 `Role::Table`、行 `Role::Row`、单元格 `Role::Cell` + 行列索引 `aria_row_index`/`aria_column_index`）、`TabBar`、`Accordion` |
@@ -227,7 +232,7 @@ DComp 内容之上——改回 `true` 会遮挡 WebView。
 2. `mouse_passthrough`（`WindowOptions`/`WindowParams`）、`WindowKind::Overlay`、
    Mica 变体、`tray.rs` / `single_instance/mod.rs` 都在
 3. `Platform` / `PlatformWindow` 自有方法都在（对照上表）
-4. `tray`、`desktop_pet`（`_3d`）示例可编译
+4. `tray`、`desktop_pet`（`_3d`）、`hello_mobile` 示例可编译
 5. 中文注释未被删除；无 `#[allow(dead_code)]`
 6. 组件子系统目录都在（`form input_ui menu dialog list table tabs title_bar elements/scroll`）
 7. 应用套件基座模块都在（`commands.rs`（核心）/ `ribbon.rs` / `keytips.rs` / `qat.rs` /
@@ -263,6 +268,9 @@ DComp 内容之上——改回 `true` 会遮挡 WebView。
     生产代码与示例禁止 `todo!`/`unimplemented!`、`prelude` 不得与 crate 根
     同名不同源地重导出（已知例外登记在守卫白名单里并写明理由）。改组件索引、覆盖表、
     示例 bin、文档示例或平台 trait 后必须跑。
+15. 移动端：`rgpui-android` / `rgpui-ios` 在，`rgpui-platform::mobile`
+    的 `TargetPlatform` 分支齐全，`hello_mobile` 可 check；
+    扩展新平台照 `docs/mobile/mobile-dev-plan.md` §7.3 加 crate（不塞单 crate）
 
 ## Web/WASM 开发
 
@@ -310,5 +318,3 @@ qodercli plugins install C:\code\rgpui_workspace\rgpui --scope user
 命中描述才展开 `SKILL.md`，`SKILL.md` 里的相对链接再按需展开单篇 reference
 （渐进披露）；手动入口是 `/rgpui`。所以 **`description` 要覆盖全部任务面**，
 路由表的「何时加载」列要写具体的类型名/命令，agent 是靠这些词决定读哪篇。
-
-

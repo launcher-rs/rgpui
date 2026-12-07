@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hello_mobile 最小 Android 宿主：NativeActivity 直载 Rust .so，无 Java 代码。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 按需增减：网络 / 通知等权限在 M3 包生态接入时再加 -->
+    <!-- <uses-permission android:name="android.permission.INTERNET" /> -->
+    <!-- 振动器（普通权限，声明即授）：cx.vibrate 用 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Android 13+ 通知权限（cx.show_notification 触发） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:label="HelloMobile"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+        android:allowBackup="false"
+        android:supportsRtl="true"
+        android:resizeableActivity="true">
+        <activity
+            android:name="launcher.rgpui.RgpuiInputActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|density|uiMode"
+            android:screenOrientation="unspecified">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="hello_mobile" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- SAF 文件选择器：导入 content:// 文档到缓存目录（cx.prompt_for_paths） -->
+        <activity
+            android:name="launcher.rgpui.RgpuiPathPicker"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+        />
+        <!-- 运行时权限代收（NativeActivity 收不到 onRequestPermissionsResult） -->
+        <activity
+            android:name="launcher.rgpui.RgpuiPermissionActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+        />
+        <!-- FileProvider：open_with_system / reveal_path 分享本地文件时使用 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>
