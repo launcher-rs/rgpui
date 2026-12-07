@@ -1010,6 +1010,7 @@ impl Render for MobileLab {
             .flex()
             .flex_col()
             .size_full()
+            .overflow_hidden()
             .bg(rgb(0x0b1220))
             .text_color(rgb(0xffffff))
             .child(self.render_header(&window_info))
