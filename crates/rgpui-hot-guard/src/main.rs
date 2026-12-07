@@ -1,303 +1,220 @@
-//! 热更新编辑守卫 —— 盯着源码目录，每次保存给一句人话判定。
+//! 热更新编辑守卫 —— 两种模式：
 //!
 //! ```text
-//! # 另开一个终端，和 dx serve 并排跑
-//! cargo run -q -p rgpui-hot-guard -- --src examples/showcase/src
+//! # 1) 单独盯着源码目录（和已有的 dx serve 并排跑）
+//! cargo run -q -p rgpui-hot-guard -- watch --src examples/showcase/src
+//!
+//! # 2) 一体启动：预检 + 起 dx serve + 边跑边判定（推荐）
+//! cargo run -q -p rgpui-hot-guard -- dev --package showcase --bin form_gallery
 //! ```
 //!
-//! 保存后立刻打印「这次会出补丁」还是「这次要重启（实体状态会丢）」，
-//! 判定逻辑见 [`rgpui_hot_guard`] 的模块文档。
-//!
-//! 只读文件、只打印，不改任何东西，随时可以关掉。
+//! 判定逻辑见 [`rgpui_hot_guard`] 的模块文档；预检与启动见 `launch`，
+//! 轮询与提示见 `watch`。只读源码文件、只打印，不改任何东西。
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+mod launch;
+mod proc;
+mod watch;
+
+use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
-use rgpui_hot_guard::{Analysis, ChangeKind, analyze, diff};
 
-struct Options {
-    dirs: Vec<PathBuf>,
+fn main() -> Result<()> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = args.first().map(|first| first.as_str()).unwrap_or("watch");
+
+    match mode {
+        "dev" => {
+            args.remove(0);
+            launch::run(parse_dev(args)?)
+        }
+        "watch" => {
+            args.remove(0);
+            run_watch(args)
+        }
+        "-h" | "--help" | "help" => {
+            print_help();
+            Ok(())
+        }
+        // 不带子命令时兼容旧用法：`--src …` 直接就是 watch。
+        _ => run_watch(args),
+    }
+}
+
+/// 两种模式共用的参数。
+#[derive(Default)]
+struct Common {
+    src: Vec<PathBuf>,
     interval: Duration,
     once: bool,
 }
 
-impl Options {
-    fn parse() -> Result<Self> {
-        let mut dirs = Vec::new();
-        let mut interval = Duration::from_millis(300);
-        let mut once = false;
-        let mut args = std::env::args().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--once" => once = true,
-                "--interval" => {
-                    let raw = args
-                        .next()
-                        .ok_or_else(|| anyhow::anyhow!("--interval 需要一个毫秒数"))?;
-                    let ms: u64 = raw.parse()?;
-                    interval = Duration::from_millis(ms.max(50));
-                }
-                "--src" => {
-                    let raw = args
-                        .next()
-                        .ok_or_else(|| anyhow::anyhow!("--src 需要一个目录"))?;
-                    dirs.push(PathBuf::from(raw));
-                }
-                "-h" | "--help" => {
-                    print_help();
-                    std::process::exit(0);
-                }
-                other if other.starts_with('-') => {
-                    anyhow::bail!("不认识的参数：{other}（--help 看用法）")
-                }
-                other => dirs.push(PathBuf::from(other)),
-            }
+impl Common {
+    fn new() -> Self {
+        Self {
+            interval: Duration::from_millis(300),
+            ..Default::default()
         }
-        if dirs.is_empty() {
-            dirs.push(PathBuf::from("src"));
-        }
-        for dir in &dirs {
-            if !dir.is_dir() {
-                anyhow::bail!("{} 不是目录", dir.display());
-            }
-        }
-        Ok(Self {
-            dirs,
-            interval,
-            once,
-        })
     }
+
+    /// 认领一个参数；认领了就返回 `true`。
+    fn take(
+        &mut self,
+        arg: &str,
+        rest: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+    ) -> Result<bool> {
+        match arg {
+            "--src" => {
+                let raw = rest
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--src 需要一个目录"))?;
+                self.src.push(PathBuf::from(raw));
+            }
+            "--interval" => {
+                let raw = rest
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--interval 需要一个毫秒数"))?;
+                let ms: u64 = raw.parse()?;
+                self.interval = Duration::from_millis(ms.max(50));
+            }
+            "--once" => self.once = true,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+fn run_watch(args: Vec<String>) -> Result<()> {
+    let mut common = Common::new();
+    let mut rest = args.into_iter().peekable();
+    while let Some(arg) = rest.next() {
+        if common.take(&arg, &mut rest)? {
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return {
+                    print_help();
+                    Ok(())
+                };
+            }
+            other if other.starts_with('-') => {
+                anyhow::bail!("不认识的参数：{other}（--help 看用法）")
+            }
+            // 位置参数当目录，兼容 `rgpui-hot-guard src`。
+            dir => common.src.push(PathBuf::from(dir)),
+        }
+    }
+    if common.src.is_empty() {
+        common.src.push(PathBuf::from("src"));
+    }
+
+    println!(
+        "热更新编辑守卫：盯着 {} 个目录，每 {}ms 轮询一次",
+        common.src.len(),
+        common.interval.as_millis()
+    );
+    println!("判定是启发式的，最终以 dx 日志的「热补丁已装载」为准；Ctrl+C 退出。");
+
+    let mut watch = crate::watch::Watch::new(common.src, common.interval)?;
+    watch.print_baseline();
+    if common.once {
+        return Ok(());
+    }
+    println!("等待保存...\n");
+    loop {
+        watch.tick()?;
+        std::thread::sleep(watch.interval());
+    }
+}
+
+fn parse_dev(args: Vec<String>) -> Result<launch::Options> {
+    let mut common = Common::new();
+    let mut opts = launch::Options {
+        package: None,
+        bin: None,
+        port: 9911,
+        addr: "127.0.0.1".into(),
+        profile: "rgpui-hot".into(),
+        features: "hot-reload".into(),
+        open: false,
+        dry_run: false,
+        passthrough: Vec::new(),
+        src: Vec::new(),
+        interval: Duration::from_millis(300),
+    };
+
+    let mut rest = args.into_iter().peekable();
+    while let Some(arg) = rest.next() {
+        if common.take(&arg, &mut rest)? {
+            continue;
+        }
+        match arg.as_str() {
+            "--package" => {
+                opts.package = Some(
+                    rest.next()
+                        .ok_or_else(|| anyhow::anyhow!("--package 需要一个包名"))?,
+                )
+            }
+            "--bin" => {
+                opts.bin = Some(
+                    rest.next()
+                        .ok_or_else(|| anyhow::anyhow!("--bin 需要一个 bin 名"))?,
+                )
+            }
+            "--port" => {
+                let raw = rest
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--port 需要一个端口号"))?;
+                opts.port = raw.parse()?;
+            }
+            "--addr" => {
+                opts.addr = rest
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--addr 需要一个地址"))?;
+            }
+            "--profile" => {
+                opts.profile = rest
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--profile 需要一个名字"))?;
+            }
+            "--features" => {
+                opts.features = rest
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--features 需要一段值"))?;
+            }
+            "--open" => opts.open = true,
+            "--dry-run" => opts.dry_run = true,
+            "--" => {
+                // 其余参数原样交给 dx。
+                opts.passthrough.extend(rest.by_ref());
+            }
+            "-h" | "--help" => {
+                print_help();
+                std::process::exit(0);
+            }
+            other => anyhow::bail!("不认识的参数：{other}（--help 看用法）"),
+        }
+    }
+
+    opts.src = common.src;
+    opts.interval = common.interval;
+    Ok(opts)
 }
 
 fn print_help() {
     println!(
         "rgpui-hot-guard —— 热更新编辑守卫\n\n\
-         用法：rgpui-hot-guard [--src <目录>]... [--interval <毫秒>] [--once]\n\n\
-         --src        要盯的源码目录，可重复（默认 ./src）\n\
+         用法：\n  \
+           rgpui-hot-guard watch [--src <目录>]... [--interval <毫秒>] [--once]\n  \
+           rgpui-hot-guard dev   [--package <包>] [--bin <bin>] [--port <端口>] [--dry-run] [-- <dx 参数>]...\n\n\
+         watch（默认）：只盯目录、只打印判定，和已有的 dx serve 并排跑。\n\
+         dev：预检 + 起 dx serve + 边跑边判定，一条命令搞定。\n\n\
+         --src        要盯的源码目录，可重复（watch 默认 ./src，dev 默认目标 crate 的 src/）\n\
          --interval   轮询间隔，默认 300ms\n\
-         --once       只做一次基线扫描并打印条目数，用来确认「盯对了目录」"
+         --once       只做一次基线扫描并打印条目数，用来确认「盯对了目录」\n\
+         --dry-run    （dev）只做预检并打印将要执行的 dx 命令行\n\
+         --open       （dev）让 dx 打开浏览器（桌面窗口应用一般不需要）"
     );
-}
-
-/// 单文件的当前状态。
-struct Entry {
-    mtime: SystemTime,
-    /// `None` = 解析失败（多半是编辑中间态），本次跳过判定。
-    analysis: Option<Analysis>,
-}
-
-fn main() -> Result<()> {
-    let opts = Options::parse()?;
-
-    println!(
-        "热更新编辑守卫：盯着 {} 个目录，每 {}ms 轮询一次",
-        opts.dirs.len(),
-        opts.interval.as_millis()
-    );
-    println!("判定是启发式的，最终以 dx 日志的「热补丁已装载」为准；Ctrl+C 退出。");
-
-    let mut state = scan(&opts.dirs)?;
-    for dir in &opts.dirs {
-        let files = state.keys().filter(|p| p.starts_with(dir)).count();
-        let items: usize = state
-            .values()
-            .filter_map(|entry| entry.analysis.as_ref())
-            .map(|analysis| analysis.slots.len())
-            .sum();
-        println!("  {} · {files} 个文件 · {items} 个条目", dir.display());
-    }
-    if opts.once {
-        return Ok(());
-    }
-    println!("等待保存...\n");
-
-    let mut ctx = Ctx::default();
-    loop {
-        std::thread::sleep(opts.interval);
-        let next = scan(&opts.dirs)?;
-        report(&state, &next, &mut ctx);
-        state = next;
-    }
-}
-
-/// 跨保存之间要记住的东西。
-#[derive(Default)]
-struct Ctx {
-    /// 最近一次「需要重启」的判定时刻。用来给紧接着的「可补丁」加一句提醒——
-    /// 连着保存两次很常见（先加字段、再补初始化），第二次只看函数体会说「可补丁」，
-    /// 但那时 dx 可能还在为上一次的重建跑着。
-    last_restart: Option<std::time::Instant>,
-}
-
-/// 触发重启后，多久之内的「可补丁」判定要附带提醒。
-const RESTART_REMINDER: Duration = Duration::from_secs(20);
-
-/// 扫描所有 `.rs` 文件；`target`、隐藏目录跳过。
-fn scan(dirs: &[PathBuf]) -> Result<BTreeMap<PathBuf, Entry>> {
-    let mut files = Vec::new();
-    for dir in dirs {
-        walk(dir, &mut files);
-    }
-    let mut state = BTreeMap::new();
-    for path in files {
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        // 解析到这里做，读失败就当作解析失败，等下次保存再判。
-        let analysis = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| analyze(&text).ok());
-        state.insert(path, Entry { mtime, analysis });
-    }
-    Ok(state)
-}
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name != "target" && !name.starts_with('.') {
-                walk(&path, out);
-            }
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
-fn report(before: &BTreeMap<PathBuf, Entry>, after: &BTreeMap<PathBuf, Entry>, ctx: &mut Ctx) {
-    for (path, new) in after {
-        let Some(old) = before.get(path) else {
-            println!(
-                "{} {}",
-                marker(false),
-                format_args!("新增文件 {} → 需要重启", shown(path))
-            );
-            ctx.last_restart = Some(std::time::Instant::now());
-            continue;
-        };
-        if old.mtime == new.mtime {
-            continue;
-        }
-        match (&old.analysis, &new.analysis) {
-            (Some(old_analysis), Some(new_analysis)) => {
-                let report = diff(old_analysis, new_analysis);
-                if report.is_silent() {
-                    continue;
-                }
-                print_file_report(path, &report, ctx);
-            }
-            (Some(_), None) => println!(
-                "{} {}",
-                marker(false),
-                format_args!(
-                    "{} 解析失败（多半是正编辑到一半）→ 这次跳过判定，再保存一次即可",
-                    shown(path)
-                )
-            ),
-            // 之前解析失败、现在能解析：没有基线，只能提示重新保存一次。
-            (None, Some(_)) => println!(
-                "{} {}",
-                marker(false),
-                format_args!(
-                    "{} 上次解析失败、这次成功 → 还没有基线，再保存一次就能判定",
-                    shown(path)
-                )
-            ),
-            (None, None) => {}
-        }
-    }
-
-    // 删除文件只在扫到的目录范围内看得到，提示一句就够。
-    for path in before.keys() {
-        if !after.contains_key(path) {
-            println!(
-                "{} {}",
-                marker(false),
-                format_args!("删除文件 {} → 需要重启", shown(path))
-            );
-        }
-    }
-}
-
-fn print_file_report(path: &Path, report: &rgpui_hot_guard::Report, ctx: &mut Ctx) {
-    if report.is_patchable() {
-        let names = report
-            .bodies
-            .iter()
-            .map(|slot| slot.display())
-            .collect::<Vec<_>>()
-            .join("、");
-        println!(
-            "{} {}",
-            marker(true),
-            format_args!(
-                "{} — 只改了函数体或常量值（{names}）→ 会出热补丁",
-                shown(path)
-            )
-        );
-        if let Some(at) = ctx.last_restart {
-            let elapsed = at.elapsed();
-            if elapsed < RESTART_REMINDER {
-                println!(
-                    "     {}",
-                    format_args!(
-                        "注意：{} 秒前那次保存触发了重启，dx 可能还在重建，这次的补丁可能被它吞掉",
-                        elapsed.as_secs()
-                    )
-                );
-            }
-        }
-        return;
-    }
-
-    println!(
-        "{} {}",
-        marker(false),
-        format_args!(
-            "{} → 这次改动不能热补丁（dx 照样会发补丁，但补丁和应用的内存布局对不上）：",
-            shown(path)
-        )
-    );
-    for change in &report.structural {
-        let detail = match change.kind {
-            ChangeKind::Structure => {
-                format!("{}：{}", change.verb, change.slot.display())
-            }
-            ChangeKind::Added | ChangeKind::Removed => {
-                format!("{}：{}", change.kind.label(), change.slot.display())
-            }
-        };
-        println!("     · {detail}");
-    }
-    println!(
-        "     {}",
-        format_args!(
-            "→ 在 dx serve 里按 r 重建（实体状态会丢）；不重建直接跑，实测会 panic 退出（view type must match → abort）"
-        )
-    );
-    ctx.last_restart = Some(std::time::Instant::now());
-}
-
-fn marker(ok: bool) -> &'static str {
-    if ok { "✅" } else { "⚠️ " }
-}
-
-/// 只显示相对当前目录的路径，终端里短一点。
-fn shown(path: &Path) -> String {
-    path.strip_prefix(std::env::current_dir().unwrap_or_default())
-        .unwrap_or(path)
-        .display()
-        .to_string()
 }

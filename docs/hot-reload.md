@@ -135,25 +135,51 @@ dx serve --hot-patch --platform server --open false \
 
 没有这一行 → feature 没转发、dx 没注入环境变量，或端口不通。
 
-### 3.6 另开一个终端：编辑守卫
+### 3.6 一条命令：预检 + dx + 编辑守卫
 
-「这次保存到底能不能出补丁」不用猜，也别靠翻日志倒推：
+「这次保存到底能不能出补丁」不用猜，也别靠翻日志倒推。一条命令把三件事串起来：
 
 ```bash
-# 终端 A
-bash scripts/rgpui-dev.sh form_gallery
-# 终端 B（只读文件、只打印，随时可关）
-cargo run -q -p rgpui-hot-guard -- --src examples/showcase/src
+# 应用 crate 目录里（rgpui 仓库根要加 --package / --bin）
+cargo run -q -p rgpui-hot-guard -- dev --bin form_gallery --package showcase
+# 只做预检、不启动：加 --dry-run
 ```
 
-守卫用 `syn` 解析保存前后的 AST，按条目名比对「结构指纹」（签名、字段、泛型、属性、`static`）
-和「内容指纹」（函数体、`const` 的值、trait 默认实现）：
+启动前的五项预检，命中的都是「白等一场构建」或「补丁根本收不到」：
+
+| 检查 | 不过时的处理 |
+|---|---|
+| `dx` 能不能用（需 0.7.10+） | 报装法并退出 |
+| 项目 `[features] hot-reload` 是否转发到 `rgpui/hot-reload` | 拒绝启动（dx 的 `--features` 作用在 `--package` 上，不转发等于没开） |
+| `[profile.rgpui-hot]` 是否 `inherits = "dev"` | 拒绝启动（丢了 `debug_assertions`，埋点全被 cfg 掉） |
+| 应用是否调用 `connect()` / `connect_at()` | 拒绝启动 |
+| devserver 端口是否被残留 dx 占着 | 告警（换端口或先杀掉） |
+
+起来以后守卫生效。它用 `syn` 解析保存前后的 AST，按条目名比对「结构指纹」（签名、字段、泛型、
+属性、`static`）和「内容指纹」（函数体、`const` 的值、trait 默认实现）：
 
 | 你改了什么 | 守卫输出 | 实际发生 |
 |---|---|---|
 | 函数体、`const` 的值 | `✅ 只改了函数体或常量值 → 会出热补丁` | 几秒后 `热补丁已装载`，实体状态不丢 |
 | 签名、结构体字段、`static`、增删条目 | `⚠️ 这次改动不能热补丁` + 具体是哪一条 | dx **仍然**发补丁，装载后应用 panic 退出（见 P6） |
 | 注释、空行、格式化 | 不打印 | 出补丁但界面无变化 |
+
+同一条命令、同一个进程里的实测（`rgpui_ceshi`）：
+
+```text
+✅ src\main.rs — 只改了函数体或常量值（常量 VERSION）→ 会出热补丁
+307.99s  INFO Hot-patching: src\main.rs took 15108ms
+308.00s ERROR [rgpui-hot] 热补丁已装载
+```
+
+改结构体字段时，同一终端会先出 `⚠️ 改字段/变体：结构体 HotTest`，比 dx 发补丁早 6~15 秒，
+随后就是 P6 里的 `exit code: 0xc0000409`。
+
+也可以只跑守卫、和已经在跑的 `dx serve` 并排（`watch` 是默认模式）：
+
+```bash
+cargo run -q -p rgpui-hot-guard -- watch --src examples/showcase/src
+```
 
 `const` 的**值**算内容而不是结构，是刻意的：`const VERSION: u32 = 6` 改成 7 会被内联进函数体，
 这是目前最可靠的补丁自检方式；把它算成结构，守卫就会对唯一可靠的验证路径天天误报。
@@ -368,7 +394,11 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 ## 9. 候选优化（按收益/成本排序）
 
 1. ~~**编辑守卫**~~ —— ✅ 已实现：`crates/rgpui-hot-guard`（`syn` 解析 + 结构/内容双指纹，
-   见 §3.6 与 P6）。还能继续做的是「把判定接进启动器，命中禁区时只重建一次而不是发坏补丁」。
+   见 §3.6 与 P6），并已收成一体启动器 `rgpui-hot-guard dev`（预检 + dx + 判定）。
+2. **在补丁发出前拦住它（新，收益明确）**：守卫判定结构变化时，dx 还要再花 6~15 秒才把补丁
+   编译完下发，这段窗口足够做干预——最小可行版本是当场结束这一轮 dx 的补丁构建并让它改走
+   全量重建，应用就还在跑旧代码而不是被 panic 打断。难点是「不让它变成第二次编译风暴」
+   （连续保存会反复触发），需要和 dx 的重建节奏对齐。
 2. **补丁合并 / 去抖**：在 dx 之外加一层，把短时间内的多次内容变化合成一次补丁，
    直接消掉 P5 的多轮串行。若 dx 侧改动受限，可以在本地 wrapper 里做。
 3. **macOS / Linux 的重绘钩子**：在 `rgpui-macos` / `rgpui-linux` 里照 `platform.rs` 的写法注册
@@ -414,5 +444,6 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 | feature 定义 | `crates/rgpui/Cargo.toml`（`hot-reload = ["dep:subsecond", "dep:dioxus-devtools"]`） |
 | 专用 profile | 根 `Cargo.toml`（`[profile.rgpui-hot]`） |
 | 启动脚本 | `scripts/rgpui-dev.sh` |
-| 编辑守卫 | `crates/rgpui-hot-guard/src/lib.rs`（结构/内容双指纹）、`src/main.rs`（轮询与提示） |
+| 编辑守卫 | `crates/rgpui-hot-guard/src/lib.rs`（结构/内容双指纹） |
+| 守卫的两种模式 | `crates/rgpui-hot-guard/src/watch.rs`（盯目录）、`src/launch.rs`（预检 + 起 dx）、`src/proc.rs`（带超时的探测命令） |
 | 独立项目样板 | `E:\code\rgpui_code\rgpui_ceshi`（仓库外，含 `run.sh`、`.cargo/config.toml`） |
