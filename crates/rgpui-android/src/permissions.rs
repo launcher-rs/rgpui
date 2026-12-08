@@ -86,62 +86,26 @@ fn from_int(status: i32) -> AndroidPermissionStatus {
 
 /// 查询权限状态，不弹窗。
 #[cfg(target_os = "android")]
-/// 按 Android 版本归一化权限名（与 Java 侧保持一致）。
-#[cfg(target_os = "android")]
-fn normalized_manifest_name(permission: AndroidPermission) -> String {
-    let sdk = with_env(|env| {
-        let build_version = env
-            .find_class(jni::jni_str!("android/os/Build$VERSION"))
-            .map_err(|e| e.to_string())?;
-        env.get_static_field(&build_version, jni::jni_str!("SDK_INT"), jni::jni_sig!("I"))
-            .and_then(|v| v.i())
-            .map_err(|e| e.to_string())
-    })
-    .unwrap_or(0);
-
-    if sdk < 33 {
-        match permission {
-            AndroidPermission::Photos | AndroidPermission::Videos | AndroidPermission::Audio => {
-                return "android.permission.READ_EXTERNAL_STORAGE".to_string();
-            }
-            AndroidPermission::Notification => return String::new(),
-            _ => {}
-        }
-    }
-    if sdk < 29 && permission == AndroidPermission::LocationAlways {
-        return "android.permission.ACCESS_FINE_LOCATION".to_string();
-    }
-    permission.manifest_name().to_string()
-}
-
 pub fn check_permission(permission: AndroidPermission) -> Result<AndroidPermissionStatus, String> {
-    let manifest = normalized_manifest_name(permission);
-    if manifest.is_empty() {
-        return Ok(AndroidPermissionStatus::Granted);
-    }
     with_env(|env| {
         let activity = crate::bridge::activity(env)?;
+        let class = find_app_class(env, HELPER_CLASS)?;
         let name = env
-            .new_string(&manifest)
+            .new_string(permission.manifest_name())
             .map_err(|error| error.to_string())?;
-        let result = env
-            .call_method(
-                &activity,
-                jni::jni_str!("checkSelfPermission"),
-                jni::jni_sig!("(Ljava/lang/String;)I"),
-                &[JValue::Object(&name)],
+        let status = env
+            .call_static_method(
+                &class,
+                jni::jni_str!("checkPermission"),
+                jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)I"),
+                &[JValue::Object(&activity), JValue::Object(&name)],
             )
             .and_then(|value| value.i())
             .map_err(|error| {
                 env.exception_clear();
-                format!("checkSelfPermission({manifest}) 失败: {error}")
+                format!("checkPermission 失败: {error}")
             })?;
-        // PackageManager.PERMISSION_GRANTED == 0
-        Ok(if result == 0 {
-            AndroidPermissionStatus::Granted
-        } else {
-            AndroidPermissionStatus::Denied
-        })
+        Ok(from_int(status))
     })
 }
 

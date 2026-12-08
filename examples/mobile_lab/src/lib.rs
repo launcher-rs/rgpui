@@ -834,8 +834,7 @@ impl MobileLab {
         ];
         let mut col = div().flex().flex_col().gap(px(10.0));
         for (id, label, perm) in perms {
-            let raw_status = cx.check_permission(perm);
-            // Android 平台查询失败时降级为“未决定/未知”，避免把可申请权限误显示为不可用。
+            let raw_status = check_permission_status(cx, perm);
             let status = match (perm, raw_status) {
                 (
                     PermissionType::Accessibility
@@ -880,7 +879,7 @@ impl MobileLab {
                                 "检查",
                                 rgb(0x2563eb),
                                 cx.listener(move |this, _, _, cx| {
-                                    let status = cx.check_permission(perm);
+                                    let status = check_permission_status(cx, perm);
                                     this.log(
                                         format!("{label} 权限: {}", permission_text(status)),
                                         cx,
@@ -892,14 +891,12 @@ impl MobileLab {
                                 "请求",
                                 rgb(0xd97706),
                                 cx.listener(move |this, _, _, cx| {
-                                    let before = cx.check_permission(perm);
-                                    cx.request_permission(perm);
-                                    let after = cx.check_permission(perm);
+                                    let before = check_permission_status(cx, perm);
+                                    request_permission_action(cx, perm);
                                     this.log(
                                         format!(
-                                            "{label} 权限请求: {} -> {}",
-                                            permission_text(before),
-                                            permission_text(after)
+                                            "{label} 已发起权限请求（当前状态: {}）",
+                                            permission_text(before)
                                         ),
                                         cx,
                                     );
@@ -1152,6 +1149,68 @@ fn permission_text(status: PermissionStatus) -> &'static str {
         PermissionStatus::Denied => "已拒绝",
         PermissionStatus::NotDetermined => "未决定/未知",
         PermissionStatus::Unavailable => "不可用",
+    }
+}
+
+/// 查询权限状态（Android 走 rgpui-android 直接 JNI，绕开平台层链接缓存问题）。
+fn check_permission_status(cx: &App, perm: PermissionType) -> PermissionStatus {
+    #[cfg(target_os = "android")]
+    {
+        let _ = cx;
+        use rgpui_android::permissions::{self, AndroidPermission as P};
+        let ap = match perm {
+            PermissionType::Notification => P::Notification,
+            PermissionType::Camera => P::Camera,
+            PermissionType::Microphone => P::Microphone,
+            PermissionType::Location => P::LocationWhenInUse,
+            PermissionType::PhotoLibrary => P::Photos,
+            PermissionType::ScreenCapture
+            | PermissionType::Accessibility
+            | PermissionType::InputMonitoring => return PermissionStatus::Unavailable,
+        };
+        // 在后台线程执行 JNI：render 主线程上的 Activity jobject 在该 JNI 上下文下会抛异常。
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(permissions::check_permission(ap));
+        });
+        return match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(s)) if s.is_granted() => PermissionStatus::Granted,
+            Ok(Ok(_)) => PermissionStatus::Denied,
+            Ok(Err(err)) => {
+                log::warn!("perm check error for {:?}: {}", perm, err);
+                PermissionStatus::NotDetermined
+            }
+            Err(_) => PermissionStatus::NotDetermined,
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        cx.check_permission(perm)
+    }
+}
+
+/// 发起权限请求（Android 走 rgpui-android 直接 JNI）。
+fn request_permission_action(cx: &App, perm: PermissionType) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = cx;
+        use rgpui_android::permissions::{self, AndroidPermission as P};
+        let ap = match perm {
+            PermissionType::Notification => P::Notification,
+            PermissionType::Camera => P::Camera,
+            PermissionType::Microphone => P::Microphone,
+            PermissionType::Location => P::LocationWhenInUse,
+            PermissionType::PhotoLibrary => P::Photos,
+            _ => return,
+        };
+        std::thread::spawn(move || {
+            let _ = permissions::request_permission(ap);
+        });
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        cx.request_permission(perm);
     }
 }
 

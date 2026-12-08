@@ -794,12 +794,21 @@ impl Platform for AndroidPlatform {
                 return PermissionStatus::Unavailable;
             }
         };
-        match check_permission(android_permission) {
-            Ok(status) if status.is_granted() => PermissionStatus::Granted,
-            Ok(_) => PermissionStatus::Denied,
-            Err(error) => {
-                log::info!("check_permission {:?} failed: {error}", kind);
-                PermissionStatus::Unavailable
+        // 在后台线程执行 JNI：主线程渲染上下文里的 Activity jobject 可能触发异常。
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(check_permission(android_permission));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(status)) if status.is_granted() => PermissionStatus::Granted,
+            Ok(Ok(_)) => PermissionStatus::Denied,
+            Ok(Err(error)) => {
+                log::warn!("Android 权限查询失败（{kind:?}）：{error}");
+                PermissionStatus::NotDetermined
+            }
+            Err(_) => {
+                log::warn!("Android 权限查询超时（{kind:?}）");
+                PermissionStatus::NotDetermined
             }
         }
     }

@@ -5962,23 +5962,9 @@ impl Window {
                 TouchPhase::Moved => {
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     let previous = self.mouse_position;
-                    self.mouse_position = position;
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    {
-                        let delta = point(position.x - previous.x, position.y - previous.y);
-                        if f32::from(delta.x).abs() > 1.0 || f32::from(delta.y).abs() > 1.0 {
-                            self.touch_drag_active = true;
-                            let scroll = crate::ScrollWheelEvent {
-                                position,
-                                delta: crate::ScrollDelta::Pixels(delta),
-                                modifiers: Modifiers::default(),
-                                touch_phase: TouchPhase::Moved,
-                            };
-                            self.dispatch_mouse_event(&scroll, cx, dom_keys.as_deref());
-                        }
-                    }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     {
+                        self.mouse_position = position;
                         let mouse_move = MouseMoveEvent {
                             position,
                             pressed_button: Some(MouseButton::Left),
@@ -5986,10 +5972,32 @@ impl Window {
                         };
                         self.dispatch_mouse_event(&mouse_move, cx, dom_keys.as_deref());
                     }
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        let delta = point(position.x - previous.x, position.y - previous.y);
+                        if f32::from(delta.x).abs() > 1.0 || f32::from(delta.y).abs() > 1.0 {
+                            self.touch_drag_active = true;
+                        }
+                        if self.touch_drag_active {
+                            // 拖动滚动时把 hover 命中位置移出内容区，避免手指划过时行背景高亮。
+                            self.mouse_position = point(px(-1.), px(-1.));
+                            let scroll = crate::ScrollWheelEvent {
+                                position,
+                                delta: crate::ScrollDelta::Pixels(delta),
+                                modifiers: Modifiers::default(),
+                                touch_phase: TouchPhase::Moved,
+                            };
+                            self.dispatch_mouse_event(&scroll, cx, dom_keys.as_deref());
+                        } else {
+                            // 未进入拖动前保持位置跟踪（用于点击判定）。
+                            self.mouse_position = position;
+                        }
+                    }
                 }
                 TouchPhase::Ended => {
                     // 拖动滚动后抬手不应触发点击（避免移动端滚动误触）。
-                    let click_count = if self.touch_drag_active { 0 } else { 1 };
+                    let was_drag = self.touch_drag_active;
+                    let click_count = if was_drag { 0 } else { 1 };
                     self.touch_drag_active = false;
                     let mouse_up = MouseUpEvent {
                         button: MouseButton::Left,
@@ -5997,7 +6005,12 @@ impl Window {
                         modifiers: Modifiers::default(),
                         click_count,
                     };
-                    self.mouse_position = position;
+                    // 拖动结束后也不要把 hover 落回手指下的行，避免松手瞬间闪白。
+                    self.mouse_position = if was_drag {
+                        point(px(-1.), px(-1.))
+                    } else {
+                        position
+                    };
                     self.dispatch_mouse_event(&mouse_up, cx, dom_keys.as_deref());
                 }
                 TouchPhase::Cancelled => {

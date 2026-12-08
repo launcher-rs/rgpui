@@ -42,7 +42,11 @@ public class RgpuiInputActivity extends NativeActivity {
                     decor.getWindowVisibleDisplayFrame(frame);
                     int heightDiff = decor.getHeight() - frame.height();
                     float density = getResources().getDisplayMetrics().density;
-                    float heightDp = heightDiff > 100 ? heightDiff / density : 0f;
+                    // 状态栏+导航栏也会产生高度差（Note8 等机型约 72dp），不能当键盘；键盘通常 > 120dp。
+                    float heightDp = heightDiff / density;
+                    if (heightDp < 120f) {
+                        heightDp = 0f;
+                    }
                     nativeKeyboardHeight(heightDp);
                 };
         decor.getViewTreeObserver().addOnGlobalLayoutListener(keyboardLayoutListener);

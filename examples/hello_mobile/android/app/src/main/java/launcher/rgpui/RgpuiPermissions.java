@@ -55,13 +55,11 @@ public final class RgpuiPermissions {
                 Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:" + activity.getPackageName()));
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                activity.runOnUiThread(() -> {
-                    try {
-                        activity.startActivity(intent);
-                    } catch (Exception error) {
-                        android.util.Log.e("RgpuiPermissions", "open overlay settings failed", error);
-                    }
-                });
+                try {
+                    activity.startActivity(intent);
+                } catch (Exception error) {
+                    android.util.Log.e("RgpuiPermissions", "open overlay settings failed", error);
+                }
                 // 设置页是异步的，本次只能如实返回当前状态。
                 return STATUS_DENIED;
             }
@@ -85,14 +83,12 @@ public final class RgpuiPermissions {
         Intent intent = new Intent(activity, RgpuiPermissionActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         // Activity 方法只在 UI 线程调用；native 事件线程只等 latch。
-        activity.runOnUiThread(() -> {
-            try {
-                activity.startActivity(intent);
-            } catch (Exception error) {
-                android.util.Log.e("RgpuiPermissions", "startActivity failed", error);
-                RgpuiPermissionActivity.deliverResult();
-            }
-        });
+        try {
+            activity.startActivity(intent);
+        } catch (Exception error) {
+            android.util.Log.e("RgpuiPermissions", "startActivity failed", error);
+            RgpuiPermissionActivity.deliverResult();
+        }
 
         boolean completed;
         try {
@@ -125,13 +121,11 @@ public final class RgpuiPermissions {
             Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
             intent.setData(Uri.parse("package:" + activity.getPackageName()));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            activity.runOnUiThread(() -> {
-                try {
-                    activity.startActivity(intent);
-                } catch (Exception error) {
-                    android.util.Log.e("RgpuiPermissions", "openAppSettings failed", error);
-                }
-            });
+            try {
+                activity.startActivity(intent);
+            } catch (Exception error) {
+                android.util.Log.e("RgpuiPermissions", "openAppSettings failed", error);
+            }
             return true;
         } catch (Exception error) {
             android.util.Log.e("RgpuiPermissions", "openAppSettings failed", error);

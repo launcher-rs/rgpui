@@ -102,14 +102,12 @@ public final class RgpuiPermissions {
         Intent intent = new Intent(activity, RgpuiPermissionActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         // Activity 启动只能在 UI 线程调用；native 事件线程只负责等待 latch。
-        activity.runOnUiThread(() -> {
-            try {
-                activity.startActivity(intent);
-            } catch (Exception error) {
-                android.util.Log.e("RgpuiPermissions", "startActivity failed", error);
-                RgpuiPermissionActivity.deliverResult();
-            }
-        });
+        try {
+            activity.startActivity(intent);
+        } catch (Exception error) {
+            android.util.Log.e("RgpuiPermissions", "startActivity failed", error);
+            RgpuiPermissionActivity.deliverResult();
+        }
 
         boolean completed;
         try {

@@ -94,7 +94,7 @@ impl Styled for BottomNav {
 }
 
 impl RenderOnce for BottomNav {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let primary = theme.tokens.primary;
         let muted = theme.tokens.muted_foreground;
@@ -103,6 +103,7 @@ impl RenderOnce for BottomNav {
         let selected = self.selected.clone();
         let on_select = self.on_select.clone();
         let user_style = self.style;
+        let bottom_inset = window.safe_area_insets().bottom;
 
         div()
             .id(self.id)
@@ -112,6 +113,8 @@ impl RenderOnce for BottomNav {
             .border_t_1()
             .border_color(border)
             .bg(surface)
+            // 适配移动端系统导航栏/手势区，避免底栏与系统栏重叠。
+            .pb(bottom_inset)
             .map(|mut this| {
                 this.style().refine(&user_style);
                 this
