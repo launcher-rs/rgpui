@@ -892,14 +892,43 @@ impl MobileLab {
                                 rgb(0xd97706),
                                 cx.listener(move |this, _, _, cx| {
                                     let before = check_permission_status(cx, perm);
-                                    request_permission_action(cx, perm);
                                     this.log(
-                                        format!(
-                                            "{label} 已发起权限请求（当前状态: {}）",
-                                            permission_text(before)
-                                        ),
+                                        format!("{label} 正在请求权限（当前: {}）...", permission_text(before)),
                                         cx,
                                     );
+                                    let label = label.to_string();
+                                    cx.spawn(
+                                        move |this: rgpui::WeakEntity<MobileLab>, cx: &mut rgpui::AsyncApp| {
+                                            let mut cx = cx.clone();
+                                            async move {
+                                                let (tx, rx) = std::sync::mpsc::channel::<PermissionStatus>();
+                                                std::thread::spawn(move || {
+                                                    // 在独立线程中执行阻塞式系统权限请求。
+                                                    let status = request_permission_blocking(perm);
+                                                    let _ = tx.send(status);
+                                                });
+                                                let status = loop {
+                                                    match rx.try_recv() {
+                                                        Ok(s) => break s,
+                                                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                                            cx.background_executor()
+                                                                .timer(std::time::Duration::from_millis(250))
+                                                                .await;
+                                                        }
+                                                        Err(_) => break PermissionStatus::NotDetermined,
+                                                    }
+                                                };
+                                                this.update(&mut cx, |this, cx| {
+                                                    this.log(
+                                                        format!("{label} 权限请求结果: {}", permission_text(status)),
+                                                        cx,
+                                                    );
+                                                })
+                                                .ok();
+                                            }
+                                        },
+                                    )
+                                    .detach();
                                 }),
                             )),
                     ),
@@ -1190,11 +1219,10 @@ fn check_permission_status(cx: &App, perm: PermissionType) -> PermissionStatus {
     }
 }
 
-/// 发起权限请求（Android 走 rgpui-android 直接 JNI）。
-fn request_permission_action(cx: &App, perm: PermissionType) {
+/// 发起权限请求并返回请求后的状态（阻塞当前线程；应在后台线程调用）。
+fn request_permission_blocking(perm: PermissionType) -> PermissionStatus {
     #[cfg(target_os = "android")]
     {
-        let _ = cx;
         use rgpui_android::permissions::{self, AndroidPermission as P};
         let ap = match perm {
             PermissionType::Notification => P::Notification,
@@ -1202,16 +1230,19 @@ fn request_permission_action(cx: &App, perm: PermissionType) {
             PermissionType::Microphone => P::Microphone,
             PermissionType::Location => P::LocationWhenInUse,
             PermissionType::PhotoLibrary => P::Photos,
-            _ => return,
+            _ => return PermissionStatus::Unavailable,
         };
-        std::thread::spawn(move || {
-            let _ = permissions::request_permission(ap);
-        });
-        return;
+        let _ = permissions::request_permission(ap);
+        return match permissions::check_permission(ap) {
+            Ok(s) if s.is_granted() => PermissionStatus::Granted,
+            Ok(_) => PermissionStatus::Denied,
+            Err(_) => PermissionStatus::NotDetermined,
+        };
     }
     #[cfg(not(target_os = "android"))]
     {
-        cx.request_permission(perm);
+        let _ = perm;
+        PermissionStatus::Unavailable
     }
 }
 
