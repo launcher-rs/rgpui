@@ -434,10 +434,7 @@ impl MobileLab {
                         "列目录",
                         rgb(0x059669),
                         cx.listener(|this, _, _, cx| {
-                            let dir = this.picked_dir.clone().unwrap_or_else(|| {
-                                std::env::current_dir()
-                                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                            });
+                            let dir = this.picked_dir.clone().unwrap_or_else(app_writable_dir);
                             let rx = cx.list_directory(&dir);
                             cx.spawn(
                                 |this: rgpui::WeakEntity<MobileLab>, cx: &mut rgpui::AsyncApp| {
@@ -500,7 +497,7 @@ impl MobileLab {
                             } else {
                                 content
                             };
-                            let path = std::env::temp_dir().join("rgpui-mobile-lab-probe.txt");
+                            let path = app_writable_dir().join("rgpui-mobile-lab-probe.txt");
                             cx.spawn(
                                 |this: rgpui::WeakEntity<MobileLab>, cx: &mut rgpui::AsyncApp| {
                                     let mut cx = cx.clone();
@@ -532,7 +529,7 @@ impl MobileLab {
                         rgb(0x7c3aed),
                         cx.listener(|this, _, _, cx| {
                             let content = this.text_input.read(cx).value().to_string();
-                            let dir = this.picked_dir.clone().unwrap_or_else(std::env::temp_dir);
+                            let dir = this.picked_dir.clone().unwrap_or_else(app_writable_dir);
                             let rx = cx.prompt_for_new_path(&dir, Some("rgpui-mobile-lab.txt"));
                             cx.spawn(
                                 |this: rgpui::WeakEntity<MobileLab>, cx: &mut rgpui::AsyncApp| {
@@ -1170,6 +1167,18 @@ fn network_line(status: NetworkStatus) -> String {
         NetworkStatus::Disconnected => "未连接",
     };
     format!("网络: {text}")
+}
+
+/// 应用可写目录（Android 上避免 /data/local/tmp 权限问题）。
+fn app_writable_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        std::path::PathBuf::from("/data/data/com.example.mobilelab.debug/cache")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::temp_dir()
+    }
 }
 
 /// 权限状态文本。
