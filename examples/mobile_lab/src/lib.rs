@@ -983,12 +983,28 @@ impl MobileLab {
                             let url = "mailto:test@example.com?subject=rgpui%20mobile%20lab";
                             cx.open_url(url);
                             this.log(format!("已调用 open_url: {url}"), cx);
+                        })))
+                        .child(action_button("net-copy-url", "复制链接", rgb(0x7c3aed), cx.listener(|this, _, _, cx| {
+                            let url = this.url_input.read(cx).value().to_string();
+                            let url = if url.trim().is_empty() { "https://example.com".to_string() } else { url };
+                            cx.write_to_clipboard(rgpui::ClipboardItem::new_string(url.clone()));
+                            this.log(format!("已复制到剪贴板: {url}"), cx);
+                        })))
+                        .child(action_button("net-read-clipboard", "读剪贴板", rgb(0x334155), cx.listener(|this, _, _, cx| {
+                            match cx.read_from_clipboard() {
+                                Some(item) => {
+                                    let text = item.text().unwrap_or_default().to_string();
+                                    let preview: String = text.chars().take(120).collect();
+                                    this.log(format!("剪贴板({} chars): {}", text.chars().count(), preview), cx);
+                                }
+                                None => this.log("剪贴板为空/不可用".to_string(), cx),
+                            }
                         }))))
             )
             .child(
                 div().flex().flex_col().gap(px(8.0)).p(px(12.0)).rounded(px(10.0)).bg(rgb(0x111827))
                     .child(div().text_size(px(13.0)).text_color(rgb(0xffffff)).child("网络说明"))
-                    .child(div().text_size(px(12.0)).text_color(rgb(0x9ca3af)).child("本示例聚焦 rgpui 基础平台能力；HTTP 请求可在启用 reqwest/tokio 的业务示例中验证。这里先验证打开链接/外部应用链路。"))
+                    .child(div().text_size(px(12.0)).text_color(rgb(0x9ca3af)).child("本示例聚焦 rgpui 基础平台能力；HTTP 请求可在启用 reqwest/tokio 的业务示例中验证。这里先验证打开链接/外部应用链路与剪贴板。"))
             )
     }
 }
@@ -1045,6 +1061,13 @@ impl Render for MobileLab {
                     "network" => LabPage::Network,
                     _ => LabPage::System,
                 };
+                if this.page == LabPage::Network {
+                    // 自动冒烟：验证剪贴板写入链路（读取在部分 Android 环境可能受限）。
+                    let probe = format!("rgpui-clipboard-probe-{}", std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis());
+                    cx.write_to_clipboard(rgpui::ClipboardItem::new_string(probe.clone()));
+                    this.log(format!("剪贴板写入冒烟已执行: {} chars", probe.chars().count()), cx);
+                }
                 cx.notify();
             }));
 
