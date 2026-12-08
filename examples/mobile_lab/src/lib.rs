@@ -1102,7 +1102,7 @@ fn action_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     color: Rgba,
-    on_click: impl Fn(&rgpui::ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
+    on_click: impl Fn(&rgpui::MouseUpEvent, &mut Window, &mut App) + Send + Sync + 'static,
 ) -> impl IntoElement {
     div()
         .id(id.into())
@@ -1114,7 +1114,8 @@ fn action_button(
         .text_size(px(13.0))
         .cursor_pointer()
         .child(label.into())
-        .on_click(move |event, window, cx| on_click(event, window, cx))
+        // 用 mouse_up 触发，避免移动端触摸轻微位移被识别为拖拽后 click 丢失。
+        .on_mouse_up(rgpui::MouseButton::Left, move |event, window, cx| on_click(event, window, cx))
 }
 
 /// 电池状态展示文本。

@@ -1243,6 +1243,7 @@ pub struct Window {
     mouse_position: Point<Pixels>,
     /// 移动端触摸手势是否已超过拖动阈值（用于抑制拖动后的误点击）。
     touch_drag_active: bool,
+    touch_drag_start: Option<Point<Pixels>>,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -2231,6 +2232,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             touch_drag_active: false,
+            touch_drag_start: None,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -5942,6 +5944,7 @@ impl Window {
             match touch_event.phase {
                 TouchPhase::Started => {
                     self.touch_drag_active = false;
+                    self.touch_drag_start = Some(position);
                     // 移动端：点按先清除已有焦点，便于点空白处收起软键盘；
                     // 若点中输入框，后续 mouse_down 会重新聚焦并拉起键盘。
                     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -5975,8 +5978,14 @@ impl Window {
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     {
                         let delta = point(position.x - previous.x, position.y - previous.y);
-                        if f32::from(delta.x).abs() > 1.0 || f32::from(delta.y).abs() > 1.0 {
-                            self.touch_drag_active = true;
+                        if !self.touch_drag_active {
+                            let start = self.touch_drag_start.unwrap_or(previous);
+                            let total_dx = f32::from(position.x - start.x).abs();
+                            let total_dy = f32::from(position.y - start.y).abs();
+                            // 触摸手抖阈值：小位移仍视为点击，避免按钮/列表项点按无反应。
+                            if total_dx > 8.0 || total_dy > 8.0 {
+                                self.touch_drag_active = true;
+                            }
                         }
                         if self.touch_drag_active {
                             // 拖动滚动时把 hover 命中位置移出内容区，避免手指划过时行背景高亮。
@@ -5999,6 +6008,7 @@ impl Window {
                     let was_drag = self.touch_drag_active;
                     let click_count = if was_drag { 0 } else { 1 };
                     self.touch_drag_active = false;
+                    self.touch_drag_start = None;
                     let mouse_up = MouseUpEvent {
                         button: MouseButton::Left,
                         position,
@@ -6015,6 +6025,7 @@ impl Window {
                 }
                 TouchPhase::Cancelled => {
                     self.touch_drag_active = false;
+                    self.touch_drag_start = None;
                 }
             }
         }
