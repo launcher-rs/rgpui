@@ -783,7 +783,8 @@ impl Platform for AndroidPlatform {
         // 核心的三种桌面权限在 Android 没有一一对应：最接近的是屏幕录制
         // （ captures 屏幕内容）→ 媒体文件读取；辅助功能/输入监控无系统开关。
         let android_permission = match kind {
-            PermissionType::ScreenCapture => P::Videos,
+            // Android 屏幕录制走 MediaProjection 授权弹窗，不是普通运行时权限。
+            PermissionType::ScreenCapture => return PermissionStatus::Unavailable,
             PermissionType::Notification => P::Notification,
             PermissionType::Camera => P::Camera,
             PermissionType::Microphone => P::Microphone,
@@ -806,7 +807,11 @@ impl Platform for AndroidPlatform {
     fn request_permission(&self, kind: PermissionType) {
         use super::permissions::{AndroidPermission as P, request_permission};
         let android_permission = match kind {
-            PermissionType::ScreenCapture => P::Videos,
+            // Android 屏幕录制走 MediaProjection 授权弹窗，不是普通运行时权限。
+            PermissionType::ScreenCapture => {
+                log::info!("ScreenCapture 在 Android 上需通过 MediaProjection 授权，不走运行时权限");
+                return;
+            }
             PermissionType::Notification => P::Notification,
             PermissionType::Camera => P::Camera,
             PermissionType::Microphone => P::Microphone,

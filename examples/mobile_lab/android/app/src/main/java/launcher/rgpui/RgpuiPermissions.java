@@ -12,23 +12,43 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
 /**
- * 运行时权限桥接（移植自 gpui-mobile 的 RgpuiPermissions，改为 launcher.rgpui 包名）。
+ * 运行时权限桥接（NativeActivity 侧无 onRequestPermissionsResult 回调）。
  *
- * <p>NativeActivity 收不到 onRequestPermissionsResult，由透明的
- * {@link RgpuiPermissionActivity} 代收结果。请求方必须是 native 事件线程：
- * Java 侧 latch 等待用户选择，native 不等 Java UI 线程，避免死锁。
+ * <p>请求通过透明 Activity {@link RgpuiPermissionActivity} 收集结果；
+ * 请求方通常在 native 事件线程，Java 侧用 latch 等待用户选择，native 不阻塞 Java UI 线程。
  */
 public final class RgpuiPermissions {
     private static final int STATUS_GRANTED = 0;
     private static final int STATUS_DENIED = 1;
     private static final int STATUS_PERMANENTLY_DENIED = 2;
 
-    // 进程在对话框显示期间被杀时，latch 永远不会被 countDown；
-    // 给足够长的超时（用户可慢慢读权限说明），同时避免 native 线程永久卡死。
+    // 对话框展示期间若 Activity 被系统回收，latch 可能不会 countDown。
+    // 超时兜底，避免 native 线程永久阻塞。
     private static final long REQUEST_TIMEOUT_SECONDS = 300;
 
-    /** 查询权限，不弹窗。0=已授权 1=拒绝 2=永久拒绝 */
+    /** 兼容旧系统的权限名归一化（Android 13 媒体权限拆分 / 后台定位）。 */
+    private static String normalize(String permission) {
+        if (permission == null) return "";
+        if (Build.VERSION.SDK_INT < 33) {
+            if ("android.permission.READ_MEDIA_IMAGES".equals(permission)
+                    || "android.permission.READ_MEDIA_VIDEO".equals(permission)
+                    || "android.permission.READ_MEDIA_AUDIO".equals(permission)) {
+                return "android.permission.READ_EXTERNAL_STORAGE";
+            }
+            if ("android.permission.POST_NOTIFICATIONS".equals(permission)) {
+                return ""; // API 33 以下无需运行时申请
+            }
+        }
+        if (Build.VERSION.SDK_INT < 29
+                && "android.permission.ACCESS_BACKGROUND_LOCATION".equals(permission)) {
+            return "android.permission.ACCESS_FINE_LOCATION";
+        }
+        return permission;
+    }
+
+    /** 查询权限（不弹窗）：0=已授权 1=拒绝 2=永久拒绝。 */
     public static int checkPermission(Activity activity, String permission) {
+        permission = normalize(permission);
         if (permission == null || permission.isEmpty()) return STATUS_GRANTED;
 
         if ("android.permission.SYSTEM_ALERT_WINDOW".equals(permission)) {
@@ -37,16 +57,13 @@ public final class RgpuiPermissions {
             }
             return STATUS_GRANTED;
         }
-        if ("android.permission.POST_NOTIFICATIONS".equals(permission)
-                && Build.VERSION.SDK_INT < 33) {
-            return STATUS_GRANTED; // API 33 以下无需运行时申请
-        }
         return activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
                 ? STATUS_GRANTED : STATUS_DENIED;
     }
 
-    /** 请求单个权限（会弹系统对话框）。返回状态语义同 checkPermission。 */
+    /** 请求单个权限（会弹系统对话框）。返回状态码同 checkPermission。 */
     public static int requestPermission(Activity activity, String permission) {
+        permission = normalize(permission);
         if (permission == null || permission.isEmpty()) return STATUS_GRANTED;
         if (checkPermission(activity, permission) == STATUS_GRANTED) return STATUS_GRANTED;
 
@@ -62,7 +79,7 @@ public final class RgpuiPermissions {
                         android.util.Log.e("RgpuiPermissions", "open overlay settings failed", error);
                     }
                 });
-                // 设置页是异步的，本次只能如实返回当前状态。
+                // 设置页是异步的，当前只返回即时状态。
                 return STATUS_DENIED;
             }
             return STATUS_GRANTED;
@@ -84,7 +101,7 @@ public final class RgpuiPermissions {
 
         Intent intent = new Intent(activity, RgpuiPermissionActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        // Activity 方法只在 UI 线程调用；native 事件线程只等 latch。
+        // Activity 启动只能在 UI 线程调用；native 事件线程只负责等待 latch。
         activity.runOnUiThread(() -> {
             try {
                 activity.startActivity(intent);
@@ -108,18 +125,19 @@ public final class RgpuiPermissions {
 
         int grantResult = RgpuiPermissionActivity.sResults.get(0);
         if (grantResult == PackageManager.PERMISSION_GRANTED) return STATUS_GRANTED;
-        // 在 UI 线程采集，避免 native 线程直接调 Activity 方法。
+        // 由 UI 线程采集；在 native 线程直接读 Activity 会不稳定。
         return RgpuiPermissionActivity.sShouldShowRationale
                 ? STATUS_DENIED : STATUS_PERMANENTLY_DENIED;
     }
 
-    /** 是否应向用户解释权限用途（拒绝过但未勾选「不再询问」）。 */
+    /** 是否应向用户解释权限用途（拒绝但未选“不再询问”）。 */
     public static boolean shouldShowRationale(Activity activity, String permission) {
+        permission = normalize(permission);
         if (permission == null || permission.isEmpty()) return false;
         return activity.shouldShowRequestPermissionRationale(permission);
     }
 
-    /** 打开应用设置页（永久拒绝后引导用户手动授权）。 */
+    /** 打开应用详情页（用于永久拒绝后手动授权）。 */
     public static boolean openAppSettings(Activity activity) {
         try {
             Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
