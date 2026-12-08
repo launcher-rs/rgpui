@@ -798,7 +798,7 @@ impl Platform for AndroidPlatform {
             Ok(status) if status.is_granted() => PermissionStatus::Granted,
             Ok(_) => PermissionStatus::Denied,
             Err(error) => {
-                log::warn!("查询 Android 权限失败：{error}");
+                log::info!("check_permission {:?} failed: {error}", kind);
                 PermissionStatus::Unavailable
             }
         }

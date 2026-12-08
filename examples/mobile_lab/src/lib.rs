@@ -834,8 +834,20 @@ impl MobileLab {
         ];
         let mut col = div().flex().flex_col().gap(px(10.0));
         for (id, label, perm) in perms {
-            let status = cx.check_permission(perm);
+            let raw_status = cx.check_permission(perm);
+            // Android 平台查询失败时降级为“未决定/未知”，避免把可申请权限误显示为不可用。
+            let status = match (perm, raw_status) {
+                (
+                    PermissionType::Accessibility
+                    | PermissionType::InputMonitoring
+                    | PermissionType::ScreenCapture,
+                    _,
+                ) => raw_status,
+                (_, PermissionStatus::Unavailable) => PermissionStatus::NotDetermined,
+                _ => raw_status,
+            };
             let status_text = permission_text(status);
+            log::info!("perm {:?} = {:?} -> {}", label, raw_status, status_text);
             let id_check = format!("{id}-check");
             let id_req = format!("{id}-req");
             col = col.child(
