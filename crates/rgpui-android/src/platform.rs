@@ -818,7 +818,9 @@ impl Platform for AndroidPlatform {
         let android_permission = match kind {
             // Android 屏幕录制走 MediaProjection 授权弹窗，不是普通运行时权限。
             PermissionType::ScreenCapture => {
-                log::info!("ScreenCapture 在 Android 上需通过 MediaProjection 授权，不走运行时权限");
+                log::info!(
+                    "ScreenCapture 在 Android 上需通过 MediaProjection 授权，不走运行时权限"
+                );
                 return;
             }
             PermissionType::Notification => P::Notification,

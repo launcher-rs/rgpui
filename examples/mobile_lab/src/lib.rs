@@ -1063,10 +1063,18 @@ impl Render for MobileLab {
                 };
                 if this.page == LabPage::Network {
                     // 自动冒烟：验证剪贴板写入链路（读取在部分 Android 环境可能受限）。
-                    let probe = format!("rgpui-clipboard-probe-{}", std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis());
+                    let probe = format!(
+                        "rgpui-clipboard-probe-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                    );
                     cx.write_to_clipboard(rgpui::ClipboardItem::new_string(probe.clone()));
-                    this.log(format!("剪贴板写入冒烟已执行: {} chars", probe.chars().count()), cx);
+                    this.log(
+                        format!("剪贴板写入冒烟已执行: {} chars", probe.chars().count()),
+                        cx,
+                    );
                 }
                 cx.notify();
             }));
@@ -1164,7 +1172,9 @@ fn action_button(
         .cursor_pointer()
         .child(label.into())
         // 用 mouse_up 触发，避免移动端触摸轻微位移被识别为拖拽后 click 丢失。
-        .on_mouse_up(rgpui::MouseButton::Left, move |event, window, cx| on_click(event, window, cx))
+        .on_mouse_up(rgpui::MouseButton::Left, move |event, window, cx| {
+            on_click(event, window, cx)
+        })
 }
 
 /// 电池状态展示文本。
