@@ -54,8 +54,12 @@ const DEVICE_ADDR: &str = "/data/local/tmp/rgpui/devserver.addr";
 pub struct Options {
     /// cargo 的 `-p`（默认取当前目录的 crate 名）。
     pub package: Option<String>,
+    /// Android 应用包名（用于 `am start/force-stop`），默认与 `package` 相同。
+    pub app_id: Option<String>,
     /// 目标 ABI，如 `arm64-v8a`。
     pub abi: String,
+    /// Android API level（传给 `cargo ndk -P`），默认 26。
+    pub api: u32,
     /// 传给 `cargo ndk build` 的 features（默认 `hot-reload`）。
     pub features: String,
     pub port: u16,
@@ -77,13 +81,23 @@ pub fn run(opts: Options) -> Result<()> {
     if !adb::run_adb(&["shell", "mkdir", "-p", DEVICE_DIR])? {
         bail!("在设备上建 {DEVICE_DIR} 失败");
     }
-    if !adb::run_adb(&["reverse", &format!("tcp:{}", opts.port), &format!("tcp:{}", opts.port)])? {
-        bail!("adb reverse tcp:{} 失败（设备连不上主机 devserver）", opts.port);
+    if !adb::run_adb(&[
+        "reverse",
+        &format!("tcp:{}", opts.port),
+        &format!("tcp:{}", opts.port),
+    ])? {
+        bail!(
+            "adb reverse tcp:{} 失败（设备连不上主机 devserver）",
+            opts.port
+        );
     }
 
     let bind = SocketAddr::from(([127, 0, 0, 1], opts.port));
     let server = Server::start(bind)?;
-    println!("[android-dev] devserver ws://{}（adb reverse 已转发）", server.addr());
+    println!(
+        "[android-dev] devserver ws://{}（adb reverse 已转发）",
+        server.addr()
+    );
 
     let addr_file = state.join("devserver.addr");
     std::fs::write(&addr_file, format!("{}\n", server.endpoint()))
@@ -91,13 +105,22 @@ pub fn run(opts: Options) -> Result<()> {
     if !adb::run_adb(&["push", &addr_file.to_string_lossy(), DEVICE_ADDR])? {
         bail!("push 地址文件到 {DEVICE_ADDR} 失败");
     }
-    println!("[android-dev] 地址已推送：{} → {}", server.endpoint(), DEVICE_ADDR);
+    println!(
+        "[android-dev] 地址已推送：{} → {}",
+        server.endpoint(),
+        DEVICE_ADDR
+    );
 
     // 首次构建基线 so：运行中的应用就是这套符号布局，跳板表的「旧地址」来自它。
     let baseline = build_so(&opts, &state, "baseline")?;
     let baseline_copy = state.join("app.so");
-    std::fs::copy(&baseline, &baseline_copy)
-        .with_context(|| format!("复制 {} → {} 失败", baseline.display(), baseline_copy.display()))?;
+    std::fs::copy(&baseline, &baseline_copy).with_context(|| {
+        format!(
+            "复制 {} → {} 失败",
+            baseline.display(),
+            baseline_copy.display()
+        )
+    })?;
     let old = symbols::load_elf(&baseline_copy)?;
     jump::main_elf_address(&baseline_copy)
         .with_context(|| format!("基线 {} 不能当热更新基线", baseline_copy.display()))?;
@@ -107,9 +130,13 @@ pub fn run(opts: Options) -> Result<()> {
         old.symbols.len()
     );
 
-    let package = opts.package.clone().unwrap_or_else(|| install::crate_name().unwrap_or_default());
-    if !opts.no_spawn && !package.is_empty() {
-        start_app(&package)?;
+    let app_id = opts
+        .app_id
+        .clone()
+        .or_else(|| opts.package.clone())
+        .unwrap_or_else(|| install::crate_name().unwrap_or_default());
+    if !opts.no_spawn && !app_id.is_empty() {
+        start_app(&app_id)?;
     }
 
     println!("[android-dev] 等应用连接（需在 connect() 前调 ensure_aslr_anchor）……");
@@ -192,7 +219,9 @@ pub fn run(opts: Options) -> Result<()> {
         };
         match rebuild_and_send(&opts, &state, &server, client, &old) {
             Ok(()) => commit_fingerprints(&mut fingerprints, updates),
-            Err(error) => eprintln!("[android-dev] 补丁失败：{error:#}（指纹保留，下次保存会重试）"),
+            Err(error) => {
+                eprintln!("[android-dev] 补丁失败：{error:#}（指纹保留，下次保存会重试）")
+            }
         }
     }
 }
@@ -219,6 +248,8 @@ fn build_so(opts: &Options, state: &Path, tag: &str) -> Result<PathBuf> {
         "ndk".to_string(),
         "-t".to_string(),
         opts.abi.clone(),
+        "-P".to_string(),
+        opts.api.to_string(),
         "-o".to_string(),
         out.to_string_lossy().to_string(),
         "build".to_string(),
@@ -288,7 +319,9 @@ fn rebuild_and_send(
     println!(
         "[android-dev] 补丁已下发：跳板 {} 条 · so {} KB · {} → {} · {sent} 个连接",
         table.map.len(),
-        std::fs::metadata(&patch).map(|m| m.len() / 1024).unwrap_or(0),
+        std::fs::metadata(&patch)
+            .map(|m| m.len() / 1024)
+            .unwrap_or(0),
         patch.file_name().unwrap_or_default().to_string_lossy(),
         DEVICE_PATCH,
     );
@@ -323,9 +356,7 @@ fn preflight(opts: &Options) -> Result<()> {
         _ => bail!("cargo ndk 不可用（cargo install cargo-ndk）"),
     }
     if opts.features.is_empty() {
-        eprintln!(
-            "[preflight] features 为空：应用可能没开 hot-reload 埋点，补丁下发后会静默无效"
-        );
+        eprintln!("[preflight] features 为空：应用可能没开 hot-reload 埋点，补丁下发后会静默无效");
     }
     Ok(())
 }
@@ -400,14 +431,8 @@ mod tests {
             publics: 2,
             data: 0,
         };
-        let table = jump::native(
-            Path::new(DEVICE_PATCH),
-            &old,
-            &new,
-            0x2000,
-            0x4000,
-        )
-        .expect("两个锚点非零，能建表");
+        let table = jump::native(Path::new(DEVICE_PATCH), &old, &new, 0x2000, 0x4000)
+            .expect("两个锚点非零，能建表");
         let json = payload(&table, Some(42));
         assert_eq!(
             json["HotReload"]["jump_table"]["lib"], DEVICE_PATCH,

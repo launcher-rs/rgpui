@@ -196,7 +196,9 @@ mod tests {
     #[test]
     fn main_elf_address_reads_symtab() {
         use object::write::{Object, StandardSection, Symbol, SymbolSection};
-        use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+        use object::{
+            Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope,
+        };
 
         let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
         let text = obj.section_id(StandardSection::Text);

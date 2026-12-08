@@ -111,8 +111,7 @@ pub fn all_named(pdb_path: &Path, wanted: &str) -> Result<Vec<(String, u64)>> {
 pub fn load_elf(path: &Path) -> Result<SymbolTable> {
     use object::read::{Object as _, ObjectSymbol as _};
 
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("读不了 {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| format!("读不了 {}", path.display()))?;
     let file = object::File::parse(bytes.as_slice())
         .with_context(|| format!("{} 不是可解析的 ELF", path.display()))?;
 
@@ -206,7 +205,11 @@ mod tests {
         write_elf(&path);
 
         let table = load_elf(&path).expect("读 ELF 符号表");
-        assert_eq!(table.get("main"), Some(0), "造的 object 里 main 在第 0 字节");
+        assert_eq!(
+            table.get("main"),
+            Some(0),
+            "造的 object 里 main 在第 0 字节"
+        );
         assert_eq!(table.get("helper"), Some(0));
         assert_eq!(table.get("external"), None, "undefined 不能进跳板表");
         assert_eq!(table.publics, 2);

@@ -32,7 +32,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
     }
 
     let (cfg, _) = config::load(Path::new("."))?;
-    let bin_path = forward.exe.or_else(|| cfg.scene_bin_path().map(str::to_owned));
+    let bin_path = forward
+        .exe
+        .or_else(|| cfg.scene_bin_path().map(str::to_owned));
 
     let (mut command, label) = match bin_path {
         Some(exe) => {
@@ -108,8 +110,7 @@ impl Forward {
 }
 
 fn take_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
-    it.next()
-        .with_context(|| format!("{flag} 缺少参数"))
+    it.next().with_context(|| format!("{flag} 缺少参数"))
 }
 
 fn print_help() {
@@ -154,15 +155,12 @@ mod tests {
 
     #[test]
     fn forwards_unknown_flags_verbatim() {
-        let forward = Forward::parse(args(&[
-            "--scene",
-            "hello",
-            "--snap",
-            "out.png",
-            "--list",
-        ]))
-        .expect("参数应合法");
-        assert_eq!(forward.passthrough, args(&["--scene", "hello", "--snap", "out.png", "--list"]));
+        let forward = Forward::parse(args(&["--scene", "hello", "--snap", "out.png", "--list"]))
+            .expect("参数应合法");
+        assert_eq!(
+            forward.passthrough,
+            args(&["--scene", "hello", "--snap", "out.png", "--list"])
+        );
         assert!(forward.exe.is_none());
     }
 

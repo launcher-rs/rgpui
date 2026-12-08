@@ -52,10 +52,22 @@ impl Platform for Android {
                         .help("cargo 包名（默认取当前目录 crate）"),
                 )
                 .arg(
+                    Arg::new("app-id")
+                        .long("app-id")
+                        .value_name("ID")
+                        .help("Android 应用包名/applicationId（用于 am start，默认同 --package）"),
+                )
+                .arg(
                     Arg::new("abi")
                         .long("abi")
                         .value_name("ABI")
                         .help("目标 ABI（默认 arm64-v8a）"),
+                )
+                .arg(
+                    Arg::new("api")
+                        .long("api")
+                        .value_name("API")
+                        .help("Android API level（传给 cargo ndk -P，默认 26）"),
                 )
                 .arg(
                     Arg::new("features")
@@ -144,10 +156,17 @@ impl Platform for Android {
                     .unwrap_or_default();
                 crate::dev::android_serve::run(crate::dev::android_serve::Options {
                     package: matches.get_one::<String>("package").cloned(),
+                    app_id: matches.get_one::<String>("app-id").cloned(),
                     abi: matches
                         .get_one::<String>("abi")
                         .cloned()
                         .unwrap_or(default_abi),
+                    api: matches
+                        .get_one::<String>("api")
+                        .map(|value| value.parse())
+                        .transpose()
+                        .context("--api 必须是合法整数")?
+                        .unwrap_or(26),
                     features: matches
                         .get_one::<String>("features")
                         .cloned()
