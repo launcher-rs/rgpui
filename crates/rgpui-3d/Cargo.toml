@@ -8,14 +8,14 @@ edition.workspace = true
 repository = "https://github.com/launcher-rs/rgpui"
 
 [features]
-default = ["shared-wgpu"]
+default = [] # shared-wgpu 暂停：scenekit 0.2.0 固定 wgpu 30，与 workspace wgpu 31 不兼容
 scenekit-renderer = ["scenekit/renderer", "scenekit/loader"]
 shared-wgpu = ["dep:rgpui-wgpu"]
 
 [dependencies]
 rgpui = { workspace = true }
 scenekit = { version = "0.2.0", features = ["renderer", "loader"] }
-wgpu = { workspace = true }
+wgpu = "30.0.2" # TODO: scenekit 0.2.0 仍依赖 wgpu 30，待 scenekit 升级后跟随 workspace
 image = { workspace = true }
 bytemuck.workspace = true
 log.workspace = true

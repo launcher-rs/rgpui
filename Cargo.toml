@@ -359,7 +359,7 @@ ashpd = { version = "0.14.3", default-features = false, features = [
 
 # ---- GPU 渲染 ----
 # WebGPU 实现
-wgpu = { version = "30.0.2" }
+wgpu = { version = "31.0.1" }
 
 # ---- 版本语义 ----
 # 语义化版本

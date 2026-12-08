@@ -283,7 +283,7 @@ impl WgpuRenderer {
                 .iter()
                 .find(|f| available.contains(f))
                 .copied()
-                .or_else(|| available.iter().find(|f| !f.is_srgb()).copied())
+                .or_else(|| available.iter().find(|f| !f.has_srgb_suffix()).copied())
                 .or_else(|| available.first().copied())
         };
 
@@ -1309,6 +1309,7 @@ impl WgpuRenderer {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         if !self.render_scene_to_view(scene, &target_view) {
@@ -1463,6 +1464,7 @@ impl WgpuRenderer {
                 format: DEPTH_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.depth_texture = Some(DepthTexture {
