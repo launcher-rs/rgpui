@@ -22,3 +22,6 @@ docs/rgpui-docs/dist-local/
 docs/rgpui-docs/dist-local-next/
 
 .qoder-plugin/
+
+# rgpui android dev 本地产物
+.rgpui/

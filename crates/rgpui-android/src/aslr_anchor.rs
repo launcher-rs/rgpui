@@ -73,7 +73,9 @@ pub fn ensure_aslr_anchor() -> usize {
             let msg = if err.is_null() {
                 "未知错误".to_string()
             } else {
-                CStr::from_ptr(err as *const c_char).to_string_lossy().into_owned()
+                CStr::from_ptr(err as *const c_char)
+                    .to_string_lossy()
+                    .into_owned()
             };
             log::error!(
                 "[rgpui-hot] dlopen(RTLD_GLOBAL) {} 失败：{msg}，ASLR 锚点不可用",

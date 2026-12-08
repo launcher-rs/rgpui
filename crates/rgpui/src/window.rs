@@ -1241,6 +1241,8 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
+    /// 移动端触摸手势是否已超过拖动阈值（用于抑制拖动后的误点击）。
+    touch_drag_active: bool,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -2228,6 +2230,7 @@ impl Window {
             focus_lost_listeners: SubscriberSet::new(),
             default_prevented: true,
             mouse_position,
+            touch_drag_active: false,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -3129,6 +3132,12 @@ impl Window {
     /// 与窗口关联的显示器的缩放因子。例如，它可能
     /// 为"Retina"显示器返回 2.0，表示每个逻辑像素实际上
     /// 应渲染为屏幕上的两个像素。
+    /// 返回窗口安全区内边距（逻辑像素），用于避开状态栏/导航栏/刘海等系统遮挡。
+    pub fn safe_area_insets(&self) -> crate::SafeAreaInsets {
+        self.platform_window.safe_area_insets()
+    }
+
+    /// 返回与窗口关联显示器的缩放因子（例如 Retina 为 2.0）。
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
     }
@@ -5932,6 +5941,14 @@ impl Window {
             let position = touch_event.position;
             match touch_event.phase {
                 TouchPhase::Started => {
+                    self.touch_drag_active = false;
+                    // 移动端：点按先清除已有焦点，便于点空白处收起软键盘；
+                    // 若点中输入框，后续 mouse_down 会重新聚焦并拉起键盘。
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    if self.focus.is_some() {
+                        self.blur();
+                        self.platform_window.hide_soft_keyboard();
+                    }
                     let mouse_down = MouseDownEvent {
                         button: MouseButton::Left,
                         position,
@@ -5950,6 +5967,7 @@ impl Window {
                     {
                         let delta = point(position.x - previous.x, position.y - previous.y);
                         if f32::from(delta.x).abs() > 1.0 || f32::from(delta.y).abs() > 1.0 {
+                            self.touch_drag_active = true;
                             let scroll = crate::ScrollWheelEvent {
                                 position,
                                 delta: crate::ScrollDelta::Pixels(delta),
@@ -5970,16 +5988,21 @@ impl Window {
                     }
                 }
                 TouchPhase::Ended => {
+                    // 拖动滚动后抬手不应触发点击（避免移动端滚动误触）。
+                    let click_count = if self.touch_drag_active { 0 } else { 1 };
+                    self.touch_drag_active = false;
                     let mouse_up = MouseUpEvent {
                         button: MouseButton::Left,
                         position,
                         modifiers: Modifiers::default(),
-                        click_count: 1,
+                        click_count,
                     };
                     self.mouse_position = position;
                     self.dispatch_mouse_event(&mouse_up, cx, dom_keys.as_deref());
                 }
-                TouchPhase::Cancelled => {}
+                TouchPhase::Cancelled => {
+                    self.touch_drag_active = false;
+                }
             }
         }
 

@@ -1011,6 +1011,16 @@ impl PlatformWindow for AndroidPlatformWindow {
         // 尺寸系统说了算，应用无权调。
     }
 
+    fn safe_area_insets(&self) -> rgpui::SafeAreaInsets {
+        let insets = self.window.safe_area_insets_logical();
+        rgpui::SafeAreaInsets {
+            top: px(insets.top),
+            bottom: px(insets.bottom),
+            left: px(insets.left),
+            right: px(insets.right),
+        }
+    }
+
     fn scale_factor(&self) -> f32 {
         self.window.scale_factor()
     }

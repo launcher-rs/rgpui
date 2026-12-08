@@ -1227,6 +1227,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn content_size(&self) -> Size<Pixels>;
     /// 调整窗口内容区域的尺寸。
     fn resize(&mut self, size: Size<Pixels>);
+    /// 返回窗口安全区内边距（逻辑像素），用于避开系统栏/刘海等遮挡。
+    fn safe_area_insets(&self) -> crate::SafeAreaInsets {
+        crate::SafeAreaInsets::default()
+    }
     /// 返回窗口的显示缩放因子（如 1.0、1.5、2.0）。
     fn scale_factor(&self) -> f32;
     /// 返回窗口当前的外观模式（亮色/暗色）。

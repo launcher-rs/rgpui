@@ -965,12 +965,17 @@ impl Render for MobileLab {
         let scale = window.scale_factor();
         let bounds = window.bounds();
         let keyboard_h = keyboard_height_dp();
+        let insets = window.safe_area_insets();
         let window_info = format!(
-            "viewport={:.0}x{:.0} scale={:.2} kb={:.0}dp bounds=({:.0},{:.0},{:.0},{:.0})",
+            "viewport={:.0}x{:.0} scale={:.2} kb={:.0}dp insets=T{:.0}B{:.0}L{:.0}R{:.0} bounds=({:.0},{:.0},{:.0},{:.0})",
             f32::from(viewport.width),
             f32::from(viewport.height),
             scale,
             keyboard_h,
+            f32::from(insets.top),
+            f32::from(insets.bottom),
+            f32::from(insets.left),
+            f32::from(insets.right),
             f32::from(bounds.origin.x),
             f32::from(bounds.origin.y),
             f32::from(bounds.size.width),
@@ -1015,6 +1020,18 @@ impl Render for MobileLab {
             .overflow_hidden()
             .bg(rgb(0x0b1220))
             .text_color(rgb(0xffffff))
+            .on_key_down(
+                cx.listener(|this, event: &rgpui::KeyDownEvent, _window, cx| {
+                    // Android 返回键会映射为 Escape：键盘未弹出时，非首页先返回系统页并消费事件。
+                    if event.keystroke.key.as_str() == "escape" && keyboard_height_dp() <= 120.0 {
+                        if this.page != LabPage::System {
+                            this.page = LabPage::System;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
             .child(self.render_header(&window_info))
             .child(
                 div()
@@ -1221,12 +1238,27 @@ fn android_main(app: android_activity::AndroidApp) {
     install_panic_hook();
     log::info!("mobile_lab: android_main entered");
 
+    // 热更新接入：补丁在 devserver 回调线程装载，注册跨线程帧请求让下一帧可见。
+    #[cfg(debug_assertions)]
+    rgpui::hot_reload::set_redraw_hook(rgpui_android::request_frame_from_any_thread);
+
+    // ASLR 锚点必须先于 connect() 就位（握手时 devtools 会读取 aslr_reference）。
+    #[cfg(debug_assertions)]
+    {
+        let anchor = rgpui_android::aslr_anchor::ensure_aslr_anchor();
+        if anchor == 0 {
+            log::warn!("mobile_lab: ASLR 锚点为 0，热补丁会被 devserver 拒绝");
+        }
+    }
+
     let _platform = init_platform(&app);
     let Some(shared) = shared_platform() else {
         log::error!("mobile_lab: 全局平台未就绪");
         return;
     };
     Application::with_platform(shared.into_rc()).run(|cx| {
+        // 连接 devserver（地址来自 RGPUI_DEVSERVER_ADDR / 设备上的 devserver.addr）。
+        rgpui::hot_reload::connect();
         open_main_window(cx);
     });
 }
