@@ -41,6 +41,11 @@
 //!   结构里，否则补丁后内存布局对不上。
 //! - 发布构建（`--release`）中本模块是空实现，`subsecond` 也直接调用原函数，
 //!   零额外开销。
+//! - 平台支持矩阵见 `docs/hot-reload.md` §2.1：Windows 端到端可用；Android 的
+//!   `aslr=0` 已解（`rgpui_android::aslr_anchor` 导出 main 哨兵 + `RTLD_GLOBAL` 提升），
+//!   ELF `.symtab` 跳板表已实现（`rgpui dev jump --elf`），CLI 下发由 `rgpui android dev`
+//!   收口（patch so push 到设备、改设备路径下发），待真机实测；iOS 因系统禁止运行时
+//!   加载未签名 dylib 而不支持。
 //!
 //! # 实现说明
 //!
@@ -191,6 +196,18 @@ mod imp {
                 return;
             }
             let pid = std::process::id();
+            // 诊断：锚点为 0 时 devserver 会拒发补丁，真机上要把原因摆在日志里，
+            // 而不是让人对着「没反应」猜。Android 需要在 connect() 前先提升 so 作用域
+            // （rgpui_android::aslr_anchor::ensure_aslr_anchor），Windows 靠 /EXPORT:main。
+            let aslr = subsecond::aslr_reference();
+            if aslr == 0 {
+                eprintln!(
+                    "[rgpui-hot] ⚠️ aslr_reference = 0：本进程没导出 main 哨兵，补丁会被 devserver 拒绝。\
+                     Android 须在 connect() 前调 ensure_aslr_anchor()；Windows 须 /EXPORT:main"
+                );
+            } else {
+                eprintln!("[rgpui-hot] ASLR 基准 0x{aslr:x}（main 哨兵）");
+            }
             // SAFETY: dx 的补丁是针对本进程 ASLR 基址链接的；rune 的做法是
             // 靠语法守卫只放行函数体改动，我们沿用同样的边界约束（见模块文档）。
             dioxus_devtools::connect_at(endpoint, move |msg| {
@@ -233,8 +250,13 @@ mod imp {
         });
     }
 
-    /// 从环境变量取 endpoint。自有变量优先；`RGPUI_DEVSERVER_ADDR` 若设了但
-    /// 解析失败，直接放弃而不回退到 dx——显式配置写错时应该在日志里看得见。
+    /// 从环境变量（Android 上还有设备文件）取 endpoint。
+    /// 自有变量优先；`RGPUI_DEVSERVER_ADDR` 若设了但解析失败，直接放弃而不回退到
+    /// dx/文件——显式配置写错时应该在日志里看得见。
+    ///
+    /// Android 的 app 进程拿不到 CLI 的环境变量，所以 `rgpui android dev` 会把
+    /// devserver 地址 push 到下面这个文件（配合 `adb reverse`）。回退顺序是
+    /// 环境变量 → dx 变量 → 文件；普通打包没有这个文件，行为与桌面完全一致。
     pub(super) fn endpoint_from_env() -> Option<(String, SocketAddr)> {
         if let Ok(raw) = std::env::var("RGPUI_DEVSERVER_ADDR") {
             if raw.trim().is_empty() {
@@ -248,9 +270,21 @@ mod imp {
             }
             return parsed;
         }
-        let ip = std::env::var("DIOXUS_DEVSERVER_IP").ok()?;
-        let port = std::env::var("DIOXUS_DEVSERVER_PORT").ok()?;
-        normalize(&format!("{ip}:{port}"))
+        if let (Ok(ip), Ok(port)) = (
+            std::env::var("DIOXUS_DEVSERVER_IP"),
+            std::env::var("DIOXUS_DEVSERVER_PORT"),
+        ) && let Some(parsed) = normalize(&format!("{ip}:{port}"))
+        {
+            return Some(parsed);
+        }
+        // 与 crates/rgpui-cli/src/dev/android_serve.rs 的 DEVICE_ADDR 保持一致。
+        #[cfg(target_os = "android")]
+        if let Ok(raw) = std::fs::read_to_string("/data/local/tmp/rgpui/devserver.addr")
+            && let Some(parsed) = normalize(&raw)
+        {
+            return Some(parsed);
+        }
+        None
     }
 
     /// 归一化地址为 devtools 期望的 `ws://host:port/_dioxus`，并解析出探测用的 socket 地址。

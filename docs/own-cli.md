@@ -105,6 +105,23 @@ new_base_address: u64, // 新 DLL 的 main RVA
 生成方式（Windows，照 `create_windows_jump_table`）：读两个 PDB（exe 的、patch 的），
 按符号名 join，产 `map`。这一段是 dx 那 1655 行里最干净的部分，约 60 行可复现。
 
+**Linux / Android 走 ELF 路径**（`jump::native` + `symbols::load_elf`，照 dx 的
+`create_native_jump_table`）：符号表在二进制内部，用 `object` 直接读 `.symtab`，
+`s.address()` 就是编译期虚拟地址；同样按名字 join，`aslr_reference` /
+`new_base_address` 取各自 `.symtab` 里 `main` 的 `st_value`。三个字段必须同源——
+混用 dynsym 的 `main` 地址会让补丁整体偏移（对应 Windows 上「不能用 PDB 的 main 代替
+导出表地址」那个坑）。Android 的 sentinel 名字就是 `main`（dx 只有 macOS/iOS 用 `_main`），
+由应用侧 `rgpui_android::aslr_anchor` 导出；so 不能 strip，否则 `.symtab` 丢失。
+CLI 入口：`rgpui dev jump --patch patch.so --exe old.so --elf [--out jump.json]`。
+
+**Android 下发**（`rgpui android dev`，实现在 `dev/android_serve.rs`）：桌面是直接下发
+本地 dll 路径，Android 必须先把 patch so `adb push` 到设备，再把 `jump_table.lib` 改成
+设备路径 `/data/local/tmp/rgpui/patch.so`——`subsecond` 的 `android_memmap_dlopen` 在
+**应用进程里** `std::fs::read(table.lib)`，主机路径在设备上根本不存在。devserver 地址
+也靠 push 到 `/data/local/tmp/rgpui/devserver.addr`（app 侧 `endpoint_from_env` 在 Android
+上读它），配合 `adb reverse` 转发端口。补丁 so 用完整 `cargo ndk build` 重编而非 thin
+增量：subsecond 只要自包含 so 里按符号名能取到函数地址，不关心是不是最小增量。
+
 下发协议沿用 `dioxus_devtools` 的消息形状（不用改应用侧）：`rgpui` 侧
 `connect_at(endpoint)` 已支持任意 `host:port`，自建 server 只需接受
 `ws://host:port/_dioxus?aslr_reference=…&build_id=…&pid=…` 并下发：
@@ -157,7 +174,7 @@ new_base_address: u64, // 新 DLL 的 main RVA
 | **S2** ✅ | 链接 shim：fat 模式抓参数，patch 模式产出 DLL | 同一个 app 能产出 `.dll` + `.pdb`，符号可枚举 |
 | **S3** ✅ | stub.o：未定义符号 → 绝对地址（`rgpui dev patch`） | 补丁 DLL 能链出来，且不带第二份 std |
 | **S4** ✅ | 跳板表 + 自建 devserver + 应用侧 apply（`rgpui dev serve`） | 改 `const VERSION` 保存 → 窗口文字变化，且日志无 panic（见 §4.3） |
-| **S5** ✅ | 收编 `rgpui-hot-guard` 的结构判定与自动重启 | 保存时打印判定；结构改动杀进程树、重胖构建、起新基线并重连（见 §4.4） |
+| **S5** ✅ | 收编 `rgpui-hot-guard` 的结构判定与自动重启 | 保存时打印判定；结构改动杀进程树、重胖构建、起新基线并重连（见 §4.4）。判定本体已搬进 `dev/fingerprint.rs`、独立 crate 已删除，旁路盯目录走 `rgpui dev watch` |
 
 ### 4.1 S2 实测：为什么会产出 28 MB 的「补丁」
 
@@ -239,7 +256,7 @@ rgpui dev jump --patch .rgpui/patch.dll --exe .rgpui/app.exe
 
 两个实现细节：
 
-- 判定复用 `rgpui-hot-guard` 的 `analyze` / `diff`（syn 结构/内容双指纹），
+- 判定复用 `dev::fingerprint` 的 `analyze` / `diff`（syn 结构/内容双指纹，原 `rgpui-hot-guard` crate），
   只给「函数体/常量值」出补丁；解析失败（编辑中间态）就跳过这次 tick。
 - 重启时主动 `Server::forget(old_pid)`：被杀客户端的写线程还阻塞在 channel 上，
   要等下一次 send 失败才摘除；不 forget 的话「等新连接」会立刻命中旧记录，

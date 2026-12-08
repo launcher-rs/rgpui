@@ -99,6 +99,11 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
             platform_api: Some(cfg.platform_api()),
             strip: Some(cfg.strip()),
         },
+        scene: crate::config::SceneConfig {
+            bin_path: cfg.scene_bin_path().map(str::to_owned),
+            package: Some(cfg.scene_package().to_string()),
+            bin: Some(cfg.scene_bin().to_string()),
+        },
     };
     write_file(
         &project_dir.join(crate::config::PROJECT_CONFIG_FILE),

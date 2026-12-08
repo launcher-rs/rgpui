@@ -25,7 +25,7 @@ description: rgpui 框架知识，涵盖操作/快捷键、异步/后台任务�
 | 主题 | [theme.md](references/theme.md) | `Theme`、`cx.theme()`、调色板、`ThemeRegistry`、热重载 |
 | 国际化 | [i18n.md](references/i18n.md) | `I18nManager`、多语言、`translate_global`、`PluralRule` |
 | 检查器 | [inspector.md](references/inspector.md) | `enable_default_inspector`、`toggle_inspector`、`inspector_tree_text`、崩溃快照 |
-| 无头自检（AI 读页面） | [tooling.md](references/tooling.md) | `rgpui-tooling`：`Scene`、`--tree`（元素树+a11y 树）、`--script`、`--snap`、像素基线 |
+| 无头自检（AI 读页面） | [tooling.md](references/tooling.md) | `rgpui scene`（转发到 `rgpui-tooling`）：`--tree`（元素树+a11y 树）、`--script`、`--snap`、像素基线 |
 | 系统托盘 | [tray.md](references/tray.md) | `set_tray_menu`、`TrayMenuItem`、`on_tray_menu_action`、隐藏到托盘 |
 | 滚动 | [scroll.md](references/scroll.md) | `Scrollable`、`Scrollbar`、`ScrollHandle`、滚动事件 |
 | 基础元素 | [widgets.md](references/widgets.md) | `Button`、`Checkbox`、`Radio`、`Switch`、`Slider`、`Badge`、`Tag`、`Avatar`、`Typography`、`Icon`、`img`/`svg`/`canvas` |

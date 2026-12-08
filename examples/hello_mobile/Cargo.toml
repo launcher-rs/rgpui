@@ -26,3 +26,11 @@ android_logger = "0.15"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 rgpui-ios.workspace = true
+
+[features]
+# 热更新阶段 0：转发到 rgpui 的补丁通道（Android 真机编译验证）。
+# 未开启时 hot_reload::connect() 是空实现，正常构建不受影响。
+hot-reload = ["rgpui/hot-reload"]
+
+[lints]
+workspace = true

@@ -1,4 +1,8 @@
-//! Android 平台：复用现有 doctor / build / install / run / android init|sync。
+//! Android 平台：复用现有 doctor / build / install / run / android init|sync，
+//! 以及真机热更新开发服务 `android dev`。
+
+use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
@@ -33,6 +37,57 @@ impl Platform for Android {
 
     fn extra_commands(&self) -> Vec<Command> {
         vec![
+            Command::new("dev")
+                .about("真机热更新开发服务（构建 patch .so → push 到设备 → 下发）")
+                .long_about(
+                    "照桌面 `dev serve` 的链路，但补丁产物是 Android .so：\n\
+                     构建带 hot-reload 的 app so → adb push 到 /data/local/tmp/rgpui/ →\n\
+                     WebSocket 下发跳板表。改函数体/常量值即生效；结构改动需重装 APK。\n\
+                     前置：设备已装同版本 APK、cargo-ndk 可用、应用调了 connect()。",
+                )
+                .arg(
+                    Arg::new("package")
+                        .long("package")
+                        .value_name("PKG")
+                        .help("cargo 包名（默认取当前目录 crate）"),
+                )
+                .arg(
+                    Arg::new("abi")
+                        .long("abi")
+                        .value_name("ABI")
+                        .help("目标 ABI（默认 arm64-v8a）"),
+                )
+                .arg(
+                    Arg::new("features")
+                        .long("features")
+                        .value_name("FEAT")
+                        .help("cargo features（默认 hot-reload）"),
+                )
+                .arg(
+                    Arg::new("port")
+                        .long("port")
+                        .value_name("PORT")
+                        .help("devserver 端口（默认 9898）"),
+                )
+                .arg(
+                    Arg::new("src")
+                        .long("src")
+                        .value_name("DIR")
+                        .action(clap::ArgAction::Append)
+                        .help("要盯的源码目录，可多次指定（默认 ./src）"),
+                )
+                .arg(
+                    Arg::new("interval")
+                        .long("interval")
+                        .value_name("MS")
+                        .help("轮询间隔毫秒（默认 250）"),
+                )
+                .arg(
+                    Arg::new("no-spawn")
+                        .long("no-spawn")
+                        .help("不自动 am start（手动起应用时用）")
+                        .action(clap::ArgAction::SetTrue),
+                ),
             Command::new("install")
                 .about("构建 + 安装 APK 到设备")
                 .arg(
@@ -81,6 +136,40 @@ impl Platform for Android {
     fn handle_extra(&self, name: &str, matches: &ArgMatches) -> Result<()> {
         let (cfg, _) = crate::config::load(std::path::Path::new("."))?;
         match name {
+            "dev" => {
+                let default_abi = cfg.primary_abi();
+                let src: Vec<PathBuf> = matches
+                    .get_many::<String>("src")
+                    .map(|values| values.map(PathBuf::from).collect())
+                    .unwrap_or_default();
+                crate::dev::android_serve::run(crate::dev::android_serve::Options {
+                    package: matches.get_one::<String>("package").cloned(),
+                    abi: matches
+                        .get_one::<String>("abi")
+                        .cloned()
+                        .unwrap_or(default_abi),
+                    features: matches
+                        .get_one::<String>("features")
+                        .cloned()
+                        .unwrap_or_else(|| "hot-reload".into()),
+                    port: matches
+                        .get_one::<String>("port")
+                        .map(|value| value.parse())
+                        .transpose()
+                        .context("--port 不是合法端口")?
+                        .unwrap_or(9898),
+                    src,
+                    interval: Duration::from_millis(
+                        matches
+                            .get_one::<String>("interval")
+                            .map(|value| value.parse())
+                            .transpose()
+                            .context("--interval 不是合法毫秒数")?
+                            .unwrap_or(250),
+                    ),
+                    no_spawn: matches.get_flag("no-spawn"),
+                })
+            }
             "install" => {
                 let release = matches.get_flag("release");
                 if let Some(abi) = matches.get_one::<String>("abi") {

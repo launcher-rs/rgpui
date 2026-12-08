@@ -96,6 +96,54 @@ pub fn all_named(pdb_path: &Path, wanted: &str) -> Result<Vec<(String, u64)>> {
     Ok(found)
 }
 
+/// 从 ELF 的 `.symtab` 读「符号名 → 编译期地址」。
+///
+/// Linux / Android 的符号表在二进制内部（不像 Windows 要外部 PDB），用 `object` 直接读。
+/// 与 dx 的 `create_native_jump_table` 同源：`obj.symbols()` 取**所有**符号（含本地、
+/// undefined、weak），`s.address()` 就是 ELF 虚拟地址；`subsecond::aslr_reference()` 在
+/// 运行时返回的 `main` 绝对地址减它得到 ASLR slide。
+///
+/// # 为什么跳过 undefined
+///
+/// ELF 未定义符号（外部导入）的 `address()` 是 0。若收进表，跳板表的 map 会把
+/// `0 → 0` 之类的假地址下发，崩溃点在补丁装载后的第一次调用。dx 把 undefined 存成 0
+/// 是为了对齐它自己的 stub 逻辑；我们这里只做「旧地址 → 新地址」的 join，0 地址没有意义。
+pub fn load_elf(path: &Path) -> Result<SymbolTable> {
+    use object::read::{Object as _, ObjectSymbol as _};
+
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("读不了 {}", path.display()))?;
+    let file = object::File::parse(bytes.as_slice())
+        .with_context(|| format!("{} 不是可解析的 ELF", path.display()))?;
+
+    let mut symbols = HashMap::new();
+    let mut defined = 0;
+    let mut skipped = 0;
+    for symbol in file.symbols() {
+        let Ok(name) = symbol.name() else {
+            skipped += 1;
+            continue;
+        };
+        if name.is_empty() || symbol.is_undefined() {
+            skipped += 1;
+            continue;
+        }
+        symbols.insert(name.to_string(), symbol.address());
+        defined += 1;
+    }
+    anyhow::ensure!(
+        !symbols.is_empty(),
+        "{} 里没有已定义的 ELF 符号——是不是 strip 过？跳板表需要 .symtab",
+        path.display()
+    );
+
+    Ok(SymbolTable {
+        symbols,
+        publics: defined,
+        data: skipped,
+    })
+}
+
 impl SymbolTable {
     pub fn get(&self, name: &str) -> Option<u64> {
         self.symbols.get(name).copied()
@@ -111,5 +159,59 @@ impl SymbolTable {
             .collect();
         found.sort();
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object::write::{Object, StandardSection, Symbol, SymbolSection};
+    use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+
+    /// 造一个带 main/helper 已定义符号、external 未定义符号的 ELF object。
+    fn write_elf(path: &Path) {
+        let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+        let text = obj.section_id(StandardSection::Text);
+        let value = obj.append_section_data(text, &[0xcc; 16], 4);
+        for name in [b"main".as_slice(), b"helper".as_slice()] {
+            obj.add_symbol(Symbol {
+                name: name.to_vec(),
+                value,
+                size: 16,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Linkage,
+                weak: false,
+                section: SymbolSection::Section(text),
+                flags: SymbolFlags::None,
+            });
+        }
+        // undefined：ELF 的 address() 会是 0，load_elf 必须跳过它。
+        obj.add_symbol(Symbol {
+            name: b"external".to_vec(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Linkage,
+            weak: false,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        let bytes = obj.write().expect("写 ELF object");
+        std::fs::write(path, bytes).expect("落盘 ELF");
+    }
+
+    #[test]
+    fn load_elf_reads_defined_symbols_and_skips_undefined() {
+        let path = std::env::temp_dir().join(format!("rgpui-elf-symbols-{}.o", std::process::id()));
+        write_elf(&path);
+
+        let table = load_elf(&path).expect("读 ELF 符号表");
+        assert_eq!(table.get("main"), Some(0), "造的 object 里 main 在第 0 字节");
+        assert_eq!(table.get("helper"), Some(0));
+        assert_eq!(table.get("external"), None, "undefined 不能进跳板表");
+        assert_eq!(table.publics, 2);
+        assert_eq!(table.data, 1, "external 被计入 skipped");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

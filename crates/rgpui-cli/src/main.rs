@@ -17,6 +17,7 @@ mod platforms;
 mod proc;
 mod render;
 mod run;
+mod scene;
 
 fn main() -> anyhow::Result<()> {
     let platforms = platforms::registry();

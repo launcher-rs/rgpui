@@ -15,14 +15,15 @@ dirs = "6.0"
 
 # ---- 热更新（原 rgpui-dev）----
 serde_json.workspace = true
+# 编辑守卫的 syn 结构/内容双指纹：判定「能补丁」还是「必须重启」
+syn.workspace = true
 # msvc PDB 解析：补丁的跳板表需要「符号名 → RVA」映射（见 docs/own-cli.md §1）
 pdb = "0.8"
 # 读 tip 对象的符号表、写 stub.o（COFF）
 object = { version = "0.39", features = ["write"] }
 # 自建 devserver 的 WebSocket 服务端（只用握手 + 写帧，不需要异步运行时）
 tungstenite = "0.28"
-# 编辑守卫的 syn 结构/内容双指纹：判定「能补丁」还是「必须重启」
-rgpui-hot-guard = { path = "../rgpui-hot-guard" }
+# 编辑守卫的 syn 结构/内容双指纹已收为 dev/fingerprint.rs 内部模块（原 rgpui-hot-guard crate）
 
 [[bin]]
 name = "rgpui"

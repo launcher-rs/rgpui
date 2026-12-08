@@ -37,6 +37,75 @@ apply_patch  →  repair_stack_probe_thunks  →  request_redraw
 少了第二步，栈帧 > 4KB 的补丁函数在下次 render 的序言就崩；少了第三步，界面停在旧画面上，
 非要动一下鼠标才刷新。
 
+## 2.1 平台支持矩阵
+
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| Windows | ✅ 端到端实测 | 完整链路：`rgpui dev serve`（胖构建/PDB/PE 跳板表/devserver）+ `repair_stack_probe_thunks` + `PostMessageW` 重绘钩子 |
+| Linux / macOS | ⚠️ 机制可用，未端到端实测 | `subsecond`/`dioxus-devtools` 在 unix 上都能编译；重绘钩子未注册（补丁装载后需动一下窗口才刷新） |
+| Android | 🔧 阶段 1 全链路已接通，待真机端到端实测 | `hot-reload` feature 在 `aarch64-linux-android` 编译通过；`android_main` 已调 `connect()` 并注册跨线程帧请求，Manifest 已开 INTERNET。`main` 哨兵 + `RTLD_GLOBAL` 已解决 `aslr=0`（`rgpui_android::aslr_anchor`）；ELF `.symtab` 跳板表已实现（`symbols::load_elf` + `jump::native`）；CLI 下发由 `rgpui android dev` 收口：`cargo ndk` 重编 patch .so → adb push 到 `/data/local/tmp/rgpui/` → 改 `jump_table.lib` 为设备路径 → WebSocket 下发。差的就是真机上改 `VERSION` 看界面变 |
+| iOS | ❌ 不支持 | iOS 禁止运行时加载未签名 dylib（`dlopen` 受代码签名/W^X 约束），`subsecond` 无对应路径，dx 官方也没做 iOS 热补丁；替代方案是整包重装 |
+| wasm | ❌ 不在本链路 | `connect()` 用 `not(target_family = "wasm")` 门控；wasm 走 subsecond 自己的模块热替换路径，与本文的 dylib 补丁不同 |
+
+**Android 的 `aslr=0` 已解决**（阶段 1 第一关）：
+
+`subsecond::aslr_reference()` 在 unix 上只做 `dlsym(RTLD_DEFAULT, "main")`。Android 应用的
+cdylib 由 Java `System.loadLibrary` 以 **RTLD_LOCAL** 加载，既没有 `main` 符号、符号也不在
+全局作用域——两个原因叠加让锚点为 0，devserver 的 `ClientInfo::ready()` 直接拒发补丁
+（与 Windows 上踩过的 `aslr_reference=0` 同类）。解法在 `crates/rgpui-android/src/aslr_anchor.rs`：
+
+1. **导出哨兵**：`#[unsafe(no_mangle)] pub extern "C" fn main()` 编进 cdylib。它从不被调用，
+   只要地址，等价于 Windows 胖构建的 `/EXPORT:main`。补丁 .so 由同一 crate 编译，也会带上，
+   供 `lib.get::<*const ()>(b"main")` 取新基址。
+2. **提升作用域**：`android_main` 在 `connect()` **之前**调 `rgpui_android::aslr_anchor::
+   ensure_aslr_anchor()`——`dladdr` 拿自身 so 路径，`dlopen(RTLD_NOW | RTLD_GLOBAL)` 把符号
+   注入全局作用域（句柄故意不 `dlclose`，与进程同生命周期）。顺序关键：devtools 在握手时
+   首次取 `aslr_reference()` 并缓存 `MAIN_PTR`，之后再提升就晚了。
+
+`connect_once` 会打印 `subsecond::aslr_reference()`：真机 logcat 里应为
+`[rgpui-hot] ASLR 基准 0x…`（非零）；若为 0 会给出明确告警。
+
+**ELF 跳板表也已实现**（阶段 1 第二关）：
+
+Windows 用 PDB 按符号名 join；ELF 的符号表在二进制内部，用 `object` 读 `.symtab` 即可
+（照 dx 的 `create_native_jump_table`）。`symbols::load_elf()` 只读已定义符号——undefined
+的 `address()` 是 0，收进表会下发假地址；`jump::native()` 按名字 join，`aslr_reference` /
+`new_base_address` 取各自 `.symtab` 里 `main` 的 `st_value`，与 map 的 value 同源（混用
+dynsym 会让补丁整体偏移）。Android 的 sentinel 就是 `main`，so 不能 strip。
+可离线验证：`rgpui dev jump --patch patch.so --exe old.so --elf [--out jump.json]`。
+
+**CLI 下发也已接通**（阶段 1 第三关，最后一关）：
+
+```bash
+# 在项目根（rgpui.toml / Cargo.toml 所在目录），设备已连、装了同版本调试包
+rgpui android dev --package hello_mobile --abi arm64-v8a
+# 手动起应用时加 --no-spawn；盯别的目录用 --src；改端口用 --port
+```
+
+一条命令做四件事：
+
+1. `adb reverse tcp:<port> tcp:<port>`：设备上的 `127.0.0.1:<port>` 转发到主机 devserver，
+   并把地址 push 到 `/data/local/tmp/rgpui/devserver.addr`。Android 应用进程拿不到 CLI 的
+   环境变量，所以 app 侧 `hot_reload::endpoint_from_env()` 在 Android 上会读这个文件
+   （回退顺序：`RGPUI_DEVSERVER_ADDR` → dx 变量 → 文件；普通打包没有文件，行为不变）。
+2. 首次 `cargo ndk build`（带 `hot-reload`、**不 strip**）出基线 so，复制成 `.rgpui/android/app.so`
+   当「旧符号表」来源——运行中的应用就是这套布局，不能事后被 cargo 覆盖。
+3. 保存源码后用指纹判定（与桌面同一套 syn 双指纹）：只改函数体/常量值时重新
+   `cargo ndk build` 出 patch so → `adb push` 到 `/data/local/tmp/rgpui/patch.so` → 生成
+   ELF 跳板表 → WebSocket 下发；**结构改动**（签名/字段/`static`/增删条目）打印提示并要求
+   重装 APK，不硬送补丁（Android 没有桌面的「杀进程树重启」通道）。
+4. `jump_table.lib` 写成**设备路径**——这是 Android 与桌面最本质的差别：`subsecond` 的
+   `android_memmap_dlopen` 在**应用进程里** `std::fs::read(table.lib)` 读文件写 memfd，
+   `dlopen` 的也是设备上的 so，主机路径必然读不到。dx 同样 push 到 `/data/local/tmp/dx/`。
+
+补丁 so 是**完整重编**而不是桌面的 thin 增量补丁：MSVC 的 stub.o + lld `/INCREMENTAL:NO`
+那套在 clang/lld + ELF 上不成立（dx 的 native thin build 要 replay 整个 workspace）。
+subsecond 只要新函数按符号名能取到地址，不关心补丁是不是最小增量——慢几秒，语义正确。
+
+**真机验证方式**（阶段 1 收尾，需要设备）：带 `--features hot-reload` 打调试包装上，
+跑 `rgpui android dev`，logcat 里先确认 `[rgpui-hot] ASLR 基准 0x…`（非零）和
+`已连接 devserver …`，再改 `VERSION` 常量保存，确认 `[rgpui-hot] 热补丁已装载` 且界面跟着变。
+
 ## 3. 怎么用
 
 ### 3.1 应用侧（最小改动，两条）
@@ -135,74 +204,38 @@ dx serve --hot-patch --platform server --open false \
 
 没有这一行 → feature 没转发、dx 没注入环境变量，或端口不通。
 
-### 3.6 一条命令：预检 + dx + 编辑守卫
+### 3.6 编辑守卫：判定这次保存能不能出补丁
 
-「这次保存到底能不能出补丁」不用猜，也别靠翻日志倒推。一条命令把三件事串起来：
+判定核心在 `crates/rgpui-cli/src/dev/fingerprint.rs`（原独立 crate `rgpui-hot-guard`，
+因唯一消费者就是 CLI，已连本体收编），直接被 `rgpui dev serve` 使用；
+「只盯目录、只打印判定」的入口是 `rgpui dev watch`：
 
 ```bash
-# 应用 crate 目录里（rgpui 仓库根要加 --package / --bin）
-cargo run -q -p rgpui-hot-guard -- dev --bin form_gallery --package showcase
-# 只做预检、不启动：加 --dry-run
+rgpui dev watch --src examples/showcase/src
+rgpui dev watch --src examples/showcase/src --once   # 只打基线：几个文件、几个条目
 ```
 
-启动前的五项预检，命中的都是「白等一场构建」或「补丁根本收不到」：
-
-| 检查 | 不过时的处理 |
-|---|---|
-| `dx` 能不能用（需 0.7.10+） | 报装法并退出 |
-| 项目 `[features] hot-reload` 是否转发到 `rgpui/hot-reload` | 拒绝启动（dx 的 `--features` 作用在 `--package` 上，不转发等于没开） |
-| `[profile.rgpui-hot]` 是否 `inherits = "dev"` | 拒绝启动（丢了 `debug_assertions`，埋点全被 cfg 掉） |
-| 应用是否调用 `connect()` / `connect_at()` | 拒绝启动 |
-| devserver 端口是否被残留 dx 占着 | 告警（换端口或先杀掉） |
-
-起来以后守卫生效。它用 `syn` 解析保存前后的 AST，按条目名比对「结构指纹」（签名、字段、泛型、
-属性、`static`）和「内容指纹」（函数体、`const` 的值、trait 默认实现）：
+它用 `syn` 解析保存前后的 AST，按条目名比对「结构指纹」（签名、字段、泛型、属性、`static`）
+和「内容指纹」（函数体、`const` 的值、trait 默认实现）：
 
 | 你改了什么 | 守卫输出 | 实际发生 |
 |---|---|---|
-| 函数体、`const` 的值 | `✅ 只改了函数体或常量值 → 会出热补丁` | 几秒后 `热补丁已装载`，实体状态不丢 |
-| 签名、结构体字段、`static`、增删条目 | `⚠️ 这次改动不能热补丁` + 具体是哪一条 | `dev` 当场重启 dx 做干净重建（实测 27.7s 重起、应用自动回来）；不用 `dev` 时才是坏补丁 → panic 退出（见 P6） |
-| 注释、空行、格式化 | 不打印 | 出补丁但界面无变化 |
+| 函数体、`const` 的值 | `✅ 只改了函数体或常量值 → 会出热补丁` | `rgpui dev serve` 编补丁并下发，实体状态不丢 |
+| 签名、结构体字段、`static`、增删条目 | `⚠️ 这次改动不能热补丁` + 具体是哪一条 | `serve` 杀进程树、重新胖构建、起新基线并重连（实体状态会丢，见 P6） |
+| 注释、空行、格式化 | 不打印 | 不触发补丁 |
 
-同一条命令、同一个进程里的实测（`rgpui_ceshi`）：
+两种用法：
 
-```text
-✅ src\main.rs — 只改了函数体或常量值（常量 VERSION）→ 会出热补丁
-307.99s  INFO Hot-patching: src\main.rs took 15108ms
-308.00s ERROR [rgpui-hot] 热补丁已装载
-```
-
-改结构体字段时，同一终端会先出 `⚠️ 改字段/变体：结构体 HotTest`，然后**当场重启 dx**：
-
-```text
-⚠️  src\main.rs → 这次改动不能热补丁（dx 照样会发补丁，但补丁和应用的内存布局对不上）：
-     · 改字段/变体：结构体 HotTest
-     → 由本进程重启 dx 做一次干净重建（实体状态会丢）…
-
-→ 重启 dx：这些改动发成补丁会让应用 panic 退出（view type must match → abort）
-→ dx 已重启（pid 18264），正在干净重建；窗口会重新起来，实体状态会丢
-
- 30.93s  INFO Build completed successfully in 27.70s, launching app! 💫
- 34.89s ERROR [rgpui-hot] 已连接 devserver 127.0.0.1:9913，编辑函数体保存即热更新
-```
-
-重启后的新会话照常能收补丁（继续把 `VERSION` 12 → 13：`took 7288ms` → `热补丁已装载`）。
-
-拦补丁的窗口只有 6~15 秒，而「不发这次补丁」在 dx 外部没有任何开关可用，所以手段只能是
-杀进程树再重起：`Output::wait()` 在 `--interactive false` 下直接 `pending()`，
-dx 自己那个 `r` 键在这里**收不到**（`dioxus-cli` 只在交互分支里读键盘事件）。
-
-也可以只跑守卫、和已经在跑的 `dx serve` 并排（`watch` 是默认模式）：
-
-```bash
-cargo run -q -p rgpui-hot-guard -- watch --src examples/showcase/src
-```
+- `rgpui dev serve`：判定和动作在一起——可补丁就发补丁，结构改动就自动重建基线。
+- `rgpui dev watch`：只盯目录、不启停进程，和已经在跑的 `serve` 并排开一个终端看判定。
 
 `const` 的**值**算内容而不是结构，是刻意的：`const VERSION: u32 = 6` 改成 7 会被内联进函数体，
 这是目前最可靠的补丁自检方式；把它算成结构，守卫就会对唯一可靠的验证路径天天误报。
 
-判定是启发式的，最终以 dx 日志里的 `热补丁已装载` 为准。`--once` 只做一次基线扫描并打印
-「几个文件、几个条目」，用来确认目录盯对了（`examples/showcase/src` 是 8 个文件 / 1633 个条目）。
+判定是启发式的，是否真正生效以 `rgpui dev serve` 日志里的 `补丁已下发` 为准。
+
+> 历史：dx 时代还有过 `rgpui-hot-guard watch` / `rgpui-hot-guard dev`（预检 + 起 dx + 自动重启），
+> 其独立 bin 已随自研 CLI 收敛而移除；预检能力由 `rgpui doctor` 与 `dev serve` 的 preflight 承接。
 
 ### 3.7 不依赖 dx：`rgpui dev serve`（S4，2026-12-07 实测通过）
 
@@ -228,7 +261,7 @@ cd <你的应用目录>
 `已请求整窗重绘，保存即见`（完整数据与三个锚点坑见 `docs/own-cli.md` §3.2 / §4.3）。
 
 结构改动（改签名/字段/`static`/新增条目）不用手工干预：`serve` 复用
-`rgpui-hot-guard` 的 syn 双指纹，保存时打印判定，然后杀进程树、重新胖构建、
+`dev::fingerprint` 的 syn 双指纹，保存时打印判定，然后杀进程树、重新胖构建、
 起新基线并重连（实测新增一个 `const` 后 pid `15328 → 10076`，随后补丁继续可用）。
 重启会丢实体状态——这是布局变化的硬边界，不是故障。
 
@@ -442,12 +475,11 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 
 ## 9. 候选优化（按收益/成本排序）
 
-1. ~~**编辑守卫**~~ —— ✅ 已实现：`crates/rgpui-hot-guard`（`syn` 解析 + 结构/内容双指纹，
-   见 §3.6 与 P6），并已收成一体启动器 `rgpui-hot-guard dev`（预检 + dx + 判定）。
-2. ~~**在补丁发出前拦住它**~~ —— ✅ 已实现：判定为结构改动时 `dev` 杀进程树并重起 dx，
-   改走干净重建（§3.6 / P6，实测 27.7s 重起、无 abort）。唯一没解决的是「成分」——
-   重启是整窗重建，不能只重建受影响的部分；连续保存会连续触发重启，目前靠
-   `RESTART_REMINDER`（20s）给第二次保存加提示来缓解。
+1. ~~**编辑守卫**~~ —— ✅ 已实现：`crates/rgpui-cli/src/dev/fingerprint.rs` 的 `syn` 双指纹
+   （见 §3.6 与 P6）；watch 入口是 `rgpui dev watch`，动作部分由 `rgpui dev serve` 接管。
+2. ~~**在补丁发出前拦住它**~~ —— ✅ 已实现：判定为结构改动时 `serve` 杀进程树、重新胖构建，
+   起新基线并重连（§3.7 / P6）。唯一没解决的是「成分」——重启是整窗重建，不能只重建受影响的部分；
+   连续保存会连续触发重启，目前靠 `RESTART_REMINDER`（20s）给第二次保存加提示来缓解。
 3. **补丁合并 / 去抖**：在 dx 之外加一层，把短时间内的多次内容变化合成一次补丁，
    直接消掉 P5 的多轮串行。若 dx 侧改动受限，可以在本地 wrapper 里做。
 4. **macOS / Linux 的重绘钩子**：在 `rgpui-macos` / `rgpui-linux` 里照 `platform.rs` 的写法注册
@@ -461,8 +493,7 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 8. **库级热更**（研究性）：把 render 的边界埋点扩展到库 crate 的公共入口，
    让「改 rgpui 内部实现」也有机会生效，越过 P9。成本高，需先解决跨 crate 的跳板表覆盖。
 9. ~~**绕开 dx 的补丁通道**~~ —— ✅ 已实现：`rgpui dev serve`（§3.7）自己完成
-   构建、stub、跳板表和下发，端到端窗口文字变更已实测。剩下的只是 S5：把编辑守卫的
-   结构判定与自动重启从 dx 路径搬过来。
+   构建、stub、跳板表和下发，端到端窗口文字变更已实测；S5 的结构判定与自动重启也已收编。
 
 ## 10. 排错速查
 
@@ -492,8 +523,8 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 | feature 定义 | `crates/rgpui/Cargo.toml`（`hot-reload = ["dep:subsecond", "dep:dioxus-devtools"]`） |
 | 专用 profile | 根 `Cargo.toml`（`[profile.rgpui-hot]`） |
 | 启动脚本（dx 路径） | `scripts/rgpui-dev.sh` |
-| 自研 CLI（S1~S4） | `crates/rgpui-cli/src/dev/{mod,fat,symbols,shim,stub,thin,jump,devserver,watch,serve}.rs`；垫片 `src/bin/rgpui-linker.rs`（统一 CLI：bin `rgpui`，热更新走 `rgpui dev`） |
+| 自研 CLI（S1~S5） | `crates/rgpui-cli/src/dev/{mod,fat,symbols,shim,stub,thin,jump,devserver,watch,fingerprint,guard,serve}.rs`；垫片 `src/bin/rgpui-linker.rs`（统一 CLI：bin `rgpui`，热更新走 `rgpui dev`） |
 | 自研 CLI 蓝图与实测 | `docs/own-cli.md` |
-| 编辑守卫 | `crates/rgpui-hot-guard/src/lib.rs`（结构/内容双指纹） |
-| 守卫的两种模式 | `crates/rgpui-hot-guard/src/watch.rs`（盯目录 + `auto_restart` 判定）、`src/launch.rs`（预检 + 起 dx + `restart_dx` 干净重建）、`src/proc.rs`（带超时的探测命令、杀进程树） |
+| 编辑守卫判定核心 | `crates/rgpui-cli/src/dev/fingerprint.rs`（结构/内容双指纹，原 `rgpui-hot-guard` crate） |
+| 守卫的入口 | `crates/rgpui-cli/src/dev/guard.rs`（`rgpui dev watch`：只盯目录打印判定）；自动重建在 `dev/serve.rs` |
 | 独立项目样板 | `E:\code\rgpui_code\rgpui_ceshi`（仓库外，含 `run.sh`、`.cargo/config.toml`） |

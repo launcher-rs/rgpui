@@ -9,12 +9,16 @@
 //! rgpui dev link-probe [--bin <名字>] [--real-linker <link.exe>] [--dump]
 //! rgpui dev link-dll   [--bin <名字>] [--out patch.dll] [--extra <参数>]
 //! rgpui dev patch      [--bin <名字>] [--out patch.dll] [--exe <旧 exe>] [--aslr-reference N]
-//! rgpui dev jump       --patch <patch.dll> --exe <旧 exe> [--out jump.json]
+//! rgpui dev jump       --patch <patch.dll|patch.so> --exe <旧 exe|旧 so> [--elf] [--out jump.json]
 //! rgpui dev serve      [--bin <名字>] [--port 9898] [--src <目录>] [--target-dir <目录>]
+//! rgpui dev watch      [--src <目录>]... [--interval <毫秒>] [--once]
 //! ```
 
+pub mod android_serve;
 mod devserver;
 mod fat;
+mod fingerprint;
+mod guard;
 mod jump;
 mod serve;
 mod shim;
@@ -41,6 +45,7 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
         "patch" => cmd_patch(args),
         "jump" => cmd_jump(args),
         "serve" => cmd_serve(args),
+        "watch" => cmd_watch(args),
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
@@ -439,6 +444,8 @@ fn cmd_jump(args: Vec<String>) -> Result<()> {
     let mut patch: Option<PathBuf> = None;
     let mut exe: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
+    // --elf 走 ELF .symtab（Linux / Android）；默认走 Windows 的 PDB + PE 导出表。
+    let mut elf = false;
 
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {
@@ -446,24 +453,37 @@ fn cmd_jump(args: Vec<String>) -> Result<()> {
             "--patch" => patch = Some(PathBuf::from(take(&mut rest, "--patch")?)),
             "--exe" => exe = Some(PathBuf::from(take(&mut rest, "--exe")?)),
             "--out" => out = Some(PathBuf::from(take(&mut rest, "--out")?)),
+            "--elf" => elf = true,
             other => anyhow::bail!("不认识的参数：{other}（--help 看用法）"),
         }
     }
 
-    let patch = patch.context("需要 --patch（补丁 DLL 路径）")?;
-    let exe = exe.context("需要 --exe（旧 exe 路径，用来读它的 PDB）")?;
+    let patch = patch.context("需要 --patch（补丁 DLL / .so 路径）")?;
+    let exe = exe.context("需要 --exe（旧 exe / .so 路径，用来读它的符号表）")?;
 
-    let patch_pdb = patch.with_extension("pdb");
-    let exe_pdb = exe.with_extension("pdb");
-    println!("旧 exe 符号表：{}", exe_pdb.display());
-    let old = symbols::load(&exe_pdb)?;
-    println!("补丁符号表  ：{}", patch_pdb.display());
-    let new = symbols::load_publics(&patch_pdb)?;
-
-    // 锚点取 PE 导出表而不是 PDB：link.exe 会给 /EXPORT:main 生成跳板，两者可能不同。
-    let aslr_reference = jump::main_export_rva(&exe)?;
-    let new_base_address = jump::main_export_rva(&patch)?;
-    let table = jump::windows(&patch, &old, &new, aslr_reference, new_base_address)?;
+    let (old, new, table) = if elf {
+        println!("旧 so 符号表（ELF .symtab）：{}", exe.display());
+        let old = symbols::load_elf(&exe)?;
+        println!("补丁 so 符号表（ELF .symtab）：{}", patch.display());
+        let new = symbols::load_elf(&patch)?;
+        // 锚点取 .symtab 里 main 的 st_value——与 map 的 value 同源（dx native 路径）。
+        let aslr_reference = jump::main_elf_address(&exe)?;
+        let new_base_address = jump::main_elf_address(&patch)?;
+        let table = jump::native(&patch, &old, &new, aslr_reference, new_base_address)?;
+        (old, new, table)
+    } else {
+        let patch_pdb = patch.with_extension("pdb");
+        let exe_pdb = exe.with_extension("pdb");
+        println!("旧 exe 符号表：{}", exe_pdb.display());
+        let old = symbols::load(&exe_pdb)?;
+        println!("补丁符号表  ：{}", patch_pdb.display());
+        let new = symbols::load_publics(&patch_pdb)?;
+        // 锚点取 PE 导出表而不是 PDB：link.exe 会给 /EXPORT:main 生成跳板，两者可能不同。
+        let aslr_reference = jump::main_export_rva(&exe)?;
+        let new_base_address = jump::main_export_rva(&patch)?;
+        let table = jump::windows(&patch, &old, &new, aslr_reference, new_base_address)?;
+        (old, new, table)
+    };
     println!(
         "\n跳板 {} 条（旧 {} / 新 {} 个符号）",
         table.map.len(),
@@ -471,8 +491,10 @@ fn cmd_jump(args: Vec<String>) -> Result<()> {
         new.symbols.len()
     );
     println!(
-        "aslr_reference（旧 exe 导出 main RVA）= 0x{:x}；new_base_address（补丁导出 main RVA）= 0x{:x}",
-        table.aslr_reference, table.new_base_address
+        "aslr_reference（旧 {} main 地址）= 0x{:x}；new_base_address（补丁 main 地址）= 0x{:x}",
+        if elf { "ELF .symtab" } else { "PE 导出表" },
+        table.aslr_reference,
+        table.new_base_address
     );
     println!("样例：");
     for (old_rva, new_rva) in table.map.iter().take(3) {
@@ -526,6 +548,61 @@ fn cmd_serve(args: Vec<String>) -> Result<()> {
     serve::run(opts)
 }
 
+/// 独立盯目录：只打印判定，不启停进程。
+///
+/// `rgpui dev serve` 内部已经跑着同一套指纹判定，这条命令是给「服务已经在跑、
+/// 只想另开终端看判定」的场景用的；它不参与补丁下发。
+fn cmd_watch(args: Vec<String>) -> Result<()> {
+    let mut src: Vec<PathBuf> = Vec::new();
+    let mut interval = std::time::Duration::from_millis(300);
+    let mut once = false;
+
+    let mut rest = args.into_iter().peekable();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--src" => src.push(PathBuf::from(take(&mut rest, "--src")?)),
+            "--interval" => {
+                let raw = take(&mut rest, "--interval")?;
+                let ms: u64 = raw
+                    .parse()
+                    .with_context(|| format!("--interval 需要毫秒数，收到 '{raw}'"))?;
+                interval = std::time::Duration::from_millis(ms.max(50));
+            }
+            "--once" => once = true,
+            "-h" | "--help" => {
+                print_watch_help();
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                anyhow::bail!("不认识的参数：{other}（--help 看用法）")
+            }
+            // 位置参数当目录，兼容 `rgpui dev watch src`。
+            dir => src.push(PathBuf::from(dir)),
+        }
+    }
+    if src.is_empty() {
+        src.push(PathBuf::from("src"));
+    }
+
+    println!(
+        "热更新编辑守卫：盯着 {} 个目录，每 {}ms 轮询一次",
+        src.len(),
+        interval.as_millis()
+    );
+    println!("判定是启发式的，最终以 `rgpui dev serve` 的「补丁已下发」为准；Ctrl+C 退出。");
+
+    let mut watch = guard::Watch::new(src, interval)?;
+    watch.print_baseline();
+    if once {
+        return Ok(());
+    }
+    println!("等待保存...\n");
+    loop {
+        let _ = watch.tick()?;
+        std::thread::sleep(watch.interval());
+    }
+}
+
 fn parse_u64(raw: &str) -> Result<u64> {
     let text = raw.trim();
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
@@ -556,12 +633,28 @@ fn print_help() {
          patch：只链 tip crate 的对象 + stub.o，产出真正可用的补丁 DLL。\n\
          --aslr-reference 是运行时 `main` 的绝对地址（十进制或 0x 十六进制）；\n\
          不给则用 exe 的首选加载基址，只能用于离线验证。\n\
-         jump：读旧 exe 与补丁的 PDB，按符号名 join 出跳板表（可 --out 存成 JSON）。\n\
+         jump：读旧模块与补丁的符号表，按符号名 join 出跳板表（可 --out 存成 JSON）。\n\
+         默认走 Windows（PDB + PE 导出表 main 锚点）；加 --elf 走 Linux / Android\n\
+         （ELF .symtab + 其中 main 的 st_value 当锚点，与 dx native 路径一致）。\n\
          serve：一条命令跑完整条热补丁链路——胖构建、起 devserver、起应用、盯源码、\n\
          编补丁、下发。应用启动时会连 `RGPUI_DEVSERVER_ADDR`；改函数体保存即生效。\n\
          --port 默认 9898；--src 可多次指定要盯的目录（默认 ./src）；\n\
          --exe 跳过首次胖构建，直接用它当基线；--no-spawn 不代管应用进程。\n\
-         所有会构建的子命令都接受 --target-dir <目录>（等价 CARGO_TARGET_DIR）。\n\n\
+         所有会构建的子命令都接受 --target-dir <目录>（等价 CARGO_TARGET_DIR）。\n\
+         watch：只盯目录、只打印「能补丁 / 需重建」的判定，和已在跑的 serve 并排用；\n\
+         --src 可重复，--interval 默认 300ms，--once 只打基线就退出。\n\n\
          Ctrl+C 退出后应用进程不会被带走，需要手动关窗口。"
+    );
+}
+
+fn print_watch_help() {
+    println!(
+        "rgpui dev watch —— 热更新编辑守卫（只盯不干预）\n\n\
+         用法：\n  \
+           rgpui dev watch [--src <目录>]... [--interval <毫秒>] [--once]\n\n\
+         --src       要盯的源码目录，可重复（默认 ./src）\n\
+         --interval  轮询间隔，默认 300ms\n\
+         --once      只做一次基线扫描并打印条目数，用来确认盯对了目录\n\n\
+         判定是启发式的；真正生效以 `rgpui dev serve` 的「补丁已下发」为准。"
     );
 }

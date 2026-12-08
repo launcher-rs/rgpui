@@ -30,12 +30,29 @@ pub mod frame_source;
 #[cfg(target_os = "android")]
 pub mod bridge;
 
+/// 热更新 ASLR 锚点：在 Unix 上让 `subsecond::aslr_reference()` 的
+/// `dlsym(RTLD_DEFAULT, "main")` 找得到哨兵（详见模块文档）。
+/// 模块本身在主机也编译（空实现 + 单测），真机逻辑按 target 门控。
+pub mod aslr_anchor;
+
 pub use dispatcher::AndroidDispatcher;
 pub use display::AndroidDisplay;
 pub use platform::{AndroidPlatform, SharedPlatform};
 pub use window::{AndroidPlatformWindow, AndroidWindow, SafeAreaInsets};
 
 use std::rc::Rc;
+
+/// 从**任意线程**请求一帧重绘（热更新补丁装载后在 devserver 回调线程调用）。
+///
+/// 包一层 [`frame_source::schedule_frame`]：它支持跨线程（不在循环线程时记需求并
+/// 叫醒主 looper 代投），比只叫醒 looper 的 `wake()` 多一步真正的帧投递。
+/// 非 Android 目标（主机单测）是空操作。
+pub fn request_frame_from_any_thread() {
+    #[cfg(target_os = "android")]
+    frame_source::schedule_frame();
+    #[cfg(not(target_os = "android"))]
+    {}
+}
 
 /// 返回 Android 平台实现（与 `rgpui_linux::current_platform` 同签名）。
 ///

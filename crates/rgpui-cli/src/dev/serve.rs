@@ -20,7 +20,7 @@
 //!
 //! # 结构改动怎么办
 //!
-//! 保存时用 `rgpui-hot-guard` 的 syn 双指纹判定：只有函数体/常量值变化才出补丁；
+//! 保存时用 [`fingerprint`] 的 syn 双指纹判定：只有函数体/常量值变化才出补丁；
 //! 新增/删除条目、改签名/字段/`static` 走「杀进程树 → 重新胖构建 → 起新基线」。
 //! 这样不会把结构改动送进应用、在 `view type must match` 上 abort（P6）。
 
@@ -31,9 +31,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use rgpui_hot_guard::{Analysis, Report, analyze, diff};
 
 use crate::dev::devserver::{ClientInfo, Server};
+use crate::dev::fingerprint::{Analysis, Report, analyze, diff};
 use crate::dev::jump;
 use crate::dev::shim;
 use crate::dev::symbols;
@@ -456,7 +456,9 @@ fn rebuild_and_send(
 }
 
 /// `{"HotReload":{…}}`：字段与 `dioxus_devtools_types::HotReloadMsg` 一一对应。
-fn payload(table: &jump::JumpTable, pid: Option<u32>) -> serde_json::Value {
+///
+/// 桌面与 Android 共用（Android 只是把 `table.lib` 换成了设备路径，消息形状不变）。
+pub(crate) fn payload(table: &jump::JumpTable, pid: Option<u32>) -> serde_json::Value {
     serde_json::json!({
         "HotReload": {
             // 模板/资源是 dx 的 wasm 侧热更新用的；桌面端函数级补丁用不到，给空数组。
@@ -473,8 +475,8 @@ fn payload(table: &jump::JumpTable, pid: Option<u32>) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::{commit_fingerprints, payload};
+    use crate::dev::fingerprint::{analyze, diff};
     use crate::dev::jump::JumpTable;
-    use rgpui_hot_guard::analyze;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -507,12 +509,12 @@ mod tests {
         let mut fingerprints = std::collections::HashMap::from([(path.clone(), old)]);
 
         // 第一次尝试失败：不提交。
-        assert!(!rgpui_hot_guard::diff(&fingerprints[&path], &new).is_silent());
+        assert!(!diff(&fingerprints[&path], &new).is_silent());
         // 下一次保存仍然看得出改动。
-        assert!(!rgpui_hot_guard::diff(&fingerprints[&path], &new).is_silent());
+        assert!(!diff(&fingerprints[&path], &new).is_silent());
 
         // 成功后提交，再比才是「没变化」。
         commit_fingerprints(&mut fingerprints, vec![(path.clone(), new.clone())]);
-        assert!(rgpui_hot_guard::diff(&fingerprints[&path], &new).is_silent());
+        assert!(diff(&fingerprints[&path], &new).is_silent());
     }
 }

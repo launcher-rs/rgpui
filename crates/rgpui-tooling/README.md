@@ -16,18 +16,28 @@ agent 可以「看一眼、点一下、再截一张」，不需要改测试文�
 
 ## 快速开始
 
+统一入口是 `rgpui scene`（转发到场景工具 bin）：
+
 ```sh
 # 列出内置场景
-cargo run -p rgpui-tooling --bin scene_tool_demo -- --list
+rgpui scene --list
 
 # 渲染 hello 场景，同时导出元素树
-cargo run -p rgpui-tooling --bin scene_tool_demo -- \
-  --scene hello --snap out.png --tree out.json --width 480 --height 320
+rgpui scene --scene hello --snap out.png --tree out.json --width 480 --height 320
 
 # 注入输入脚本后截图
-cargo run -p rgpui-tooling --bin scene_tool_demo -- \
-  --scene hello --script click.json --snap after-click.png --trace trace.jsonl
+rgpui scene --scene hello --script click.json --snap after-click.png --trace trace.jsonl
 ```
+
+`rgpui scene` 默认转发到 `cargo run -p rgpui-tooling --bin scene_tool_demo`。等价的直接调用
+（脱离 CLI 时）仍可用：
+
+```sh
+cargo run -p rgpui-tooling --bin scene_tool_demo -- --list
+```
+
+转发目标可在 `rgpui.toml` 配 `[scene]` 段，或用 `rgpui scene --package my-app --bin scene_tool -- ...`
+/ `--exe <path>` 指向应用自己的场景工具。
 
 `click.json`：
 

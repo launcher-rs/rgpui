@@ -22,6 +22,8 @@ pub struct Config {
     pub project: ProjectConfig,
     /// Android 构建相关配置。
     pub android: AndroidConfig,
+    /// 无头场景自检（rgpui scene）相关配置。
+    pub scene: SceneConfig,
 }
 
 /// `[project]` 段：控制 `new` 生成的项目骨架。
@@ -54,6 +56,22 @@ pub struct AndroidConfig {
     pub platform_api: Option<u32>,
     /// 是否在打包前 strip .so（减小 APK 体积）。
     pub strip: Option<bool>,
+}
+
+/// `[scene]` 段：`rgpui scene` 把参数转发给「应用自己的 scene bin」。
+///
+/// 之所以是转发而不是把场景库搬进 CLI：`SceneRegistry::build` 是应用侧注册的，
+/// 场景库本体依赖 `rgpui`/`rgpui-wgpu`；CLI 只需要一条命令入口，不该把这套
+/// 图形栈和自己的热更新依赖耦合（见 `crates/rgpui-tooling/README.md`）。
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SceneConfig {
+    /// 场景工具的可执行文件路径（优先，直接 exec）。
+    pub bin_path: Option<String>,
+    /// cargo 包名（配合 `cargo run -p` 使用；默认 `rgpui-tooling`）。
+    pub package: Option<String>,
+    /// cargo bin 名（配合 `--bin` 使用；默认 `scene_tool_demo`）。
+    pub bin: Option<String>,
 }
 
 impl Config {
@@ -121,10 +139,25 @@ impl Config {
         self.android.strip.unwrap_or(true)
     }
 
+    /// 场景工具可执行文件（命令行 --exe > 项目配置 > 全局配置）。
+    pub fn scene_bin_path(&self) -> Option<&str> {
+        self.scene.bin_path.as_deref()
+    }
+
+    /// 场景工具的 cargo 包名（默认 `rgpui-tooling`，即仓库自带的 demo 场景）。
+    pub fn scene_package(&self) -> &str {
+        self.scene.package.as_deref().unwrap_or("rgpui-tooling")
+    }
+
+    /// 场景工具的 cargo bin 名（默认 `scene_tool_demo`）。
+    pub fn scene_bin(&self) -> &str {
+        self.scene.bin.as_deref().unwrap_or("scene_tool_demo")
+    }
+
     /// 展示生效配置（`config show` 子命令）。
     pub fn print_effective(&self, sources: &[(&'static str, bool)]) {
         println!("{}", style("生效配置：").bold().cyan());
-        let rows: [(&str, String); 14] = [
+        let rows: [(&str, String); 17] = [
             ("project.git", self.git().to_string()),
             ("project.branch", self.branch().to_string()),
             ("project.package_prefix", self.package_prefix().to_string()),
@@ -135,6 +168,14 @@ impl Config {
             ("android.target_sdk", self.target_sdk().to_string()),
             ("android.platform_api", self.platform_api().to_string()),
             ("android.strip", self.strip().to_string()),
+            (
+                "scene.bin_path",
+                self.scene_bin_path()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "（cargo run 转发）".into()),
+            ),
+            ("scene.package", self.scene_package().to_string()),
+            ("scene.bin", self.scene_bin().to_string()),
             (
                 "global",
                 global_config_path()
@@ -188,6 +229,9 @@ impl Config {
         merge_opt!(self.android.target_sdk, other.android.target_sdk);
         merge_opt!(self.android.platform_api, other.android.platform_api);
         merge_opt!(self.android.strip, other.android.strip);
+        merge_opt!(self.scene.bin_path, other.scene.bin_path);
+        merge_opt!(self.scene.package, other.scene.package);
+        merge_opt!(self.scene.bin, other.scene.bin);
     }
 }
 
@@ -259,6 +303,14 @@ target_sdk = 34
 platform_api = 31
 # 打包前 strip .so（显著减小 APK 体积）
 strip = true
+
+[scene]
+# `rgpui scene` 转发到的场景工具。不填 bin_path 时用 cargo run：
+#   rgpui scene --package <package> --bin <bin> -- <scene 参数>
+# 填了 bin_path 则直接执行该可执行文件，参数原样透传。
+# bin_path = "target/debug/scene_tool"
+package = "rgpui-tooling"
+bin = "scene_tool_demo"
 "##,
         git = DEFAULT_GIT,
         branch = DEFAULT_BRANCH,

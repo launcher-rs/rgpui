@@ -13,7 +13,8 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
             "一站式工具：\n  \
               · 公共命令：doctor（全平台环境检查）/ new / config\n  \
               · 平台命令：android / ios / windows / linux / macos（doctor / build / run 等）\n  \
-              · 热更新：dev serve / patch / symbols ...",
+              · 热更新：dev serve / patch / symbols ...\n  \
+              · 无头自检：scene（转发到应用的场景工具，出 PNG / 元素树 / 时间线）",
         )
         .subcommand(
             Command::new("doctor").about("检查所有平台的环境").arg(
@@ -53,6 +54,27 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
                 .arg(
                     Arg::new("args")
                         .help("dev 子命令及参数，如 `serve --bin app --port 9913`")
+                        .trailing_var_arg(true)
+                        .allow_hyphen_values(true)
+                        .num_args(0..)
+                        .action(ArgAction::Append),
+                ),
+        )
+        // 无头自检：scene 子命令原样透传给场景工具（默认 rgpui-tooling 的 demo）
+        .subcommand(
+            Command::new("scene")
+                .about("无头场景自检（转发到应用的 scene bin）")
+                // --help 由 scene::run 自己处理，显示完整参数（含场景工具参数）
+                .disable_help_flag(true)
+                .long_about(
+                    "把参数转发给场景工具，出 PNG / 元素树 / 时间线。\n\
+                     默认 cargo run -p rgpui-tooling --bin scene_tool_demo；\n\
+                     用 --exe 或 rgpui.toml 的 [scene] 段指向应用自己的场景工具。\n\
+                     用 `rgpui scene --help` 查看完整参数。",
+                )
+                .arg(
+                    Arg::new("args")
+                        .help("转发选项与场景工具参数，如 `--scene form --tree out.json`")
                         .trailing_var_arg(true)
                         .allow_hyphen_values(true)
                         .num_args(0..)
@@ -156,6 +178,13 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
                 .map(|v| v.cloned().collect())
                 .unwrap_or_default();
             crate::dev::run(args)
+        }
+        Some(("scene", m)) => {
+            let args: Vec<String> = m
+                .get_many::<String>("args")
+                .map(|v| v.cloned().collect())
+                .unwrap_or_default();
+            crate::scene::run(args)
         }
         Some((platform_name, m)) => {
             let platform = platforms

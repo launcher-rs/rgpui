@@ -280,6 +280,23 @@ fn android_main(app: android_activity::AndroidApp) {
     install_panic_hook();
     log::info!("hello_mobile: android_main entered");
 
+    // 热更新接入：补丁在 devserver 回调线程装载，那里没有 `&mut App`。
+    // 注册跨线程帧请求（ALooper_wake + schedule_frame），补丁装载后下一帧即可见；
+    // 未开 hot-reload feature 时这些 API 是空实现，不影响正常构建。
+    #[cfg(debug_assertions)]
+    rgpui::hot_reload::set_redraw_hook(rgpui_android::request_frame_from_any_thread);
+
+    // ASLR 锚点必须先就位再 connect()：dioxus-devtools 在握手时首次取
+    // subsecond::aslr_reference() 并缓存，之后提升 so 作用域就来不及了。
+    // 导出 main 哨兵 + RTLD_GLOBAL 提升都在 aslr_anchor 里，非 Android 是空操作。
+    #[cfg(debug_assertions)]
+    {
+        let anchor = rgpui_android::aslr_anchor::ensure_aslr_anchor();
+        if anchor == 0 {
+            log::warn!("hello_mobile: ASLR 锚点为 0，热补丁会被 devserver 拒绝");
+        }
+    }
+
     let _platform = init_platform(&app);
     let shared = match shared_platform() {
         Some(shared) => shared,
@@ -290,6 +307,9 @@ fn android_main(app: android_activity::AndroidApp) {
     };
     log::info!("hello_mobile: entering Application::run");
     Application::with_platform(shared.into_rc()).run(|cx| {
+        // 显式连接 devserver（地址来自 RGPUI_DEVSERVER_ADDR / dx 注入的环境变量，
+        // 没有则静默跳过，普通打包运行不受影响）。
+        rgpui::hot_reload::connect();
         open_main_window(cx);
     });
     log::info!("hello_mobile: Application::run returned");

@@ -8,7 +8,6 @@ members = [
     "crates/rgpui-character",
     "crates/rgpui-cli",
     "crates/rgpui-dom",
-    "crates/rgpui-hot-guard",
     "crates/rgpui-ios",
     "crates/rgpui-linux",
     "crates/rgpui-macos",

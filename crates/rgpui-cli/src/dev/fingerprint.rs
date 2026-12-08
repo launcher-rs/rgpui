@@ -30,8 +30,11 @@
 //! - `static` 全部算结构：可变静态的地址/布局一变，补丁后访问的就是旧对象。
 //! - 属性（`#[cfg]` 等）算结构：它决定这段代码在不在编译结果里。
 //!
-//! 判定是**启发式**的，最终以 dx 日志里的「热补丁已装载」为准；守卫只负责提前
+//! 判定是**启发式**的，最终以日志里的「热补丁已装载」为准；守卫只负责提前
 //! 给出一句人话，不拦任何操作。
+//!
+//! 原为独立 crate `rgpui-hot-guard`，因唯一消费者就是 `dev serve` / `dev watch`，
+//! 已随统一 CLI 收编为 `dev` 的一个内部模块（见 `docs/own-cli.md`）。
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
@@ -111,12 +114,6 @@ impl Slot {
 #[derive(Debug, Clone)]
 pub struct Analysis {
     pub slots: BTreeMap<String, Slot>,
-}
-
-impl Analysis {
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

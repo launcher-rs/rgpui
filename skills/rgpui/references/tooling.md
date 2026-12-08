@@ -50,11 +50,16 @@ rgpui-tooling = { path = "…/crates/rgpui-tooling" }
 
 ## CLI 与产物
 
+统一入口是 `rgpui scene`，参数原样转发给应用的场景工具（`--scene/--tree/--snap/...`）。
+默认指向 `rgpui-tooling` 的 demo bin；要跑应用自己的场景，配 `rgpui.toml` 的 `[scene]` 段
+（`package`/`bin`/`bin_path`），或用 `--package/--bin/--exe` 指定：
+
 ```bash
+rgpui scene --list
+rgpui scene --package showcase --bin scene_tool -- --scene form --tree out/form.json \
+    --snap out/form.png --script out/click.json --trace out/trace.jsonl --width 900 --height 700
+# 等价于直接调用（脱离 CLI 时）：
 cargo run -p showcase --bin scene_tool -- --list
-cargo run -p showcase --bin scene_tool -- \
-    --scene form --tree out/form.json --snap out/form.png \
-    --script out/click.json --trace out/trace.jsonl --width 900 --height 700
 ```
 
 | 参数 | 产物 |

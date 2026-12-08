@@ -6806,9 +6806,9 @@ dependencies = [
  "dirs 6.0.0",
  "object 0.39.1",
  "pdb",
- "rgpui-hot-guard",
  "serde",
  "serde_json",
+ "syn 3.0.10",
  "toml 0.8.23",
  "tungstenite",
 ]
@@ -6847,15 +6847,6 @@ dependencies = [
  "walkdir",
  "winapi",
  "yeslogic-fontconfig-sys",
-]
-
-[[package]]
-name = "rgpui-hot-guard"
-version = "1.9.0"
-dependencies = [
- "anyhow",
- "syn 3.0.10",
- "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

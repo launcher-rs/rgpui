@@ -4,7 +4,33 @@
 
 ## [Unreleased]
 
-暂无未发布变更。
+### 变更
+
+- **编辑守卫彻底并入统一 CLI**：判定本体（syn 双指纹）从 `rgpui-hot-guard` 搬进
+  `crates/rgpui-cli/src/dev/fingerprint.rs`，独立 crate 删除、workspace 少一个成员；
+  原独立 bin 的盯目录能力收为 `rgpui dev watch`，dx 时代的一体启动器随自研 CLI 收敛移除。
+  `rgpui dev serve` 与 `dev watch` 共用这套指纹做补丁/重建判定。
+- **Android 热更新阶段 0（接线与编译）**：`hot-reload` feature 在 `aarch64-linux-android`
+  编译通过；`hello_mobile` 新增 `hot-reload` feature 转发，`android_main` 调 `connect()` 并
+  注册跨线程重绘钩子（`rgpui_android::request_frame_from_any_thread`，走 `ALooper_wake` +
+  `schedule_frame`），Manifest 开启 INTERNET 权限。iOS 明确不支持。支持矩阵见 `docs/hot-reload.md` §2.1。
+- **Android 热更新阶段 1（ASLR 锚点 + ELF 跳板表）**：新增 `rgpui_android::aslr_anchor`，在
+  cdylib 导出 C ABI 的 `main` 哨兵，并在 `connect()` 前用 `dladdr` + `dlopen(RTLD_GLOBAL)`
+  把 so 符号表提升进全局作用域，解决 `subsecond::aslr_reference()` 在 Android 上恒为 0 的问题；
+  `connect_once` 打印锚点值便于 logcat 诊断。CLI 新增 ELF 跳板表路径：`symbols::load_elf`
+  读 `.symtab`（跳过 undefined）、`jump::native` 按符号名 join、`main_elf_address` 取 main
+  的 `st_value` 当锚点，`rgpui dev jump --elf` 可离线验证。
+- **Android 热更新阶段 1（CLI 下发，全链路接通）**：新增 `rgpui android dev`，照桌面
+  `dev serve` 的链路把补丁送到真机——`cargo ndk` 重编 patch .so（带 hot-reload、不 strip）→
+  `adb push` 到 `/data/local/tmp/rgpui/patch.so` → 把 `jump_table.lib` 改成设备路径 →
+  WebSocket 下发；`adb reverse` 转发 devserver 端口，地址 push 到 `/data/local/tmp/rgpui/devserver.addr`
+  供 app 侧 `endpoint_from_env()` 读取（Android 进程拿不到 CLI 环境变量）。补丁用完整重编
+  而非 thin 增量（subsecond 只要自包含 so 按名字能取到函数地址）。支持矩阵见 `docs/hot-reload.md` §2.1，
+  待真机改 `VERSION` 端到端实测。
+- **无头自检并入统一 CLI**：新增 `rgpui scene`，把 `--scene/--snap/--tree/--script/--trace`
+  原样转发给场景工具，默认指向 `rgpui-tooling` 的 demo bin。场景注册表仍由应用自己提供，
+  `rgpui-tooling` 保留为库，CLI 不引入 `rgpui`/`rgpui-wgpu` 图形栈。转发目标可用
+  `rgpui.toml` 的 `[scene]` 段（`bin_path` / `package` / `bin`）或 `--exe/--package/--bin` 指定。
 
 ## [1.9.0] - 2026-12-06
 
