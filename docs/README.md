@@ -7,6 +7,7 @@
   `hot-reload.md`（框架级热更新：用法、实测数据、优势/边界、已知问题与优化候选）、
   `own-cli.md`（自研 CLI 替代 dx 的实现蓝图：五环节拆解、链接 shim 技巧、分阶段验证方式）、
   `utf8-slice-safety.md`（UTF-8 切片安全：中文 panic 事故与规范）、
+  `window-close-first-click.md`（Windows 自绘标题栏关闭按钮首次点击无响应：根因、修复与再排查手册）、
   `editor-input-guide.md`（`Input` 与 `EditorInput` 使用指南：各自适用场景、区别与选用）、
   `migration-guide-from-rgpui-component.md`（旧 `rgpui-component` / `rgpui-tokio` / `rgpui-ui` 用户迁移指南）、
   `migration-guide-1.2-to-1.3.md`（1.2→1.3 迁移指南，回调签名统一为主）、

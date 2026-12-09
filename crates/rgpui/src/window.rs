@@ -2089,20 +2089,47 @@ impl Window {
         if cfg!(any(target_os = "windows", target_family = "wasm")) {
             platform_window.on_hit_test_window_control({
                 let mut cx = cx.to_async();
+                // Windows 自绘标题栏的关闭/最小化/最大化按钮没有 on_click 兜底，
+                // 点击是否被识别完全取决于 WM_NCHITTEST 的返回值。这里缓存上一次
+                // 成功算出的控件区域：App 在嵌套消息泵期间被借用时 handle.update
+                // 会失败，此时回退到缓存，避免本次点击被误判成客户区点击而丢失
+                // （表现为「第一次点关闭没反应，再点一次才关」）。
+                let last_control_area = Cell::new(None::<WindowControlArea>);
                 Box::new(move || {
-                    skip_if_app_borrowed(handle.update(&mut cx, |_, window, _cx| {
+                    let result = skip_if_app_borrowed(handle.update(&mut cx, |_, window, _cx| {
+                        // 用实时光标坐标重新做命中测试，而不是 window.mouse_hit_test。
+                        // 后者只在鼠标事件派发时更新，在重负载/嵌套泵时会滞后于
+                        // WM_NCHITTEST：光标已移到关闭按钮上，命中结果却还停留在旧位置，
+                        // 于是返回 HTCLIENT，点击落空。实时坐标消除了这一帧滞后。
+                        let position = window.platform_window.mouse_position();
+                        let hit_test = window.rendered_frame.hit_test(position);
                         for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
                             // 只有该区域是最上层 hitbox 时才算窗口控制区。
                             // 标题栏整条是 Drag 区，但其上还压着快速访问工具栏、文件入口等
                             // 按钮；若按“包含鼠标”判定，系统会把按钮点击当成标题栏拖拽，
                             // 这些按钮就永远收不到点击。
-                            if window.mouse_hit_test.ids.first() == Some(&hitbox.id) {
+                            if hit_test.ids.first() == Some(&hitbox.id) {
                                 return Some(*area);
                             }
                         }
                         None
-                    }))
-                    .unwrap_or(None)
+                    }));
+                    match result {
+                        Some(area) => {
+                            last_control_area.set(area);
+                            area
+                        }
+                        None => {
+                            // App 被借用或命中测试失败：回退到上一次的结果。
+                            // 这是一条低噪音诊断线，默认不输出；RUST_LOG=debug 打开后
+                            // 可据此确认是否撞上了嵌套消息泵期间的重入。
+                            log::debug!(
+                                "窗口控件命中测试未能实时求值，回退到上一次结果: {:?}",
+                                last_control_area.get()
+                            );
+                            last_control_area.get()
+                        }
+                    }
                 })
             });
         }
