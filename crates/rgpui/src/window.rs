@@ -3473,6 +3473,14 @@ impl Window {
             self.viewport_size,
             self.scale_factor,
         );
+        // 脏区统计取最终场景：保留模式下重放图元不计入，只有本帧真正新写入的图元
+        // 才贡献像素数。调试覆盖层在上文追加，因而也包含在读数里。
+        let damage = self.rendered_frame.scene.damage();
+        let physical_viewport = Size::new(
+            (self.viewport_size.width.0 * self.scale_factor).max(1.0) as u32,
+            (self.viewport_size.height.0 * self.scale_factor).max(1.0) as u32,
+        );
+        self.fast_stats.note_damage(damage, physical_viewport);
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         // 移动端：文字输入获焦/失焦时同步软键盘显隐（桌面平台是空操作）。
@@ -4010,6 +4018,10 @@ impl Window {
 
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
+            if deferred_draw.element.is_some() {
+                // 重建：旧图元不重放，先标脏旧区间防止增量重画残留。
+                self.note_rebuilt_bounds(deferred_draw.paint_range.clone());
+            }
             if let Some(element) = deferred_draw.element.as_mut() {
                 self.with_rendered_view(deferred_draw.current_view, |window| {
                     window.with_content_mask(content_mask, |window| {
@@ -4109,6 +4121,18 @@ impl Window {
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_log.len(),
         }
+    }
+
+    /// 视图被重建（而非复用）时，把它上一帧的绘制区间并入本帧脏区。
+    ///
+    /// 复用路径由 `reuse_paint` 把旧图元重放进新场景；重建路径不会重放，
+    /// 旧图元占据的像素若不显式标脏，增量重画（颜色 `Load` + scissor）就会
+    /// 留下残影。这里只补「腾空」的旧区域，新图元自身由 `Scene` 记录。
+    pub(crate) fn note_rebuilt_bounds(&mut self, range: Range<PaintIndex>) {
+        let scene_range = range.start.scene_index..range.end.scene_index;
+        let next_scene = &mut self.next_frame.scene;
+        let prev_scene = &self.rendered_frame.scene;
+        next_scene.add_damage_for_scene_range(scene_range, prev_scene);
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
@@ -8978,5 +9002,55 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// 重建视图腾空的旧区域必须并入本帧脏区：把一段指向上一帧图元的
+    /// `paint_range` 交给 `note_rebuilt_bounds`，新帧脏区应覆盖那块区域。
+    /// 这是增量重画（颜色 Load + scissor）不留残影的前提。
+    #[test]
+    fn note_rebuilt_bounds_marks_vacated_old_area_dirty() {
+        let mut test_app = TestAppContext::single();
+        let handle = test_app.add_window(|_, _| EmptyView);
+        let any_window = handle.into();
+
+        test_app
+            .update_window(any_window, |_, window, cx| {
+                // 先画一帧，让 rendered_frame 里有场景图元。
+                window.draw(cx).clear(cx);
+
+                // 在上一帧场景里插入一个位于角落、与窗口背景不重合的图元，
+                // 并构造指向它的 paint 区间。
+                let scaled = |p: Pixels| crate::ScaledPixels(p.0);
+                let old_scaled = Bounds {
+                    origin: point(scaled(px(20.)), scaled(px(30.))),
+                    size: size(scaled(px(40.)), scaled(px(50.))),
+                };
+                let start = window.rendered_frame.scene.len();
+                window.rendered_frame.scene.insert_primitive(Quad {
+                    bounds: old_scaled,
+                    content_mask: crate::ContentMask { bounds: old_scaled },
+                    ..Quad::default()
+                });
+                let end = window.rendered_frame.scene.len();
+
+                let paint_range = crate::PaintIndex {
+                    scene_index: start,
+                    ..crate::PaintIndex::default()
+                }..crate::PaintIndex {
+                    scene_index: end,
+                    ..crate::PaintIndex::default()
+                };
+
+                // 新帧从零开始，此时脏区为空。
+                window.next_frame.scene.clear();
+                assert_eq!(window.next_frame.scene.damage().area(), 0);
+
+                window.note_rebuilt_bounds(paint_range);
+                assert!(
+                    window.next_frame.scene.damage().area() >= 40 * 50,
+                    "重建腾空的旧区域未标脏，增量重画会残留"
+                );
+            })
+            .unwrap();
     }
 }

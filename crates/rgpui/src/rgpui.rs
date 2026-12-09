@@ -176,6 +176,9 @@ pub mod machine;
 
 mod rgpui_util;
 
+/// 脏区累加 - 记录一帧内新写入图元覆盖的像素区域，供增量呈现统计使用
+pub(crate) mod damage;
+
 /// 场景系统 - 元素树渲染后的场景描述，用于绘制指令生成
 mod scene;
 
@@ -413,7 +416,10 @@ pub mod util;
 /// Retained Mode 实验区 - 增量帧渲染统一收敛于此，管线文件仅保留 hook（见 `fast/mod.rs`）
 pub(crate) mod fast;
 
-pub use fast::FrameStatsSnapshot;
+pub use fast::{BudgetVerdict, FrameBudget, FrameStatsSnapshot, eval_budget};
+
+/// 增量重画决策：脏区集合、缓冲年龄规划器（供渲染器按缓冲年龄做局部提交）。
+pub use damage::{DamageRect, DamageRegion, RedrawPlan, RedrawPlanner};
 
 /// 视图系统 - 定义 View trait 和窗口视图的生命周期管理
 mod view;

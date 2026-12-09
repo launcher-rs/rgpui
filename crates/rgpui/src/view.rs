@@ -803,6 +803,9 @@ impl<V: View> Element for ViewElement<V> {
                             let paint_start = window.paint_index();
 
                             if let Some(element) = element {
+                                // 重建：旧绘制区间不重放，先把旧图元占据的像素标脏，
+                                // 否则增量重画会在视图缩小/移动处留下残影。
+                                window.note_rebuilt_bounds(element_state.paint_range.clone());
                                 let refreshing = mem::replace(&mut window.refreshing, true);
                                 element.paint(window, cx);
                                 window.refreshing = refreshing;
@@ -826,9 +829,11 @@ impl<V: View> Element for ViewElement<V> {
                     let paint_end = window.paint_index();
                     window.with_element_state::<ViewElementState, _>(
                         invariant(global_id, "view with an id must have a global element id"),
-                        |element_state, _window| {
+                        |element_state, window| {
                             let mut element_state =
                                 invariant(element_state, "view element state must exist");
+                            // 重建：旧图元不重放，先标脏旧区间防止增量重画残留。
+                            window.note_rebuilt_bounds(element_state.paint_range.clone());
                             element_state.paint_range = paint_start..paint_end;
                             element_state.dependencies.merge(paint_reads);
                             (Some(fresh), element_state)
@@ -906,6 +911,8 @@ mod tests {
         let second = draw(&mut test_app);
         // 静态帧必有复用（窗口创建时可能已绘制过首帧，故不断言绝对值，只看增量）。
         assert!(second.views_reused > first.views_reused);
+        // 复用帧不应比重建帧写入更多新图元：脏区只统计本次新写入的场景图元。
+        assert!(second.damaged_pixels < first.damaged_pixels.max(1));
     }
 
     /// DOM 后端每帧需要完整 prepaint 树，局部重绘时不得复用并漏掉保留子树。

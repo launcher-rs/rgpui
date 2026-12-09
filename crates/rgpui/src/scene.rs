@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Path, Pixels,
     Point, Radians, ScaledPixels, Size, TimedTransformation, bounds_tree::BoundsTree,
-    path_winding::PathTiles,
+    damage::DamageRegion, path_winding::PathTiles,
 };
 use smallvec::SmallVec;
 use std::{
@@ -73,6 +73,11 @@ pub struct Scene {
     /// 场景级精灵动画表：每项指向 `monochrome_sprites` 的一个下标，由
     /// `advance_animations` 在呈现前推进（不重绘视图）。
     animations: Vec<SpriteAnimation>,
+    /// 本帧新写入图元覆盖的像素区域。重放上帧输出的图元不计入，
+    /// 因此它直接反映本帧真正“画了什么新东西”。
+    damage: DamageRegion,
+    /// `replay` 期间为真：重放的图元不重复计入脏区。
+    replaying: bool,
 }
 
 /// 渲染场景的构建和管理方法。
@@ -92,6 +97,37 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.animations.clear();
+        self.damage.clear();
+        self.replaying = false;
+    }
+
+    /// 本帧新写入图元的脏区（不含从上一帧重放的图元）。
+    ///
+    /// 坐标单位为缩放后的物理像素（与 surface 的物理像素一一对应），渲染后端
+    /// 可直接转成 scissor 矩形做局部重画。视图重建时腾空的旧区域也会并入这里
+    /// （见 [`Scene::add_damage_for_scene_range`]），因此脏区覆盖了所有需要重画
+    /// 的像素；脏区之外的内容可从上一帧累积纹理原样保留。
+    pub fn damage(&self) -> &DamageRegion {
+        &self.damage
+    }
+
+    /// 把上一帧指定绘制区间内图元的边界并入脏区。
+    ///
+    /// 视图重建时旧图元不再被 `replay`，这些图元原来占据的像素必须一并重画：
+    /// 否则增量重画（颜色 `Load` + scissor）会把上一帧的旧内容原样留在屏上，
+    /// 在视图缩小、移动或内容被移除处产生残影。新插入图元自身的边界由
+    /// `try_insert_primitive` 记录，这里补的是「腾空」的旧区域。
+    pub(crate) fn add_damage_for_scene_range(&mut self, range: Range<usize>, prev: &Scene) {
+        for operation in &prev.paint_operations[range] {
+            if let PaintOperation::Primitive(primitive) = operation {
+                let clipped = primitive
+                    .bounds()
+                    .intersect(&primitive.content_mask().bounds);
+                if !clipped.is_empty() {
+                    self.damage.add_bounds(&clipped);
+                }
+            }
+        }
     }
 
     /// 返回场景中的绘制操作数量。
@@ -163,6 +199,10 @@ impl Scene {
             return false;
         }
 
+        if !self.replaying {
+            self.damage.add_bounds(&clipped_bounds);
+        }
+
         let kind = primitive.kind();
         let active_layer = self.layer_stack.last().copied();
         match active_layer.and_then(|layer_ix| self.layers.get_mut(layer_ix)) {
@@ -225,6 +265,14 @@ impl Scene {
             .min()
     }
 
+    /// 场景里是否存在需要逐帧推进的定时变换动画。
+    ///
+    /// 动画通过 [`Scene::advance_animations`] 直接改精灵矩阵/alpha，不写入脏区；
+    /// 增量呈现必须在动画期间回退全量重画，否则动画精灵会停在首帧姿态。
+    pub fn is_animating(&self) -> bool {
+        !self.animations.is_empty()
+    }
+
     /// 把每个动画精灵推进到动画时钟 `elapsed` 时刻的姿态，供呈现前调用。
     ///
     /// 只改场景中已有精灵的矩阵与 alpha，不触碰视图、不重建场景。
@@ -281,6 +329,8 @@ impl Scene {
 
     /// 重放指定范围内的绘制操作，从另一个场景复制图元。
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        let was_replaying = self.replaying;
+        self.replaying = true;
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -298,6 +348,7 @@ impl Scene {
                 PaintOperation::EndLayer => self.pop_layer(),
             }
         }
+        self.replaying = was_replaying;
     }
 
     /// 完成场景构建，按绘制顺序排序所有图元。
@@ -1423,6 +1474,59 @@ mod tests {
             blend_mode: 0,
             depth: 0.0,
         }
+    }
+
+    /// 新插入图元计入脏区，从上一帧重放的图元不重复计入。
+    #[test]
+    fn test_damage_tracks_only_new_primitive_insertions() {
+        let mut previous = Scene::default();
+        previous.insert_primitive(quad_at(10., 20., 8., 6.));
+        let inserted = previous.damage().area();
+        assert!(inserted > 0);
+
+        let mut current = Scene::default();
+        current.replay(0..previous.len(), &previous);
+        assert_eq!(current.damage().area(), 0, "重放不应产生新脏区");
+
+        current.insert_primitive(quad_at(30., 40., 4., 4.));
+        assert!(current.damage().area() > 0);
+        assert!(current.damage().area() < inserted + 100);
+    }
+
+    /// 重建视图腾空的旧区域必须并入脏区：视图从大变小、只画新的一小块时，
+    /// 若不标脏旧区域，增量重画（颜色 Load + scissor）会留下旧像素残影。
+    #[test]
+    fn test_rebuilt_range_marks_vacated_old_bounds_dirty() {
+        let mut previous = Scene::default();
+        previous.insert_primitive(quad_at(0., 0., 100., 100.));
+        let old_range = 0..previous.len();
+        assert_eq!(old_range, 0..1);
+
+        // 本帧只画左上角一小块，其余旧区域被腾空。
+        let mut current = Scene::default();
+        current.insert_primitive(quad_at(0., 0., 10., 10.));
+        let fresh_area = current.damage().area();
+        assert!(fresh_area > 0);
+
+        current.add_damage_for_scene_range(old_range, &previous);
+        // 旧的大矩形与新小块重叠合并后，脏区至少覆盖旧矩形面积。
+        assert!(
+            current.damage().area() >= 100 * 100,
+            "重建腾空的旧区域未并入脏区，增量重画会残留旧像素"
+        );
+    }
+
+    /// 移除整个视图（本帧不画任何图元）时，旧区域仍须标脏才能擦除。
+    #[test]
+    fn test_rebuilt_range_of_removed_view_marks_old_bounds_dirty() {
+        let mut previous = Scene::default();
+        previous.insert_primitive(quad_at(20., 30., 40., 50.));
+        let old_range = 0..previous.len();
+
+        let mut current = Scene::default();
+        assert_eq!(current.damage().area(), 0);
+        current.add_damage_for_scene_range(old_range, &previous);
+        assert_eq!(current.damage().area(), 40 * 50);
     }
 
     /// 种类安全的重叠可共享绘制顺序：一串依次重叠的四边形只占一个顺序，
