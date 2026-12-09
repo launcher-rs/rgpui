@@ -267,23 +267,25 @@ jobs:
           path: examples/hello_mobile/android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 7
 
-  mobile-ios:
-    runs-on: macos-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: cargo check (ios lib)
-        run: cargo check -p rgpui-ios --target aarch64-apple-ios
-
-      - name: cargo check (example ios)
-        run: cargo check -p hello_mobile --target aarch64-apple-ios
+  # iOS 结构桩尚无真机验证，也未开发实现，暂停用交叉编译检测。
+  # 待有 iOS 设备、实现落地后再恢复本 job 与 rgpui-ios 的版本迭代。
+  # mobile-ios:
+  #   runs-on: macos-latest
+  #
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #
+  #     - uses: dtolnay/rust-toolchain@stable
+  #       with:
+  #         targets: aarch64-apple-ios
+  #
+  #     - uses: Swatinem/rust-cache@v2
+  #
+  #     - name: cargo check (ios lib)
+  #       run: cargo check -p rgpui-ios --target aarch64-apple-ios
+  #
+  #     - name: cargo check (example ios)
+  #       run: cargo check -p hello_mobile --target aarch64-apple-ios
 
   # 平台无关的卫生检查，只跑一次（ubuntu），不进三平台矩阵。
   hygiene:

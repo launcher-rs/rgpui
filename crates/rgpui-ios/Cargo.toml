@@ -1,9 +1,11 @@
 [package]
 name = "rgpui-ios"
-version.workspace = true
+# 独立版本：iOS 尚未真机验证、也未开发，0.0.1 仅用于在 crates.io 占位，
+# 不跟随 workspace 版本号。待有 iOS 设备后再迭代。
+version = "0.0.1"
 edition.workspace = true
 publish = true
-description = "iOS 平台实现预留（1.4.0 结构桩，真机实现见 M4）"
+description = "iOS 平台实现预留（结构桩，真机实现待设备就绪）"
 license = "Apache-2.0"
 repository = "https://github.com/launcher-rs/rgpui"
 
