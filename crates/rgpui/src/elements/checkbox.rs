@@ -278,6 +278,10 @@ impl Checkbox {
             .h_flex()
             .gap_2()
             .items_start()
+            // 移动端：整行撑到最小点击目标并居中，勾选框本身太小不好点。
+            .when(crate::mobile::IS_MOBILE, |this| {
+                this.min_h(crate::mobile::min_tap_target()).items_center()
+            })
             .line_height(relative(1.))
             .text_color(cx.theme().foreground)
             .map(|this| match self.size {

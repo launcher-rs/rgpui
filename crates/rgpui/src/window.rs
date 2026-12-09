@@ -6073,6 +6073,20 @@ impl Window {
                         position
                     };
                     self.dispatch_mouse_event(&mouse_up, cx, dom_keys.as_deref());
+                    // 触摸屏没有悬停：抬手后把指针移出内容区并补一次移动事件，
+                    // 让 `.hover(...)` 样式与 tooltip 立刻退场——否则点过的元素会一直
+                    // 停在 hover 态（桌面端靠指针移开自动退场，触摸没有这个动作）。
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        let away = point(px(-1.), px(-1.));
+                        self.mouse_position = away;
+                        let mouse_move = MouseMoveEvent {
+                            position: away,
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        };
+                        self.dispatch_mouse_event(&mouse_move, cx, dom_keys.as_deref());
+                    }
                 }
                 TouchPhase::Cancelled => {
                     self.touch_drag_active = false;

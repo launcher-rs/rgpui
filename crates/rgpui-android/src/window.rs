@@ -937,6 +937,33 @@ pub struct AndroidPlatformWindow {
     input_callback: Arc<Mutex<Box<dyn FnMut(PlatformInput) -> DispatchEventResult + Send>>>,
     /// 标题。
     title: String,
+    /// 无障碍适配器（TalkBack；`a11y_init` 后填充，主机为空）。
+    #[cfg(target_os = "android")]
+    a11y: RefCell<Option<accesskit_android::InjectingAdapter>>,
+}
+
+/// 无障碍激活处理器：屏幕阅读器请求初始树时回核心取快照。
+#[cfg(target_os = "android")]
+struct A11yActivationHandler {
+    callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
+}
+
+#[cfg(target_os = "android")]
+impl accesskit::ActivationHandler for A11yActivationHandler {
+    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        (self.callback)()
+    }
+}
+
+/// 无障碍动作处理器：屏幕阅读器请求点击/滚动等动作时回核心。
+#[cfg(target_os = "android")]
+struct A11yActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
+
+#[cfg(target_os = "android")]
+impl accesskit::ActionHandler for A11yActionHandler {
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        (self.0)(request)
+    }
 }
 
 impl AndroidPlatformWindow {
@@ -948,6 +975,8 @@ impl AndroidPlatformWindow {
             input_handler: Rc::new(RefCell::new(None)),
             input_callback: Arc::new(Mutex::new(Box::new(|_| DispatchEventResult::default()))),
             title: String::new(),
+            #[cfg(target_os = "android")]
+            a11y: RefCell::new(None),
         }
     }
 
@@ -1077,8 +1106,8 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        // 无悬停概念，前台即视为 hover。
-        self.window.is_active()
+        // 触摸屏没有指针悬停：恒 false，避免 `.hover(...)` 样式在移动端常亮。
+        false
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -1475,6 +1504,95 @@ impl PlatformWindow for AndroidPlatformWindow {
         // 焦点离开文字输入时由核心调用；桌面/主机桩不编译这段。
         #[cfg(target_os = "android")]
         super::bridge::hide_keyboard_android();
+    }
+
+    /// 初始化无障碍适配器（TalkBack）。
+    ///
+    /// 用 `accesskit_android::InjectingAdapter` 把核心的 AccessKit 树注入 Activity 的
+    /// decorView；`embedded-dex` 已内嵌 `dev.accesskit.android.Delegate`，应用侧无需打包
+    /// 额外 Java 类。host view 经 JNI 从 Activity 的 `Window.getDecorView()` 取。
+    ///
+    /// 适配器内部用 `jni::Env::find_class` 找 `Delegate`，而 `FindClass` 在原生线程上
+    /// 只查 boot ClassLoader（Android 9 实测 `ClassNotFoundException`），且该处是
+    /// `unwrap()`——会直接把进程打崩。所以整段包 `catch_unwind`：装不上就降级为
+    /// 无无障碍运行，绝不影响正常渲染与输入。
+    fn a11y_init(&self, callbacks: rgpui::A11yCallbacks) {
+        #[cfg(target_os = "android")]
+        {
+            // 激活时核心只能给出「只有根节点」的初始树（它没法在回调里现算整棵树），
+            // 完整树要等下一帧 `end_frame` 才产出。核心的判定是「本帧开始时已激活
+            // 且结束时仍激活」才发树，而 `active_this_frame` 是每帧末尾 `sync` 的，
+            // 所以激活后**第一帧只会 sync 成 true、不发送**，真正发树在第二帧。
+            // 这里连补两拍：立即一帧 + 稍后一帧（不依赖前台执行器是否被叫醒）。
+            let core_activation = callbacks.activation;
+            let activation_handler = A11yActivationHandler {
+                callback: Box::new(move || {
+                    let tree = core_activation();
+                    crate::request_frame_from_any_thread();
+                    // 第二帧：等第一帧跑完 `sync_active_flag` 后再来一拍。
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(48));
+                        crate::request_frame_from_any_thread();
+                    });
+                    tree
+                }),
+            };
+            let action_handler = A11yActionHandler(callbacks.action);
+
+            let adapter = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::bridge::with_env(|env| {
+                    let host = super::bridge::activity_decor_view(env)?;
+                    if host.is_null() {
+                        return Err("decorView 为空，无法注入无障碍".into());
+                    }
+                    Ok(accesskit_android::InjectingAdapter::new(
+                        env,
+                        &host,
+                        activation_handler,
+                        action_handler,
+                    ))
+                })
+            }));
+
+            match adapter {
+                Ok(Ok(adapter)) => {
+                    *self.a11y.borrow_mut() = Some(adapter);
+                    log::info!("无障碍适配器已注入 decorView");
+                }
+                Ok(Err(error)) => log::warn!("无障碍适配器初始化失败：{error}"),
+                Err(_) => log::warn!(
+                    "无障碍适配器初始化 panic（该 Android 版本无法加载 accesskit Delegate），已降级为无无障碍"
+                ),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            // 主机桩：丢弃回调，避免 unused 警告。
+            let _ = callbacks;
+        }
+    }
+
+    /// 应用无障碍树更新。仅在适配器已初始化（屏幕阅读器激活过）时生效。
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        #[cfg(target_os = "android")]
+        {
+            log::debug!(
+                "a11y 树更新：{} 节点，适配器 {}",
+                tree_update.nodes.len(),
+                if self.a11y.borrow().is_some() {
+                    "在位"
+                } else {
+                    "缺失"
+                }
+            );
+            if let Some(adapter) = self.a11y.borrow_mut().as_mut() {
+                adapter.update_if_active(|| tree_update);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = tree_update;
+        }
     }
 
     fn get_title(&self) -> String {

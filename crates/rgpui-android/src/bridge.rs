@@ -149,6 +149,45 @@ pub fn activity<'local>(env: &jni::Env<'local>) -> Result<JObject<'local>, Strin
     Ok(unsafe { JObject::from_raw(env, ptr as jni::sys::jobject) })
 }
 
+/// 取 Activity 窗口的 decorView（`android.view.View`），供无障碍适配器作 host。
+///
+/// 路径：`Activity.getWindow().getDecorView()`。返回局部引用，只在当前 JNI 帧有效；
+/// 适配器内部会自行提升为全局引用。
+pub fn activity_decor_view<'local>(env: &mut jni::Env<'local>) -> Result<JObject<'local>, String> {
+    let act = activity(env)?;
+    let window = env
+        .call_method(
+            &act,
+            jni::jni_str!("getWindow"),
+            jni::jni_sig!("()Landroid/view/Window;"),
+            &[],
+        )
+        .and_then(|value| value.l())
+        .map_err(|error| {
+            env.exception_clear();
+            error.to_string()
+        })?;
+    if window.is_null() {
+        return Err("getWindow 为空".into());
+    }
+    let decor = env
+        .call_method(
+            &window,
+            jni::jni_str!("getDecorView"),
+            jni::jni_sig!("()Landroid/view/View;"),
+            &[],
+        )
+        .and_then(|value| value.l())
+        .map_err(|error| {
+            env.exception_clear();
+            error.to_string()
+        })?;
+    if decor.is_null() {
+        return Err("decorView 为空".into());
+    }
+    Ok(decor)
+}
+
 /// 用 Activity 的 ClassLoader 查找应用类（点分名，如 `launcher.rgpui.RgpuiPathPicker`）。
 ///
 /// 原生线程上的 `FindClass` 走系统 ClassLoader，看不到应用自己的类；必须从
@@ -190,6 +229,61 @@ pub fn find_app_class<'local>(
             format!("loadClass({class_name}) 失败：{error}")
         })?;
     Ok(unsafe { jni::objects::JClass::from_raw(env, loaded.as_raw()) })
+}
+
+/// 把 Activity 的 ClassLoader 设到当前线程的 context ClassLoader。
+///
+/// 第三方库（如 `accesskit_android`）走 `FindClass` 而不是 `ClassLoader.loadClass`：
+/// `FindClass` 在原生线程上传 null loader，ART 会退回线程的
+/// `class_loader_override`（即 Java 侧 `Thread.setContextClassLoader` 的值）；
+/// 该值没设过就只剩 boot ClassLoader，应用类（`dev.accesskit.android.Delegate`
+/// 这类打在 `classesN.dex` 里的）必然 `ClassNotFoundException`。
+///
+/// `android-activity` 只在 `android_main` 线程上设一次，若调用点换了线程就失效，
+/// 所以这里按需重设，保证 `FindClass` 一定解析到应用 ClassLoader。
+pub fn ensure_app_context_class_loader(env: &mut jni::Env<'_>) -> Result<(), String> {
+    use jni::objects::JValue;
+
+    let act = activity(env)?;
+    let loader = env
+        .call_method(
+            &act,
+            jni::jni_str!("getClassLoader"),
+            jni::jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )
+        .and_then(|value| value.l())
+        .map_err(|error| {
+            env.exception_clear();
+            format!("getClassLoader 失败：{error}")
+        })?;
+    if loader.is_null() {
+        return Err("Activity ClassLoader 为空".into());
+    }
+    let thread = env
+        .call_static_method(
+            jni::jni_str!("java/lang/Thread"),
+            jni::jni_str!("currentThread"),
+            jni::jni_sig!("()Ljava/lang/Thread;"),
+            &[],
+        )
+        .and_then(|value| value.l())
+        .map_err(|error| {
+            env.exception_clear();
+            format!("Thread.currentThread 失败：{error}")
+        })?;
+    env.call_method(
+        &thread,
+        jni::jni_str!("setContextClassLoader"),
+        jni::jni_sig!("(Ljava/lang/ClassLoader;)V"),
+        &[JValue::Object(&loader)],
+    )
+    .map_err(|error| {
+        env.exception_describe();
+        env.exception_clear();
+        format!("setContextClassLoader 失败：{error}")
+    })?;
+    Ok(())
 }
 
 /// Java `String` 转 Rust `String`（空/错给空串）。

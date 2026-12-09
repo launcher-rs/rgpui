@@ -205,6 +205,10 @@ impl RenderOnce for Switch {
                 .focus_ring(is_focused, px(2.), window, cx)
                 .gap_2()
                 .items_start()
+                // 移动端：整行撑到最小点击目标并居中（与 `Checkbox` / `Radio` 一致）。
+                .when(crate::mobile::IS_MOBILE, |this| {
+                    this.min_h(crate::mobile::min_tap_target()).items_center()
+                })
                 .when(self.label_side.is_left(), |this| this.flex_row_reverse())
                 .child(
                     // Switch 轨道（纯视觉：id 属于外层可聚焦节点，重复 id 会让两节点抢同一份元素状态）

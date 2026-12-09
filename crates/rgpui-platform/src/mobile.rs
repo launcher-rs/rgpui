@@ -23,47 +23,47 @@ pub enum TargetPlatform {
 
 impl TargetPlatform {
     /// 是否移动平台（Android 或 iOS）。
-    pub fn is_mobile(self) -> bool {
+    pub const fn is_mobile(self) -> bool {
         matches!(self, Self::Android | Self::IOS)
     }
 
     /// 是否桌面平台（macOS / Linux / Windows）。
-    pub fn is_desktop(self) -> bool {
+    pub const fn is_desktop(self) -> bool {
         matches!(self, Self::MacOS | Self::Linux | Self::Windows)
     }
 
     /// 是否 Android。
-    pub fn is_android(self) -> bool {
-        self == Self::Android
+    pub const fn is_android(self) -> bool {
+        matches!(self, Self::Android)
     }
 
     /// 是否 iOS。
-    pub fn is_ios(self) -> bool {
-        self == Self::IOS
+    pub const fn is_ios(self) -> bool {
+        matches!(self, Self::IOS)
     }
 
     /// 是否 macOS。
-    pub fn is_macos(self) -> bool {
-        self == Self::MacOS
+    pub const fn is_macos(self) -> bool {
+        matches!(self, Self::MacOS)
     }
 
     /// 是否 Linux。
-    pub fn is_linux(self) -> bool {
-        self == Self::Linux
+    pub const fn is_linux(self) -> bool {
+        matches!(self, Self::Linux)
     }
 
     /// 是否 Windows。
-    pub fn is_windows(self) -> bool {
-        self == Self::Windows
+    pub const fn is_windows(self) -> bool {
+        matches!(self, Self::Windows)
     }
 
     /// 是否 Web（WASM）。
-    pub fn is_web(self) -> bool {
-        self == Self::Web
+    pub const fn is_web(self) -> bool {
+        matches!(self, Self::Web)
     }
 
     /// 是否苹果平台（iOS 或 macOS）。
-    pub fn is_apple(self) -> bool {
+    pub const fn is_apple(self) -> bool {
         matches!(self, Self::IOS | Self::MacOS)
     }
 }

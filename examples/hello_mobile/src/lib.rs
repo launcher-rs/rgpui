@@ -5,8 +5,8 @@
 
 use rgpui::input_ui::{Input, InputState};
 use rgpui::{
-    App, BatteryStatus, Context, Entity, PermissionStatus, PermissionType, Window, div, prelude::*,
-    px, rgb,
+    App, BatteryStatus, Context, Entity, PermissionStatus, PermissionType, Role, Window, div,
+    prelude::*, px, rgb,
 };
 use rgpui_platform::target_platform;
 
@@ -58,6 +58,8 @@ impl Render for HelloMobile {
                     .child(
                         div()
                             .id("keyboard-button")
+                            .role(Role::Button)
+                            .aria_label("弹出软键盘")
                             .flex()
                             .items_center()
                             .justify_center()
@@ -80,6 +82,8 @@ impl Render for HelloMobile {
                     .child(
                         div()
                             .id("notification-permission-button")
+                            .role(Role::Button)
+                            .aria_label("请求通知权限")
                             .flex()
                             .items_center()
                             .justify_center()
@@ -100,6 +104,8 @@ impl Render for HelloMobile {
                     .child(
                         div()
                             .id("notification-send-button")
+                            .role(Role::Button)
+                            .aria_label("发送测试通知")
                             .flex()
                             .items_center()
                             .justify_center()
@@ -122,6 +128,8 @@ impl Render for HelloMobile {
                 div().flex().flex_row().gap_2().child(
                     div()
                         .id("list-dir-button")
+                        .role(Role::Button)
+                        .aria_label("列出当前目录")
                         .flex()
                         .items_center()
                         .justify_center()
@@ -202,6 +210,8 @@ impl Render for HelloMobile {
             .child(
                 div()
                     .id("tap-target")
+                    .role(Role::Button)
+                    .aria_label("点我（计数并振动）")
                     .flex()
                     .items_center()
                     .justify_center()

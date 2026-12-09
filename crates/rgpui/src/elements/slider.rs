@@ -750,6 +750,10 @@ impl RenderOnce for Slider {
             .justify_center()
             .when(axis.is_vertical(), |this| this.h(px(120.)))
             .when(axis.is_horizontal(), |this| this.w_full())
+            // 移动端：水平滑杆撑到最小点击目标高度，细轨道也拖得住。
+            .when(crate::mobile::IS_MOBILE && axis.is_horizontal(), |this| {
+                this.min_h(crate::mobile::min_tap_target())
+            })
             .refine_style(&self.style)
             .bg(cx.theme().transparent)
             .text_color(cx.theme().foreground)

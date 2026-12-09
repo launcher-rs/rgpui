@@ -334,6 +334,9 @@ pub mod bidi;
 /// 东亚断行（禁则 / kinsoku）：CJK 换行点的行首 / 行末禁则与胶连字符规则，核心，无 feature 门控。
 pub mod line_break;
 
+/// 移动端交互约束：最小点击目标（44pt）、无 hover 的替代通道、滚动条常隐，核心，无 feature 门控。
+pub mod mobile;
+
 /// 动画子模块 - 值驱动（弹簧）原语 + 上层动画 DSL + 核心动画桥接
 pub mod animation;
 

@@ -14,6 +14,8 @@
 8. [组件库](./08-components.md) - 内置 UI 组件库使用指南
 9. [元素检查器](./09-inspector.md) - 检查器启用、默认面板与自定义 recipe
 10. [组件速查：按意图找组件](./10-component-picker.md) - 按"你想做的事"查组件，避免手搓现成控件
+11. [常用功能：不止是组件](./11-common-features.md) - 剪贴板、通知、拖放、深链等平台能力
+12. [触摸优先约束](./12-touch-first.md) - 44pt 命中区、无 hover 的替代通道、窄屏布局
 
 ## 关于 rgpui
 
