@@ -59,6 +59,22 @@ mod real {
     /// 非循环线程提的需求；循环下轮转成 [`schedule_frame`](super::schedule_frame)。
     static OFF_THREAD_DEMAND: AtomicBool = AtomicBool::new(false);
 
+    /// 下一帧强制全刷（跳过视图缓存）。
+    ///
+    /// 只请求帧不够：核心会按「有没有脏」决定是否真的画。热更新补丁装载后
+    /// 画面本身没有任何「改动」，不置这个标记就会一直停在旧画面上。
+    static FORCE_REDRAW: AtomicBool = AtomicBool::new(false);
+
+    /// 标记下一帧强制全刷（任意线程可调）。
+    pub(crate) fn mark_force_redraw() {
+        FORCE_REDRAW.store(true, Ordering::Release);
+    }
+
+    /// 取出并清空「强制全刷」标记（主循环/窗口回调调）。
+    pub(crate) fn take_force_redraw() -> bool {
+        FORCE_REDRAW.swap(false, Ordering::AcqRel)
+    }
+
     /// 在调用线程装节拍器（须有 looper；幂等，首次起 vsync 线程）。
     pub(crate) fn install() {
         // SAFETY：纯查询调用线程 looper。
@@ -220,7 +236,10 @@ mod real {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) use real::{install, poll_timeout, resume, schedule_frame, take_frame, wake};
+pub(crate) use real::{
+    install, mark_force_redraw, poll_timeout, resume, schedule_frame, take_force_redraw, take_frame,
+    wake,
+};
 
 /// 主机桩：无循环线程，`resume`/`wake` 为空操作（接口与真机对齐，
 /// `window.rs` 可无 `cfg` 直调）。
@@ -231,7 +250,15 @@ mod stub {
 
     /// 叫醒循环（主机空操作）。
     pub(crate) fn wake() {}
+
+    /// 标记下一帧强制全刷（主机空操作）。
+    pub(crate) fn mark_force_redraw() {}
+
+    /// 取强制全刷标记（主机恒 `false`）。
+    pub(crate) fn take_force_redraw() -> bool {
+        false
+    }
 }
 
 #[cfg(not(target_os = "android"))]
-pub(crate) use stub::{resume, wake};
+pub(crate) use stub::{mark_force_redraw, resume, take_force_redraw, wake};

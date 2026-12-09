@@ -23,10 +23,12 @@ dx 增量编译出一个只含改动函数的 dylib，进程把它加载进来�
 
 | 组件 | 位置 | 职责 |
 |---|---|---|
-| 边界埋点 | `crates/rgpui/src/view.rs` `AnyView::render` | 把视图 render 的调用点交给 `subsecond::HotFn::current(..).call(..)`，让跳板表能重定向到补丁函数；`not(hot-reload)` 或发布构建直接调用原函数，零开销 |
+| 边界埋点 | `crates/rgpui/src/view.rs` `call_render` / `call_render_once` | 把**用户 render 函数体**这一次调用交给 `subsecond::HotFn::current(..).call(..)`，让跳板表能重定向到补丁函数；`not(hot-reload)` 或发布构建直接调用原函数，零开销。边界必须落在叶子函数上，理由见 §6 P10 |
 | 连接器 | `crates/rgpui/src/hot_reload.rs` | 读 `DIOXUS_DEVSERVER_IP/PORT`，连 devserver，过滤 `for_pid == 本进程` 的补丁，`apply_patch` |
 | 栈探测修复 | `crates/rgpui/src/view.rs` `repair_stack_probe_thunks()` | Windows 专属：改写补丁 dylib 里的 `__chkstk` 跳板（根因见 §6 P1） |
-| 自动重绘 | `hot_reload.rs` `request_redraw` + `crates/rgpui-windows/src/platform.rs` | 补丁在 devserver 线程装载，那里拿不到 `&mut App`，改用平台注册的「任意线程可调用」钩子，向每个窗口 `PostMessageW(WM_GPUI_FORCE_UPDATE_WINDOW)` |
+| 自动重绘 | `hot_reload.rs` `request_redraw` + `crates/rgpui-windows/src/platform.rs` | 补丁在 devserver 线程装载，那里拿不到 `&mut App`，改用平台注册的「任意线程可调用」钩子，向每个窗口 `PostMessageW(WM_GPUI_FORCE_UPDATE_WINDOW)`；Android 侧对应 `rgpui_android::request_frame_from_any_thread` |
+| 诊断 | `hot_reload::jump_table_ready` / `jump_target`、`view::trace_hot_boundary` | 补丁装载后打一行「边界 → 跳板目标」，直接回答「这个调用点会不会被接管」，省掉「补丁装好了、界面没变」的盲猜 |
+
 
 装载顺序是固定的，不能换：
 
@@ -43,7 +45,8 @@ apply_patch  →  repair_stack_probe_thunks  →  request_redraw
 |---|---|---|
 | Windows | ✅ 端到端实测 | 完整链路：`rgpui dev serve`（胖构建/PDB/PE 跳板表/devserver）+ `repair_stack_probe_thunks` + `PostMessageW` 重绘钩子 |
 | Linux / macOS | ⚠️ 机制可用，未端到端实测 | `subsecond`/`dioxus-devtools` 在 unix 上都能编译；重绘钩子未注册（补丁装载后需动一下窗口才刷新） |
-| Android | 🔧 阶段 1 全链路已接通，待真机端到端实测 | `hot-reload` feature 在 `aarch64-linux-android` 编译通过；`android_main` 已调 `connect()` 并注册跨线程帧请求，Manifest 已开 INTERNET。`main` 哨兵 + `RTLD_GLOBAL` 已解决 `aslr=0`（`rgpui_android::aslr_anchor`）；ELF `.symtab` 跳板表已实现（`symbols::load_elf` + `jump::native`）；CLI 下发由 `rgpui android dev` 收口：`cargo ndk` 重编 patch .so → adb push 到 `/data/local/tmp/rgpui/` → 改 `jump_table.lib` 为设备路径 → WebSocket 下发。差的就是真机上改 `VERSION` 看界面变 |
+| Android | ✅ 端到端实测（真机 Samsung SM-N9500 / Android 9 / arm64-v8a） | `hot-reload` feature 在 `aarch64-linux-android` 编译通过；`android_main` 已调 `connect()` 并注册跨线程帧请求，Manifest 已开 INTERNET。`main` 哨兵 + `RTLD_GLOBAL` 已解决 `aslr=0`（`rgpui_android::aslr_anchor`）；ELF `.symtab` 跳板表已实现（`symbols::load_elf` + `jump::native`）；CLI 下发由 `rgpui android dev` 收口：`cargo ndk` 重编 patch .so → adb push 到 `/data/local/tmp/rgpui/` → 改 `jump_table.lib` 为设备路径 → WebSocket 下发。实测改 `const` + 改字符串字面量各一次，界面在 1 帧内跟着变，点击计数状态保留 |
+
 | iOS | ❌ 不支持 | iOS 禁止运行时加载未签名 dylib（`dlopen` 受代码签名/W^X 约束），`subsecond` 无对应路径，dx 官方也没做 iOS 热补丁；替代方案是整包重装 |
 | wasm | ❌ 不在本链路 | `connect()` 用 `not(target_family = "wasm")` 门控；wasm 走 subsecond 自己的模块热替换路径，与本文的 dylib 补丁不同 |
 
@@ -404,12 +407,15 @@ dx 对「内容相同、只改 mtime」的写入会按内容判重跳过，`touc
 > 在这台机器上能构建成功的前提（去掉后 Fat 构建的 proc-macro 链接报 `LNK1104`，而同样的代码
 > `cargo build` 能过）。详见 P12 末尾。
 
-### P8 非 Windows 平台未验证，且没有重绘钩子 —— ❌ 未解
+### P8 macOS / Linux 未端到端验证，且没有重绘钩子 —— ❌ 部分未解
 
 `repair_stack_probe_thunks` 是 `target_os = "windows"` 专属；`set_redraw_hook` 只有
-`crates/rgpui-windows` 注册。macOS / Linux 上补丁能装载，但 `request_redraw()` 返回 `false`，
-日志会提示「平台未注册重绘钩子，需动一下窗口才会刷新界面」。macOS 还需单独确认
-mach-o 侧是否存在类似 P1 的跳板寄存器问题。
+`crates/rgpui-windows` 与 `crates/rgpui-android` 注册。macOS / Linux 上补丁能装载，但
+`request_redraw()` 返回 `false`，日志会提示「平台未注册重绘钩子，需动一下窗口才会刷新界面」。
+macOS 还需单独确认 mach-o 侧是否存在类似 P1 的跳板寄存器问题。
+
+Android 已补齐重绘钩子（`rgpui_android::request_frame_from_any_thread`：`mark_force_redraw` +
+`schedule_frame`，`on_request_frame` 里把 `force_render` 置真），端到端见 §2.1。
 
 ### P9 只 patch tip crate —— 设计边界
 
@@ -421,6 +427,19 @@ dx 只对 `--bin` 所属的包打补丁。改 `rgpui`、`rgpui-markdown` 这些�
 
 补丁失败、跳板改写 0 处、重绘钩子缺失，目前都是 `eprintln!("[rgpui-hot] …")` 打到 stderr
 （dx 把它标成 ERROR 行）。没有结构化状态、没有 UI 提示，也没有「补丁版本号」可以确认当前跑的是哪一版。
+
+现已补两条诊断（仅调试构建、最多各打 8 行）：
+
+```
+[rgpui-hot] 跳板表 183488 条 · aslr 链接基准 0xd6e8c0 · 运行时基准 0x7ce43018c0 · 目标-原地址 Top3：-0x5584b000×183488
+[rgpui-hot] 边界 hello_mobile::HelloMobile 已重定向：0x7ce42e78b8 → 0x7c8ea9c8b8
+```
+
+第一条的「目标-原地址」差值必须**不等于 0 且集中在补丁 so 的加载基址**；如果它等于 0，
+说明 `apply_patch` 的 `new_offset` 算错了（补丁 so 里的 `main` 被主 so 的同名符号抢占），
+补丁等于白装。第二条直接给出该调用点是否会被接管，`未重定向` / `不在跳板表` 两种输出
+分别对应「这个函数这次没改」和「这个调用点根本没进表（多半单态化不在 tip crate 里）」。
+
 
 ### P11 release 里白编进一个永不调用的重绘钩子 —— ✅ 已修
 
@@ -458,6 +477,49 @@ lld-link 找不到那个导出。用 `CARGO_TARGET_…_LINKER=link.exe` 覆盖�
 结论：补丁编译暂时只能由 `dx serve --hot-patch` 完成（spawn 它），或等 dx 修上游 msvc 补丁链接。
 
 这条也说明：判断「release 有没有代价」不能只看 feature 名，要看**有没有未被 cfg 掉的注册点**。
+
+### P13 边界埋在 `AnyView::render` 上，补丁装好也不生效 —— ✅ 已修（2026-12，Android 真机暴露）
+
+**现象**：`热补丁已装载` 打出来了，`request_redraw` 也真的跑了一帧（`draw：quads=… present 结果=true`），
+但界面纹丝不动；logcat 里被改的那行日志一次都没出现。跳板表本身完全正常：
+183k 条映射、`目标-原地址` 差值集中在补丁 so 的加载基址上，边界函数也确实被重定向了
+（`边界 rgpui::view::AnyView 已重定向：0x7ce42db1a0 → 0x7c8eb531a0`）。
+
+**根因**：边界层级放高了。原来的埋点是
+
+```rust
+// AnyView::render —— 错在这一层
+subsecond::HotFn::current(self.render).call((&self, window, cx))
+```
+
+`self.render` 是 `any_view::render::<V>` 的地址。重定向之后，**执行流整体进了补丁 so**，
+so 里的 `any_view::render::<V>` 继续调 `Entity::update` → `Root::render` → 子视图的
+`AnyView::render`。问题在于：`AnyView` 这个值是在**主镜像**里构造的，它的 `render` 字段
+存的是主镜像的函数指针；so 里再往下走时拿着这个指针一跳，就回到了主镜像的旧代码。
+于是「so 跑了一圈、最后一步还是旧函数」，表现就是补丁装好了界面不变。
+
+**修法**：把边界**下沉到叶子**——只包住「用户 render 函数体」这一次调用：
+
+```rust
+fn render_view<V: Render>(this: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+    Render::render(this, window, cx).into_any_element()   // RPITIT 返回类型不可命名，用 AnyElement 兜住
+}
+
+// 边界：只换这一个函数体
+let render: fn(&mut V, &mut Window, &mut Context<V>) -> AnyElement = render_view::<V>;
+subsecond::HotFn::current(render).call((this, window, cx))
+```
+
+`render_view::<V>` 是泛型的，只在 tip crate 里单态化，所以它的地址会进跳板表；补丁 so 里的
+新副本直接调 `Render::render`，解析到同一 dylib 内的新函数体。**树构建、实体更新、元素缓存
+全部留在主镜像里**，只有被改的那段函数体来自 so——不再有跨镜像回跳，也就没有「指针回旧代码」
+这一整类问题。
+
+`AnyView::render` 本身**必须保持直调**，不能加边界；`Entity<T>` / `RenderOnce` 两条路径
+统一走同一个 `call_render` / `call_render_once`。
+
+**顺带说明**：补丁 so 里的 `log::info!` 不会输出——`log` 的全局 logger 是主镜像注册的，
+so 里是另一份 `log` 静态，没有 logger 时宏直接是空操作。验证热更新请看界面，不要看日志。
 
 ## 7. 硬边界（不是 bug，是方案本身）
 

@@ -46,10 +46,15 @@ use std::rc::Rc;
 ///
 /// 包一层 [`frame_source::schedule_frame`]：它支持跨线程（不在循环线程时记需求并
 /// 叫醒主 looper 代投），比只叫醒 looper 的 `wake()` 多一步真正的帧投递。
+/// 同时置「下一帧强制全刷」：只投帧不够——核心会按有没有脏决定是否真的画，
+/// 而补丁装载后画面本身没有任何改动，不强制就一直是旧画面。
 /// 非 Android 目标（主机单测）是空操作。
 pub fn request_frame_from_any_thread() {
     #[cfg(target_os = "android")]
-    frame_source::schedule_frame();
+    {
+        frame_source::mark_force_redraw();
+        frame_source::schedule_frame();
+    }
     #[cfg(not(target_os = "android"))]
     {}
 }

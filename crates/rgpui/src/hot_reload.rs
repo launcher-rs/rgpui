@@ -96,6 +96,81 @@ pub fn request_redraw() -> bool {
     }
 }
 
+/// 诊断：查询某个函数地址在跳板表里的**当前**目标地址。
+///
+/// 热更新能不能生效，取决于「被改的函数」是否在跳板表里——而跳板表只覆盖
+/// **tip crate 里单态化**出来的符号。框架的 render 边界如果落在库 crate 内部
+/// （例如直接在 `AnyView::render` 里调 `Render::render`），查表就会落空，表现为
+/// 「补丁装载成功、界面一动不动」。这个函数就是用来一眼分辨这两种情况的。
+///
+/// - `Some(addr)`：在表里。`addr` 与传入地址不同说明已被补丁接管；
+///   相同说明补丁里有同名符号但这次没改动它。
+/// - `None`：不在表里，此调用点不会被补丁重定向。
+///
+/// 仅调试构建 + `hot-reload` feature 下有意义，其余情况恒 `None`。
+pub fn jump_target(address: usize) -> Option<usize> {
+    #[cfg(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm")))]
+    {
+        // SAFETY: `get_jump_table` 只读取已提交的全局跳板表；未装载补丁时返回 `None`。
+        unsafe { subsecond::get_jump_table() }
+            .and_then(|table| table.map.get(&(address as u64)).map(|target| *target as usize))
+    }
+    #[cfg(not(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm"))))]
+    {
+        let _ = address;
+        None
+    }
+}
+
+/// 跳板表是否已装载（即至少成功应用过一次补丁）。
+///
+/// 与 [`jump_target`] 配合使用：表还没装载时查任何地址都会落空，那不代表边界有问题，
+/// 只是补丁还没到。诊断日志应该等这个返回 `true` 之后再打。
+pub fn jump_table_ready() -> bool {
+    #[cfg(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm")))]
+    {
+        // SAFETY: `get_jump_table` 只读取已提交的全局跳板表。
+        unsafe { subsecond::get_jump_table() }.is_some()
+    }
+    #[cfg(not(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm"))))]
+    {
+        false
+    }
+}
+
+/// 打印跳板表的重定位统计，用于诊断「补丁装载成功但函数没被换掉」。
+///
+/// 正常情况下，`目标地址 - 原地址` 对所有条目应该集中在**补丁 so 的加载基址**上：
+/// 那正是 `apply_patch` 算出来的 `new_offset`。如果这个差值等于主 so 的加载基址，
+/// 说明 `new_offset` 算错了（补丁 so 里的 `main` 被主 so 的同名符号抢占了），
+/// 于是每条映射都指向原来的函数——补丁等于白装。
+#[cfg(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm")))]
+fn log_jump_table_stats() {
+    use std::collections::HashMap;
+    // SAFETY: 只读取已提交的跳板表。
+    let Some(table) = (unsafe { subsecond::get_jump_table() }) else {
+        return;
+    };
+    let mut deltas: HashMap<i64, usize> = HashMap::new();
+    for (old, new) in &table.map {
+        *deltas.entry(*new as i64 - *old as i64).or_default() += 1;
+    }
+    let mut top: Vec<(i64, usize)> = deltas.into_iter().collect();
+    top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let summary = top
+        .iter()
+        .take(3)
+        .map(|(delta, count)| format!("{delta:+#x}×{count}"))
+        .collect::<Vec<_>>()
+        .join("，");
+    eprintln!(
+        "[rgpui-hot] 跳板表 {} 条 · aslr 链接基准 {:#x} · 运行时基准 {:#x} · 目标-原地址 Top3：{summary}",
+        table.map.len(),
+        table.aslr_reference,
+        subsecond::aslr_reference()
+    );
+}
+
 /// 连接 dx devserver 并接收热补丁。
 ///
 /// 应用在启动时显式调用一次即可（内部带一次性保护，重复调用无副作用）。
@@ -218,6 +293,7 @@ mod imp {
                     match unsafe { subsecond::apply_patch(table) } {
                         Ok(()) => {
                             eprintln!("[rgpui-hot] 热补丁已装载");
+                            super::log_jump_table_stats();
                             // 补丁 dylib 里 `__chkstk` 跳板会吃掉 `rax`（探测长度），
                             // 必须在下次 render 前改写成不碰寄存器的间接跳转，
                             // 否则栈帧 > 4KB 的补丁函数在序言就崩。

@@ -20,12 +20,19 @@ pub struct HelloMobile {
     input: Entity<InputState>,
 }
 
+/// 热更新自检标记：改这个常量再保存，界面上的数字应立即跟着变。
+///
+/// 刻意用 `const` 而不是 `static`/结构体字段——常量值会被内联进 `render` 的函数体，
+/// 属于「内容改动」，编辑守卫判定为可出补丁；改结构则会要求重装 APK。
+const BUILD_STAMP: u32 = 3;
+
 impl Render for HelloMobile {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let platform = target_platform();
+        log::info!("hello_mobile: render 执行 BUILD_STAMP={BUILD_STAMP}");
         let taps = self.taps;
         let subtitle = if platform.is_mobile() {
-            "触摸优先：所有交互都可点"
+            "触摸优先：热更新已生效"
         } else {
             "桌面预览：同一套代码，真机行为以 Android 为准"
         };
@@ -40,6 +47,7 @@ impl Render for HelloMobile {
             .text_color(rgb(0xffffff))
             .child(div().text_3xl().child(format!("Hello, {platform}!")))
             .child(div().text_lg().child(subtitle))
+            .child(div().text_sm().child(format!("热更新自检标记：{BUILD_STAMP}")))
             .child(div().text_xl().child(format!("触摸 / 点击次数: {taps}")))
             .child(div().text_lg().child(battery_line(&cx.battery_status())))
             .child(

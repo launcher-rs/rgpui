@@ -1139,9 +1139,15 @@ impl PlatformWindow for AndroidPlatformWindow {
             let text_dirty =
                 super::TEXT_INPUT_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel);
             let surface_new = force_render_once.swap(false, std::sync::atomic::Ordering::AcqRel);
+            // 热更新等跨线程重绘请求要求整帧全刷：画面本身没脏，不强制就跳过绘制。
+            // 主机（非 Android）构建下 `frame_source` 不存在，恒为 false。
+            #[cfg(target_os = "android")]
+            let redraw_forced = super::frame_source::take_force_redraw();
+            #[cfg(not(target_os = "android"))]
+            let redraw_forced = false;
             callback(RequestFrameOptions {
                 require_presentation: false,
-                force_render: text_dirty || surface_new,
+                force_render: text_dirty || surface_new || redraw_forced,
             });
         });
         // SAFETY：恒主线程触发，转 `Send` 只为存进窗口回调槽。

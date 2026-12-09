@@ -111,18 +111,16 @@ impl View for AnyView {
     }
 
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // 框架级热更新边界（feature 门控）：`self.render` 是指向应用 bin 里
-        // `impl Render for V::render` 泛型单态化实例的函数指针。subsecond 的
-        // jump table 会把旧地址重定向到补丁后的函数体；进程与实体状态不变。
-        // 发布构建走 else 分支，直接调用原函数，零额外开销。
-        #[cfg(all(feature = "hot-reload", debug_assertions))]
-        {
-            subsecond::HotFn::current(self.render).call((&self, window, cx))
-        }
-        #[cfg(not(all(feature = "hot-reload", debug_assertions)))]
-        {
-            (self.render)(&self, window, cx)
-        }
+        // 注意：这里**不能**挂热更新边界。
+        //
+        // 补丁 so 里也有一份 `AnyView::render`，而 `AnyView` 的 `render` 字段是
+        // **主镜像里那个函数指针**。一旦把这一层交给跳板表，执行流就整体进了补丁 so，
+        // so 里再往下走时拿着主镜像的指针一跳，又回到旧代码——「补丁装载成功、
+        // 界面一动不动」正是这么来的。
+        //
+        // 边界下沉到 [`any_view::render`] 里，只包住「用户 render 函数体」这一次调用：
+        // 树构建、实体更新仍然跑在主镜像里，只有被改的那段函数体来自补丁。
+        (self.render)(&self, window, cx)
     }
 }
 
@@ -375,8 +373,8 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
 }
 
 mod any_view {
-    use super::invariant_result;
-    use crate::{AnyElement, AnyView, App, IntoElement, Render, Window};
+    use super::{call_render, invariant_result};
+    use crate::{AnyElement, AnyView, App, Render, Window};
 
     pub(crate) fn render<V: 'static + Render>(
         view: &AnyView,
@@ -391,7 +389,95 @@ mod any_view {
             .a11y
             .view_type_names
             .insert(view.entity_id(), std::any::type_name::<V>());
-        view.update(cx, |view, cx| view.render(window, cx).into_any_element())
+        view.update(cx, |view, cx| call_render(view, window, cx))
+    }
+}
+
+/// 把「渲染一个有状态实体」收敛成**一个可命名的函数指针签名**，供热更新边界使用。
+///
+/// [`Render::render`] 返回 `impl IntoElement`（RPITIT），返回类型不可命名，因此没法
+/// 直接取成 `fn(..) -> _` 交给 `subsecond::HotFn`。这个中间函数把返回类型固定成
+/// [`AnyElement`]，函数指针就能写出来了。
+///
+/// 关键性质：本函数是**泛型**的，`render_view::<HelloMobile>` 这类实例只在应用
+/// crate（tip crate）里单态化——所以它的地址会出现在 `rgpui dev` 生成的跳板表里，
+/// 补丁 so 里的新副本再直接调 `Render::render`，解析到同一 dylib 内的新函数体。
+#[inline]
+fn render_view<V: Render>(this: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+    Render::render(this, window, cx).into_any_element()
+}
+
+/// 同上，用于无状态组件（[`RenderOnce`]）。
+#[inline]
+fn render_once_view<T: RenderOnce>(this: T, window: &mut Window, cx: &mut App) -> AnyElement {
+    RenderOnce::render(this, window, cx).into_any_element()
+}
+
+/// 框架级热更新边界：把**用户 render 函数体**这一次调用交给 subsecond 跳板表。
+///
+/// 边界必须落在这一层，不能上提到 `AnyView::render` / `ViewElement` 那一层。
+/// 原因：补丁 so 里也有一份框架代码，而 `AnyView` 里存的是主镜像的函数指针——
+/// 一旦整层被重定向，执行流进了 so，so 再拿着主镜像的指针往下跳，就回到旧代码了
+/// （表现为「补丁装载成功、界面一动不动」）。只把叶子函数换掉，树构建与实体更新
+/// 仍然跑在主镜像里，状态和指针都不会串。
+///
+/// 发布构建走 else 分支，直接调用原函数，零额外开销。
+#[cfg(all(feature = "hot-reload", debug_assertions))]
+#[inline]
+fn call_render<V: Render>(this: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+    let render: fn(&mut V, &mut Window, &mut Context<V>) -> AnyElement = render_view::<V>;
+    trace_hot_boundary::<V>(render as usize);
+    subsecond::HotFn::current(render).call((this, window, cx))
+}
+
+#[cfg(not(all(feature = "hot-reload", debug_assertions)))]
+#[inline]
+fn call_render<V: Render>(this: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+    render_view(this, window, cx)
+}
+
+/// 无状态组件版本的热更新边界，语义同 [`call_render`]。
+#[cfg(all(feature = "hot-reload", debug_assertions))]
+#[inline]
+fn call_render_once<T: RenderOnce>(this: T, window: &mut Window, cx: &mut App) -> AnyElement {
+    let render: fn(T, &mut Window, &mut App) -> AnyElement = render_once_view::<T>;
+    trace_hot_boundary::<T>(render as usize);
+    subsecond::HotFn::current(render).call((this, window, cx))
+}
+
+#[cfg(not(all(feature = "hot-reload", debug_assertions)))]
+#[inline]
+fn call_render_once<T: RenderOnce>(this: T, window: &mut Window, cx: &mut App) -> AnyElement {
+    render_once_view(this, window, cx)
+}
+
+/// 热更新边界的一次性诊断：把「边界函数地址 → 跳板表目标地址」打一行到 stderr。
+///
+/// 只在调试构建 + `hot-reload` 下编译，最多打印 [`TRACE_LIMIT`] 行，不会每帧刷屏。
+/// 补丁还没到时跳板表是空的，此时查任何地址都会落空——那不代表边界有问题，
+/// 所以整段逻辑等表装载之后再启用。
+#[cfg(all(feature = "hot-reload", debug_assertions))]
+fn trace_hot_boundary<T>(boundary: usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const TRACE_LIMIT: usize = 8;
+    static TRACED: AtomicUsize = AtomicUsize::new(0);
+    if !crate::hot_reload::jump_table_ready() {
+        return;
+    }
+    if TRACED.fetch_add(1, Ordering::Relaxed) >= TRACE_LIMIT {
+        return;
+    }
+    let name = std::any::type_name::<T>();
+    match crate::hot_reload::jump_target(boundary) {
+        Some(target) if target == boundary => eprintln!(
+            "[rgpui-hot] 边界 {name} 未重定向（{boundary:#x}）：跳板表目标与原文相同"
+        ),
+        Some(target) => {
+            eprintln!("[rgpui-hot] 边界 {name} 已重定向：{boundary:#x} → {target:#x}");
+        }
+        None => eprintln!(
+            "[rgpui-hot] 边界 {name} 不在跳板表（{boundary:#x}）：此调用点不会被补丁接管"
+        ),
     }
 }
 
@@ -427,7 +513,8 @@ impl<T: RenderOnce> View for T {
 
     #[inline]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        RenderOnce::render(self, window, cx)
+        // 与 `Entity<T>` 同理：无状态组件的 render 函数体也要能被补丁替换。
+        call_render_once(self, window, cx)
     }
 }
 
@@ -439,9 +526,8 @@ impl<T: Render> View for Entity<T> {
 
     #[inline]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.update(cx, |this, cx| {
-            Render::render(this, window, cx).into_any_element()
-        })
+        // 热更新边界在 `call_render` 里（只包住用户的 render 函数体）。
+        self.update(cx, |this, cx| call_render(this, window, cx))
     }
 }
 
