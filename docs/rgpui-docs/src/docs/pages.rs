@@ -13,10 +13,11 @@ use rgpui::prelude::*;
 use rgpui::tabs::{Accordion, Tab, TabBar, TabVariant, Tabs, TabsItem};
 use rgpui::{
     ActiveTheme, Alert, AlertVariant, AnyElement, Avatar, AvatarStatus, Badge, Breadcrumb,
-    BreadcrumbItem, Button, ButtonVariants, Card, Checkbox, Context, Dialog, Disableable, Entity,
-    Icon, IconName, IntoElement, Kbd, ListState, ParentElement, Pixels, Radio, RadioGroup, Render,
-    Separator, SharedString, Sizable, Skeleton, Slider, SliderState, Spinner, Styled, Switch, Tag,
-    Theme, Window, div, h_flex, px, v_flex,
+    BreadcrumbItem, Button, ButtonVariants, Card, Checkbox, Context, Dialog, Disableable,
+    ElementSize, Entity, Icon, IconName, InteractiveElement, IntoElement, Kbd, ListState,
+    ParentElement, Pixels, Radio, RadioGroup, Render, ScrollableElement, Separator, SharedString,
+    Sizable, Skeleton, Slider, SliderState, Spinner, Styled, Switch, Tag, Theme, Window, div,
+    h_flex, px, v_flex,
 };
 
 // ---------------------------------------------------------------------------
@@ -52,10 +53,20 @@ where
             this.set_variant(ix);
             cx.notify();
         }));
+    if super::is_narrow_layout() {
+        // 窄屏下用紧凑尺寸，让尽可能多的页签完整显示；仍保留横向滚动兜底。
+        bar = bar.with_size(ElementSize::XSmall);
+    }
     for label in labels {
         bar = bar.child(Tab::new().label(*label));
     }
-    bar.into_any_element()
+    // 窄屏下页签数量多时会超出卡片宽度；让这一行可横向滚动，避免标签被裁切。
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_x_scrollbar()
+        .child(bar)
+        .into_any_element()
 }
 
 pub(super) fn doc_page(
@@ -123,7 +134,7 @@ fn section_card(theme: &Theme, title: &'static str, content: AnyElement) -> AnyE
                 .text_color(theme.muted_foreground)
                 .child(title),
         )
-        .child(Card::new().child(content))
+        .child(Card::new().child(div().w_full().min_w_0().child(content)))
         .into_any_element()
 }
 
@@ -139,9 +150,12 @@ pub(super) fn code_block(theme: &Theme, title: &'static str, code: &'static str)
         .border_color(theme.border)
         .bg(theme.muted)
         .child(
+            // 代码允许折行：窄屏下横向滚动容器会多插一层装饰 DIV 盖住文本 span，
+            // 导致手动拖选复制失效。折行后文本始终可直接选中，复制按钮仍可用。
             div()
                 .flex_1()
                 .min_w_0()
+                .whitespace_normal()
                 .font_family(theme.mono_font_family.clone())
                 .text_size(px(12.5))
                 .text_color(theme.foreground)
@@ -183,6 +197,8 @@ impl Render for OverviewPage {
             )
             .child(
                 h_flex()
+                    .w_full()
+                    .flex_wrap()
                     .gap(px(8.0))
                     .items_center()
                     .child(Tag::primary().child("WASM"))
@@ -190,6 +206,7 @@ impl Render for OverviewPage {
                     .child(Tag::warning().child("WebGPU"))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(13.0))
                             .child("同一个 crate，桌面和浏览器共用一套组件。"),
                     ),
@@ -464,7 +481,8 @@ impl Render for SliderPage {
             variant_selector::<Self>(cx, "docs-slider-variants", &["水平", "垂直"], self.variant);
         let demo = if self.variant == 0 {
             v_flex()
-                .w(px(360.0))
+                .w_full()
+                .max_w(px(360.0))
                 .child(Slider::new(&self.state).horizontal())
                 .into_any_element()
         } else {
@@ -516,7 +534,8 @@ impl Render for LoadingPage {
                 .into_any_element(),
             1 => v_flex()
                 .gap(px(8.0))
-                .w(px(320.0))
+                .w_full()
+                .max_w(px(320.0))
                 .child(Skeleton::new())
                 .child(Skeleton::new().h(px(16.0)))
                 .child(Skeleton::new().h(px(16.0)).w(px(220.0)))
@@ -734,22 +753,26 @@ impl Render for InputPage {
         let demo = match self.variant {
             0 => v_flex()
                 .gap(px(8.0))
-                .w(px(360.0))
+                .w_full()
+                .max_w(px(360.0))
                 .child(Input::new(&self.single).cleanable(true))
                 .into_any_element(),
             1 => v_flex()
                 .gap(px(8.0))
-                .w(px(360.0))
+                .w_full()
+                .max_w(px(360.0))
                 .child(NumberInput::new(&self.number))
                 .into_any_element(),
             2 => v_flex()
                 .gap(px(8.0))
-                .w(px(420.0))
+                .w_full()
+                .max_w(px(420.0))
                 .child(TextArea::new(&self.area).rows(4))
                 .into_any_element(),
             3 => v_flex()
                 .gap(px(8.0))
-                .w(px(360.0))
+                .w_full()
+                .max_w(px(360.0))
                 .child(
                     Input::new(&self.password)
                         .content_type(InputContentType::Password)
@@ -758,7 +781,8 @@ impl Render for InputPage {
                 .into_any_element(),
             _ => v_flex()
                 .gap(px(8.0))
-                .w(px(260.0))
+                .w_full()
+                .max_w(px(260.0))
                 .child(
                     UiSelect::new(cities)
                         .placeholder("请选择城市")
@@ -1009,7 +1033,8 @@ impl Render for NavigationPage {
             ])
             .into_any_element(),
             2 => div()
-                .w(px(460.0))
+                .w_full()
+                .max_w(px(460.0))
                 .child(
                     StatusBar::new()
                         .left(vec![StatusBarItem::new("main").id("branch")])
@@ -1115,8 +1140,9 @@ fn layout_panel(theme: &Theme, title: &'static str, width: Option<Pixels>) -> An
 }
 
 impl Render for LayoutPatternsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let is_narrow = window.viewport_size().width < px(860.0);
         let selector = variant_selector::<Self>(
             cx,
             "docs-layout-patterns",
@@ -1128,7 +1154,8 @@ impl Render for LayoutPatternsPage {
                 .flex()
                 .items_center()
                 .justify_center()
-                .h_full()
+                .when(is_narrow, |this| this.h(px(36.0)).w_full().flex_none())
+                .when(!is_narrow, |this| this.h_full())
                 .bg(theme.secondary)
                 .border_1()
                 .border_color(theme.border)
@@ -1137,47 +1164,103 @@ impl Render for LayoutPatternsPage {
                 .when_some(width, |this, width| this.w(width).flex_none())
                 .child(label)
         };
-
-        let preview = match self.variant {
-            0 => h_flex()
-                .h(px(250.0))
+        // 窄屏下把多栏骨架改为纵向堆叠：固定宽度的侧栏在手机上只会把主区域
+        // 挤成竖排文字；堆叠后每个面板仍保留标题与占位区，语义不变。
+        let narrow_panel = |title: &'static str, h: f32| {
+            v_flex()
                 .w_full()
+                .h(px(h))
+                .flex_none()
                 .gap(px(4.0))
-                .child(chrome("图标栏", Some(px(42.0))))
-                .child(layout_panel(&theme, "会话列表", Some(px(150.0))))
-                .child(layout_panel(&theme, "主工作区", None))
-                .child(layout_panel(&theme, "属性面板", Some(px(130.0))))
-                .into_any_element(),
-            1 => h_flex()
-                .h(px(250.0))
-                .w_full()
-                .gap(px(4.0))
-                .child(layout_panel(&theme, "项目导航", Some(px(150.0))))
-                .child(layout_panel(&theme, "文件树", Some(px(170.0))))
-                .child(layout_panel(&theme, "编辑器 / 主视图", None))
-                .child(layout_panel(&theme, "检查器", Some(px(150.0))))
-                .into_any_element(),
-            2 => h_flex()
-                .h(px(250.0))
-                .w_full()
-                .gap(px(4.0))
-                .child(layout_panel(&theme, "项目 / 会话列表", Some(px(220.0))))
-                .child(layout_panel(&theme, "选中项详情", None))
-                .into_any_element(),
-            _ => v_flex()
-                .h(px(250.0))
-                .w_full()
-                .gap(px(4.0))
-                .child(chrome("顶部工具栏 / 全局导航", None))
+                .p(px(8.0))
+                .bg(theme.muted)
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(6.0))
+                .child(div().text_xs().text_color(theme.foreground).child(title))
                 .child(
-                    h_flex()
+                    div()
                         .flex_1()
-                        .gap(px(4.0))
-                        .child(layout_panel(&theme, "主导航", Some(px(150.0))))
-                        .child(layout_panel(&theme, "工作区 / 卡片网格", None)),
+                        .min_h_0()
+                        .rounded(px(4.0))
+                        .bg(theme.background),
                 )
-                .child(chrome("状态栏", None))
-                .into_any_element(),
+                .into_any_element()
+        };
+
+        let preview = if is_narrow {
+            match self.variant {
+                0 => v_flex()
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(narrow_panel("图标栏 / 会话列表", 48.0))
+                    .child(narrow_panel("主工作区", 96.0))
+                    .child(narrow_panel("属性面板", 48.0))
+                    .into_any_element(),
+                1 => v_flex()
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(narrow_panel("项目导航 / 文件树", 48.0))
+                    .child(narrow_panel("编辑器 / 主视图", 96.0))
+                    .child(narrow_panel("检查器", 48.0))
+                    .into_any_element(),
+                2 => v_flex()
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(narrow_panel("项目 / 会话列表", 52.0))
+                    .child(narrow_panel("选中项详情", 96.0))
+                    .into_any_element(),
+                _ => v_flex()
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(chrome("顶部工具栏 / 全局导航", None))
+                    .child(narrow_panel("主导航", 48.0))
+                    .child(narrow_panel("工作区 / 卡片网格", 96.0))
+                    .child(chrome("状态栏", None))
+                    .into_any_element(),
+            }
+        } else {
+            match self.variant {
+                0 => h_flex()
+                    .h(px(250.0))
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(chrome("图标栏", Some(px(42.0))))
+                    .child(layout_panel(&theme, "会话列表", Some(px(150.0))))
+                    .child(layout_panel(&theme, "主工作区", None))
+                    .child(layout_panel(&theme, "属性面板", Some(px(130.0))))
+                    .into_any_element(),
+                1 => h_flex()
+                    .h(px(250.0))
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(layout_panel(&theme, "项目导航", Some(px(150.0))))
+                    .child(layout_panel(&theme, "文件树", Some(px(170.0))))
+                    .child(layout_panel(&theme, "编辑器 / 主视图", None))
+                    .child(layout_panel(&theme, "检查器", Some(px(150.0))))
+                    .into_any_element(),
+                2 => h_flex()
+                    .h(px(250.0))
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(layout_panel(&theme, "项目 / 会话列表", Some(px(220.0))))
+                    .child(layout_panel(&theme, "选中项详情", None))
+                    .into_any_element(),
+                _ => v_flex()
+                    .h(px(250.0))
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(chrome("顶部工具栏 / 全局导航", None))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .gap(px(4.0))
+                            .child(layout_panel(&theme, "主导航", Some(px(150.0))))
+                            .child(layout_panel(&theme, "工作区 / 卡片网格", None)),
+                    )
+                    .child(chrome("状态栏", None))
+                    .into_any_element(),
+            }
         };
 
         variant_doc_page(
@@ -1278,7 +1361,8 @@ impl Render for ListsPage {
         let demo = if self.variant == 0 {
             let state = ListState::new(60, rgpui::ListAlignment::Top, px(8.0));
             v_flex()
-                .w(px(420.0))
+                .w_full()
+                .max_w(px(420.0))
                 .h(px(240.0))
                 .child(
                     rgpui::list(state, |ix, _, _| {
@@ -1298,7 +1382,8 @@ impl Render for ListsPage {
         } else {
             let sizes = std::rc::Rc::new(vec![rgpui::size(px(420.0), px(32.0)); 2000]);
             v_flex()
-                .w(px(420.0))
+                .w_full()
+                .max_w(px(420.0))
                 .h(px(240.0))
                 .child(rgpui::v_virtual_list(
                     cx.entity(),

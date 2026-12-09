@@ -1,6 +1,9 @@
 /target
 # 自研 CLI 的探针构建目录（带 -C linker 的独立 target，避免污染主 target）
 /target-shim
+# 隔离验证用的独立 target 目录，避免污染主 target
+/target-fresh
+docs/rgpui-docs/target-fresh/
 temp
 stderr.txt
 stdout.txt

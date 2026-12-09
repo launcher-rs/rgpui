@@ -184,7 +184,7 @@ impl WebWindowInner {
                 // 检测点击目标是否为可选中文本（user-select:text）。
                 // 若是，跳过 prevent_default() 以保留浏览器原生文本选择能力；
                 // 否则阻止默认行为，避免焦点离开隐藏的 IME 输入框。
-                let target_is_selectable = event
+                let mut target_is_selectable = event
                     .target()
                     .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
                     .and_then(|el| {
@@ -195,14 +195,40 @@ impl WebWindowInner {
                     })
                     .map(|v| v == "text")
                     .unwrap_or(false);
+                // DOM 层用绝对定位的元素节点画背景/边框，这些 DIV 盖在文本 span
+                // 之上并抢到 pointerdown；只看 event.target 会把「点在正文上」
+                // 误判成不可选。按坐标向下找同一点的全部元素，若其中存在
+                // user-select:text 的文本 span，同样按原生选择处理。
+                if !target_is_selectable {
+                    if let Some((window, document)) =
+                        web_sys::window().and_then(|w| w.document().map(|d| (w, d)))
+                    {
+                        let nodes = document
+                            .elements_from_point(event.client_x() as f32, event.client_y() as f32);
+                        target_is_selectable = (0..nodes.length())
+                            .filter_map(|i| nodes.get(i).dyn_into::<web_sys::Element>().ok())
+                            .any(|el| {
+                                window
+                                    .get_computed_style(&el)
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| {
+                                        s.get_property_value("user-select").unwrap_or_default()
+                                            == "text"
+                                    })
+                                    .unwrap_or(false)
+                            });
+                    }
+                }
                 // 可选中文本的左键不阻止默认行为（保留浏览器原生选择）；
                 // 右键仍需阻止，否则浏览器默认行为会清除已有选区。
                 if !target_is_selectable || event.button() == 2 {
                     event.prevent_default();
                 }
-                // 可选中文本上右键时跳过 focus，否则焦点转移到隐藏 input
-                // 会清除 DOM 覆盖层中用户已选中的文本。
-                if !(target_is_selectable && event.button() == 2) {
+                // 可选中文本上不做 focus：焦点转移到隐藏 IME input 会打断浏览器
+                // 正在进行的原生拖选，导致「拖了但选不中」。输入框等不可选文本
+                // 的目标仍照常 focus，不影响 IME 输入。
+                if !target_is_selectable {
                     self.input_element.focus().ok();
                 }
                 let button = dom_mouse_button_to_gpui(event.button());

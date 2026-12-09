@@ -128,6 +128,8 @@ struct DocsApp {
     /// 图片查看器视图实体：必须在 new() 里创建一次并跨帧复用。
     /// 若在 render() 里每次新建，切换图片时 notify 会触发整页重绘并重置到第 1 张。
     image_viewer: Entity<rgpui::components::ImageViewer>,
+    /// 移动端窄屏下是否展开目录面板。
+    nav_open: bool,
 }
 
 /// 验证入口：桌面用 RGPUI_DOCS_PAGE=<页面标题>，浏览器用 ?page=<页面标题>，
@@ -234,6 +236,7 @@ impl DocsApp {
             active,
             views,
             image_viewer,
+            nav_open: false,
         }
     }
 
@@ -275,12 +278,12 @@ impl Render for DocsApp {
             (state.sheet, state.image_viewer)
         };
         let overlay_layer = root_overlay_layer(
-        show_sheet,
-        show_image_viewer,
-        &self.image_viewer,
-        window,
-        cx,
-    );
+            show_sheet,
+            show_image_viewer,
+            &self.image_viewer,
+            window,
+            cx,
+        );
         #[cfg(target_family = "wasm")]
         let render_mode = if canvas_requested() {
             "WASM canvas 模式"
@@ -290,6 +293,62 @@ impl Render for DocsApp {
         #[cfg(not(target_family = "wasm"))]
         let render_mode = "桌面文档原型";
 
+        let is_narrow = window.viewport_size().width < px(860.0);
+        docs::set_narrow_layout(is_narrow);
+        let nav_open = self.nav_open && is_narrow;
+
+        let body = div()
+            .id("rgpui-docs-body")
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .flex()
+            .items_stretch()
+            .when(!is_narrow, |this| {
+                this.child(sidebar_nav(self, false, window, cx))
+            })
+            .child(content_area(
+                content,
+                active_title,
+                active,
+                self.active_tab,
+                is_narrow,
+                cx,
+            ))
+            .when(nav_open, |this| {
+                let border = cx.theme().border;
+                let bg = cx.theme().background;
+                this.child(
+                    div()
+                        .id("docs-mobile-nav-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgpui::black().opacity(0.35))
+                        .on_mouse_down(
+                            rgpui::MouseButton::Left,
+                            cx.listener(|this: &mut DocsApp, _, _, cx| {
+                                this.nav_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("docs-mobile-nav-panel")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .bottom_0()
+                        .w(px(300.0))
+                        .max_w(window.viewport_size().width - px(48.0))
+                        .bg(bg)
+                        .border_r(px(1.0))
+                        .border_color(border)
+                        .occlude()
+                        .child(sidebar_nav(self, true, window, cx)),
+                )
+            });
+
         div()
             .id("rgpui-docs-app")
             .size_full()
@@ -297,24 +356,9 @@ impl Render for DocsApp {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(header(window, cx))
-            .child(top_tabs(self, cx))
-            .child(
-                div()
-                    .id("rgpui-docs-body")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .items_stretch()
-                    .child(sidebar_nav(self, window, cx))
-                    .child(content_area(
-                        content,
-                        active_title,
-                        active,
-                        self.active_tab,
-                        cx,
-                    )),
-            )
+            .child(header(self.nav_open, is_narrow, window, cx))
+            .child(top_tabs(self, is_narrow, cx))
+            .child(body)
             .child(
                 StatusBar::new()
                     .left(vec![StatusBarItem::new(render_mode).id("mode")])
@@ -386,7 +430,12 @@ fn root_overlay_layer(
 }
 
 /// 顶栏：品牌、原型标记、主题切换。
-fn header(_window: &mut Window, cx: &mut Context<DocsApp>) -> impl IntoElement {
+fn header(
+    nav_open: bool,
+    is_narrow: bool,
+    _window: &mut Window,
+    cx: &mut Context<DocsApp>,
+) -> impl IntoElement {
     let border = cx.theme().border;
     let is_dark = cx.theme().is_dark();
     let actions = h_flex().items_center().gap(px(8.0));
@@ -395,7 +444,7 @@ fn header(_window: &mut Window, cx: &mut Context<DocsApp>) -> impl IntoElement {
         Button::new("docs-markdown-book")
             .ghost()
             .small()
-            .label("Markdown 文档")
+            .label(if is_narrow { "MD" } else { "Markdown 文档" })
             .on_click(cx.listener(|_, _, _, _| {
                 if let Some(window) = web_sys::window() {
                     let _ = window.location().set_href("/rgpui/book/");
@@ -417,36 +466,48 @@ fn header(_window: &mut Window, cx: &mut Context<DocsApp>) -> impl IntoElement {
             })),
     );
 
+    let mut left = h_flex().items_center().gap(px(10.0));
+    if is_narrow {
+        left = left.child(
+            Button::new("docs-nav-toggle")
+                .ghost()
+                .small()
+                .label(if nav_open { "关闭" } else { "目录" })
+                .on_click(cx.listener(|this: &mut DocsApp, _, _, cx| {
+                    this.nav_open = !this.nav_open;
+                    cx.notify();
+                })),
+        );
+    }
+    left = left.child(div().text_size(px(18.0)).child("rgpui docs"));
+    if !is_narrow {
+        left = left.child(
+            div()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(cx.theme().muted)
+                .text_size(px(11.0))
+                .text_color(cx.theme().muted_foreground)
+                .child("WASM 原型"),
+        );
+    }
+
     h_flex()
         .id("rgpui-docs-header")
         .h(px(56.0))
-        .px(px(18.0))
+        .px(if is_narrow { px(12.0) } else { px(18.0) })
         .items_center()
         .justify_between()
         .border_b(px(1.0))
         .border_color(border)
-        .child(
-            h_flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(div().text_size(px(18.0)).child("rgpui docs"))
-                .child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(cx.theme().muted)
-                        .text_size(px(11.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .child("WASM 原型"),
-                ),
-        )
+        .child(left)
         .child(actions)
 }
 
 /// 顶层横向 tab：文档 / 基础组件 / 扩展组件 / 常用功能。
 /// 用 rgpui 自己的 TabBar 渲染，既是导航也是组件示例。
-fn top_tabs(this: &mut DocsApp, cx: &mut Context<DocsApp>) -> impl IntoElement {
+fn top_tabs(this: &mut DocsApp, is_narrow: bool, cx: &mut Context<DocsApp>) -> impl IntoElement {
     let mut bar = TabBar::new("docs-top-tabs")
         .selected_index(this.active_tab)
         .with_variant(TabVariant::Underline)
@@ -469,15 +530,17 @@ fn top_tabs(this: &mut DocsApp, cx: &mut Context<DocsApp>) -> impl IntoElement {
 
     div()
         .id("rgpui-docs-top-tabs-wrap")
-        .px(px(18.0))
+        .px(if is_narrow { px(8.0) } else { px(18.0) })
         .border_b(px(1.0))
         .border_color(cx.theme().border)
+        .overflow_x_scroll()
         .child(bar)
 }
 
 /// 左侧目录：只显示当前顶层 tab 关联的分类与页面。
 fn sidebar_nav(
     this: &mut DocsApp,
+    is_narrow: bool,
     _window: &mut Window,
     cx: &mut Context<DocsApp>,
 ) -> impl IntoElement {
@@ -492,10 +555,12 @@ fn sidebar_nav(
 
     let mut nav = v_flex()
         .id("rgpui-docs-nav")
-        .w(px(250.0))
+        .w(if is_narrow { px(300.0) } else { px(250.0) })
+        .max_w_full()
         .flex_shrink_0()
-        .border_r(px(1.0))
-        .border_color(border)
+        .when(!is_narrow, |this| {
+            this.border_r(px(1.0)).border_color(border)
+        })
         .p(px(10.0))
         .gap(px(2.0))
         .track_scroll(&this.nav_scroll)
@@ -522,6 +587,7 @@ fn sidebar_nav(
             let on_click = cx.listener(
                 move |this: &mut DocsApp, _: &rgpui::ClickEvent, window, cx| {
                     this.active = (section_ix, page_ix);
+                    this.nav_open = false;
                     window.refresh();
                     cx.notify();
                 },
@@ -554,6 +620,7 @@ fn content_area(
     active_title: &'static str,
     active: (usize, usize),
     active_tab: usize,
+    is_narrow: bool,
     cx: &mut Context<DocsApp>,
 ) -> impl IntoElement {
     let border = cx.theme().border;
@@ -568,7 +635,7 @@ fn content_area(
         .min_w_0()
         .min_h_0()
         .overflow_y_scroll()
-        .p(px(24.0))
+        .p(if is_narrow { px(12.0) } else { px(24.0) })
         .gap(px(16.0))
         .child(
             div()
@@ -585,6 +652,7 @@ fn content_area(
             this.child(
                 div()
                     .id(format!("rgpui-docs-view-{section_ix}-{page_ix}"))
+                    .min_w_0()
                     .child(view),
             )
         })

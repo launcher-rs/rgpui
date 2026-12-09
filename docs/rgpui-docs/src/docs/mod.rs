@@ -12,6 +12,23 @@ mod more_pages;
 mod pages;
 
 use rgpui::{AnyView, App, AppContext as _, Window};
+use std::cell::Cell;
+
+thread_local! {
+    /// 当前帧是否为窄屏布局。由根视图每帧更新，供页面骨架收紧页签尺寸。
+    /// 文档站只有一个渲染线程，按帧覆盖即可，不需要跨线程同步。
+    static NARROW_LAYOUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 根视图在渲染时更新窄屏标志。
+pub fn set_narrow_layout(narrow: bool) {
+    NARROW_LAYOUT.with(|cell| cell.set(narrow));
+}
+
+/// 页面骨架读取当前帧的窄屏标志。
+pub(super) fn is_narrow_layout() -> bool {
+    NARROW_LAYOUT.with(|cell| cell.get())
+}
 
 /// 单个文档页面。
 pub struct Page {

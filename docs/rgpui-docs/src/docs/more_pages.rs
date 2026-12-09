@@ -112,18 +112,21 @@ impl Render for EnhancedInputPage {
 
         let demo = match self.variant {
             0 => v_flex()
-                .w(px(360.0))
+                .w_full()
+                .max_w(px(360.0))
                 .child(OTPInput::new(&self.otp).size(OTPInputSize::Md))
                 .into_any_element(),
             1 => v_flex()
-                .w(px(420.0))
+                .w_full()
+                .max_w(px(420.0))
                 .child(
                     TagInput::new(self.tags.clone())
                         .suggestions(vec!["动画", "图表", "手势", "特效"]),
                 )
                 .into_any_element(),
             _ => v_flex()
-                .w(px(280.0))
+                .w_full()
+                .max_w(px(280.0))
                 .child(HotkeyInput::new(self.hotkey.clone()))
                 .into_any_element(),
         };
@@ -196,7 +199,8 @@ impl Render for DateColorPage {
                 .into_any_element()
         } else {
             v_flex()
-                .w(px(300.0))
+                .w_full()
+                .max_w(px(300.0))
                 .child(self.color.clone())
                 .into_any_element()
         };
@@ -238,7 +242,8 @@ impl Render for SearchPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let demo = v_flex()
-            .w(px(520.0))
+            .w_full()
+            .max_w(px(520.0))
             .gap(px(8.0))
             .child(self.search.clone())
             .into_any_element();

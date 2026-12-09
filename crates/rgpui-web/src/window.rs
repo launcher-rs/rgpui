@@ -244,26 +244,39 @@ impl WebWindow {
             let dpr = inner.browser_window.device_pixel_ratio();
             let dpr_f32 = dpr as f32;
 
-            let (physical_width, physical_height, logical_width, logical_height) =
-                if inner.has_device_pixel_support {
-                    let size: web_sys::ResizeObserverSize = entry
-                        .device_pixel_content_box_size()
-                        .get(0)
-                        .unchecked_into();
-                    let pw = size.inline_size() as u32;
-                    let ph = size.block_size() as u32;
-                    let lw = pw as f64 / dpr;
-                    let lh = ph as f64 / dpr;
-                    (pw, ph, lw as f32, lh as f32)
+            // contentRect 始终是 CSS 像素，是逻辑尺寸唯一可信的来源。
+            // 注意：Chrome 设备模拟器会提高 devicePixelRatio，却不会同步放大
+            // devicePixelContentBoxSize（它仍返回 CSS 尺寸）。若直接拿后者除以 DPR，
+            // 逻辑视口会被缩小 DPR 倍，表现为内容只占屏幕左上角一小块、字体放大、
+            // 状态栏跑到页面中部。
+            let rect = entry.content_rect();
+            let css_width = rect.width() as f32;
+            let css_height = rect.height() as f32;
+            let expected_physical = (
+                (css_width as f64 * dpr).round() as u32,
+                (css_height as f64 * dpr).round() as u32,
+            );
+
+            let (physical_width, physical_height) = if inner.has_device_pixel_support {
+                let size: web_sys::ResizeObserverSize = entry
+                    .device_pixel_content_box_size()
+                    .get(0)
+                    .unchecked_into();
+                let pw = size.inline_size() as u32;
+                let ph = size.block_size() as u32;
+                // 只有 devicePixelContentBoxSize 确实约等于 CSS×DPR 时才采信它
+                // （真实高 DPI 屏幕上它给出精确整数物理像素）；否则回退到 CSS×DPR。
+                let close = |v: u32, e: u32| v.abs_diff(e) <= 1;
+                if close(pw, expected_physical.0) && close(ph, expected_physical.1) {
+                    (pw, ph)
                 } else {
-                    // Safari 回退：使用 contentRect（始终是 CSS 像素）。
-                    let rect = entry.content_rect();
-                    let lw = rect.width() as f32;
-                    let lh = rect.height() as f32;
-                    let pw = (lw as f64 * dpr).round() as u32;
-                    let ph = (lh as f64 * dpr).round() as u32;
-                    (pw, ph, lw, lh)
-                };
+                    expected_physical
+                }
+            } else {
+                expected_physical
+            };
+            // 逻辑尺寸恒等于 CSS 像素，不随 DPR 缩放。
+            let (logical_width, logical_height) = (css_width, css_height);
 
             let scale_changed = inner.notify_scale.replace(false);
             let prev = inner.last_physical_size.get();
