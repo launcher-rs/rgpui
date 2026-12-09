@@ -216,6 +216,62 @@ impl Render for HelloMobile {
                 ),
             )
             .child(
+                div().flex().flex_row().gap_2().child(
+                    div()
+                        .id("save-file-button")
+                        .role(Role::Button)
+                        .aria_label("保存文件到本地")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(12.0))
+                        .h(px(40.0))
+                        .rounded_lg()
+                        .bg(rgb(0x6366f1))
+                        .text_color(rgb(0xffffff))
+                        .child("存文件")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            // SAF 验收：Android 走 `ACTION_CREATE_DOCUMENT`，用户选位置后
+                            // 由 `commit()` 把临时文件写进 `content://` URI；桌面走原生对话框。
+                            let rx = cx.prompt_for_new_path(
+                                &std::env::temp_dir(),
+                                Some("rgpui-saf-probe.txt"),
+                            );
+                            cx.spawn(|_this, cx: &mut rgpui::AsyncApp| {
+                                let cx = cx.clone();
+                                async move {
+                                    match rx.await {
+                                        Ok(Ok(Some(target))) => {
+                                            let body = b"rgpui mobile SAF probe\n".to_vec();
+                                            let shown = target.path().display().to_string();
+                                            match cx.write_file(target.path(), body).await {
+                                                Ok(Ok(())) => match target.commit() {
+                                                    Ok(()) => {
+                                                        log::info!("SAF 保存成功: {shown}")
+                                                    }
+                                                    Err(error) => {
+                                                        log::warn!("SAF commit 失败: {error}")
+                                                    }
+                                                },
+                                                Ok(Err(error)) => {
+                                                    log::warn!("SAF 写临时文件失败: {error}")
+                                                }
+                                                Err(error) => {
+                                                    log::warn!("SAF 写文件通道失败: {error}")
+                                                }
+                                            }
+                                        }
+                                        Ok(Ok(None)) => log::info!("SAF 保存已取消"),
+                                        Ok(Err(error)) => log::warn!("SAF 保存失败: {error}"),
+                                        Err(error) => log::warn!("SAF 保存通道失败: {error}"),
+                                    }
+                                }
+                            })
+                            .detach();
+                        })),
+                ),
+            )
+            .child(
                 div()
                     .id("tap-target")
                     .role(Role::Button)

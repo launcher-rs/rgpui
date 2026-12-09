@@ -435,6 +435,20 @@ impl Platform for SharedPlatform {
         self.inner.show_notification(title, body)
     }
 
+    /// 转发权限查询。
+    ///
+    /// 必须显式转发：`Platform` 的默认实现是 [`PermissionStatus::Unavailable`]，
+    /// 漏掉这一层的话，应用侧拿到的永远是「系统没有这个概念」——真机上表现为
+    /// 「通知能发出去，但 `check_permission(Notification)` 说 Unavailable」。
+    fn check_permission(&self, kind: PermissionType) -> PermissionStatus {
+        <AndroidPlatform as Platform>::check_permission(&self.inner, kind)
+    }
+
+    /// 转发权限请求（同上，默认实现是空操作）。
+    fn request_permission(&self, kind: PermissionType) {
+        <AndroidPlatform as Platform>::request_permission(&self.inner, kind)
+    }
+
     fn register_url_scheme(&self, url: &str) -> Task<anyhow::Result<()>> {
         self.inner.register_url_scheme(url)
     }
