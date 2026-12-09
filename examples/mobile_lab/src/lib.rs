@@ -993,7 +993,7 @@ impl MobileLab {
                         .child(action_button("net-read-clipboard", "读剪贴板", rgb(0x334155), cx.listener(|this, _, _, cx| {
                             match cx.read_from_clipboard() {
                                 Some(item) => {
-                                    let text = item.text().unwrap_or_default().to_string();
+                                    let text = item.text().unwrap_or_default();
                                     let preview: String = text.chars().take(120).collect();
                                     this.log(format!("剪贴板({} chars): {}", text.chars().count(), preview), cx);
                                 }

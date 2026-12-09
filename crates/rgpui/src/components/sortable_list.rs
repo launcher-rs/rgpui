@@ -3,6 +3,11 @@
 use crate::{prelude::FluentBuilder as _, *};
 use std::rc::Rc;
 
+/// 拖拽预览内容的构建器：接收被拖拽条目与其索引，返回要显示在光标处的元素。
+///
+/// 定位（相对光标的偏移）由框架负责，构建器只需返回预览内容本身。
+pub type DragPreviewBuilder<T> = dyn Fn(&T, usize, &mut Window, &mut App) -> AnyElement + 'static;
+
 /// 拖拽中的排序条目数据。
 #[derive(Clone)]
 pub struct SortableItemDrag {
@@ -10,39 +15,47 @@ pub struct SortableItemDrag {
     index: usize,
     /// 拖拽位置。
     position: Point<Pixels>,
+    /// 可选的自定义预览构建器；为空时使用内置的 "Moving..." 预览。
+    preview: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
 }
 
 impl std::fmt::Debug for SortableItemDrag {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SortableItemDrag")
             .field("index", &self.index)
+            .field("custom_preview", &self.preview.is_some())
             .finish()
     }
 }
 
 impl Render for SortableItemDrag {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div().pl(self.position.x).pt(self.position.y).child(
-            div()
-                .px(px(12.0))
-                .py(px(8.0))
-                .bg(theme.tokens.popover.opacity(0.95))
-                .border_1()
-                .border_color(theme.tokens.primary)
-                .rounded(theme.radius)
-                .shadow(vec![BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, 0.2),
-                    offset: point(px(0.0), px(4.0)),
-                    blur_radius: px(8.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }])
-                .text_size(px(14.0))
-                .text_color(theme.tokens.foreground)
-                .font_family(theme.font_family.clone())
-                .child("Moving..."),
-        )
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.preview {
+            Some(build) => build(window, cx),
+            None => {
+                let theme = cx.theme();
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .bg(theme.tokens.popover.opacity(0.95))
+                    .border_1()
+                    .border_color(theme.tokens.primary)
+                    .rounded(theme.radius)
+                    .shadow(vec![BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, 0.2),
+                        offset: point(px(0.0), px(4.0)),
+                        blur_radius: px(8.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                    .text_size(px(14.0))
+                    .text_color(theme.tokens.foreground)
+                    .font_family(theme.font_family.clone())
+                    .child("Moving...")
+                    .into_any_element()
+            }
+        };
+        div().pl(self.position.x).pt(self.position.y).child(content)
     }
 }
 
@@ -94,6 +107,8 @@ pub struct SortableList<T: Clone + 'static> {
     state: Entity<SortableListState<T>>,
     /// 条目渲染器（条目、索引、是否正在拖拽）。
     item_renderer: Rc<dyn Fn(&T, usize, bool) -> AnyElement>,
+    /// 自定义拖拽预览构建器；为空时使用内置预览。
+    drag_preview: Option<Rc<DragPreviewBuilder<T>>>,
     /// 重排完成回调。
     on_reorder: Option<Rc<dyn Fn(Vec<T>, &mut Window, &mut App)>>,
     /// 排列方向。
@@ -113,11 +128,24 @@ impl<T: Clone + 'static> SortableList<T> {
         Self {
             state,
             item_renderer: Rc::new(renderer),
+            drag_preview: None,
             on_reorder: None,
             direction: Axis::Vertical,
             gap: px(4.0),
             style: StyleRefinement::default(),
         }
+    }
+
+    /// 设置自定义拖拽预览。
+    ///
+    /// 回调接收被拖拽的条目与索引，返回显示在光标处的元素；定位由框架负责。
+    /// 不调用时保留内置的 "Moving..." 预览。
+    pub fn drag_preview(
+        mut self,
+        build: impl Fn(&T, usize, &mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        self.drag_preview = Some(Rc::new(build));
+        self
     }
 
     /// 设置重排完成回调。
@@ -170,6 +198,13 @@ impl<T: Clone + 'static> RenderOnce for SortableList<T> {
             let on_reorder = self.on_reorder.clone();
             let state_drag = self.state.clone();
 
+            // 捕获当前条目与索引，生成只依赖 Window/App 的预览构建器。
+            let preview = self.drag_preview.clone().map(|build| {
+                let item = item.clone();
+                Rc::new(move |window: &mut Window, cx: &mut App| build(&item, idx, window, cx))
+                    as Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>
+            });
+
             let item_el = div()
                 .id(ElementId::Name(format!("sortable-item-{}", idx).into()))
                 .child(rendered)
@@ -177,6 +212,7 @@ impl<T: Clone + 'static> RenderOnce for SortableList<T> {
                     SortableItemDrag {
                         index: idx,
                         position: Point::default(),
+                        preview: preview.clone(),
                     },
                     move |data: &SortableItemDrag, pos, _window, cx| {
                         state_drag.update(cx, |s, _| {
@@ -185,6 +221,7 @@ impl<T: Clone + 'static> RenderOnce for SortableList<T> {
                         cx.new(|_| SortableItemDrag {
                             index: data.index,
                             position: pos,
+                            preview: data.preview.clone(),
                         })
                     },
                 )
@@ -233,5 +270,35 @@ impl<T: Clone + 'static> RenderOnce for SortableList<T> {
             this.style().refine(&user_style);
             this
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SortableItemDrag, SortableList, SortableListState};
+    use crate::{AppContext, IntoElement, ParentElement, TestAppContext, div};
+
+    #[rgpui::test]
+    fn drag_preview_can_be_customized(cx: &mut TestAppContext) {
+        let state = cx.new(|_| SortableListState::new(vec!["a", "b"]));
+        let list = SortableList::new(state.clone(), |item: &&str, _, _| {
+            div().child(*item).into_any_element()
+        });
+        assert!(list.drag_preview.is_none(), "默认无自定义预览");
+
+        let list = list.drag_preview(|item: &&str, _, _, _| {
+            div().child(format!("Dragging {item}")).into_any_element()
+        });
+        assert!(list.drag_preview.is_some(), "设置后应保存预览构建器");
+    }
+
+    #[rgpui::test]
+    fn default_drag_payload_has_no_custom_preview(_cx: &mut TestAppContext) {
+        let drag = SortableItemDrag {
+            index: 0,
+            position: crate::Point::default(),
+            preview: None,
+        };
+        assert!(!format!("{drag:?}").contains("custom_preview: true"));
     }
 }
