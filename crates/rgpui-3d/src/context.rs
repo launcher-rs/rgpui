@@ -146,6 +146,9 @@ pub struct Scenix3D {
     cached_local_trs_base: Vec<([f32; 3], [f32; 4], [f32; 3])>,
     cached_global_mats: Vec<scenekit::Mat4>,
     cached_bone_data: Vec<f32>,
+    /// 蒙皮网格的应用层模型矩阵（glTF 规范下蒙皮忽略节点变换，
+    /// 朝向/挤压由调用方经此矩阵施加），只影响蒙皮绘制。
+    skinned_model: scenekit::Mat4,
 
     // 多层动画与 cross-fade
     anim_layers: Vec<AnimLayer>,
@@ -782,6 +785,7 @@ impl Scenix3D {
             cached_local_trs_base: Vec::new(),
             cached_global_mats: Vec::new(),
             cached_bone_data: Vec::new(),
+            skinned_model: mat4_identity(),
             anim_layers: Vec::new(),
             anim_fade: None,
             joint_overrides: Vec::new(),
@@ -2332,6 +2336,21 @@ impl Scenix3D {
             None
         }
     }
+    /// 蒙皮网格的应用层模型矩阵：朝向（绕 Y）、倾斜（绕 Z）与挤压（Y 轴，
+    /// XZ 反比增宽）。glTF 规范要求蒙皮网格忽略场景节点变换，因此整体变换
+    /// 必须走这里；只作用于蒙皮绘制，非蒙皮节点仍由节点变换驱动。
+    pub fn set_skinned_model_transform(&mut self, yaw: f32, tilt: f32, squash: f32) {
+        let squash = squash.clamp(0.6, 1.35);
+        let widen = 1.0 / squash.sqrt();
+        let rotation = scenekit::Quat::from_axis_angle(scenekit::Vec3::Z, tilt)
+            .mul_quat(scenekit::Quat::from_axis_angle(scenekit::Vec3::Y, yaw));
+        self.skinned_model = trs_to_mat4(
+            [0.0, 0.0, 0.0],
+            [rotation.x, rotation.y, rotation.z, rotation.w],
+            [widen, squash, widen],
+        );
+    }
+
     /// 获取关节的世界位置
     pub fn joint_world_position(&self, index: usize) -> Option<scenekit::Vec3> {
         self.joint_world_matrix(index)
@@ -2805,10 +2824,11 @@ impl Scenix3D {
             let mut bone_offset = 0u32;
             // 蒙皮网格遵循 glTF 规范：忽略节点自身变换，由关节世界矩阵承担；
             // morph-only 网格（没有 JOINTS/WEIGHTS）仍需节点世界矩阵。
+            // 应用层整体形变（朝向/挤压）经 `skinned_model` 施加。
             let world = if let Some(&skin_index) = self.mesh_to_skin.get(&draw.mesh_id) {
                 flags |= SKIN_FLAG_JOINTS;
                 bone_offset = skin_offsets.get(skin_index).copied().unwrap_or(0);
-                mat4_to_array(mat4_identity())
+                mat4_to_array(self.skinned_model)
             } else if let Some(&node_idx) = self.mesh_to_node.get(&draw.mesh_id) {
                 if node_idx < self.cached_global_mats.len() {
                     mat4_to_array(self.cached_global_mats[node_idx])
