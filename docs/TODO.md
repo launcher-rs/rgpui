@@ -57,7 +57,7 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion 已落地，C16 的 controlled Sortable / LevelMeter / Knob / Fader / Mixer 已落地，C8 及两者的其余候选因基础设施已具备或待实际需求立项，保留候选。
+原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion / Settings 已落地，C16 的 controlled Sortable / LevelMeter / Knob / Fader / Mixer 已落地，C8 及两者的其余候选因基础设施已具备或待实际需求立项，保留候选。
 
 ### 新增候选（2026-12-10）
 
@@ -77,7 +77,7 @@
 | C12 | cached view 的 a11y 丢失与 deferred 旧帧 range 复用 | cached view / a11y / Scene replay | P2 | ✅* |
 | C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ✅ |
 | C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
-| C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ◐（Stepper ✅ / LiveRegion ✅ / 其余候选） |
+| C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ◐（Stepper ✅ / LiveRegion ✅ / Settings ✅ / 其余候选） |
 | C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ◐（controlled Sortable ✅ / LevelMeter ✅ / Knob ✅ / Fader ✅ / Mixer ✅ / Blocks 候选） |
 
 说明：
@@ -134,8 +134,12 @@
   覆盖增减钳制、边界、禁用与键盘路径。`LiveRegion` 也已实现：`LiveRegionState` 持有消息与
   紧急程度，稳定节点 ID 原地上更新；礼貌模式为 `Status`/`Polite`，紧急模式为 `Alert`/`Assertive`，
   默认视觉隐藏但仍进无障碍树，`visible(true)` 可显示。2 条测试直接检查无障碍树里的角色、
-  `aria-live` 与标签。其余通用 `Settings` 框架、`Speech` 输入、独立 `TouchSelection` 仍为候选，
-  等实际需求再立项。
+  `aria-live` 与标签。`Settings` 骨架也已实现：`SettingsList`（竖排分区 + 可选 `max_width`）→
+  `SettingsSection`（卡片：标题、说明、行、脚注，行间自动加 1px 分隔线，`Group` + 标题作
+  `aria_label`）→ `SettingsRow`（左侧标题/说明 + 右侧控件；可整行点击的跳转类设置项会成为
+  Tab 停靠点，支持 Enter/Space 与 `Click` 无障碍动作，禁用时变灰且不响应点击/键盘）。
+  5 条测试覆盖无障碍标签与说明、控件排在标题右侧、点击与回车回调、禁用行不响应、`max_width` 生效。
+  其余 `Speech` 输入、独立 `TouchSelection` 仍为候选，等实际需求再立项。
 - C16：controlled `Sortable` 已在 `SortableListState::controlled(true)` + `on_move_request` 落地：
   拖拽与 Alt+方向键只发 `from/to`，由父组件决定是否应用新顺序；非受控模式保持原语义。
   键盘重排通过 `keyboard_reorder(true)` 开启，条目是 Tab 停靠点并带 `ListItem` 角色与可配置
@@ -160,6 +164,7 @@
 `cargo test -p rgpui --lib window::tests`、`cargo test -p rgpui --lib components::stepper`、`cargo test -p rgpui --lib components::live_region`、
 `cargo test -p rgpui --lib components::sortable_list`、`cargo test -p rgpui --lib components::level_meter`、`cargo test -p rgpui --lib components::knob`、
 `cargo test -p rgpui --lib components::fader`、`cargo test -p rgpui --lib components::mixer`、
+`cargo test -p rgpui --lib components::settings`、
 `cargo test -p rgpui-windows --lib -- --test-threads=1`、
 `cargo test -p rgpui-android --lib`、`cargo ndk -t arm64-v8a -P 28 check -p rgpui-android`、
 Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并行执行时，剪贴板用例偶发受

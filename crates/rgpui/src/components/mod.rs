@@ -77,6 +77,7 @@ pub mod ripple;
 pub mod search_panel;
 pub mod segmented_nav;
 pub mod select;
+pub mod settings;
 #[cfg(feature = "effects")]
 pub mod shimmer;
 pub mod sidebar;
@@ -171,6 +172,7 @@ pub use ripple::*;
 pub use search_panel::*;
 pub use segmented_nav::*;
 pub use select::*;
+pub use settings::*;
 #[cfg(feature = "effects")]
 pub use shimmer::*;
 pub use sidebar::*;
