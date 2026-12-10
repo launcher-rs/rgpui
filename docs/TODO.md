@@ -57,7 +57,7 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C8/C15/C16 因基础设施已具备或待实际需求立项，保留候选。
+原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper 已落地，C8/C16 及 C15 的其余候选因基础设施已具备或待实际需求立项，保留候选。
 
 ### 新增候选（2026-12-10）
 
@@ -77,7 +77,7 @@
 | C12 | cached view 的 a11y 丢失与 deferred 旧帧 range 复用 | cached view / a11y / Scene replay | P2 | ✅* |
 | C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ✅ |
 | C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
-| C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ⬜ |
+| C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ◐（Stepper ✅ / 其余候选） |
 | C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ⬜ |
 
 说明：
@@ -128,13 +128,17 @@
 - C14：核心 `PlatformWindow::request_attention` / `Window::request_attention` 通用 API 已就位；
   X11（`WM_HINTS` urgency）、macOS（`NSApplication.requestUserAttention`）此前已实现，本轮补齐
   Windows（`FlashWindowEx` 闪烁一次，已激活时跳过）；Wayland 无对应协议走默认空操作。
-- C15：候选组件：`Stepper`、`LiveRegion`、通用 `Settings` 框架、`Speech` 输入、独立
-  `TouchSelection`。先记为候选，等实际需求再立项。
+- C15：`Stepper` 已实现：无状态值由父持有，`on_change` 回传按 `step` 增减并钳制到 `[min, max]`
+  的结果；带 `SpinButton` 角色、`aria_label`、`aria_disabled`，两个按钮各自是 Tab 停靠点，
+  可用 Enter/Space 激活，边界与禁用时点击/键盘均不触发回调。`components/stepper.rs` 5 条测试
+  覆盖增减钳制、边界、禁用与键盘路径。其余 `LiveRegion`、通用 `Settings` 框架、`Speech` 输入、
+  独立 `TouchSelection` 仍为候选，等实际需求再立项。
 - C16：候选组件/组合：controlled `Sortable`、音频组件（level meter / knob / fader / mixer）、
   Blocks 区块组合。等实际需求再立项。
 
 本轮验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
-`cargo test -p rgpui --lib window::tests`、`cargo test -p rgpui-windows --lib -- --test-threads=1`、
+`cargo test -p rgpui --lib window::tests`、`cargo test -p rgpui --lib components::stepper`、
+`cargo test -p rgpui-windows --lib -- --test-threads=1`、
 `cargo test -p rgpui-android --lib`、`cargo ndk -t arm64-v8a -P 28 check -p rgpui-android`、
 Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并行执行时，剪贴板用例偶发受
 当前环境剪贴板归属影响；串行执行 31/31 通过。Linux 单测由 CI Ubuntu job 编译。
