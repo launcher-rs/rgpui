@@ -284,7 +284,6 @@ smol_str = "0.3.7"
 async-channel.workspace = true
 
 bytes.workspace = true
-dunce.workspace = true
 crossbeam-channel.workspace = true
 futures-lite.workspace = true
 globset.workspace = true
@@ -388,9 +387,6 @@ mach2.workspace = true
 #TODO: replace with "objc2"
 metal.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
-pathfinder_geometry.workspace = true
-
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))'.dependencies]
 scap = { workspace = true, optional = true }
 
@@ -400,6 +396,9 @@ scap = { workspace = true, optional = true }
 # 仅保留本 crate 实际引用的命名空间（HWND/互斥体/进程状态），其余走 workspace 特性表统一提供。
 windows = { workspace=true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Memory"] }
 tendril = "0.5.1"
+# `util::paths::SanitizedPath` 只在 Windows 上需要去掉 `\\?\` 前缀，其他平台是空操作。
+# 放在全局依赖里会让 Linux/macOS 的构建解析并编译一个用不到的 crate。
+dunce.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 command-fds = "0.3.3"

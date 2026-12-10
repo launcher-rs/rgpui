@@ -158,7 +158,7 @@ fn single_edge(edge: Anchor) -> Option<Anchor> {
 /// 漏掉换算时 2x 缩放下 400×300 的最小尺寸会被写成 200×150。
 fn size_hint_pixels(size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
     let size = size.to_device_pixels(scale_factor);
-    (f32::from(size.width) as i32, f32::from(size.height) as i32)
+    (i32::from(size.width), i32::from(size.height))
 }
 
 /// 算出 EWMH `_NET_WM_STRUT_PARTIAL` 的 12 个值，顺序为 left、right、top、bottom、
