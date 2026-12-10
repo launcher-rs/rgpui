@@ -217,6 +217,7 @@ fn validate_project(
         "android/app/src/main/java/launcher/rgpui/RgpuiPermissions.java",
         "android/app/src/main/java/launcher/rgpui/RgpuiPermissionActivity.java",
         "android/app/src/main/java/launcher/rgpui/RgpuiNotifications.java",
+        "android/app/src/main/java/launcher/rgpui/RgpuiPlatformViews.java",
     ] {
         if !dir.join(java).exists() {
             errors.push(format!("缺 Java 桥接文件：{java}"));
@@ -626,6 +627,7 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
     "launcher/rgpui/RgpuiMediaSession.java",
     "launcher/rgpui/RgpuiMicrophone.java",
     "launcher/rgpui/RgpuiNotifications.java",
+    "launcher/rgpui/RgpuiPlatformViews.java",
     "launcher/rgpui/RgpuiPathPicker.java",
     "launcher/rgpui/RgpuiPermissionActivity.java",
     "launcher/rgpui/RgpuiPermissions.java",

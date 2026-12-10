@@ -18,6 +18,9 @@ pub mod keyboard;
 pub mod permissions;
 pub mod platform;
 pub mod platform_view;
+/// Android PlatformView 真机合成（JNI + 独立 PopupWindow；仅真机编译）。
+#[cfg(target_os = "android")]
+pub mod platform_view_android;
 pub mod window;
 
 /// 帧节拍（`frame_source` 的平台无关内核；仅 Android 库与主机单测编译）。

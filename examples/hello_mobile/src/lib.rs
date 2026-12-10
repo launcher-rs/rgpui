@@ -10,6 +10,12 @@ use rgpui::{
 };
 use rgpui_platform::target_platform;
 
+/// PlatformView 句柄：真机是 Android 原生 View，桌面只留空占位保持同一套 UI。
+#[cfg(target_os = "android")]
+type NativeViewHandle = rgpui_android::platform_view::PlatformViewHandle;
+#[cfg(not(target_os = "android"))]
+type NativeViewHandle = ();
+
 /// 移动端冒烟视图：展示当前平台 + 点按计数（顺带验证触摸→点击）+
 /// 电池状态（M3-7 系统 API 示例：点击时短振并刷新电量）+
 /// 输入框（M3-2 输入法 testbed：拼音组词真机可 typing）。
@@ -18,6 +24,8 @@ pub struct HelloMobile {
     taps: u32,
     /// 输入法 testbed 输入框。
     input: Entity<InputState>,
+    /// PlatformView 句柄（drop 即移除原生 View）。
+    native_view: Option<NativeViewHandle>,
 }
 
 /// 热更新自检标记：改这个常量再保存，界面上的数字应立即跟着变。
@@ -47,7 +55,11 @@ impl Render for HelloMobile {
             .text_color(rgb(0xffffff))
             .child(div().text_3xl().child(format!("Hello, {platform}!")))
             .child(div().text_lg().child(subtitle))
-            .child(div().text_sm().child(format!("热更新自检标记：{BUILD_STAMP}")))
+            .child(
+                div()
+                    .text_sm()
+                    .child(format!("热更新自检标记：{BUILD_STAMP}")),
+            )
             .child(div().text_xl().child(format!("触摸 / 点击次数: {taps}")))
             .child(div().text_lg().child(battery_line(&cx.battery_status())))
             .child(
@@ -273,6 +285,29 @@ impl Render for HelloMobile {
             )
             .child(
                 div()
+                    .id("platform-view-button")
+                    .role(Role::Button)
+                    .aria_label("挂载或移除原生 View")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(12.0))
+                    .h(px(40.0))
+                    .rounded_lg()
+                    .bg(rgb(0x0ea5e9))
+                    .text_color(rgb(0xffffff))
+                    .child(if self.native_view.is_some() {
+                        "移除原生 View"
+                    } else {
+                        "挂载原生 View"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        toggle_native_view(this);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
                     .id("tap-target")
                     .role(Role::Button)
                     .aria_label("点我（计数并振动）")
@@ -321,7 +356,11 @@ fn battery_line(battery: &BatteryStatus) -> String {
 pub fn open_main_window(cx: &mut App) {
     cx.open_window(rgpui::WindowOptions::default(), |window, cx| {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("在此输入（拼音可组词）"));
-        cx.new(|_cx| HelloMobile { taps: 0, input })
+        cx.new(|_cx| HelloMobile {
+            taps: 0,
+            input,
+            native_view: None,
+        })
     })
     .expect("打开主窗口失败");
     cx.activate(true);
@@ -331,6 +370,48 @@ pub fn open_main_window(cx: &mut App) {
 fn show_keyboard() {
     #[cfg(target_os = "android")]
     rgpui_android::show_keyboard();
+}
+
+/// 挂载 / 移除一个原生 TextView（A4 PlatformView 真机合成冒烟）。
+///
+/// 桌面端没有原生 View 宿主，只打日志，保持三端同一套 UI。
+fn toggle_native_view(this: &mut HelloMobile) {
+    #[cfg(target_os = "android")]
+    {
+        use rgpui_android::platform_view::{
+            PlatformViewBounds, PlatformViewParams, PlatformViewRegistry,
+        };
+        if let Some(handle) = this.native_view.take() {
+            log::info!("PlatformView 移除：{}", handle.id());
+            handle.dispose();
+            return;
+        }
+        let mut creation_params = std::collections::HashMap::new();
+        creation_params.insert("text".to_string(), "原生 View 已挂载\n点我试试".to_string());
+        match PlatformViewRegistry::global().create_view(
+            "text_view",
+            PlatformViewParams {
+                bounds: PlatformViewBounds {
+                    x: 20.0,
+                    y: 56.0,
+                    width: 170.0,
+                    height: 80.0,
+                },
+                creation_params,
+            },
+        ) {
+            Ok(handle) => {
+                log::info!("PlatformView 挂载成功：{}", handle.id());
+                this.native_view = Some(handle);
+            }
+            Err(error) => log::warn!("PlatformView 挂载失败：{error}"),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = this;
+        log::info!("PlatformView 仅 Android 真机可用（桌面空操作）");
+    }
 }
 
 // ── Android 入口 ─────────────────────────────────────────────────────────────

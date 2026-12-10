@@ -433,6 +433,8 @@ pub fn install_panic_hook() {
 pub fn init_platform(app: &AndroidApp) -> Arc<AndroidPlatform> {
     *ANDROID_APP.write() = Some(app.clone());
     log::info!("init_platform：AndroidApp 已存");
+    // 内置 text_view PlatformView 工厂（应用也可注册自己的类型）。
+    super::platform_view_android::register_default_factories();
     let platform = Arc::new(AndroidPlatform::new(false));
     log::info!("init_platform：AndroidPlatform 已建");
     let old = PLATFORM.write().replace(platform.clone());
@@ -782,6 +784,7 @@ fn process_input_events(app: &AndroidApp) {
     let Some(window) = platform.primary_window() else {
         return;
     };
+    let scale = window.scale_factor();
     let events = match app.input_events_iter() {
         Ok(iterator) => iterator,
         Err(error) => {
@@ -820,6 +823,20 @@ fn process_input_events(app: &AndroidApp) {
                             MotionAction::Cancel => ACTION_CANCEL,
                             _ => continue,
                         };
+                        // 命中原生 View 的触摸转给 View.dispatchTouchEvent，
+                        // 不再喂给 wgpu 场景（PlatformView 自己消费输入）。
+                        let logical_x = pointer.x() / scale;
+                        let logical_y = pointer.y() / scale;
+                        if super::platform_view::PlatformViewRegistry::global()
+                            .hit_test(logical_x, logical_y)
+                        {
+                            super::platform_view_android::dispatch_touch(
+                                touch_action,
+                                logical_x,
+                                logical_y,
+                            );
+                            continue;
+                        }
                         window.handle_touch(TouchPoint {
                             id: pointer.pointer_id(),
                             x: pointer.x(),
