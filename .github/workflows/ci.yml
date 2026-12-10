@@ -158,7 +158,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install Linux dependencies
+        # 与 check job 同一套镜像/超时加固：azure.archive.ubuntu.com 在托管 runner 上
+        # 经常不可达，裸 `apt-get update` 会无限重试到 job 超时。
         run: |
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            echo "http://archive.ubuntu.com/ubuntu/" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+          printf 'Acquire::ForceIPv4 "true";\nAcquire::http::Timeout "30";\nAcquire::Retries "5";\n' | sudo tee /etc/apt/apt.conf.d/99-github-runner >/dev/null
           sudo apt-get update
           sudo apt-get install -y \
             build-essential \
