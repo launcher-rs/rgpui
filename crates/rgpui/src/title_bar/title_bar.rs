@@ -222,7 +222,25 @@ impl RenderOnce for ControlIcon {
             .hover(|style| style.bg(hover_bg).text_color(hover_fg))
             .active(|style| style.bg(active_bg).text_color(hover_fg))
             .when(is_windows, |this| {
+                let icon = icon.clone();
+                let on_close_window = on_close_window.clone();
+                // Keep NC hit-test path as primary on Windows, but also handle client click as fallback.
+                // This covers rare cases where WM_NCHITTEST falls back to HTCLIENT during App borrow.
                 this.window_control_area(self.window_control_area())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        match icon {
+                            Self::Minimize => window.minimize_window(),
+                            Self::Restore | Self::Maximize => window.zoom_window(),
+                            Self::Close { .. } => {
+                                if let Some(f) = on_close_window.clone() {
+                                    f(&ClickEvent::default(), window, cx);
+                                } else {
+                                    window.remove_window();
+                                }
+                            }
+                        }
+                    })
             })
             .when(is_linux, |this| {
                 this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
