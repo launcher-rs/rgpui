@@ -78,7 +78,7 @@
 | C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ✅ |
 | C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
 | C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ◐（Stepper ✅ / LiveRegion ✅ / Settings ✅ / 其余候选） |
-| C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ◐（controlled Sortable ✅ / LevelMeter ✅ / Knob ✅ / Fader ✅ / Mixer ✅ / Blocks ✅） |
+| C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ✅（controlled Sortable / LevelMeter / Knob / Fader / Mixer / Blocks 全部落地） |
 
 说明：
 

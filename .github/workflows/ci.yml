@@ -192,6 +192,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Set up Gradle
+        # 缓存 Gradle 发行版与依赖，减少每次构建对 Maven Central 的请求量。
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Build Rust shared library via cargo-ndk
         # cargo-ndk 4.x 平台 flag 是大写 -P（小写会被当包名）。
         run: >
@@ -207,7 +211,21 @@ jobs:
 
       - name: Assemble debug APK
         working-directory: examples/hello_mobile/android
-        run: ./gradlew assembleDebug
+        # Maven Central 偶发 429 Too Many Requests，导致 :classpath 解析失败。
+        # Gradle 不会自动重试配置期的依赖解析，这里做三次退避重试；每次失败的
+        # 下载会留在缓存里，重试通常能接着往下走。
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew assembleDebug --no-daemon; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              break
+            fi
+            echo "Gradle 依赖解析失败（第 $attempt 次），60 秒后重试"
+            sleep 60
+          done
+          exit 1
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
