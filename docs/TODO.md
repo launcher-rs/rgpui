@@ -57,7 +57,68 @@
 
 ## 未完成项
 
-（无）
+原有 TODO 轮次无未完成项。以下为 2026-12-10 从 `temp/` 参考仓库最新提交中筛出的新增候选，
+按「可移植性 × 验证成本」排序；均为 ⬜，未开始。
+
+### 参考仓库借鉴项（2026-12-10）
+
+| ID | 事项 | 来源 | 本地对应 | 优先级 | 状态 |
+|---|---|---|---|---|---|
+| R1 | X11 `window_min_size` 转 device pixels | `temp/gpui` `94babd9d` | `crates/rgpui-linux/src/linux/x11/window.rs:997-1000` | P1 | ⬜ |
+| R2 | Windows 用真实 frame offset 定位窗口 | `temp/gpui` `ec1483c5` | `crates/rgpui-windows/src/window.rs:1718-1721,1734-1737` | P1 | ⬜ |
+| R3 | Wayland layer-shell 零尺寸按轴独立解析 | `temp/gpui` `06475145` | `crates/rgpui-linux/src/linux/wayland/window.rs:1297-1301` | P2 | ⬜ |
+| R4 | Android system chrome 切 UI 线程 + retry/resume rearm | `temp/gpui-mobile` `1e19318` | `crates/rgpui-android/src/bridge.rs:987` | P1 | ⬜ |
+| R5 | Android A11y 加固：root bounds / clients_changed / 异常详情 | `temp/gpui-mobile` `698c611` | `crates/rgpui-android/src/window.rs:1515+` | P2 | ⬜ |
+| R6 | `cmd/ctrl` 快捷键不切换键盘输入模态 | `temp/gpui-fast` `dfd80c5` | `crates/rgpui/src/window.rs:5881` | P2 | ⬜ |
+| R7 | 点击/释放不重绘全窗 | `temp/gpui-fast` `92f481f` | `crates/rgpui/src/elements/div.rs:2974+` | P3 | ⬜ |
+| R8 | headless 时释放 GPU context | `temp/gpui-fast` `c8053f9` | `rgpui scene` / GPU context 生命周期 | P3 | ⬜ |
+| R9 | DirectWrite 启动跳过系统字体同步刷新 | `gpui-fast` 已关闭 PR #194 / 上游已修 | `crates/rgpui-windows/src/direct_write.rs:232` | P1 | ⬜ |
+| R10 | 自定义标题栏 caption button 优先于顶部 resize band | `gpui-kit` issue #4598 | `crates/rgpui-windows/src/events.rs:1013-1086` | P1 | ⬜ |
+| R11 | `ListState` 高度提示 + Android list scroll layers/texture strips | `gpui-fast` 已关闭 PR #211/#215 | list / layers / wgpu | P3 | ⬜ |
+| R12 | cached view 的 a11y 丢失与 deferred 旧帧 range 复用 | `gpui-kit` issues #4335/#4350 | cached view / a11y / Scene replay | P2 | ⬜ |
+| R13 | 嵌套滚动的 cross-axis delta / axis lock | `gpui` issue #270 | `list` / `div` 滚动 | P2 | ⬜ |
+| R14 | `request_user_attention`（X11 urgency / Wayland activation / Windows flash） | `gpui` issue #264 | Platform trait + 三端实现 | P3 | ⬜ |
+| R15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `gpui-kit` 组件表 | `crates/rgpui/src/` | P3 | ⬜ |
+| R16 | 组件候选：controlled Sortable / 音频组件 / shadcn Blocks | `gpui-kit` issues #4508/#4445/#4419 | 组件库 | P3 | ⬜ |
+
+说明：
+
+- R1：X11 `WM_NORMAL_HINTS` 是 device pixels，`window_min_size` 是 logical pixels；scale=2 时本地会把
+  400×300 最小尺寸写成 200×150。官方改法是用 `to_device_pixels(scale_factor)`，并加 1/1.5/2 单测。
+- R2：本地仍把 frame 上下对半分；无标题栏会偏上约 4px，系统标题栏会偏下约 12px。官方用
+  `ClientToScreen(client_origin) - GetWindowRect(repeated)` 记录真实四边厚度，失败时回退对半分。
+- R3：本地 layer-shell configure 任一维为 0 就整体忽略；官方按轴独立解析，显式尺寸优先，0 才跟随
+  compositor；涉及 `crates/rgpui-linux/src/linux/wayland/window.rs` 的 `handle_layersurface_event`。
+- R4：`setSystemChrome` 是 View 操作，应在 Java UI 线程执行；本地仍从 native 线程直调 JNI，
+  同值缓存只是缓解。需先确认 `android-activity` 升级到 0.6.1+ 可用 `run_on_java_main_thread`。
+- R5：本地 A1 已真机可用；上游补充 Appium 所需的 root bounds、无 client 时停止建树、
+  pending exception 的 cause/suppressed 详情，属于加固项。
+- R6：`Window::dispatch_event` 当前任何 `KeyDown` 都切键盘模态；官方让 `cmd/ctrl` 保持原模态，
+  `shift/alt` / AltGr 仍算键盘输入，改动小、可加单测。
+- R7：官方方案依赖 `fast::retained::invalidate_retained_subtrees`，本地没有该基础设施，
+  先记为中期候选，不和 R6 一起做。
+- R8：供 `rgpui scene` 与无头渲染资源生命周期参考，先观察是否出现 device/driver 泄漏。
+- R9：`GetSystemFontCollection(false, ..., true)` 会强制 Font Cache 同步重扫；本地启动路径仍是
+  `true`（`direct_write.rs:232`），上游实测 207 字体族从 70ms 降到 1ms。改成 `false`，保留
+  `select_and_cache_font` miss 后用 `true` 重试的补偿路径。
+- R10：`handle_hit_test_msg` 已算出 `drag_area`（HTCLOSE/HTMAXBUTTON/HTMINBUTTON），但本地和
+  gpui-kit issue #4598 一样先返回 `in_resize_area`，顶部 2–6px 的关闭按钮点击被 HTTOP 抢走。
+  修法是 caption button 优先于 resize band；这是之前“关闭按钮首次点击偶发无响应”的同类根因。
+- R11：`gpui-fast` 的 Android scroll layers / texture strips PR 被关闭：维护者不接受默认全量开启，
+  测量显示低端 GLES 有收益、Vulkan 有回退，且仓库不做移动端。只借鉴 `ListState` 高度提示与
+  低端 GPU 测量方法，不照搬默认开关。
+- R12：两个缓存正确性 issue：cached view 命中缓存后可能丢 native a11y 子控件；`deferred(..)` 内
+  cached view 可能复用旧帧 prepaint/paint range 导致 Scene/LineLayoutCache panic。本地有 cached
+  view 后应补回归。
+- R13：gpui issue #270 指出水平 `div` 消费 x 后 `list` 仍吃残余 y；本地 `div` /
+  `virtual_list` 已有 `restrict_scroll_to_axis`，但普通 `list` 是否同样 latch 需实测。
+- R14：`request_user_attention` 目前只在 tray 侧间接用到 xdg activation，没有面向应用的通用 API；
+  可作为跨平台小能力补齐。
+- R15：对照 `gpui-kit`，本地大多已有对应物（Button/Checkbox/Slider/Table/Tree/Popover/Tooltip/
+  Chat 等）；明确缺的是 `Stepper`、`LiveRegion`、通用 `Settings` 框架、`Speech` 输入、
+  独立 `TouchSelection` 组件，先记候选，不急。
+- R16：`gpui-kit` 开放 issue 里的组件候选：controlled `Sortable`（#4508）、音频组件
+  level meter/knob/fader/mixer（#4445）、shadcn `Blocks` 区块（#4419）。等实际需求再立项。
 
 ## 已判定不做
 
