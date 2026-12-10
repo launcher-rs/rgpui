@@ -123,10 +123,11 @@ feature **统一**到一份并集，例如 `examples/image_showcase` 启用 `rgp
   版本分支完成后再开一个 PR 合入 main。
 - `gh pr create / merge --squash`；CI 全绿再合并；等 CI 时不要反复 push 刷运行。
 - CI（`.github/workflows/ci.yml`）：三平台矩阵，跑 clippy
-  （`--workspace --all-targets -D warnings`）+ check + test；fmt 已移到平台无关的
-  `hygiene` job 只跑一次；另有 `wasm`（nightly + wasm32 类型检查）、`mobile-android`
-  （ubuntu，Android target check + 移动端主机单测 + APK 组装）与 `mobile-ios`
-  （macOS，iOS target check，`psm` 构建脚本依赖 `xcrun`）；
+  （`--workspace --all-targets -D warnings`）+ test；默认 feature 的 `cargo check`
+  已被 clippy 覆盖，不同 feature 组合才单独 check；fmt 已移到平台无关的
+  `hygiene` job 只跑一次；另有 `wasm`（nightly + wasm32 类型检查）与 `android-apk`
+  （ubuntu，`cargo ndk build` + Gradle 组装，Android 编译检查由该 build 覆盖）；
+  `mobile-ios` 已暂停（占位 crate，见下）；
   同分支 push/PR 共用 concurrency 组，后触发自动取消先触发的。
 
 ## 跨平台注意
@@ -268,7 +269,8 @@ DComp 内容之上——改回 `true` 会遮挡 WebView。
     生产代码与示例禁止 `todo!`/`unimplemented!`、`prelude` 不得与 crate 根
     同名不同源地重导出（已知例外登记在守卫白名单里并写明理由）。改组件索引、覆盖表、
     示例 bin、文档示例或平台 trait 后必须跑。
-15. 移动端：`rgpui-android` / `rgpui-ios` 在，`rgpui-platform::mobile`
+15. 移动端：`rgpui-android` 为实际后端，`rgpui-ios` 仅为 0.0.1 占位 crate，
+    不参与 `rgpui-platform` / CLI 生成模板 / 示例的依赖解析；`rgpui-platform::mobile`
     的 `TargetPlatform` 分支齐全，`hello_mobile` 可 check；
     扩展新平台照 `docs/mobile/mobile-dev-plan.md` §7.3 加 crate（不塞单 crate）
 

@@ -5,6 +5,13 @@
 // 测试代码由根目录 `clippy.toml` 的 `allow-*-in-tests` 放行。
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+// `rgpui-ios` 是独立占位的 0.0.1 crate，尚未开发/真机验证，也不参与其他 crate 的依赖解析。
+// iOS 目标一旦走这里就明确失败，避免用户误以为平台门面已支持 iOS。
+#[cfg(target_os = "ios")]
+compile_error!(
+    "rgpui-platform 尚未支持 iOS；rgpui-ios 仅为占位 crate，不被平台门面引用。请暂勿在 iOS 目标构建。"
+);
+
 pub mod mobile;
 
 pub use mobile::{DEFAULT_PLATFORM, TargetPlatform, target_platform};
@@ -77,11 +84,6 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     #[cfg(target_os = "android")]
     {
         rgpui_android::current_platform(headless)
-    }
-
-    #[cfg(target_os = "ios")]
-    {
-        rgpui_ios::current_platform(headless)
     }
 }
 

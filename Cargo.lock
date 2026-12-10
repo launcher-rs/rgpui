@@ -3487,7 +3487,6 @@ dependencies = [
  "log",
  "rgpui",
  "rgpui-android",
- "rgpui-ios",
  "rgpui-platform",
 ]
 
@@ -4646,7 +4645,6 @@ dependencies = [
  "log",
  "rgpui",
  "rgpui-android",
- "rgpui-ios",
  "rgpui-platform",
 ]
 
@@ -7074,7 +7072,6 @@ dependencies = [
  "console_error_panic_hook",
  "rgpui",
  "rgpui-android",
- "rgpui-ios",
  "rgpui-linux",
  "rgpui-macos",
  "rgpui-web",

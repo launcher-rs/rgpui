@@ -13,9 +13,9 @@
 | 首帧渲染 / 触摸 / 按键明文 / 安全区 / 深浅色 | ✅ M2 代码已落地，✅ 已真机验证（Samsung Note8 API 28，返回键修复见 commit `58077ab`） |
 | 状态栏样式 / 剪贴板 JNI / 通知 / 文件选框 | ✅ `SystemChromeStyle` + 剪贴板 + `open_url`；通知 `show_notification` 已真机验收（channel `rgpui_default`）；SAF 打开、目录选择（`ACTION_OPEN_DOCUMENT_TREE`）、保存（`ACTION_CREATE_DOCUMENT` + `SavePath::commit()`）已真机验收，见 §10.1.1 |
 | IME 组合串（预编辑/上屏回调） | 主体已落地（M3-2a/b：自定义 Activity + `InputConnection` + 查询快照）；拉丁提交真机可见，中文输入法/删除边界待联调 |
-| `cargo check --target aarch64-linux-android`（CI） | ✅ |
-| `cargo check --target ... --tests`（含真机模块单测编译检查） | ✅ 本地可跑，CI `mobile-android` 已接 |
-| APK 组装（cargo-ndk + Gradle + artifact 上传） | ✅ CI `android-apk` job（依赖 `mobile-android`） |
+| `cargo check --target aarch64-linux-android`（CI） | ✅ 由 `android-apk` 的 `cargo ndk build` 覆盖 |
+| `cargo check --target ... --tests`（含真机模块单测编译检查） | ✅ 本地可跑 |
+| APK 组装（cargo-ndk + Gradle + artifact 上传） | ✅ CI `android-apk` job |
 
 ## 1. 环境准备（一次配好）
 
@@ -424,11 +424,11 @@ Rust 侧三段式（线程规则见 `ime.rs` 模块头）：
 
 ## 12. FAQ
 
-- **CI 能验什么？** `mobile-android` job（ubuntu）在
-  `aarch64-linux-android` 上 `cargo check`（`.github/workflows/ci.yml`），
-  只查编译不跑 GPU 单测（软件渲染 runner 跑真 GPU case 会挂，见 1.3.0 已知问题）。
-   APK 组装（`cargo-ndk` + Gradle）已进 CI（`android-apk` job，见 M2-6），
-   本地真机验证（Samsung Note8 API 28）已通过。
+- **CI 能验什么？** `android-apk` job（ubuntu）用 `cargo ndk build` 编译
+  `aarch64-linux-android`，这一步本身已完成类型检查，因此不再单独跑重复的
+  `cargo check`；随后用 Gradle 组装 APK 并上传 artifact（`.github/workflows/ci.yml`）。
+  软件渲染 runner 不跑真 GPU 单测（见 1.3.0 已知问题），本地真机验证
+  （Samsung Note8 API 28）已通过。
 - **Play 要求 64 位？** 2019 年起新应用必须含 64 位 `.so`，`arm64-v8a` 必打，
   只打 `armeabi-v7a` 会被拒。
 - **`adb install` 报签名冲突？** 换了电脑/删了 debug.keystore，卸载重装。

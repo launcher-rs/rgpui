@@ -295,9 +295,6 @@ log = "0.4"
 rgpui-android = {{ git = "{git}", branch = "{branch}" }}
 android-activity = {{ version = "0.6", features = ["native-activity"] }}
 android_logger = "0.15"
-
-[target.'cfg(target_os = "ios")'.dependencies]
-rgpui-ios = {{ git = "{git}", branch = "{branch}" }}
 "#
     )
 }
@@ -633,3 +630,20 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
     "launcher/rgpui/RgpuiPermissions.java",
     "launcher/rgpui/RgpuiPickerActivity.java",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::cargo_toml;
+    use crate::config::Config;
+
+    #[test]
+    fn generated_manifest_does_not_depend_on_ios_placeholder() {
+        let manifest = cargo_toml("demo", &Config::default());
+        assert!(
+            !manifest.contains("rgpui-ios"),
+            "iOS 占位 crate 不应进入生成项目的依赖图"
+        );
+        assert!(manifest.contains("rgpui-platform"));
+        assert!(manifest.contains("rgpui-android"));
+    }
+}

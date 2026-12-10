@@ -8,6 +8,7 @@ members = [
     "crates/rgpui-character",
     "crates/rgpui-cli",
     "crates/rgpui-dom",
+    # 占位 crate：仅在仓库内保留结构，不作为其他 crate 的依赖。
     "crates/rgpui-ios",
     "crates/rgpui-linux",
     "crates/rgpui-macos",
@@ -52,8 +53,6 @@ rgpui-web = { path = "crates/rgpui-web", default-features = false, version = "1.
 rgpui-platform = { path = "crates/rgpui-platform", default-features = false,version = "1.9.0" }
 rgpui-dom = { path = "crates/rgpui-dom", version = "1.9.0" }
 rgpui-android = { path = "crates/rgpui-android", default-features = false, version = "1.9.0" }
-# iOS 结构桩尚未开发/真机验证，独立版本 0.0.1 占位，不跟随 workspace 版本。
-rgpui-ios = { path = "crates/rgpui-ios", default-features = false, version = "0.0.1" }
 rgpui-character = {path = "crates/rgpui-character",version = "1.9.0"}
 rgpui-3d = {path = "crates/rgpui-3d",version = "1.9.0"}
 rgpui-term = {path = "crates/rgpui-term", version = "1.9.0"}

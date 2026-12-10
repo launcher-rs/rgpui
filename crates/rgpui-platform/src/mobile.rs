@@ -1,7 +1,8 @@
 //! 移动端公共类型（1.4.0）：运行时平台判断与移动端共享 helper。
 //!
 //! 本模块是“分 crate”架构的共享层：`TargetPlatform` 等与具体 OS 无关的类型
-//! 放在这里，桌面端零开销；`rgpui-android` / `rgpui-ios` 只实现各自平台。
+//! 放在这里，桌面端零开销；`rgpui-android` 实现 Android 平台，`rgpui-ios` 目前仅为
+//! 独立占位 crate，不参与本 crate 的依赖解析或平台分发。
 //! 扩展新平台时照 `docs/mobile/mobile-dev-plan.md` §7.3 加变体 + 分支即可。
 
 /// 应用当前运行的目标平台（编译期解析，运行时无开销）。

@@ -82,10 +82,9 @@ jobs:
         # `--all-targets` 覆盖 lib / bins / examples / tests / benches：`--lib --bins`
         # 看不见 `#[cfg(test)]` 代码与库内 examples（第十七批前 rgpui-dom 的
         # redundant_clone 与 rgpui-3d examples 就是这么漏掉的）。
+        # clippy 本身会完整跑一遍类型检查，默认 feature 下 `cargo check --workspace`
+        # 与之重复，已删除；不同 feature 组合仍由下方显式 check 覆盖。
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: cargo check
-        run: cargo check --workspace
 
       # 说明：`--examples` 只覆盖 4 个 rgpui-3d 示例目标，已被上面的 clippy
       # `--all-targets` 覆盖；旧的 `working-directory: examples` 步骤是 examples
@@ -106,15 +105,12 @@ jobs:
         # 只有 rgpui 自身指纹不同）。各 feature 仍全部覆盖。
         run: cargo check -p rgpui --features editor,tokio,charts,effects,qr-code,dom-backend,tree-sitter,tree-sitter-json,tree-sitter-toml,ribbon,viewport,reqwest,tls,tree-sitter-javascript,tree-sitter-typescript,tree-sitter-python,tree-sitter-bash,tree-sitter-go,tree-sitter-c,tree-sitter-cpp,tree-sitter-c-sharp,tree-sitter-java,tree-sitter-ruby,tree-sitter-php,tree-sitter-css,tree-sitter-html,tree-sitter-yaml
 
-      - name: cargo check (webview)
+      - name: cargo clippy (webview)
         if: runner.os == 'Linux'
         # webview example 的 wry / rgpui-webview 已设为可选 feature，默认
         # workspace check 不再编它，这里显式开启覆盖 example 本身。
-        # `cargo check -p webview_example --features webview` 已把 rgpui 以
-        # webview feature 编译，单独的 `cargo check -p rgpui --features webview` 冗余。
-        run: |
-          cargo check -p webview_example --features webview
-          cargo clippy -p webview_example --features webview -- -D warnings
+        # clippy 已包含类型检查，无需再单独跑 `cargo check`。
+        run: cargo clippy -p webview_example --features webview -- -D warnings
 
       # `cargo test -p rgpui-dom` 是 `cargo test --workspace` 的真子集，已删除。
 
@@ -144,67 +140,13 @@ jobs:
       - name: cargo check (rgpui-web, wasm)
         run: cargo check -p rgpui-web --target wasm32-unknown-unknown
 
-  # 1.4.0 移动端：只查编译（cargo check）+ 主机单测，不跑 GPU 单测
-  # （runner 软件渲染，真机行为以 adb 实测为准）。
-  # 注意：iOS target 的依赖链含 psm（构建脚本要调 xcrun），只能在 macOS
-  # runner 上 check；Android check 在 ubuntu 上即可。APK 组装见 android-apk。
-  mobile-android:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            pkg-config \
-            clang \
-            libfontconfig1-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libx11-dev \
-            libx11-xcb-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev
-
-      - name: Set up Android SDK + NDK
-        uses: android-actions/setup-android@v4
-        with:
-          accept-android-sdk-licenses: true
-          # action 默认含已废弃的 "tools" 包，sdkmanager 会失败，只装 platform-tools。
-          packages: platform-tools
-
-      - name: Resolve NDK path + toolchain PATH
-        # 依赖的构建脚本（cc-rs）要调 aarch64-linux-android-clang，无 NDK 会失败。
-        run: |
-          echo "ANDROID_NDK_HOME=$ANDROID_NDK_ROOT" >> "$GITHUB_ENV"
-          echo "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
-
-      - name: cargo check (android lib)
-        run: cargo check -p rgpui-android --target aarch64-linux-android
-
-      - name: cargo check (example android)
-        run: cargo check -p hello_mobile --target aarch64-linux-android
-
-      - name: cargo test (mobile crates, host)
-        run: cargo test -p rgpui-platform -p rgpui-android -p rgpui-ios
-
-  # 1.4.0 APK 组装（cargo-ndk + Gradle + artifact 上传）；
-  # 打包步骤见 docs/1.4.0/android-guide.md §8。
+  # Android 编译与打包在同一条链路完成：`cargo ndk build` 已覆盖
+  # `cargo check -p rgpui-android/hello_mobile --target aarch64-linux-android`
+  # 的类型检查；移动 crate 的主机单测已包含在 check job 的
+  # `cargo test --workspace` 里，不再单独跑一份。
+  # 打包步骤见 docs/mobile/android-guide.md §8。
   android-apk:
     runs-on: ubuntu-latest
-    needs: mobile-android
 
     steps:
       - uses: actions/checkout@v4

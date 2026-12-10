@@ -61,6 +61,3 @@ console_error_panic_hook.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 rgpui-android.workspace = true
-
-[target.'cfg(target_os = "ios")'.dependencies]
-rgpui-ios.workspace = true

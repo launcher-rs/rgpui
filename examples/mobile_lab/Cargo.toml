@@ -24,9 +24,6 @@ rgpui-android.workspace = true
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 
-[target.'cfg(target_os = "ios")'.dependencies]
-rgpui-ios.workspace = true
-
 [features]
 # 热更新：转发到 rgpui 的补丁通道（Android 真机）。未开启时为空实现。
 hot-reload = ["rgpui/hot-reload"]

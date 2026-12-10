@@ -121,11 +121,11 @@ rgpui-ios（新 crate，M1 仅桩）
 - [x] M1-6. `examples/hello_mobile/`：三端共享视图 + `android_main` 入口 +
       `android/` 最小宿主工程（manifest/gradle/图标/签名配置），
       桌面可 `cargo check/run`，Android 可 `cargo ndk` 出包。
-- [x] M1-7. CI：新增移动端双 job（`mobile-android` 在 ubuntu 跑
-      `aarch64-linux-android` check + 移动端主机单测；`mobile-ios` 在 macOS
-      跑 `aarch64-apple-ios` check——iOS 依赖链含 `psm`，其构建脚本依赖
-      `xcrun`，只能在 macOS runner 上验证），`fmt` 循环加入两新 crate；
-       AGENTS.md 完整性清单同步移动端条目。APK 组装已进 CI（`android-apk`，见 M2-6）。
+- [x] M1-7. CI：移动端检查最终合并进 `android-apk`（ubuntu）——`cargo ndk build`
+      已覆盖 `aarch64-linux-android` 的类型检查，移动 crate 主机单测由
+      `cargo test --workspace` 覆盖，不再单独跑 `mobile-android`；`mobile-ios`
+      已暂停（iOS 为 0.0.1 占位 crate，`rgpui-platform` 不再引用），`fmt` 循环
+      保留两新 crate；AGENTS.md 完整性清单同步移动端条目。APK 组装见 M2-6。
 - [x] M1-8. 收尾验证：`cargo check --workspace` / `cargo fmt --all` /
       改动包 clippy / `cargo test -p rgpui-platform -p rgpui-android -p rgpui-ios`。
       另本地实测：`--target aarch64-linux-android` 双 check 通过；
@@ -157,7 +157,7 @@ rgpui-ios（新 crate，M1 仅桩）
       首帧 + 触摸 + 键盘 + 深浅色 + `adb logcat` 无 panic；
       通过后把 APK 组装（`cargo-ndk` + `assembleDebug` + artifact 上传）
       接进 CI（`.github/workflows/ci.yml` 的 `android-apk` job，
-      依赖 `mobile-android`，strip 后上传 debug APK artifact）。
+      strip 后上传 debug APK artifact）。
       打包步骤见 `android-guide.md` §8。
       进展：`cargo ndk -t arm64-v8a -P 31 build -p hello_mobile`
       在开发机已通（NDK 27，`libhello_mobile.so` 链接成功，

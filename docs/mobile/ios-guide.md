@@ -1,22 +1,23 @@
 # iOS 接入指南（M1 预留，M4 实现）
 
-> 本机无 iOS 设备：M1 只保证结构桩 + CI `check` 通过，真机实现在 M4。
-> 本文档给出最小接线形状，M4 按此填实现。
+> 本机无 iOS 设备：iOS 目前只是独立占位 crate，不接入平台门面，也不参与
+> 其他 crate 的依赖解析；真机实现在 M4。本文档给出最小接线形状，M4 按此填实现。
 
 ## M1 状态
 
 - `crates/rgpui-ios`：`IosPlatform` 桩（窗口/显示器/文本系统空实现），
-  `rgpui-platform::current_platform()` 已有 `ios` 分支。
-- `examples/hello_mobile`：`cargo check -p hello_mobile --target
-  aarch64-apple-ios` 通过；iOS 真机入口符号 `rgpui_ios_register_app` 已占位。
-- CI：`mobile-ios` job 在 **macOS runner** 上跑 `aarch64-apple-ios` check
- （iOS 依赖链含 `psm`，其构建脚本要调 `xcrun`，ubuntu/Windows runner 上跑不起来，
-  这是已知约束不是 bug）。
+  版本 0.0.1，仅作为仓库内结构占位。
+- `rgpui-platform`：已移除 iOS 目标依赖与 `current_platform()` 的 iOS 分支；
+  iOS 目标会给出明确 `compile_error!`，避免误以为平台门面已支持 iOS。
+- CLI 生成模板与移动示例不再声明 `rgpui-ios`，下游锁文件不会因占位 crate
+  更新 Git 修订。
+- `examples/hello_mobile`：iOS 真机入口符号 `rgpui_ios_register_app` 仍保留占位。
+- CI：`mobile-ios` job 已暂停，待有设备并实现后再恢复。
 
 ```bash
+# 仅占位 crate 自身可单独检查；平台门面在 iOS 目标会明确报错
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 cargo check -p rgpui-ios --target aarch64-apple-ios
-cargo check -p hello_mobile --target aarch64-apple-ios
 ```
 
 ## M4 接线清单（有设备时照此做）
