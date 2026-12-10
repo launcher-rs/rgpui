@@ -57,7 +57,7 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion 已落地，C16 的 controlled Sortable / LevelMeter 已落地，C8 及两者的其余候选因基础设施已具备或待实际需求立项，保留候选。
+原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion 已落地，C16 的 controlled Sortable / LevelMeter / Knob 已落地，C8 及两者的其余候选因基础设施已具备或待实际需求立项，保留候选。
 
 ### 新增候选（2026-12-10）
 
@@ -78,7 +78,7 @@
 | C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ✅ |
 | C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
 | C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ◐（Stepper ✅ / LiveRegion ✅ / 其余候选） |
-| C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ◐（controlled Sortable ✅ / LevelMeter ✅ / 其余候选） |
+| C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ◐（controlled Sortable ✅ / LevelMeter ✅ / Knob ✅ / 其余候选） |
 
 说明：
 
@@ -141,12 +141,15 @@
   键盘重排通过 `keyboard_reorder(true)` 开启，条目是 Tab 停靠点并带 `ListItem` 角色与可配置
   `item_label`；3 条新测试覆盖受控请求、边界与非受控更新。
   `LevelMeter` 已实现：分段电平 + 峰值保持/回落 + 粘滞削波标志，`Role::Meter` 暴露百分比与方向，
-  当前电平等于峰值时不回落；4 条测试覆盖钳制/削波、保持回落与无障碍树。其余音频组件
-  （knob / fader / mixer）与 Blocks 区块组合仍为候选，等实际需求再立项。
+  当前电平等于峰值时不回落；4 条测试覆盖钳制/削波、保持回落与无障碍树。
+  `Knob` 已实现：垂直拖动（180px 覆盖全量程）与方向键/PageUp/PageDown/Home/End 改值，
+  值按 `step` 量化并钳制；`Role::Slider` 暴露数值、范围与步长，带增减无障碍动作；
+  4 条测试覆盖量化钳制、键盘、拖拽与无障碍树。其余音频组件（fader / mixer）与 Blocks
+  区块组合仍为候选，等实际需求再立项。
 
 本轮验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
 `cargo test -p rgpui --lib window::tests`、`cargo test -p rgpui --lib components::stepper`、`cargo test -p rgpui --lib components::live_region`、
-`cargo test -p rgpui --lib components::sortable_list`、`cargo test -p rgpui --lib components::level_meter`、
+`cargo test -p rgpui --lib components::sortable_list`、`cargo test -p rgpui --lib components::level_meter`、`cargo test -p rgpui --lib components::knob`、
 `cargo test -p rgpui-windows --lib -- --test-threads=1`、
 `cargo test -p rgpui-android --lib`、`cargo ndk -t arm64-v8a -P 28 check -p rgpui-android`、
 Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并行执行时，剪贴板用例偶发受

@@ -49,6 +49,7 @@ pub mod hotkey_list_input;
 pub mod image_viewer;
 pub mod infinite_scroll;
 pub mod inline_edit;
+pub mod knob;
 pub mod layout_transition;
 pub mod level_meter;
 pub mod list_tile;
@@ -136,6 +137,7 @@ pub use infinite_scroll::*;
 pub use inline_edit::{
     Cancel, InlineEdit, InlineEditBlurBehavior, InlineEditState, InlineEditTrigger, Save,
 };
+pub use knob::*;
 pub use layout_transition::*;
 pub use level_meter::*;
 pub use list_tile::*;
