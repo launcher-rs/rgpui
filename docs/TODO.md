@@ -57,7 +57,7 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion 已落地，C8/C16 及 C15 的其余候选因基础设施已具备或待实际需求立项，保留候选。
+原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion 已落地，C16 的 controlled Sortable 已落地，C8 及两者的其余候选因基础设施已具备或待实际需求立项，保留候选。
 
 ### 新增候选（2026-12-10）
 
@@ -78,7 +78,7 @@
 | C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ✅ |
 | C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
 | C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ◐（Stepper ✅ / LiveRegion ✅ / 其余候选） |
-| C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ⬜ |
+| C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ◐（controlled Sortable ✅ / 其余候选） |
 
 说明：
 
@@ -136,11 +136,15 @@
   默认视觉隐藏但仍进无障碍树，`visible(true)` 可显示。2 条测试直接检查无障碍树里的角色、
   `aria-live` 与标签。其余通用 `Settings` 框架、`Speech` 输入、独立 `TouchSelection` 仍为候选，
   等实际需求再立项。
-- C16：候选组件/组合：controlled `Sortable`、音频组件（level meter / knob / fader / mixer）、
-  Blocks 区块组合。等实际需求再立项。
+- C16：controlled `Sortable` 已在 `SortableListState::controlled(true)` + `on_move_request` 落地：
+  拖拽与 Alt+方向键只发 `from/to`，由父组件决定是否应用新顺序；非受控模式保持原语义。
+  键盘重排通过 `keyboard_reorder(true)` 开启，条目是 Tab 停靠点并带 `ListItem` 角色与可配置
+  `item_label`；3 条新测试覆盖受控请求、边界与非受控更新。音频组件（level meter / knob /
+  fader / mixer）与 Blocks 区块组合仍为候选，等实际需求再立项。
 
 本轮验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
 `cargo test -p rgpui --lib window::tests`、`cargo test -p rgpui --lib components::stepper`、`cargo test -p rgpui --lib components::live_region`、
+`cargo test -p rgpui --lib components::sortable_list`、
 `cargo test -p rgpui-windows --lib -- --test-threads=1`、
 `cargo test -p rgpui-android --lib`、`cargo ndk -t arm64-v8a -P 28 check -p rgpui-android`、
 Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并行执行时，剪贴板用例偶发受
