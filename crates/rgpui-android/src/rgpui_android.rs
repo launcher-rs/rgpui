@@ -20,8 +20,7 @@ pub mod platform;
 pub mod platform_view;
 pub mod window;
 
-/// 帧节拍（`frame_source` 的平台无关内核；仅真机编译，单测随真机 target 编译检查）。
-#[cfg(target_os = "android")]
+/// 帧节拍（`frame_source` 的平台无关内核；主机也编译，9 个纯逻辑单测在主机跑）。
 pub mod frame_pacer;
 /// vsync 帧源（仅真机；主机无循环线程，`window.rs` 相关调用已 `cfg` 掉）。
 #[cfg(target_os = "android")]

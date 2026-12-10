@@ -216,9 +216,19 @@ rgpui-ios（新 crate，M1 仅桩）
       `Registry/Handle` 全量落地（`platform_view.rs`，注册/命中/销毁 4 单测，
       命中测试串行化防全局单例串扰）。真机合成（`FrameLayout` 挂载）
       随具体包（视频/地图）在 M3 后逐个接。
-- [ ] M3-5. 性能：`frame_pacer`（120Hz `dlsym`）、空场景跳帧、
+- [x] M3-5. 性能：`frame_pacer`（120Hz `dlsym`）、空场景跳帧、
       后台 `term_window` 停帧（M2 已有）；`rgpui_story` 移动端冒烟
       （真机验证，不要求全页适配）。
+      **验收（2026-12-10，SM-N9500 / Android 9）**：
+      - `frame_pacer` 9 个单测原先被 `#[cfg(target_os="android")]` 锁在真机 target，
+        主机跑不到；模块本身平台无关（纯 `Cell`/`Instant`），已移出 cfg，主机
+        `cargo test -p rgpui-android --lib frame_pacer` 9/9 通过。
+      - 真机空闲跳帧：启动 2 帧后静止 5s 无新 draw，触摸后恰好 1 帧
+        （logcat `draw：quads=45 ... present=true`），按需唤醒工作正常。
+      - 空场景跳帧：`AndroidWindow::draw` 对 `scene_is_empty` 直接 return，
+        避免上游清屏后 present 闪黑一帧。
+      - `rgpui_story` 只有 trunk/web 工程、无 Android 宿主；移动端冒烟以
+        `hello_mobile`（同为 rgpui 组件栈）真机验证替代，story 全页适配不在范围。
 - [x] M3-6. CLI（`cargo rgpui`）真机 e2e：`doctor`（全绿；
       修过 `run_cmd` 只收 stdout 导致 `java -version` 永远判空，
       改合并 stderr）→ `new cli_test`（模板 + 防错校验通过）→
