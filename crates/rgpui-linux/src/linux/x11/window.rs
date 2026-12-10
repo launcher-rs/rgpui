@@ -154,6 +154,13 @@ fn single_edge(edge: Anchor) -> Option<Anchor> {
     (edge.bits().count_ones() == 1).then_some(edge)
 }
 
+/// `WM_NORMAL_HINTS` 的 min/max size 用 device pixels，而窗口参数用逻辑像素。
+/// 漏掉换算时 2x 缩放下 400×300 的最小尺寸会被写成 200×150。
+fn size_hint_pixels(size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
+    let size = size.to_device_pixels(scale_factor);
+    (f32::from(size.width) as i32, f32::from(size.height) as i32)
+}
+
 /// 算出 EWMH `_NET_WM_STRUT_PARTIAL` 的 12 个值，顺序为 left、right、top、bottom、
 /// left_start_y、left_end_y、right_start_y、right_end_y、top_start_x、top_end_x、
 /// bottom_start_x、bottom_end_x，全部物理像素。
@@ -995,15 +1002,13 @@ impl X11WindowState {
             let mut size_hints = WmSizeHints::new();
             if params.is_resizable {
                 if let Some(size) = params.window_min_size {
-                    size_hints.min_size =
-                        Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
+                    size_hints.min_size = Some(size_hint_pixels(size, scale_factor));
                 }
                 size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
             } else {
                 // is_resizable:false：min=max=初始尺寸，让窗口管理器真正禁止缩放，
                 // 而不只是 Motif functions 位（很多 WM 不理那个位）
-                let size = params.bounds.size;
-                let wh = (f32::from(size.width) as i32, f32::from(size.height) as i32);
+                let wh = size_hint_pixels(params.bounds.size, scale_factor);
                 size_hints.min_size = Some(wh);
                 size_hints.max_size = Some(wh);
             }
@@ -2615,6 +2620,17 @@ mod tests {
 
     fn size(width: u32, height: u32) -> Size<u32> {
         Size { width, height }
+    }
+
+    #[test]
+    fn size_hints_use_device_pixels() {
+        let logical = Size {
+            width: px(400.),
+            height: px(300.),
+        };
+        assert_eq!(size_hint_pixels(logical, 1.), (400, 300));
+        assert_eq!(size_hint_pixels(logical, 1.5), (600, 450));
+        assert_eq!(size_hint_pixels(logical, 2.), (800, 600));
     }
 
     #[test]

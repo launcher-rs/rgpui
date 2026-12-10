@@ -174,10 +174,6 @@ impl WaylandSurfaceState {
                 surface.id(),
             );
 
-            let width = f32::from(params.bounds.size.width);
-            let height = f32::from(params.bounds.size.height);
-            layer_surface.set_size(width as u32, height as u32);
-
             layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
             layer_surface.set_keyboard_interactivity(
                 super::layer_shell::wayland_keyboard_interactivity(options.keyboard_interactivity),
@@ -201,9 +197,9 @@ impl WaylandSurfaceState {
                     .set_exclusive_edge(super::layer_shell::wayland_anchor(exclusive_edge));
             }
 
-            return Ok(WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState {
-                layer_surface,
-            }));
+            return Ok(WaylandSurfaceState::LayerShell(
+                WaylandLayerSurfaceState::new(layer_surface, params.bounds.size),
+            ));
         }
 
         // 为 AnchoredPopup 创建 xdg_popup 表面
@@ -316,6 +312,53 @@ pub struct WaylandXdgSurfaceState {
 
 pub struct WaylandLayerSurfaceState {
     layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    /// 最近一次 `set_size` 请求；0 表示该轴交由合成器决定。
+    requested_size: Size<u32>,
+}
+
+fn resolve_layer_axis(requested: u32, suggested: u32, current: Pixels) -> Pixels {
+    match (requested, suggested) {
+        (0, 0) => current,
+        (0, suggested) => px(suggested as f32),
+        (requested, _) => px(requested as f32),
+    }
+}
+
+fn configured_layer_size(
+    requested: Size<u32>,
+    width: u32,
+    height: u32,
+    current: Size<Pixels>,
+) -> Size<Pixels> {
+    size(
+        resolve_layer_axis(requested.width, width, current.width),
+        resolve_layer_axis(requested.height, height, current.height),
+    )
+}
+
+impl WaylandLayerSurfaceState {
+    fn new(
+        layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        requested: Size<Pixels>,
+    ) -> Self {
+        let mut layer = Self {
+            layer_surface,
+            requested_size: Size::default(),
+        };
+        layer.request_size(requested);
+        layer
+    }
+
+    fn request_size(&mut self, requested: Size<Pixels>) {
+        let requested = requested.map(|dimension| f32::from(dimension) as u32);
+        self.requested_size = requested;
+        self.layer_surface
+            .set_size(requested.width, requested.height);
+    }
+
+    fn configured_size(&self, width: u32, height: u32, current: Size<Pixels>) -> Size<Pixels> {
+        configured_layer_size(self.requested_size, width, height, current)
+    }
 }
 
 pub struct WaylandPopupSurfaceState {
@@ -429,10 +472,9 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.set_window_geometry(x, y, width, height);
             }
-            WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
-                // 无法设置层表面的窗口位置
-                layer_surface.set_size(width as u32, height as u32);
-            }
+            // layer-shell 的请求尺寸独立于 configure 后的 drawable 尺寸，
+            // 这里再 set_size 会把显式为 0 的轴覆盖成实际像素。
+            WaylandSurfaceState::LayerShell(_) => {}
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.set_window_geometry(x, y, width, height);
             }
@@ -1086,11 +1128,14 @@ impl WaylandWindowStatePtr {
                         state.resize_throttle = true;
                     }
                     if !configure.fullscreen && !configure.maximized {
-                        configure.size = if got_unmaximized {
-                            Some(state.window_bounds.size)
-                        } else {
-                            compute_outer_size(state.inset(), configure.size, state.tiling)
-                        };
+                        if got_unmaximized {
+                            configure.size = Some(state.window_bounds.size);
+                        } else if state.surface_state.xdg_surface().is_some() {
+                            // 只有 xdg 的 configure 描述的是不含 CSD inset 的窗口几何；
+                            // layer-shell 的尺寸已经是 drawable 尺寸，不能再加 inset。
+                            configure.size =
+                                compute_outer_size(state.inset(), configure.size, state.tiling);
+                        }
                         if let Some(size) = configure.size {
                             state.window_bounds = Bounds {
                                 origin: Point::default(),
@@ -1294,15 +1339,14 @@ impl WaylandWindowStatePtr {
                 height,
                 serial,
             } => {
-                let size = if width == 0 || height == 0 {
-                    None
-                } else {
-                    Some(size(px(width as f32), px(height as f32)))
-                };
-
                 let mut state = self.state.borrow_mut();
+                let WaylandSurfaceState::LayerShell(layer) = &state.surface_state else {
+                    return false;
+                };
+                let size = layer.configured_size(width, height, state.bounds.size);
+
                 state.in_progress_configure = Some(InProgressConfigure {
-                    size,
+                    size: Some(size),
                     fullscreen: false,
                     maximized: false,
                     resizing: false,
@@ -1656,8 +1700,18 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.borrow();
+        let mut state = self.borrow_mut();
         let state_ptr = self.0.clone();
+
+        // layer-shell 需要先更新请求尺寸，再等 configure 驱动 drawable 调整；
+        // 直接改 drawable 会覆盖应用指定的 0 轴。
+        if matches!(state.surface_state, WaylandSurfaceState::LayerShell(_)) {
+            if let WaylandSurfaceState::LayerShell(layer) = &mut state.surface_state {
+                layer.request_size(size);
+            }
+            state.surface.commit();
+            return;
+        }
 
         // 弹窗的位置由合成器决定，调整大小时重新运行 positioner 并通过
         // configure 回复驱动缓冲区调整。在第一次 configure 之前弹窗尚未映射，
@@ -2376,5 +2430,46 @@ struct TrivialDeactivationHandler {
 impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
+    }
+}
+
+#[cfg(test)]
+mod layer_shell_size_tests {
+    use super::configured_layer_size;
+    use rgpui::{Size, px, size};
+
+    #[test]
+    fn explicit_axis_wins_over_compositor_suggestion() {
+        let current = size(px(1.), px(38.));
+        assert_eq!(
+            configured_layer_size(Size::new(0, 38), 3440, 1402, current),
+            size(px(3440.), px(38.))
+        );
+        assert_eq!(
+            configured_layer_size(Size::new(400, 0), 1280, 720, current),
+            size(px(400.), px(720.))
+        );
+    }
+
+    #[test]
+    fn zero_suggestion_keeps_current_size_for_unspecified_axis() {
+        let mut current = size(px(1.), px(1.));
+        current = configured_layer_size(Size::new(0, 0), 0, 0, current);
+        assert_eq!(current, size(px(1.), px(1.)));
+
+        current = configured_layer_size(Size::new(0, 0), 0, 720, current);
+        assert_eq!(current, size(px(1.), px(720.)));
+
+        current = configured_layer_size(Size::new(0, 0), 1280, 0, current);
+        assert_eq!(current, size(px(1280.), px(720.)));
+    }
+
+    #[test]
+    fn explicit_resize_replaces_requested_size() {
+        let current = size(px(400.), px(720.));
+        assert_eq!(
+            configured_layer_size(Size::new(800, 56), 0, 0, current),
+            size(px(800.), px(56.))
+        );
     }
 }

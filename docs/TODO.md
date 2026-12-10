@@ -57,22 +57,22 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序，均为 ⬜，未开始。
+原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C6、C9、C10 已完成，其余仍为候选。
 
 ### 新增候选（2026-12-10）
 
 | ID | 事项 | 本地对应 | 优先级 | 状态 |
 |---|---|---|---|---|
-| C1 | X11 `window_min_size` 转 device pixels | `crates/rgpui-linux/src/linux/x11/window.rs:997-1000` | P1 | ⬜ |
-| C2 | Windows 用真实 frame offset 定位窗口 | `crates/rgpui-windows/src/window.rs:1718-1721,1734-1737` | P1 | ⬜ |
-| C3 | Wayland layer-shell 零尺寸按轴独立解析 | `crates/rgpui-linux/src/linux/wayland/window.rs:1297-1301` | P2 | ⬜ |
-| C4 | Android system chrome 切 UI 线程 + retry/resume rearm | `crates/rgpui-android/src/bridge.rs:987` | P1 | ⬜ |
-| C5 | Android A11y 加固：root bounds / clients_changed / 异常详情 | `crates/rgpui-android/src/window.rs:1515+` | P2 | ⬜ |
-| C6 | `cmd/ctrl` 快捷键不切换键盘输入模态 | `crates/rgpui/src/window.rs:5881` | P2 | ⬜ |
+| C1 | X11 `window_min_size` 转 device pixels | `crates/rgpui-linux/src/linux/x11/window.rs` | P1 | ✅ |
+| C2 | Windows 用真实 frame offset 定位窗口 | `crates/rgpui-windows/src/window.rs` | P1 | ✅ |
+| C3 | Wayland layer-shell 零尺寸按轴独立解析 | `crates/rgpui-linux/src/linux/wayland/window.rs` | P2 | ✅ |
+| C4 | Android system chrome 切 UI 线程 + retry/resume rearm | `crates/rgpui-android/src/bridge.rs` | P1 | ✅ |
+| C5 | Android A11y 加固：root bounds / clients_changed / 异常详情 | `crates/rgpui-android/src/window.rs` | P2 | ✅ |
+| C6 | `cmd/ctrl` 快捷键不切换键盘输入模态 | `crates/rgpui/src/window.rs` | P2 | ✅ |
 | C7 | 点击/释放不重绘全窗 | `crates/rgpui/src/elements/div.rs:2974+` | P3 | ⬜ |
 | C8 | headless 时释放 GPU context | `rgpui scene` / GPU context 生命周期 | P3 | ⬜ |
-| C9 | DirectWrite 启动跳过系统字体同步刷新 | `crates/rgpui-windows/src/direct_write.rs:232` | P1 | ⬜ |
-| C10 | 自定义标题栏 caption button 优先于顶部 resize band | `crates/rgpui-windows/src/events.rs:1013-1086` | P1 | ⬜ |
+| C9 | DirectWrite 启动跳过系统字体同步刷新 | `crates/rgpui-windows/src/direct_write.rs` | P1 | ✅ |
+| C10 | 自定义标题栏 caption button 优先于顶部 resize band | `crates/rgpui-windows/src/events.rs` | P1 | ✅ |
 | C11 | `ListState` 高度提示 + Android list scroll layers/texture strips | list / layers / wgpu | P3 | ⬜ |
 | C12 | cached view 的 a11y 丢失与 deferred 旧帧 range 复用 | cached view / a11y / Scene replay | P2 | ⬜ |
 | C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ⬜ |
@@ -82,27 +82,30 @@
 
 说明：
 
-- C1：X11 `WM_NORMAL_HINTS` 是 device pixels，`window_min_size` 是 logical pixels；scale=2 时本地会把
-  400×300 最小尺寸写成 200×150。改为 `to_device_pixels(scale_factor)`，并加 1/1.5/2 单测。
-- C2：本地仍把 frame 上下对半分；无标题栏会偏上约 4px，系统标题栏会偏下约 12px。改为用
-  `ClientToScreen(client_origin) - GetWindowRect(repeated)` 记录真实四边厚度，失败时回退对半分。
-- C3：本地 layer-shell configure 任一维为 0 就整体忽略；改为按轴独立解析，显式尺寸优先，0 才跟随
-  compositor；涉及 `crates/rgpui-linux/src/linux/wayland/window.rs` 的 `handle_layersurface_event`。
-- C4：`setSystemChrome` 是 View 操作，应在 Java UI 线程执行；本地仍从 native 线程直调 JNI，
-  同值缓存只是缓解。需先确认 `android-activity` 版本支持 `run_on_java_main_thread`。
-- C5：无障碍加固项：给 root node 补窗口 bounds；无 client 时停止构建树；打印 pending exception 的
-  cause/suppressed 详情。
-- C6：`Window::dispatch_event` 当前任何 `KeyDown` 都切键盘模态；改为 `cmd/ctrl` 保持原模态，
-  `shift/alt` / AltGr 仍算键盘输入，改动小、可加单测。
+- C1：X11 `WM_NORMAL_HINTS` 收 device pixels；已抽 `size_hint_pixels` 统一换算 min/max，补
+  1/1.5/2 单测。本环境无 Linux 桌面 target，单测由 Linux CI 编译运行。
+- C2：已用 `ClientToScreen(client_origin) - GetWindowRect` 记录真实左/上/右/下厚度，非对称偏移
+  走 `calculate_window_rect` / `calculate_client_rect`；失败回退对半分。补 2 条 Windows 单测，
+  本机 `cargo test -p rgpui-windows --lib window::tests` 通过；未做多 DPI 实机测量。
+- C3：layer-shell 记录最近一次 `set_size` 请求，configure 时按轴解析：显式尺寸优先，0 取合成器
+  建议，双方都为 0 保留当前尺寸；`resize` 更新请求后等 configure，不再直接改 drawable。补 3 条
+  纯逻辑单测，由 Linux CI 编译运行。
+- C4：`set_system_chrome` 已改为 `run_on_java_main_thread` 投递；引入 applied/pending/
+  retry_on_resume 三态，最多 2 次延迟重试，resume 重排、TermWindow 重置。Android 目标交叉检查
+  通过；待真机回归状态栏/导航栏表现。
+- C5：无障碍根节点补窗口物理尺寸；Java 侧把 `AccessibilityManager` 连接状态转给 native，
+  断开时停构建树、重连时恢复；初始化失败打印 pending 异常的 cause/suppressed。Android 目标
+  交叉检查与 Java 编译通过；待真机回归 TalkBack/Appium。
+- C6：抽 `input_modality_for`，`cmd/ctrl` 组合保持原模态，`shift/alt` 与 AltGr 仍按键盘输入；
+  补 2 条单测，本机 core/Windows 测试通过。
 - C7：点击/释放当前触发全窗 `refresh`；改为只重绘受影响 view/子树。需要先补 retained 子树失效
   基础设施，先记为中期候选。
 - C8：在 `rgpui scene` 与无头渲染生命周期中检查 device/driver 是否泄漏，必要时在切换 headless 时
   主动释放 GPU context。
-- C9：`GetSystemFontCollection(false, ..., true)` 会强制 Font Cache 同步重扫；本地启动路径仍是
-  `true`（`direct_write.rs:232`）。改为 `false`，保留 `select_and_cache_font` miss 后用 `true` 重试的
-  补偿路径，并用多字体族冷启动测量。
-- C10：`handle_hit_test_msg` 已算出 `drag_area`（HTCLOSE/HTMAXBUTTON/HTMINBUTTON），但仍先返回
-  `in_resize_area`，顶部 2–6px 的关闭按钮点击被 HTTOP 抢走。改为 caption button 优先于 resize band。
+- C9：启动改用 `GetSystemFontCollection(false, ..., false)`，避免 Font Cache 同步重扫；字体选择
+  miss 后仍用 `true` 重试替换集合。冷启动收益未量化。
+- C10：命中测试把 caption button 从 `drag_area` 中拆出并优先于 resize band，系统标题栏仍走原
+  `control_area` 返回。待窗口实机回归顶部关闭/最大化按钮。
 - C11：`ListState` 高度提示修复；Android list scroll layers / texture strips 默认开启需谨慎。低端 GLES
   有收益、Vulkan 有回退；先补 `ListState` 与测量口径，不默认开启。
 - C12：cached view 命中缓存后 native a11y 子控件可能丢失；`deferred(..)` 内 cached view 可能复用旧帧
@@ -115,6 +118,12 @@
   `TouchSelection`。先记为候选，等实际需求再立项。
 - C16：候选组件/组合：controlled `Sortable`、音频组件（level meter / knob / fader / mixer）、
   Blocks 区块组合。等实际需求再立项。
+
+本轮验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test -p rgpui --lib window::tests`、`cargo test -p rgpui-windows --lib -- --test-threads=1`、
+`cargo test -p rgpui-android --lib`、`cargo ndk -t arm64-v8a -P 28 check -p rgpui-android`、
+Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并行执行时，剪贴板用例偶发受
+当前环境剪贴板归属影响；串行执行 31/31 通过。Linux 单测由 CI Ubuntu job 编译。
 
 ## 已判定不做
 

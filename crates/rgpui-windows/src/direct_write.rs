@@ -227,9 +227,11 @@ impl DirectWriteTextSystem {
 
         let system_font_collection = unsafe {
             let mut result = None;
+            // 同步扫描系统字体会拖慢冷启动；先用已缓存的字体集。若字体选择 miss，
+            // select_and_cache_font 会带 update=true 重试并替换这里的集合。
             components
                 .factory
-                .GetSystemFontCollection(false, &mut result, true)?;
+                .GetSystemFontCollection(false, &mut result, false)?;
             result.context("Failed to get system font collection")?
         };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };

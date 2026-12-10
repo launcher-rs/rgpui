@@ -1162,6 +1162,29 @@ enum InputModality {
     Touch,
 }
 
+/// 快捷键（cmd/ctrl 组合）只触发动作，不代表用户开始用键盘导航；不应切换
+/// focus-visible 模态，也不应抑制鼠标悬停。AltGr 虽带 ctrl 标记，但
+/// `prefer_character_input` 表示它是在输入字符，仍按键盘模态处理。
+fn input_modality_for(event: &PlatformInput, current: InputModality) -> InputModality {
+    match event {
+        PlatformInput::KeyDown(key_down) => {
+            let modifiers = key_down.keystroke.modifiers;
+            let is_command_shortcut =
+                !key_down.prefer_character_input && (modifiers.control || modifiers.platform);
+            if is_command_shortcut {
+                current
+            } else {
+                InputModality::Keyboard
+            }
+        }
+        PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) | PlatformInput::FileDrop(_) => {
+            InputModality::Mouse
+        }
+        PlatformInput::Touch(_) => InputModality::Touch,
+        _ => current,
+    }
+}
+
 /// 合成器不提供服务端装饰时，由框架补画的默认标题栏。
 ///
 /// 单独做成实体视图而非直接插入 `RenderOnce` 元素：`TitleBar` 内部用
@@ -5906,15 +5929,7 @@ impl Window {
         // Hover is suppressed during keyboard modality so that keyboard navigation
         // doesn't show hover highlights on the item under the mouse cursor.
         let old_modality = self.last_input_modality;
-        self.last_input_modality = match &event {
-            PlatformInput::KeyDown(_) => InputModality::Keyboard,
-            PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
-            // 文件拖放随后被翻译成 MouseMove/MouseUp，须按鼠标模态计；否则键盘
-            // 输入后拖入文件时 is_hovered 仍被抑制，根节点的 drop 监听不会触发。
-            PlatformInput::FileDrop(_) => InputModality::Mouse,
-            PlatformInput::Touch(_) => InputModality::Touch,
-            _ => self.last_input_modality,
-        };
+        self.last_input_modality = input_modality_for(&event, old_modality);
         if self.last_input_modality != old_modality {
             self.refresh();
         }
@@ -8560,12 +8575,91 @@ mod tests {
         rc::Rc,
     };
 
+    use super::{InputModality, input_modality_for};
     use crate::{
         AppContext as _, BackgroundTag, BorderStyle, Bounds, BoxShadow, Context, Corners, Edges,
-        FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement, Pixels, Quad,
-        Render, Shadow, Styled, TestAppContext, Window, WindowOptions, canvas, div, fill, outline,
-        point, px, quad, size, transparent_black,
+        FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
+        Modifiers, ParentElement, Pixels, PlatformInput, Quad, Render, Shadow, Styled,
+        TestAppContext, Window, WindowOptions, canvas, div, fill, outline, point, px, quad, size,
+        transparent_black,
     };
+
+    fn key_down(modifiers: Modifiers, prefer_character_input: bool) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: "x".into(),
+                key_char: Some("x".into()),
+            },
+            is_held: false,
+            prefer_character_input,
+        })
+    }
+
+    #[test]
+    fn test_command_shortcut_keeps_current_input_modality() {
+        assert_eq!(
+            input_modality_for(
+                &key_down(
+                    Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    false
+                ),
+                InputModality::Mouse
+            ),
+            InputModality::Mouse
+        );
+        assert_eq!(
+            input_modality_for(
+                &key_down(
+                    Modifiers {
+                        platform: true,
+                        ..Default::default()
+                    },
+                    false
+                ),
+                InputModality::Mouse
+            ),
+            InputModality::Mouse
+        );
+    }
+
+    #[test]
+    fn test_plain_and_character_keys_switch_to_keyboard_modality() {
+        assert_eq!(
+            input_modality_for(&key_down(Modifiers::default(), false), InputModality::Mouse),
+            InputModality::Keyboard
+        );
+        assert_eq!(
+            input_modality_for(
+                &key_down(
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                    false
+                ),
+                InputModality::Mouse
+            ),
+            InputModality::Keyboard
+        );
+        assert_eq!(
+            input_modality_for(
+                &key_down(
+                    Modifiers {
+                        control: true,
+                        alt: true,
+                        ..Default::default()
+                    },
+                    true
+                ),
+                InputModality::Mouse
+            ),
+            InputModality::Keyboard
+        );
+    }
 
     struct EmptyView;
 

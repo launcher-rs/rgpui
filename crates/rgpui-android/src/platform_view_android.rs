@@ -275,3 +275,13 @@ pub unsafe extern "C" fn Java_launcher_rgpui_RgpuiPlatformViews_nativePlatformVi
 ) {
     log::info!("PlatformView 原生 View 点击：id={id}");
 }
+
+/// Java `AccessibilityManager` 状态回调：控制是否继续构建 AccessKit 树。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_launcher_rgpui_RgpuiPlatformViews_nativeA11yClients(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jobject,
+    enabled: jni::sys::jboolean,
+) {
+    super::window::a11y_clients_changed(enabled);
+}

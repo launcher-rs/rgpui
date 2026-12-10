@@ -1,6 +1,8 @@
 package launcher.rgpui;
 
+import android.view.accessibility.AccessibilityManager;
 import android.app.Activity;
+import android.content.Context;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Gravity;
@@ -28,6 +30,7 @@ public final class RgpuiPlatformViews {
     private static final Map<Long, PopupWindow> WINDOWS = new HashMap<>();
     private static final Map<Long, TextView> VIEWS = new HashMap<>();
     private static final Map<Long, float[]> BOUNDS = new HashMap<>();
+    private static AccessibilityManager.AccessibilityStateChangeListener a11yListener;
 
     private RgpuiPlatformViews() {}
 
@@ -207,6 +210,31 @@ public final class RgpuiPlatformViews {
                 });
     }
 
+    /**
+     * 把系统无障碍客户端连接状态回传 native。accesskit_android 不会在客户端断开时
+     * 通知适配器，native 据此停止/恢复构建树，避免后台无意义重排。
+     */
+    public static void installA11yClientListener(Activity activity) {
+        AccessibilityManager manager =
+                (AccessibilityManager) activity.getSystemService(Context.ACCESSIBILITY_SERVICE);
+        if (manager == null) {
+            return;
+        }
+        if (a11yListener != null) {
+            try {
+                manager.removeAccessibilityStateChangeListener(a11yListener);
+            } catch (Throwable t) {
+                Log.w(TAG, "removeAccessibilityStateChangeListener failed: " + t);
+            }
+        }
+        a11yListener = enabled -> nativeA11yClients(enabled);
+        manager.addAccessibilityStateChangeListener(a11yListener);
+        nativeA11yClients(manager.isEnabled());
+    }
+
     /** 原生 View 收到点击（UP）时回 Rust，便于日志/状态联动。 */
     public static native void nativePlatformViewTapped(long id);
+
+    /** 无障碍客户端连接状态变化。 */
+    public static native void nativeA11yClients(boolean enabled);
 }

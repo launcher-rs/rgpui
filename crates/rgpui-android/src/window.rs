@@ -27,6 +27,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::fling_guard::FlingGuard;
 use super::keyboard::{AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP, android_key_to_keystroke};
@@ -942,16 +944,90 @@ pub struct AndroidPlatformWindow {
     a11y: RefCell<Option<accesskit_android::InjectingAdapter>>,
 }
 
+/// 激活/停用回调的共享状态。`accesskit_android` 不会报告客户端断开，
+/// Java 侧 `AccessibilityManager` 状态变化会转调 `a11y_clients_changed`。
+#[cfg(target_os = "android")]
+struct A11yShared {
+    activation: Mutex<Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>>,
+    deactivation: Mutex<Box<dyn Fn() + Send + 'static>>,
+    adapter_active: AtomicBool,
+    building: AtomicBool,
+}
+
+#[cfg(target_os = "android")]
+static A11Y_STATE: Mutex<Option<Arc<A11yShared>>> = Mutex::new(None);
+#[cfg(target_os = "android")]
+static A11Y_ROOT_SIZE: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+fn set_a11y_root_size(width: f64, height: f64) {
+    *A11Y_ROOT_SIZE.lock() = Some((width, height));
+}
+
+/// 核心的根节点没有 bounds；Appium 会连同所有子节点一起丢掉零尺寸元素。
+#[cfg(target_os = "android")]
+fn with_a11y_root_bounds(mut update: accesskit::TreeUpdate) -> accesskit::TreeUpdate {
+    let Some((width, height)) = *A11Y_ROOT_SIZE.lock() else {
+        return update;
+    };
+    let Some(root) = update.tree.as_ref().map(|tree| tree.root) else {
+        return update;
+    };
+    if let Some(node) = update
+        .nodes
+        .iter_mut()
+        .find(|(id, _)| *id == root)
+        .map(|(_, node)| node)
+        && node.bounds().is_none()
+    {
+        node.set_bounds(accesskit::Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: width,
+            y1: height,
+        });
+    }
+    update
+}
+
+/// Java UI 线程回调：无障碍客户端连接状态变化。
+#[cfg(target_os = "android")]
+pub(crate) fn a11y_clients_changed(connected: bool) {
+    let Some(shared) = A11Y_STATE.lock().clone() else {
+        return;
+    };
+    if connected {
+        if shared.adapter_active.load(Ordering::SeqCst)
+            && !shared.building.swap(true, Ordering::SeqCst)
+        {
+            log::info!("无障碍：客户端重新连接，恢复构建树");
+            let _ = (shared.activation.lock())();
+        }
+    } else if shared.building.swap(false, Ordering::SeqCst) {
+        log::info!("无障碍：客户端已断开，停止构建树");
+        (shared.deactivation.lock())();
+    }
+}
+
 /// 无障碍激活处理器：屏幕阅读器请求初始树时回核心取快照。
 #[cfg(target_os = "android")]
 struct A11yActivationHandler {
-    callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
+    shared: Arc<A11yShared>,
 }
 
 #[cfg(target_os = "android")]
 impl accesskit::ActivationHandler for A11yActivationHandler {
     fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
-        (self.callback)()
+        self.shared.adapter_active.store(true, Ordering::SeqCst);
+        self.shared.building.store(true, Ordering::SeqCst);
+        let tree = (self.shared.activation.lock())().map(with_a11y_root_bounds);
+        // 激活后第一帧只把 active 标志同步为 true，第二帧才发树。
+        crate::request_frame_from_any_thread();
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(48));
+            crate::request_frame_from_any_thread();
+        });
+        tree
     }
 }
 
@@ -1530,20 +1606,28 @@ impl PlatformWindow for AndroidPlatformWindow {
             // 且结束时仍激活」才发树，而 `active_this_frame` 是每帧末尾 `sync` 的，
             // 所以激活后**第一帧只会 sync 成 true、不发送**，真正发树在第二帧。
             // 这里连补两拍：立即一帧 + 稍后一帧（不依赖前台执行器是否被叫醒）。
-            let core_activation = callbacks.activation;
+            // Surface 重建后尺寸会变，先刷新根节点 bounds 用的物理尺寸。
+            let physical = self.window.physical_size();
+            set_a11y_root_size(
+                i32::from(physical.width) as f64,
+                i32::from(physical.height) as f64,
+            );
+
+            let rgpui::A11yCallbacks {
+                activation,
+                action,
+                deactivation,
+            } = callbacks;
+            let shared = Arc::new(A11yShared {
+                activation: Mutex::new(activation),
+                deactivation: Mutex::new(deactivation),
+                adapter_active: AtomicBool::new(false),
+                building: AtomicBool::new(false),
+            });
             let activation_handler = A11yActivationHandler {
-                callback: Box::new(move || {
-                    let tree = core_activation();
-                    crate::request_frame_from_any_thread();
-                    // 第二帧：等第一帧跑完 `sync_active_flag` 后再来一拍。
-                    std::thread::spawn(|| {
-                        std::thread::sleep(std::time::Duration::from_millis(48));
-                        crate::request_frame_from_any_thread();
-                    });
-                    tree
-                }),
+                shared: shared.clone(),
             };
-            let action_handler = A11yActionHandler(callbacks.action);
+            let action_handler = A11yActionHandler(action);
 
             let adapter = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 super::bridge::with_env(|env| {
@@ -1563,12 +1647,43 @@ impl PlatformWindow for AndroidPlatformWindow {
             match adapter {
                 Ok(Ok(adapter)) => {
                     *self.a11y.borrow_mut() = Some(adapter);
+                    *A11Y_STATE.lock() = Some(shared);
                     log::info!("无障碍适配器已注入 decorView");
                 }
-                Ok(Err(error)) => log::warn!("无障碍适配器初始化失败：{error}"),
-                Err(_) => log::warn!(
-                    "无障碍适配器初始化 panic（该 Android 版本无法加载 accesskit Delegate），已降级为无无障碍"
-                ),
+                Ok(Err(error)) => {
+                    *A11Y_STATE.lock() = None;
+                    log::warn!("无障碍适配器初始化失败：{error}");
+                }
+                Err(_) => {
+                    *A11Y_STATE.lock() = None;
+                    let detail = super::bridge::with_env(|env| {
+                        Ok(super::bridge::describe_pending_exception(env))
+                    })
+                    .unwrap_or_else(|error| error);
+                    log::error!(
+                        "无障碍适配器初始化 panic（该 Android 版本无法加载 accesskit Delegate），已降级为无无障碍：{detail}"
+                    );
+                }
+            }
+
+            // `accesskit_android` 不会通知客户端断开；Java 侧把
+            // AccessibilityManager 的状态变化转发回来，控制是否继续构建树。
+            let result = super::bridge::with_env(|env| {
+                let activity = super::bridge::activity(env)?;
+                env.call_static_method(
+                    jni::jni_str!("launcher/rgpui/RgpuiPlatformViews"),
+                    jni::jni_str!("installA11yClientListener"),
+                    jni::jni_sig!("(Landroid/app/Activity;)V"),
+                    &[jni::objects::JValue::Object(&activity)],
+                )
+                .map_err(|error| {
+                    let detail = super::bridge::describe_pending_exception(env);
+                    format!("注册无障碍状态监听失败：{error}；{detail}")
+                })?;
+                Ok(())
+            });
+            if let Err(error) = result {
+                log::warn!("{error}");
             }
         }
         #[cfg(not(target_os = "android"))]
@@ -1591,8 +1706,13 @@ impl PlatformWindow for AndroidPlatformWindow {
                     "缺失"
                 }
             );
+            let physical = self.window.physical_size();
+            set_a11y_root_size(
+                i32::from(physical.width) as f64,
+                i32::from(physical.height) as f64,
+            );
             if let Some(adapter) = self.a11y.borrow_mut().as_mut() {
-                adapter.update_if_active(|| tree_update);
+                adapter.update_if_active(|| with_a11y_root_bounds(tree_update));
             }
         }
         #[cfg(not(target_os = "android"))]

@@ -1561,26 +1561,68 @@ type Color = (u8, u8, u8, u8);
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct WindowBorderOffset {
-    pub(crate) width_offset: Cell<i32>,
-    pub(crate) height_offset: Cell<i32>,
+    pub(crate) left: Cell<i32>,
+    pub(crate) top: Cell<i32>,
+    pub(crate) right: Cell<i32>,
+    pub(crate) bottom: Cell<i32>,
 }
 
 impl WindowBorderOffset {
+    pub(crate) fn width(&self) -> i32 {
+        self.left.get() + self.right.get()
+    }
+
+    pub(crate) fn height(&self) -> i32 {
+        self.top.get() + self.bottom.get()
+    }
+
     pub(crate) fn update(&self, hwnd: HWND) -> anyhow::Result<()> {
         let window_rect = unsafe {
             let mut rect = std::mem::zeroed();
-            GetWindowRect(hwnd, &mut rect)?;
+            GetWindowRect(hwnd, &mut rect).context("failed to get window rect")?;
             rect
         };
         let client_rect = unsafe {
             let mut rect = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rect)?;
+            GetClientRect(hwnd, &mut rect).context("failed to get client rect")?;
             rect
         };
-        self.width_offset
-            .set((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left));
-        self.height_offset
-            .set((window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top));
+
+        // 对称拆分只在拿不到真实 client origin 时使用。系统标题栏、自定义标题栏
+        // 和 DWM 扩展边框的上下厚度并不相等，对半分会带来约 4–12px 的定位偏差。
+        let symmetric = || {
+            let width =
+                (window_rect.right - window_rect.left) - (client_rect.right - client_rect.left);
+            let height =
+                (window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top);
+            let left = width / 2;
+            let top = height / 2;
+            (left, top, width - left, height - top)
+        };
+
+        let client_origin = unsafe {
+            let mut point = POINT::default();
+            ClientToScreen(hwnd, &mut point).as_bool().then_some(point)
+        };
+        let (left, top, right, bottom) = match client_origin {
+            Some(origin) => {
+                let left = origin.x - window_rect.left;
+                let top = origin.y - window_rect.top;
+                let right = window_rect.right - (origin.x + client_rect.right);
+                let bottom = window_rect.bottom - (origin.y + client_rect.bottom);
+                if left < 0 || top < 0 || right < 0 || bottom < 0 {
+                    symmetric()
+                } else {
+                    (left, top, right, bottom)
+                }
+            }
+            None => symmetric(),
+        };
+
+        self.left.set(left);
+        self.top.set(top);
+        self.right.set(right);
+        self.bottom.set(bottom);
         Ok(())
     }
 }
@@ -1715,14 +1757,10 @@ fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBor
         right: bounds.right().0,
         bottom: bounds.bottom().0,
     };
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
-    rect.left -= left_offset;
-    rect.top -= top_offset;
-    rect.right += right_offset;
-    rect.bottom += bottom_offset;
+    rect.left -= border_offset.left.get();
+    rect.top -= border_offset.top.get();
+    rect.right += border_offset.right.get();
+    rect.bottom += border_offset.bottom.get();
     rect
 }
 
@@ -1731,14 +1769,10 @@ fn calculate_client_rect(
     border_offset: &WindowBorderOffset,
     scale_factor: f32,
 ) -> Bounds<Pixels> {
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
-    let left = rect.left + left_offset;
-    let top = rect.top + top_offset;
-    let right = rect.right - right_offset;
-    let bottom = rect.bottom - bottom_offset;
+    let left = rect.left + border_offset.left.get();
+    let top = rect.top + border_offset.top.get();
+    let right = rect.right - border_offset.right.get();
+    let bottom = rect.bottom - border_offset.bottom.get();
     let physical_size = size(DevicePixels(right - left), DevicePixels(bottom - top));
     Bounds {
         origin: logical_point(left as f32, top as f32, scale_factor),
@@ -1865,9 +1899,9 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
-    use rgpui::{DevicePixels, MouseButton, point};
-    use std::time::Duration;
+    use super::{ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect};
+    use rgpui::{Bounds, DevicePixels, MouseButton, point, size};
+    use std::{cell::Cell, time::Duration};
 
     #[test]
     fn test_double_click_interval() {
@@ -1916,5 +1950,44 @@ mod tests {
             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
             1
         );
+    }
+
+    fn asymmetric_border_offset() -> WindowBorderOffset {
+        WindowBorderOffset {
+            left: Cell::new(8),
+            top: Cell::new(31),
+            right: Cell::new(1),
+            bottom: Cell::new(9),
+        }
+    }
+
+    #[test]
+    fn test_calculate_window_rect_uses_asymmetric_frame_offsets() {
+        let bounds = Bounds {
+            origin: point(DevicePixels(100), DevicePixels(200)),
+            size: size(DevicePixels(700), DevicePixels(400)),
+        };
+        let rect = calculate_window_rect(bounds, &asymmetric_border_offset());
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (92, 169, 801, 609)
+        );
+    }
+
+    #[test]
+    fn test_calculate_client_rect_uses_asymmetric_frame_offsets() {
+        let offset = asymmetric_border_offset();
+        let window_rect = calculate_window_rect(
+            Bounds {
+                origin: point(DevicePixels(100), DevicePixels(200)),
+                size: size(DevicePixels(700), DevicePixels(400)),
+            },
+            &offset,
+        );
+        let bounds = calculate_client_rect(window_rect, &offset, 1.);
+        assert_eq!(bounds.origin.x.as_f32(), 100.);
+        assert_eq!(bounds.origin.y.as_f32(), 200.);
+        assert_eq!(bounds.size.width.as_f32(), 700.);
+        assert_eq!(bounds.size.height.as_f32(), 400.);
     }
 }

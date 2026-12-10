@@ -140,6 +140,66 @@ pub fn with_env<T>(task: impl FnOnce(&mut jni::Env) -> Result<T, String>) -> Res
     result.unwrap_or_else(|| Err("JNI 闭包无返回".into()))
 }
 
+/// 取 pending Java 异常及其 cause/suppressed 的可读文本，并清空异常。
+/// class loader 的真因常藏在 cause/suppressed 里，只打 `toString()` 不够。
+pub fn describe_pending_exception(env: &mut jni::Env) -> String {
+    fn text(env: &mut jni::Env, throwable: &JObject) -> String {
+        env.call_method(
+            throwable,
+            jni::jni_str!("toString"),
+            jni::jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )
+        .and_then(|value| value.l())
+        .ok()
+        .map(|string| unsafe { JString::from_raw(env, string.as_raw()) }.to_string())
+        .unwrap_or_else(|| "?".into())
+    }
+
+    let Some(throwable) = env.exception_occurred() else {
+        return "no pending exception".into();
+    };
+    let _ = env.exception_clear();
+    let throwable: JObject = throwable.into();
+    let mut out = text(env, &throwable);
+
+    let suppressed = env.call_method(
+        &throwable,
+        jni::jni_str!("getSuppressed"),
+        jni::jni_sig!("()[Ljava/lang/Throwable;"),
+        &[],
+    );
+    if let Ok(array) = suppressed.and_then(|value| value.l()) {
+        let array = unsafe {
+            jni::objects::JObjectArray::<jni::objects::JObject>::from_raw(
+                env,
+                array.as_raw() as jni::sys::jobjectArray,
+            )
+        };
+        let count = array.len(env).unwrap_or(0);
+        for index in 0..count {
+            if let Ok(item) = array.get_element(env, index) {
+                out.push_str(" | suppressed: ");
+                out.push_str(&text(env, &item));
+            }
+        }
+    }
+
+    let cause = env.call_method(
+        &throwable,
+        jni::jni_str!("getCause"),
+        jni::jni_sig!("()Ljava/lang/Throwable;"),
+        &[],
+    );
+    if let Ok(cause) = cause.and_then(|value| value.l())
+        && !cause.is_null()
+    {
+        out.push_str(" | cause: ");
+        out.push_str(&text(env, &cause));
+    }
+    out
+}
+
 /// 取 Activity 的 [`JObject`]（`jni 0.22` 的 `from_raw` 绑局部帧生命周期）。
 pub fn activity<'local>(env: &jni::Env<'local>) -> Result<JObject<'local>, String> {
     let ptr = activity_as_ptr();
@@ -620,6 +680,7 @@ fn drain_pending_lifecycle(app: &AndroidApp) {
     if TERM_WINDOW_PENDING.swap(false, Ordering::Relaxed) {
         log::info!("lifecycle：TerminateWindow");
         INIT_WINDOW_DONE.store(false, Ordering::Relaxed);
+        reset_chrome_style();
         if let Some(platform) = locked_platform() {
             if let Some(window) = platform.primary_window() {
                 window.term_window();
@@ -678,6 +739,7 @@ fn drain_pending_lifecycle(app: &AndroidApp) {
 
     if RESUME_PENDING.swap(false, Ordering::Relaxed) {
         log::info!("lifecycle：Resume");
+        rearm_deferred_system_chrome();
         if let Some(platform) = locked_platform() {
             platform.did_become_active();
             if let Some(window) = platform.primary_window() {
@@ -965,26 +1027,183 @@ pub fn system_window_appearance() -> WindowAppearance {
 
 // ── 系统 chrome（状态栏/导航栏） ──────────────────────────────────────────────
 
-/// 上次应用的样式（同值跳过 JNI：View 操作抢 UI 线程锁，高频调会卡）。
-static LAST_CHROME_STYLE: std::sync::Mutex<
-    Option<(Option<u32>, Option<u32>, super::StatusBarContentStyle)>,
-> = std::sync::Mutex::new(None);
+type ChromeStyleKey = (Option<u32>, Option<u32>, super::StatusBarContentStyle);
 
-/// 应用系统 chrome 样式（状态栏/导航栏底色 + 状态栏文字深浅）。
+#[derive(Default)]
+struct ChromeStyleState {
+    applied: Option<ChromeStyleKey>,
+    pending: Option<ChromeStyleKey>,
+    /// 重试耗尽后挂起，等 resume 再排一次，避免每帧空转。
+    retry_on_resume: Option<ChromeStyleKey>,
+}
+
+static CHROME_STYLE: std::sync::Mutex<ChromeStyleState> = std::sync::Mutex::new(ChromeStyleState {
+    applied: None,
+    pending: None,
+    retry_on_resume: None,
+});
+
+/// 一次请求最多尝试 3 次（首次 + 2 次延迟重试）。
+const MAX_CHROME_ATTEMPTS: u8 = 3;
+const CHROME_RETRY_DELAY_MS: u64 = 16;
+
+fn reset_chrome_style() {
+    *CHROME_STYLE.lock().unwrap() = ChromeStyleState::default();
+}
+
+fn merge_chrome_style(previous: ChromeStyleKey, next: ChromeStyleKey) -> ChromeStyleKey {
+    (next.0.or(previous.0), next.1.or(previous.1), next.2)
+}
+
+fn claim_chrome_style(
+    state: &mut ChromeStyleState,
+    next: ChromeStyleKey,
+) -> Option<ChromeStyleKey> {
+    let merged = state
+        .pending
+        .or(state.retry_on_resume)
+        .map_or(next, |previous| merge_chrome_style(previous, next));
+    if state.pending == Some(merged) || state.retry_on_resume == Some(merged) {
+        return None;
+    }
+    if state.pending.is_none() && state.applied == Some(merged) {
+        state.retry_on_resume = None;
+        return None;
+    }
+    state.pending = Some(merged);
+    state.retry_on_resume = None;
+    Some(merged)
+}
+
+fn complete_chrome_style(state: &mut ChromeStyleState, key: ChromeStyleKey) {
+    if state.pending == Some(key) {
+        state.pending = None;
+        state.applied = Some(key);
+        state.retry_on_resume = None;
+    }
+}
+
+fn should_retry_chrome(state: &ChromeStyleState, key: ChromeStyleKey, attempt: u8) -> bool {
+    state.pending == Some(key) && attempt.saturating_add(1) < MAX_CHROME_ATTEMPTS
+}
+
+fn defer_chrome_style(state: &mut ChromeStyleState, key: ChromeStyleKey) -> bool {
+    if state.pending != Some(key) {
+        return false;
+    }
+    state.pending = None;
+    state.retry_on_resume = Some(key);
+    true
+}
+
+fn take_deferred_chrome_style(state: &mut ChromeStyleState) -> Option<ChromeStyleKey> {
+    if state.pending.is_some() {
+        return None;
+    }
+    let key = state.retry_on_resume.take()?;
+    state.pending = Some(key);
+    Some(key)
+}
+
+fn chrome_style_from_key(key: ChromeStyleKey) -> super::SystemChromeStyle {
+    super::SystemChromeStyle {
+        status_bar_color: key.0,
+        navigation_bar_color: key.1,
+        status_bar_style: key.2,
+    }
+}
+
+/// 应用系统 chrome 样式。View 操作必须在 Java UI 线程执行，否则会与 UI 线程
+/// 抢锁；这里只负责投递，真正的 JNI 在 `apply_system_chrome` 里跑。
 pub fn set_system_chrome(style: &super::SystemChromeStyle) {
-    let key = (
+    let requested = (
         style.status_bar_color,
         style.navigation_bar_color,
         style.status_bar_style,
     );
-    {
-        let mut last = LAST_CHROME_STYLE.lock().unwrap();
-        if *last == Some(key) {
-            return;
+    let Some(key) = claim_chrome_style(&mut CHROME_STYLE.lock().unwrap(), requested) else {
+        return;
+    };
+    let Some(app) = android_app() else {
+        if defer_chrome_style(&mut CHROME_STYLE.lock().unwrap(), key) {
+            log::warn!("set_system_chrome：Activity 尚未就绪，等待 resume 重试");
         }
-        *last = Some(key);
-    }
-    let result = with_env(|env| {
+        return;
+    };
+    post_system_chrome(app, chrome_style_from_key(key), key, 0);
+}
+
+fn post_system_chrome(
+    app: AndroidApp,
+    style: super::SystemChromeStyle,
+    key: ChromeStyleKey,
+    attempt: u8,
+) {
+    let retry_app = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        {
+            let state = CHROME_STYLE.lock().unwrap();
+            if state.pending != Some(key) {
+                return;
+            }
+        }
+        match apply_system_chrome(&style) {
+            Ok(()) => {
+                complete_chrome_style(&mut CHROME_STYLE.lock().unwrap(), key);
+                log::info!(
+                    "set_system_chrome：status_bar_color={:?}, nav_bar_color={:?}, style={:?}",
+                    style.status_bar_color,
+                    style.navigation_bar_color,
+                    style.status_bar_style
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    "set_system_chrome 尝试 {}/{}：{error}",
+                    attempt + 1,
+                    MAX_CHROME_ATTEMPTS
+                );
+                let retry = should_retry_chrome(&CHROME_STYLE.lock().unwrap(), key, attempt);
+                if retry {
+                    let delay =
+                        Duration::from_millis(CHROME_RETRY_DELAY_MS * u64::from(attempt + 1));
+                    if let Err(error) = std::thread::Builder::new()
+                        .name("rgpui-android-chrome-retry".into())
+                        .spawn(move || {
+                            std::thread::sleep(delay);
+                            if CHROME_STYLE.lock().unwrap().pending == Some(key) {
+                                post_system_chrome(retry_app, style, key, attempt + 1);
+                            }
+                        })
+                    {
+                        if defer_chrome_style(&mut CHROME_STYLE.lock().unwrap(), key) {
+                            log::warn!("set_system_chrome 排重试失败：{error}；等待 resume");
+                        }
+                    }
+                } else if defer_chrome_style(&mut CHROME_STYLE.lock().unwrap(), key) {
+                    log::warn!("set_system_chrome 重试耗尽；等待 resume");
+                }
+            }
+        }
+    }));
+}
+
+/// resume 时重新投递「重试耗尽/Activity 未就绪」的样式。
+fn rearm_deferred_system_chrome() {
+    let Some(key) = take_deferred_chrome_style(&mut CHROME_STYLE.lock().unwrap()) else {
+        return;
+    };
+    let Some(app) = android_app() else {
+        defer_chrome_style(&mut CHROME_STYLE.lock().unwrap(), key);
+        return;
+    };
+    log::info!("set_system_chrome：resume 时重排延迟样式");
+    post_system_chrome(app, chrome_style_from_key(key), key, 0);
+}
+
+/// 在 Java UI 线程上执行真正的 JNI 调用。
+fn apply_system_chrome(style: &super::SystemChromeStyle) -> Result<(), String> {
+    with_env(|env| {
         let activity_obj = activity(env)?;
         let window = env
             .call_method(
@@ -1088,10 +1307,7 @@ pub fn set_system_chrome(style: &super::SystemChromeStyle) {
             }
         }
         Ok(())
-    });
-    if let Err(error) = result {
-        log::warn!("set_system_chrome：{error}");
-    }
+    })
 }
 
 // ── 剪贴板（`ClipboardManager`） ──────────────────────────────────────────────
@@ -1672,4 +1888,47 @@ pub fn battery_status_android() -> rgpui::BatteryStatus {
         log::warn!("电池状态读取失败：{error}");
         rgpui::BatteryStatus::unknown()
     })
+}
+
+#[cfg(test)]
+mod chrome_style_tests {
+    use super::*;
+    use crate::StatusBarContentStyle;
+
+    #[test]
+    fn exhausted_chrome_retry_waits_for_resume_without_spinning() {
+        let mut state = ChromeStyleState::default();
+        let key = (None, None, StatusBarContentStyle::Dark);
+        assert_eq!(claim_chrome_style(&mut state, key), Some(key));
+        assert_eq!(claim_chrome_style(&mut state, key), None);
+        assert!(should_retry_chrome(&state, key, 0));
+        assert!(should_retry_chrome(&state, key, 1));
+        assert!(!should_retry_chrome(&state, key, 2));
+
+        assert!(defer_chrome_style(&mut state, key));
+        assert_eq!(state.pending, None);
+        assert_eq!(state.retry_on_resume, Some(key));
+        assert_eq!(claim_chrome_style(&mut state, key), None);
+
+        assert_eq!(take_deferred_chrome_style(&mut state), Some(key));
+        assert_eq!(state.pending, Some(key));
+        assert_eq!(state.retry_on_resume, None);
+        complete_chrome_style(&mut state, key);
+        assert_eq!(state.applied, Some(key));
+        assert_eq!(claim_chrome_style(&mut state, key), None);
+    }
+
+    #[test]
+    fn deferred_chrome_request_keeps_pending_colors() {
+        let mut state = ChromeStyleState::default();
+        let first = (Some(0x112233), Some(0x445566), StatusBarContentStyle::Light);
+        assert_eq!(claim_chrome_style(&mut state, first), Some(first));
+        assert!(defer_chrome_style(&mut state, first));
+
+        let second = (None, None, StatusBarContentStyle::Dark);
+        let merged = (Some(0x112233), Some(0x445566), StatusBarContentStyle::Dark);
+        assert_eq!(claim_chrome_style(&mut state, second), Some(merged));
+        assert_eq!(state.pending, Some(merged));
+        assert_eq!(state.retry_on_resume, None);
+    }
 }

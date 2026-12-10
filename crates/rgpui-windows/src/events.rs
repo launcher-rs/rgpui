@@ -217,14 +217,14 @@ impl WindowsWindowInner {
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
         let min_size = self.state.min_size?;
         let scale_factor = self.state.scale_factor.get();
-        let boarder_offset = &self.state.border_offset;
+        let border_offset = &self.state.border_offset;
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
-            minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
-                + boarder_offset.width_offset.get();
-            minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
-                + boarder_offset.height_offset.get();
+            minmax_info.ptMinTrackSize.x =
+                min_size.width.scale(scale_factor).as_f32() as i32 + border_offset.width();
+            minmax_info.ptMinTrackSize.y =
+                min_size.height.scale(scale_factor).as_f32() as i32 + border_offset.height();
         }
         Some(0)
     }
@@ -973,7 +973,7 @@ impl WindowsWindowInner {
         }
 
         let callback = self.state.callbacks.hit_test_window_control.take();
-        let drag_area = if let Some(mut callback) = callback {
+        let control_area = if let Some(mut callback) = callback {
             let area = callback();
             self.state
                 .callbacks
@@ -989,6 +989,11 @@ impl WindowsWindowInner {
         } else {
             None
         };
+        // caption button 位于窗口最顶部 2–6px 时也会落进 resize band；系统窗口
+        // 的命中顺序是按钮优先，这里保持一致，避免点关闭/最大化变成拖边框。
+        let ht_caption = HTCAPTION as isize;
+        let caption_button_area = control_area.filter(|hit| *hit != ht_caption);
+        let drag_area = control_area.filter(|hit| *hit == ht_caption);
 
         let dpi = unsafe { GetDpiForWindow(handle) };
         let frame_w = get_frame_thicknessx(dpi);
@@ -1044,6 +1049,9 @@ impl WindowsWindowInner {
         if self.state.mouse_passthrough.get()
             && unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0
         {
+            if let Some(hit) = caption_button_area {
+                return Some(hit);
+            }
             // 优先返回边框调整大小区域
             if let Some(hit) = in_resize_area {
                 return Some(hit);
@@ -1053,6 +1061,9 @@ impl WindowsWindowInner {
 
         // 穿透模式：边框和标题栏区域保持交互，其他区域穿透
         if self.state.mouse_passthrough.get() {
+            if let Some(hit) = caption_button_area {
+                return Some(hit);
+            }
             // 优先返回边框调整大小区域
             if let Some(hit) = in_resize_area {
                 return Some(hit);
@@ -1073,7 +1084,12 @@ impl WindowsWindowInner {
             // 系统绘制标题栏（WS_CAPTION），由 DefWindowProcW 处理命中测试
             // 包括关闭、最小化、最大化按钮和标题栏拖动
             // WS_EX_LAYERED 已在 set_titlebar_visible 中移除，不会误返回 HTTRANSPARENT
-            return drag_area;
+            return control_area;
+        }
+
+        // caption button 必须优先于顶部 resize band。
+        if let Some(hit) = caption_button_area {
+            return Some(hit);
         }
 
         // 非穿透模式：返回边框调整大小区域或拖动区域
