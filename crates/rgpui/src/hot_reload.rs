@@ -112,8 +112,12 @@ pub fn jump_target(address: usize) -> Option<usize> {
     #[cfg(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm")))]
     {
         // SAFETY: `get_jump_table` 只读取已提交的全局跳板表；未装载补丁时返回 `None`。
-        unsafe { subsecond::get_jump_table() }
-            .and_then(|table| table.map.get(&(address as u64)).map(|target| *target as usize))
+        unsafe { subsecond::get_jump_table() }.and_then(|table| {
+            table
+                .map
+                .get(&(address as u64))
+                .map(|target| *target as usize)
+        })
     }
     #[cfg(not(all(feature = "hot-reload", debug_assertions, not(target_family = "wasm"))))]
     {

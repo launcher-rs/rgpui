@@ -469,15 +469,15 @@ fn trace_hot_boundary<T>(boundary: usize) {
     }
     let name = std::any::type_name::<T>();
     match crate::hot_reload::jump_target(boundary) {
-        Some(target) if target == boundary => eprintln!(
-            "[rgpui-hot] 边界 {name} 未重定向（{boundary:#x}）：跳板表目标与原文相同"
-        ),
+        Some(target) if target == boundary => {
+            eprintln!("[rgpui-hot] 边界 {name} 未重定向（{boundary:#x}）：跳板表目标与原文相同")
+        }
         Some(target) => {
             eprintln!("[rgpui-hot] 边界 {name} 已重定向：{boundary:#x} → {target:#x}");
         }
-        None => eprintln!(
-            "[rgpui-hot] 边界 {name} 不在跳板表（{boundary:#x}）：此调用点不会被补丁接管"
-        ),
+        None => {
+            eprintln!("[rgpui-hot] 边界 {name} 不在跳板表（{boundary:#x}）：此调用点不会被补丁接管")
+        }
     }
 }
 

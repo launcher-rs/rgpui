@@ -237,8 +237,8 @@ mod real {
 
 #[cfg(target_os = "android")]
 pub(crate) use real::{
-    install, mark_force_redraw, poll_timeout, resume, schedule_frame, take_force_redraw, take_frame,
-    wake,
+    install, mark_force_redraw, poll_timeout, resume, schedule_frame, take_force_redraw,
+    take_frame, wake,
 };
 
 /// 主机桩：无循环线程，`resume`/`wake` 为空操作（接口与真机对齐，

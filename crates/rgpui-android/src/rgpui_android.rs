@@ -20,7 +20,11 @@ pub mod platform;
 pub mod platform_view;
 pub mod window;
 
-/// 帧节拍（`frame_source` 的平台无关内核；主机也编译，9 个纯逻辑单测在主机跑）。
+/// 帧节拍（`frame_source` 的平台无关内核；仅 Android 库与主机单测编译）。
+///
+/// 桌面 `-D warnings` 下不能常驻：没有 `frame_source` 的真实调用点时会被
+/// dead_code 判失败。`cfg(test)` 下仍编入，9 个纯逻辑单测照常在主机跑。
+#[cfg(any(target_os = "android", test))]
 pub mod frame_pacer;
 /// vsync 帧源（仅真机；主机无循环线程，`window.rs` 相关调用已 `cfg` 掉）。
 #[cfg(target_os = "android")]
