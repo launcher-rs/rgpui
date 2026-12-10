@@ -57,7 +57,7 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C6、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C7/C8/C15/C16 因依赖大型基础设施或待实际需求立项，保留候选。
+原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C8/C15/C16 因基础设施已具备或待实际需求立项，保留候选。
 
 ### 新增候选（2026-12-10）
 
@@ -69,7 +69,7 @@
 | C4 | Android system chrome 切 UI 线程 + retry/resume rearm | `crates/rgpui-android/src/bridge.rs` | P1 | ✅ |
 | C5 | Android A11y 加固：root bounds / clients_changed / 异常详情 | `crates/rgpui-android/src/window.rs` | P2 | ✅ |
 | C6 | `cmd/ctrl` 快捷键不切换键盘输入模态 | `crates/rgpui/src/window.rs` | P2 | ✅ |
-| C7 | 点击/释放不重绘全窗 | `crates/rgpui/src/elements/div.rs:2974+` | P3 | ⬜ |
+| C7 | 点击/释放不重绘全窗 | `crates/rgpui/src/elements/div.rs` + `fast/press.rs` | P3 | ✅ |
 | C8 | headless 时释放 GPU context | `rgpui scene` / GPU context 生命周期 | P3 | ⬜ |
 | C9 | DirectWrite 启动跳过系统字体同步刷新 | `crates/rgpui-windows/src/direct_write.rs` | P1 | ✅ |
 | C10 | 自定义标题栏 caption button 优先于顶部 resize band | `crates/rgpui-windows/src/events.rs` | P1 | ✅ |
@@ -98,10 +98,14 @@
   交叉检查与 Java 编译通过；待真机回归 TalkBack/Appium。
 - C6：抽 `input_modality_for`，`cmd/ctrl` 组合保持原模态，`shift/alt` 与 AltGr 仍按键盘输入；
   补 2 条单测，本机 core/Windows 测试通过。
-- C7：点击/释放当前触发全窗 `refresh`（`div.rs` 按下/释放/按下态共 3 处）；改为只重绘受影响
-  view/子树。本轮核查：本地 `fast/` 仍是骨架（budget/dependencies/layout_key/stats），缺
-  `invalidate_retained_subtrees` / `enclosing_retained_subtrees` / `hover_freeze` 等 retained 与
-  layers 基础设施，完整优化需先建整套 retained mode 体系，属独立工程，非本候选可安全落地。保留。
+- C7：点击/释放原先在 `div.rs` 三处调 `window.refresh()`，置 `refreshing` 旗令本帧所有 view
+  跳过 retained 复用（`view.rs` 复用门）。本轮实现：新增 `fast/press.rs`——
+  `ActiveRedraw` 仅对带 `active`/`group_active` 样式的元素用 `cx.notify(current_view)` 局部重绘
+  （本地 `mark_view_dirty` 沿祖先链标记，等价于上游子树失效），无 active 样式的点击零重绘；
+  `resync_hover_on_release` 在释放捕获阶段补一次 hover 通知，替代原先靠重绘恢复 hover 的副作用。
+  没有引入上游那套 retained 基础设施，利用本地已有的 view 级 dirty 机制即可。
+  回归：`fast/tests/press.rs` 两个测试断言点击路径不置 `refreshing` 旗（负向验证：加回 refresh
+  即失败）；`div.rs` 的 `hover_resumes_after_release_without_a_full_window_redraw` 验证 hover 恢复。
 - C8：检查 device/driver 泄漏、必要时切 headless 主动释放 GPU context。本轮核查：本地已有
   `wgpu_headless.rs`（无 surface 离屏渲染器）与 `WgpuRenderer::destroy()`（释放 surface-bound 资源，
   Android surface 销毁路径已调用），基础设施已具备；未发现可独立落地的新缺口。保留观察。

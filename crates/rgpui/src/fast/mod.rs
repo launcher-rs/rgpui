@@ -13,6 +13,7 @@
 pub(crate) mod budget;
 pub(crate) mod dependencies;
 pub(crate) mod layout_key;
+pub(crate) mod press;
 pub(crate) mod stats;
 
 pub use budget::{BudgetVerdict, FrameBudget, eval_budget};
