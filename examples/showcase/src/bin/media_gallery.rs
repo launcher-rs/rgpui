@@ -1,7 +1,7 @@
 //! 图片 / 窗口 / 列表 示例集合。
 //!
 //! 用法：cargo run -p showcase --bin media_gallery -- <demo>
-//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree
+//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console
 //! 不带参数时默认运行 image_loading，传 --list 打印清单。
 
 #![cfg_attr(target_family = "wasm", no_main)]
@@ -3898,6 +3898,142 @@ mod tree {
 }
 
 /// Gallery 根视图：左侧竖行 tab + 右侧示例内容。
+mod audio_console {
+    //! 音频控制台演示：`Mixer` 通道条（推子 + 声像 + 电平表 + 静音/独奏）配合
+    //! 页面级区块（`PageHeader` / `Callout`）。电平由 80ms 定时器驱动的正弦叠加模拟。
+    //!
+    //! 验证要点：拖动推子与旋钮、键盘 Tab 到推子/旋钮/静音/独奏后方向键改值、
+    //! 点静音后推子禁用且名字转灰、点独奏后其余通道压暗。
+
+    use rgpui::components::{Callout, CalloutSeverity, Mixer, MixerChannelState, PageHeader};
+    use rgpui::{
+        AnyView, App, Bounds, Button, Context, Entity, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, WindowBounds, WindowOptions, div, prelude::*, px, size, v_flex,
+    };
+    use rgpui_platform::application;
+    use std::time::Duration;
+
+    /// 通道名与电平基准（人声最响，鼓组次之）。
+    const CHANNELS: [(&str, f32); 4] = [
+        ("人声", 1.0),
+        ("吉他", 0.78),
+        ("贝斯", 0.85),
+        ("鼓组", 0.92),
+    ];
+
+    struct Console {
+        channels: Vec<Entity<MixerChannelState>>,
+        /// 模拟信号的相位，每次 tick 递增。
+        phase: f32,
+    }
+
+    impl Console {
+        fn new(cx: &mut Context<Self>) -> Self {
+            let channels: Vec<Entity<MixerChannelState>> = CHANNELS
+                .iter()
+                .map(|(name, _)| cx.new(|cx| MixerChannelState::new(*name, cx)))
+                .collect();
+
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    if this.update(cx, |console, cx| console.tick(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+            Self {
+                channels,
+                phase: 0.0,
+            }
+        }
+
+        fn tick(&mut self, cx: &mut Context<Self>) {
+            self.phase += 0.22;
+            for (index, channel) in self.channels.iter().enumerate() {
+                let (_, base) = CHANNELS[index];
+                // 两个不同频率的正弦叠加，避免四条通道同相跳动
+                let wave = (self.phase + index as f32 * 1.1).sin().abs() * 0.35
+                    + (self.phase * 2.3 + index as f32).sin().abs() * 0.15;
+                channel.update(cx, |state, cx| state.set_level(base * (0.5 + wave), cx));
+            }
+            cx.notify();
+        }
+
+        /// 把所有通道恢复成 0 dB、声像居中、不静音不独奏。
+        fn reset(&mut self, cx: &mut Context<Self>) {
+            for channel in &self.channels {
+                channel.update(cx, |state, cx| {
+                    state.set_gain_db(0.0, cx);
+                    state.set_pan(0.0, cx);
+                    state.set_muted(false, cx);
+                    state.set_soloed(false, cx);
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    impl Render for Console {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut mixer = Mixer::new().fader_length(px(160.));
+            for channel in &self.channels {
+                mixer = mixer.channel(channel);
+            }
+
+            v_flex()
+                .id("audio-console")
+                .size_full()
+                .gap(px(16.))
+                .p(px(20.))
+                .overflow_y_scroll()
+                .child(
+                    PageHeader::new("console", "音频控制台")
+                        .description("拖动推子与声像旋钮，或 Tab 到控件后用方向键调整")
+                        .action(
+                            Button::new("console-reset")
+                                .label("归位")
+                                .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+                        ),
+                )
+                .child(
+                    Callout::new(
+                        "console-tip",
+                        "静音后该通道推子禁用；独奏时其余通道压暗，但不改变它们的实际参数。",
+                    )
+                    .severity(CalloutSeverity::Info)
+                    .title("操作提示"),
+                )
+                .child(div().child(mixer))
+        }
+    }
+
+    pub fn run_example() {
+        application().run(|cx: &mut App| {
+            rgpui::theme::init(cx);
+            let bounds = Bounds::centered(None, size(px(720.0), px(620.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(Console::new),
+            )
+            .unwrap();
+            cx.activate(true);
+        });
+    }
+
+    /// 构建可嵌入 gallery 的示例视图。
+    pub fn build(_window: &mut Window, cx: &mut App) -> AnyView {
+        cx.new(Console::new).into()
+    }
+}
+
 struct GalleryApp {
     titles: Vec<&'static str>,
     /// 当前示例的介绍与用法。
@@ -3920,6 +4056,7 @@ impl GalleryApp {
             "uniform_list",
             "data_table",
             "tree",
+            "audio_console",
         ];
         let builds: &[fn(&mut Window, &mut App) -> AnyView] = &[
             image_loading::build,
@@ -3934,6 +4071,7 @@ impl GalleryApp {
             uniform_list::build,
             data_table::build,
             tree::build,
+            audio_console::build,
         ];
         let views = builds.iter().map(|build| build(window, cx)).collect();
         Self {
@@ -4012,6 +4150,7 @@ fn run() {
             "uniform_list" => uniform_list::run_example(),
             "data_table" => data_table::run_example(),
             "tree" => tree::run_example(),
+            "audio_console" => audio_console::run_example(),
             _ => eprintln!("未知 demo：{name}"),
         }
         return;

@@ -163,6 +163,8 @@
   `Callout`（Info/Success/Warning/Danger 四级，左侧色条 + 浅色底，默认不播报，
   `announce(true)` 才设 `aria-live`——Danger 用 Assertive、其余 Polite；无标题时用级别名兜底）。
   7 条测试覆盖标题层级与说明、动作区排布、网格换行、项的无障碍标签、提示条的标签/说明与播报开关。
+  演示见 `cargo run -p showcase --bin media_gallery -- audio_console`（四条通道条 + 80ms 定时器
+  驱动的模拟电平，可验证拖动、键盘、静音禁用与独奏压暗）。
   C16 候选至此全部落地。
 
 本轮验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
