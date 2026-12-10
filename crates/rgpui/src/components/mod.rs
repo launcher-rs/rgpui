@@ -51,6 +51,7 @@ pub mod infinite_scroll;
 pub mod inline_edit;
 pub mod layout_transition;
 pub mod list_tile;
+pub mod live_region;
 #[cfg(feature = "effects")]
 pub mod marquee;
 pub mod mermaid;
@@ -136,6 +137,7 @@ pub use inline_edit::{
 };
 pub use layout_transition::*;
 pub use list_tile::*;
+pub use live_region::*;
 #[cfg(feature = "effects")]
 pub use marquee::*;
 pub use mermaid::*;
