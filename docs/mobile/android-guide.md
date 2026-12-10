@@ -11,8 +11,8 @@
 |------|------|
 | 出包 + 安装 + 启动不崩 + `logcat` 日志 | ✅ M1 已有 |
 | 首帧渲染 / 触摸 / 按键明文 / 安全区 / 深浅色 | ✅ M2 代码已落地，✅ 已真机验证（Samsung Note8 API 28，返回键修复见 commit `58077ab`） |
-| 状态栏样式 / 剪贴板 JNI / 通知 / 文件选框 | 部分就绪：`SystemChromeStyle` + 剪贴板 + `open_url` ✅；`show_notification` 已接入 JNI+Java 桥接（待设备验收）；文件选框已实现打开（SAF）与目录选择（ACTION_OPEN_DOCUMENT_TREE，primary 映射为路径；待设备验收），保存为应用导出目录兜底（`getExternalFilesDir/Documents/exports`，非系统另存为对话框；待完善 ACTION_CREATE_DOCUMENT，见 §10.1） |
-| IME 组合串（预编辑/上屏回调） | 未接（M3 后半，随自定义 Activity；M2 只有按键明文） |
+| 状态栏样式 / 剪贴板 JNI / 通知 / 文件选框 | ✅ `SystemChromeStyle` + 剪贴板 + `open_url`；通知 `show_notification` 已真机验收（channel `rgpui_default`）；SAF 打开、目录选择（`ACTION_OPEN_DOCUMENT_TREE`）、保存（`ACTION_CREATE_DOCUMENT` + `SavePath::commit()`）已真机验收，见 §10.1.1 |
+| IME 组合串（预编辑/上屏回调） | 主体已落地（M3-2a/b：自定义 Activity + `InputConnection` + 查询快照）；拉丁提交真机可见，中文输入法/删除边界待联调 |
 | `cargo check --target aarch64-linux-android`（CI） | ✅ |
 | `cargo check --target ... --tests`（含真机模块单测编译检查） | ✅ 本地可跑，CI `mobile-android` 已接 |
 | APK 组装（cargo-ndk + Gradle + artifact 上传） | ✅ CI `android-apk` job（依赖 `mobile-android`） |
@@ -296,9 +296,9 @@ Java UI 线程只做“收事件 → 进队列”，渲染线程 draining（双�
   （`FindClass` 用系统类加载器，找不到应用类，参考实现已踩坑）。
   光标锚点（`update_ime_position`）是现成的完整例子，直接看
   `window.rs` 的 `CursorAnchorInfo` 四步调用。
-- 常用系统服务（M3 前半已落地）：剪贴板（`ClipboardManager`，见 §10.1）、
-  打开链接（`ACTION_VIEW` Intent，见 §10.1）、文件选择（`ACTION_OPEN_DOCUMENT`，
-  先拷到 cache 再回文件路径，不要直接吃 content URI，待办）、通知（待办）。
+- 常用系统服务（M3 已落地）：剪贴板（`ClipboardManager`，见 §10.1）、
+  打开链接（`ACTION_VIEW` Intent，见 §10.1）、通知与 SAF 文件选择/保存
+  （见 §10.1.1；保存返回 `SavePath`，必须调 `commit()` 才真正导出到用户选择的 URI）。
 - 主线程规则：`getWindow/setStatusBarColor` 这类 View 操作会跟 UI 线程抢锁，
   高频调用前先做“值未变跳过”缓存（参考 `LAST_CHROME_STYLE` 写法）。
 
@@ -323,6 +323,26 @@ cx.open_url("https://example.com");
 
 注意：`set_system_chrome` 内部有同值跳过缓存，每帧调也无妨；
 剪贴板读在真机失败时自动回退进程内缓存（读自己刚写的值一定命中）。
+
+### 10.1.1 通知与 SAF 保存（M3-3，已真机验收）
+
+通知与文件保存也走平台 API，不需要应用自己写 JNI：
+
+```rust
+let _ = cx.show_notification("rgpui", "热更新已连接");
+
+let rx = cx.prompt_for_new_path(Path::new("/sdcard/Documents"), Some("note.txt"));
+// 收到 Some(save) 后：写 save.path，再调用 save.commit() 导出到用户选择的 URI。
+```
+
+- 通知：`RgpuiNotifications` 负责渠道与显示，系统侧已确认 channel `rgpui_default`。
+- 打开/目录：`ACTION_OPEN_DOCUMENT` / `ACTION_OPEN_DOCUMENT_TREE` 已接；
+  primary/home/raw provider 映射本地路径，其他 provider 回退 `content://` URI，
+  由 `PickedPath::is_content_uri()` 标识。
+- 保存：`ACTION_CREATE_DOCUMENT` → `prompt_for_new_path()` 返回 `SavePath`；
+  `SavePath::path` 是临时文件，写完必须 `SavePath::commit()` 才导出到用户选中的
+  `content://` 目标。真机已验证文件落盘 23 字节，内容 `rgpui mobile SAF probe`，
+  日志出现 `SAF 保存成功`。
 
 ### 10.2 系统 API 调用规范（M3-7，振动器/电量已落地）
 

@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **热更新边界下沉到叶子 `render`**：`AnyView::render` 保持直调，叶子视图经
+  `render_view::<V>()` / `render_once_view::<T>()` 用 `subsecond::HotFn::current` 取补丁函数。
+  修复「补丁已装载但界面不动」——此前边界埋在 `AnyView::render`，补丁 so 会经主镜像旧函数指针
+  跳回旧代码；真机连续修改常量和字符串均即时生效，点击状态保留。
+- **Android 移动端能力闭环**：Android 无障碍在 API 30+ 可用、API 28 优雅降级；触摸按 44pt、
+  无 hover 与移动端滚动条策略适配；`PlatformView` 采用独立 `PopupWindow` 承载原生 View，
+  `NativeActivity` 的 `takeSurface()` 导致普通 decorView 不可见的问题已绕开；通知、SAF 目录选择与
+  `ACTION_CREATE_DOCUMENT` 保存链路完成真机验收；`frame_pacer` 按需唤醒、空场景跳帧与
+  分屏 resize 均已在真机验证。
+- **Linux 桌面热更新链路补齐**：`LinuxCommon::new` 注册 calloop 重绘钩子，X11/Wayland 主循环
+  收到补丁事件后强制窗口 `request_frame(force_render: true)`；`rgpui dev serve` 在 Linux 自动走
+  ELF 链路（基线 exe 导出 `main`、patch `.so` 哨兵、`.symtab` 跳板表、WebSocket 下发），
+  不依赖 Windows 垫片 / PDB。已在 Xorg/xrdp 虚拟机（X11 + llvmpipe Vulkan）端到端验证：
+  无输入自动刷新、连续补丁生效、进程不重启。
+
 ### 变更
 
 - **编辑守卫彻底并入统一 CLI**：判定本体（syn 双指纹）从 `rgpui-hot-guard` 搬进
@@ -26,7 +43,7 @@
   WebSocket 下发；`adb reverse` 转发 devserver 端口，地址 push 到 `/data/local/tmp/rgpui/devserver.addr`
   供 app 侧 `endpoint_from_env()` 读取（Android 进程拿不到 CLI 环境变量）。补丁用完整重编
   而非 thin 增量（subsecond 只要自包含 so 按名字能取到函数地址）。支持矩阵见 `docs/hot-reload.md` §2.1，
-  待真机改 `VERSION` 端到端实测。
+  真机已端到端验收：改 `BUILD_STAMP` 常量和字符串字面量后界面即时变化，点击计数等实体状态保留。
 - **无头自检并入统一 CLI**：新增 `rgpui scene`，把 `--scene/--snap/--tree/--script/--trace`
   原样转发给场景工具，默认指向 `rgpui-tooling` 的 demo bin。场景注册表仍由应用自己提供，
   `rgpui-tooling` 保留为库，CLI 不引入 `rgpui`/`rgpui-wgpu` 图形栈。转发目标可用

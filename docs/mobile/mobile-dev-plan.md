@@ -206,12 +206,17 @@ rgpui-ios（新 crate，M1 仅桩）
       先收键盘并吞掉配对 DOWN/UP（`back_key_action` 纯函数 + 主机单测锁定），
       键盘收起且应用未消费才放行系统退出。主机单测 + 双 Android target
       check 已过；中文输入法/删除边界的真机联调待设备。
-- [x] M3-3. 系统集成最小集（设备无关部分）：`SystemChromeStyle`
+- [x] M3-3. 系统集成最小集：`SystemChromeStyle`
       （状态栏/导航栏底色 + 文字深浅，`dlsym` 式兼容写法，同值跳过 JNI）+
       剪贴板 JNI 实装（`ClipboardManager`，失败回退进程内缓存）+
-      `open_url`（`ACTION_VIEW` Intent）；通知已接入基础 JNI 桥接（`RgpuiNotifications` + `show_notification`，待设备验收）；文件选择打开已实现（SAF），目录选择已桥接（`ACTION_OPEN_DOCUMENT_TREE`：primary/home/raw 映射本地路径，其他 provider 回退 `content://` URI，由 `PickedPath::is_content_uri()` 标识；待设备验收），保存已接入
-      `ACTION_CREATE_DOCUMENT`（`prompt_for_new_path` 返回 `SavePath`：先写临时文件，`commit()` 导出到用户选择的 `content://` URI；SAF 失败回退本地导出路径）；
-      验收待做：通知权限/渠道在真机上的表现、保存文件流程。
+      `open_url`（`ACTION_VIEW` Intent）；通知（`RgpuiNotifications` + `show_notification`）与
+      SAF 文件选择已接：`ACTION_OPEN_DOCUMENT` 打开、`ACTION_OPEN_DOCUMENT_TREE` 目录选择
+      （primary/home/raw 映射本地路径，其他 provider 回退 `content://` URI，由
+      `PickedPath::is_content_uri()` 标识）、`ACTION_CREATE_DOCUMENT` 保存
+      （`prompt_for_new_path` 返回 `SavePath`：先写临时文件，`commit()` 导出到用户选择的
+      `content://` URI；SAF 失败回退本地导出路径）。
+      真机验收：通知由系统侧确认 channel `rgpui_default`；保存文件正确落盘（23 字节，
+      内容 `rgpui mobile SAF probe`），日志出现 `SAF 保存成功`。
 - [x] M3-4. `PlatformView` 预留：`PlatformViewId/Bounds/Params/View/Factory/`
       `Registry/Handle` 全量落地（`platform_view.rs`，注册/命中/销毁 4 单测，
       命中测试串行化防全局单例串扰）。真机合成已补：因 `NativeActivity` 用
