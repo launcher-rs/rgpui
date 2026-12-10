@@ -338,7 +338,7 @@ impl RenderOnce for DiffView {
                 highlight_by_line
                     .entry(span.line)
                     .or_default()
-                    .push((start..end, span_style.clone()));
+                    .push((start..end, span_style));
             }
         }
 

@@ -309,7 +309,16 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
                     && code[slot + 11] == 0xe0
                     && !hits.iter().any(|(existing, _, _)| *existing == slot)
                 {
-                    let imm = u64::from_le_bytes(code[slot + 2..slot + 10].try_into().unwrap());
+                    let imm = u64::from_le_bytes([
+                        code[slot + 2],
+                        code[slot + 3],
+                        code[slot + 4],
+                        code[slot + 5],
+                        code[slot + 6],
+                        code[slot + 7],
+                        code[slot + 8],
+                        code[slot + 9],
+                    ]);
                     hits.push((slot, imm, frame));
                 }
             }
