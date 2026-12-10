@@ -374,6 +374,33 @@ impl X11Client {
                 anyhow!("Failed to initialize event loop handling of wake events: {err:?}")
             })?;
 
+        // 热更新补丁装载后由 devserver 回调线程投递 `()`，主线程强制所有可见窗口重绘。
+        if let Some(force_redraw_source) = common.take_force_redraw_source() {
+            handle
+                .insert_source(force_redraw_source, |event, _, client: &mut X11Client| {
+                    if let calloop::channel::Event::Msg(()) = event {
+                        let windows: Vec<_> = client
+                            .0
+                            .borrow()
+                            .windows
+                            .values()
+                            .filter(|window| window.is_mapped)
+                            .map(|window| window.window.clone())
+                            .collect();
+                        log::info!("热更新强制重绘：刷新 {} 个窗口", windows.len());
+                        for window in windows {
+                            window.refresh(RequestFrameOptions {
+                                require_presentation: true,
+                                force_render: true,
+                            });
+                        }
+                    }
+                })
+                .map_err(|err| {
+                    anyhow!("Failed to initialize event loop handling of force redraw: {err:?}")
+                })?;
+        }
+
         if let Some(tray_event_source) = common.take_tray_event_source() {
             handle
                 .insert_source(TrayEventSource::new(tray_event_source), {

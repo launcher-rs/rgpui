@@ -211,6 +211,12 @@ pub(crate) struct LinuxCommon {
     /// 托盘事件接收端，交由平台客户端注册进事件循环
     #[cfg(any(feature = "wayland", feature = "x11"))]
     tray_event_source: Option<calloop::channel::Channel<TrayEvent>>,
+    /// 热更新补丁装载后的强制重绘接收端，由 X11 / Wayland 客户端注册进事件循环。
+    ///
+    /// devserver 回调线程拿不到 `&mut App`，只能投递一个轻量事件给主线程；
+    /// 主循环收到后对所有窗口调用平台窗口的 `request_frame(force_render: true)`。
+    /// 发送端由 `set_redraw_hook` 的闭包持有，不需要放进本结构。
+    force_redraw_source: Option<calloop::channel::Channel<()>>,
 }
 
 impl LinuxCommon {
@@ -223,6 +229,26 @@ impl LinuxCommon {
     ) {
         let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
         let (power_sender, power_receiver) = calloop::channel::channel();
+        let (force_redraw_sender, force_redraw_source) = calloop::channel::channel::<()>();
+
+        // 热更新补丁在 devserver 的回调线程上装载，那里拿不到 `&mut App`。
+        // 只投递一个 `()`：主线程事件循环收到后强制所有窗口重绘一帧。
+        // debug 限定，同 Windows / Android：release 下 connect() 本来就是空实现。
+        #[cfg(debug_assertions)]
+        {
+            let sender = std::sync::Mutex::new(force_redraw_sender.clone());
+            rgpui::hot_reload::set_redraw_hook(move || {
+                if let Ok(sender) = sender.lock() {
+                    // 接收端已随平台销毁时投递会失败；此时应用也在退出，忽略即可。
+                    if sender.send(()).is_ok() {
+                        log::info!("热补丁重绘钩子：已投递强制重绘事件");
+                    }
+                }
+            });
+        }
+        #[cfg(not(debug_assertions))]
+        drop(force_redraw_sender);
+
         #[cfg(any(feature = "wayland", feature = "x11"))]
         let (tray_events, tray_event_source) = calloop::channel::channel();
 
@@ -260,6 +286,7 @@ impl LinuxCommon {
             tray_events,
             #[cfg(any(feature = "wayland", feature = "x11"))]
             tray_event_source: Some(tray_event_source),
+            force_redraw_source: Some(force_redraw_source),
         };
 
         (common, main_receiver, power_receiver)
@@ -317,6 +344,11 @@ impl LinuxCommon {
         &mut self,
     ) -> Option<calloop::channel::Channel<TrayEvent>> {
         self.tray_event_source.take()
+    }
+
+    /// 取走热更新重绘事件接收端（只有真实窗口后端会注册）。
+    pub(crate) fn take_force_redraw_source(&mut self) -> Option<calloop::channel::Channel<()>> {
+        self.force_redraw_source.take()
     }
 
     /// 惰性创建托盘共享状态，并在后台执行器上启动 DBus 服务

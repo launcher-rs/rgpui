@@ -44,7 +44,8 @@ apply_patch  →  repair_stack_probe_thunks  →  request_redraw
 | 平台 | 状态 | 说明 |
 |---|---|---|
 | Windows | ✅ 端到端实测 | 完整链路：`rgpui dev serve`（胖构建/PDB/PE 跳板表/devserver）+ `repair_stack_probe_thunks` + `PostMessageW` 重绘钩子 |
-| Linux / macOS | ⚠️ 机制可用，未端到端实测 | `subsecond`/`dioxus-devtools` 在 unix 上都能编译；重绘钩子未注册（补丁装载后需动一下窗口才刷新） |
+| Linux | ⏸ 钩子已实现，待 Linux 虚拟机端到端实测 | `subsecond`/`dioxus-devtools` 在 unix 上能编译；`LinuxCommon` 已注册 calloop channel 重绘钩子，X11/Wayland 主循环收到后强制所有窗口 `request_frame(force_render: true)`。验证步骤见 `docs/mobile/linux-vm-verification.md` |
+| macOS | ⚠️ 机制可用，未端到端实测 | `subsecond`/`dioxus-devtools` 在 unix 上都能编译；重绘钩子未注册（补丁装载后需动一下窗口才刷新），mach-o 跳板寄存器问题待确认 |
 | Android | ✅ 端到端实测（真机 Samsung SM-N9500 / Android 9 / arm64-v8a） | `hot-reload` feature 在 `aarch64-linux-android` 编译通过；`android_main` 已调 `connect()` 并注册跨线程帧请求，Manifest 已开 INTERNET。`main` 哨兵 + `RTLD_GLOBAL` 已解决 `aslr=0`（`rgpui_android::aslr_anchor`）；ELF `.symtab` 跳板表已实现（`symbols::load_elf` + `jump::native`）；CLI 下发由 `rgpui android dev` 收口：`cargo ndk` 重编 patch .so → adb push 到 `/data/local/tmp/rgpui/` → 改 `jump_table.lib` 为设备路径 → WebSocket 下发。实测改 `const` + 改字符串字面量各一次，界面在 1 帧内跟着变，点击计数状态保留 |
 
 | iOS | ❌ 不支持 | iOS 禁止运行时加载未签名 dylib（`dlopen` 受代码签名/W^X 约束），`subsecond` 无对应路径，dx 官方也没做 iOS 热补丁；替代方案是整包重装 |
@@ -407,15 +408,26 @@ dx 对「内容相同、只改 mtime」的写入会按内容判重跳过，`touc
 > 在这台机器上能构建成功的前提（去掉后 Fat 构建的 proc-macro 链接报 `LNK1104`，而同样的代码
 > `cargo build` 能过）。详见 P12 末尾。
 
-### P8 macOS / Linux 未端到端验证，且没有重绘钩子 —— ❌ 部分未解
+### P8 Linux 已补重绘钩子（待虚拟机端到端验证）／macOS 仍缺 —— ⏸ 部分未解
 
-`repair_stack_probe_thunks` 是 `target_os = "windows"` 专属；`set_redraw_hook` 只有
-`crates/rgpui-windows` 与 `crates/rgpui-android` 注册。macOS / Linux 上补丁能装载，但
-`request_redraw()` 返回 `false`，日志会提示「平台未注册重绘钩子，需动一下窗口才会刷新界面」。
-macOS 还需单独确认 mach-o 侧是否存在类似 P1 的跳板寄存器问题。
+`repair_stack_probe_thunks` 是 `target_os = "windows"` 专属。重绘钩子现在有三个平台注册：
+Windows（`PostMessageW(WM_GPUI_FORCE_UPDATE_WINDOW)`）、Android
+（`mark_force_redraw` + `schedule_frame`，见 §2.1）与 **Linux**。
 
-Android 已补齐重绘钩子（`rgpui_android::request_frame_from_any_thread`：`mark_force_redraw` +
-`schedule_frame`，`on_request_frame` 里把 `force_render` 置真），端到端见 §2.1。
+Linux 实现（`crates/rgpui-linux/src/linux/`）：
+
+- `platform.rs` 的 `LinuxCommon::new` 在 `cfg(debug_assertions)` 下注册
+  `hot_reload::set_redraw_hook`。钩子只把一个 `()` 投进 calloop channel
+  （发送端由闭包持有，接收端放 `LinuxCommon`），不碰 `&mut App`。
+- X11 / Wayland 客户端把接收端注册进主事件循环；收到消息后遍历所有窗口，
+  调平台窗口的 `request_frame(force_render: true)`，下一帧直接用补丁后的代码重绘。
+- 不依赖鼠标/键盘事件；headless 后端没有窗口，注册钩子也不会有可见效果。
+
+**端到端验证留待 Linux 虚拟机**：本开发机没有 Linux 桌面 target / 显示会话，
+已用 rustfmt 解析 + 交叉 target 安装检查语法，真实 `cargo run` + `dx serve`
+热更新步骤见 `docs/mobile/linux-vm-verification.md`。
+
+macOS 仍需单独补钩子，并确认 mach-o 侧是否存在类似 P1 的跳板寄存器问题。
 
 ### P9 只 patch tip crate —— 设计边界
 
@@ -544,8 +556,9 @@ so 里是另一份 `log` 静态，没有 logger 时宏直接是空操作。验�
    连续保存会连续触发重启，目前靠 `RESTART_REMINDER`（20s）给第二次保存加提示来缓解。
 3. **补丁合并 / 去抖**：在 dx 之外加一层，把短时间内的多次内容变化合成一次补丁，
    直接消掉 P5 的多轮串行。若 dx 侧改动受限，可以在本地 wrapper 里做。
-4. **macOS / Linux 的重绘钩子**：在 `rgpui-macos` / `rgpui-linux` 里照 `platform.rs` 的写法注册
-   `set_redraw_hook`，并在 macOS 上确认是否存在同类跳板寄存器污染。这让 P8 从「不支持」变「支持」。
+4. **Linux / macOS 的重绘钩子**：Linux 钩子已落地（`LinuxCommon::new` + X11/Wayland
+   calloop channel），待在 Linux 虚拟机按 `docs/mobile/linux-vm-verification.md` 端到端验证；
+   macOS 仍需在 `rgpui-macos` 注册 `set_redraw_hook`，并确认是否存在同类跳板寄存器污染。
 5. **补丁耗时剖析**：在 dx 的补丁管线里分段计时（cargo 增量编译 / 跳板表生成 / dylib 链接），
    确认 6s 的真正分布。现在只能确定「不是链接器」。
 6. **可观测性**：把补丁编号、装载耗时、跳板改写数做成可查询状态（`hot_reload::status()`），

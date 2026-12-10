@@ -784,6 +784,17 @@ impl WaylandWindowStatePtr {
         self.state.borrow().handle
     }
 
+    /// 热更新补丁装载后强制重绘一帧（从主循环事件源调用）。
+    pub(crate) fn request_force_redraw(&self) {
+        let mut callbacks = self.callbacks.borrow_mut();
+        if let Some(callback) = callbacks.request_frame.as_mut() {
+            callback(RequestFrameOptions {
+                force_render: true,
+                ..Default::default()
+            });
+        }
+    }
+
     /// 获取 wl_surface
     pub fn surface(&self) -> wl_surface::WlSurface {
         self.state.borrow().surface.clone()

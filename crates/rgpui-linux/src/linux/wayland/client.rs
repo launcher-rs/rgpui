@@ -636,6 +636,27 @@ impl WaylandClient {
             )
             .map_err(|_| anyhow::anyhow!("注册电源事件源失败"))?;
 
+        // 热更新补丁装载后强制所有窗口重绘；不依赖鼠标/键盘事件。
+        if let Some(force_redraw_source) = common.take_force_redraw_source() {
+            handle
+                .insert_source(
+                    force_redraw_source,
+                    |event, _, client: &mut WaylandClientStatePtr| {
+                        if let calloop::channel::Event::Msg(()) = event {
+                            let state = client.get_client();
+                            let windows: Vec<_> =
+                                state.borrow().windows.values().cloned().collect();
+                            drop(state);
+                            log::info!("热更新强制重绘：刷新 {} 个窗口", windows.len());
+                            for window in windows {
+                                window.request_force_redraw();
+                            }
+                        }
+                    },
+                )
+                .map_err(|_| anyhow::anyhow!("注册热更新重绘事件源失败"))?;
+        }
+
         if let Some(tray_event_source) = common.take_tray_event_source() {
             handle
                 .insert_source(TrayEventSource::new(tray_event_source), {
