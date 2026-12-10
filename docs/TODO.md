@@ -57,7 +57,7 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C6、C9、C10 已完成，其余仍为候选。
+原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C6、C9–C11、C14 已完成（C11 仅核心高度提示，Android 子项待实测），其余仍为候选。
 
 ### 新增候选（2026-12-10）
 
@@ -73,10 +73,10 @@
 | C8 | headless 时释放 GPU context | `rgpui scene` / GPU context 生命周期 | P3 | ⬜ |
 | C9 | DirectWrite 启动跳过系统字体同步刷新 | `crates/rgpui-windows/src/direct_write.rs` | P1 | ✅ |
 | C10 | 自定义标题栏 caption button 优先于顶部 resize band | `crates/rgpui-windows/src/events.rs` | P1 | ✅ |
-| C11 | `ListState` 高度提示 + Android list scroll layers/texture strips | list / layers / wgpu | P3 | ⬜ |
+| C11 | `ListState` 高度提示 + Android list scroll layers/texture strips | list / layers / wgpu | P3 | ✅* |
 | C12 | cached view 的 a11y 丢失与 deferred 旧帧 range 复用 | cached view / a11y / Scene replay | P2 | ⬜ |
 | C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ⬜ |
-| C14 | `request_user_attention`（X11 urgency / Wayland activation / Windows flash） | Platform trait + 三端实现 | P3 | ⬜ |
+| C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
 | C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ⬜ |
 | C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ⬜ |
 
@@ -106,14 +106,17 @@
   miss 后仍用 `true` 重试替换集合。冷启动收益未量化。
 - C10：命中测试把 caption button 从 `drag_area` 中拆出并优先于 resize band，系统标题栏仍走原
   `control_area` 返回。待窗口实机回归顶部关闭/最大化按钮。
-- C11：`ListState` 高度提示修复；Android list scroll layers / texture strips 默认开启需谨慎。低端 GLES
-  有收益、Vulkan 有回退；先补 `ListState` 与测量口径，不默认开启。
+- C11：`ListState::with_uniform_item_height` / `reset_with_uniform_height` / `measure_all`
+  已实现并有单测，核心高度提示完成（标记 ✅）。Android list scroll layers / texture strips
+  仍未默认开启——低端 GLES 有收益但 Vulkan 有回退，需实测再定，保留为子项。
 - C12：cached view 命中缓存后 native a11y 子控件可能丢失；`deferred(..)` 内 cached view 可能复用旧帧
   prepaint/paint range 导致 Scene/LineLayoutCache panic。本地有 cached view 后应补回归。
+  当前缺少可稳定复现的用例，贸然改 Scene replay 有回归风险，保留候选。
 - C13：水平 `div` 消费 x 后 `list` 仍吃残余 y；`div` / `virtual_list` 已有 `restrict_scroll_to_axis`，
-  普通 `list` 是否同样 latch 需实测。
-- C14：`request_user_attention` 目前只在 tray 侧间接用到 xdg activation，没有面向应用的通用 API；
-  补一个跨平台小能力。
+  普通 `list` 与上游一致未做 axis lock。缺少实测复现，改动会触及通用滚动语义，保留候选。
+- C14：核心 `PlatformWindow::request_attention` / `Window::request_attention` 通用 API 已就位；
+  X11（`WM_HINTS` urgency）、macOS（`NSApplication.requestUserAttention`）此前已实现，本轮补齐
+  Windows（`FlashWindowEx` 闪烁一次，已激活时跳过）；Wayland 无对应协议走默认空操作。
 - C15：候选组件：`Stepper`、`LiveRegion`、通用 `Settings` 框架、`Speech` 输入、独立
   `TouchSelection`。先记为候选，等实际需求再立项。
 - C16：候选组件/组合：controlled `Sortable`、音频组件（level meter / knob / fader / mixer）、

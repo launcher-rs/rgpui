@@ -1488,8 +1488,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     /// 请求用户注意力（任务栏闪烁/弹跳，提示用户查看窗口）。
     ///
-    /// 只有 X11 真正实现（ICCM `WM_HINTS` urgency 位）；Wayland 无对应协议、
-    /// Windows 与 macOS 也未实现，走默认空操作。需要跨端提示时请改用
+    /// - X11：`WM_HINTS` urgency 位（`xdotool set_window --urgency 1` 同款）。
+    /// - Windows：`FlashWindowEx` 闪烁任务栏按钮与标题栏一次。
+    /// - macOS：`NSApplication.requestUserAttention` 弹跳 Dock 图标。
+    /// - Wayland：无对应协议，走默认空操作。
+    ///
+    /// 窗口已激活时各实现应直接返回，避免打扰用户。需要跨端文字提示时请改用
     /// `App::show_notification`。
     fn request_attention(&self) {}
 

@@ -6735,8 +6735,10 @@ impl Window {
 
     /// 请求操作系统引起对此窗口的注意。
     ///
-    /// 目前只有 X11 真正实现；Wayland / Windows / macOS 是空操作。需要跨端
-    /// 提示用户时请改用 `App::show_notification`。
+    /// - X11：`WM_HINTS` urgency 位；Windows：任务栏/标题栏闪烁一次；
+    ///   macOS：Dock 图标弹跳；Wayland 无对应协议，为空操作。
+    /// - 窗口已激活时不会打扰用户。需要跨端文字提示时请改用
+    ///   `App::show_notification`。
     pub fn request_attention(&self) {
         self.platform_window.request_attention();
     }
