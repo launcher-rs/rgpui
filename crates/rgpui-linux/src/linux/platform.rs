@@ -236,7 +236,7 @@ impl LinuxCommon {
         // debug 限定，同 Windows / Android：release 下 connect() 本来就是空实现。
         #[cfg(debug_assertions)]
         {
-            let sender = std::sync::Mutex::new(force_redraw_sender.clone());
+            let sender = std::sync::Mutex::new(force_redraw_sender);
             rgpui::hot_reload::set_redraw_hook(move || {
                 if let Ok(sender) = sender.lock() {
                     // 接收端已随平台销毁时投递会失败；此时应用也在退出，忽略即可。
