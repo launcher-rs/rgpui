@@ -57,7 +57,7 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C6、C9–C11、C14 已完成（C11 仅核心高度提示，Android 子项待实测），其余仍为候选。
+原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C6、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C7/C8/C15/C16 因依赖大型基础设施或待实际需求立项，保留候选。
 
 ### 新增候选（2026-12-10）
 
@@ -74,8 +74,8 @@
 | C9 | DirectWrite 启动跳过系统字体同步刷新 | `crates/rgpui-windows/src/direct_write.rs` | P1 | ✅ |
 | C10 | 自定义标题栏 caption button 优先于顶部 resize band | `crates/rgpui-windows/src/events.rs` | P1 | ✅ |
 | C11 | `ListState` 高度提示 + Android list scroll layers/texture strips | list / layers / wgpu | P3 | ✅* |
-| C12 | cached view 的 a11y 丢失与 deferred 旧帧 range 复用 | cached view / a11y / Scene replay | P2 | ⬜ |
-| C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ⬜ |
+| C12 | cached view 的 a11y 丢失与 deferred 旧帧 range 复用 | cached view / a11y / Scene replay | P2 | ✅* |
+| C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ✅ |
 | C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
 | C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ⬜ |
 | C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ⬜ |
@@ -98,10 +98,13 @@
   交叉检查与 Java 编译通过；待真机回归 TalkBack/Appium。
 - C6：抽 `input_modality_for`，`cmd/ctrl` 组合保持原模态，`shift/alt` 与 AltGr 仍按键盘输入；
   补 2 条单测，本机 core/Windows 测试通过。
-- C7：点击/释放当前触发全窗 `refresh`；改为只重绘受影响 view/子树。需要先补 retained 子树失效
-  基础设施，先记为中期候选。
-- C8：在 `rgpui scene` 与无头渲染生命周期中检查 device/driver 是否泄漏，必要时在切换 headless 时
-  主动释放 GPU context。
+- C7：点击/释放当前触发全窗 `refresh`（`div.rs` 按下/释放/按下态共 3 处）；改为只重绘受影响
+  view/子树。本轮核查：本地 `fast/` 仍是骨架（budget/dependencies/layout_key/stats），缺
+  `invalidate_retained_subtrees` / `enclosing_retained_subtrees` / `hover_freeze` 等 retained 与
+  layers 基础设施，完整优化需先建整套 retained mode 体系，属独立工程，非本候选可安全落地。保留。
+- C8：检查 device/driver 泄漏、必要时切 headless 主动释放 GPU context。本轮核查：本地已有
+  `wgpu_headless.rs`（无 surface 离屏渲染器）与 `WgpuRenderer::destroy()`（释放 surface-bound 资源，
+  Android surface 销毁路径已调用），基础设施已具备；未发现可独立落地的新缺口。保留观察。
 - C9：启动改用 `GetSystemFontCollection(false, ..., false)`，避免 Font Cache 同步重扫；字体选择
   miss 后仍用 `true` 重试替换集合。冷启动收益未量化。
 - C10：命中测试把 caption button 从 `drag_area` 中拆出并优先于 resize band，系统标题栏仍走原
@@ -109,11 +112,15 @@
 - C11：`ListState::with_uniform_item_height` / `reset_with_uniform_height` / `measure_all`
   已实现并有单测，核心高度提示完成（标记 ✅）。Android list scroll layers / texture strips
   仍未默认开启——低端 GLES 有收益但 Vulkan 有回退，需实测再定，保留为子项。
-- C12：cached view 命中缓存后 native a11y 子控件可能丢失；`deferred(..)` 内 cached view 可能复用旧帧
-  prepaint/paint range 导致 Scene/LineLayoutCache panic。本地有 cached view 后应补回归。
-  当前缺少可稳定复现的用例，贸然改 Scene replay 有回归风险，保留候选。
-- C13：水平 `div` 消费 x 后 `list` 仍吃残余 y；`div` / `virtual_list` 已有 `restrict_scroll_to_axis`，
-  普通 `list` 与上游一致未做 axis lock。缺少实测复现，改动会触及通用滚动语义，保留候选。
+- C12：本轮核查确认本地已修复并回归。`deferred.rs` 有
+  `test_nested_deferred_draws_with_reused_views`，专门覆盖「deferred 内 cached 子树复用旧帧
+  prepaint/paint range 导致分发树 panic」（含二次复用与自身在复用帧中记录的 range）；
+  `window.rs::reuse_subtree` 经 `refresh_node_id` 刷新复用子树的 dispatch/a11y 节点 id，
+  cached view 的 a11y 子控件不会丢（标 ✅）。仅 native Android 侧 TalkBack 真机未单独回归（✅*）。
+- C13：本轮核查确认本地已实现并有回归测试。`scrollable_mask.rs` 的滚轮监听在捕获阶段注册，
+  先于祖先 `list` 的冒泡监听消费触控板手势；`ongoing_scroll.filter` 把手势锁定到起始轴；
+  测试覆盖水平主导留在区域 / 垂直主导冒泡给 list / 滚动后覆盖视口 / 边缘陷阱
+  （`horizontal_scroll_area_in_list_*`、`traps_wheel_at_edge`）。cross-axis delta 已正确处理（标 ✅）。
 - C14：核心 `PlatformWindow::request_attention` / `Window::request_attention` 通用 API 已就位；
   X11（`WM_HINTS` urgency）、macOS（`NSApplication.requestUserAttention`）此前已实现，本轮补齐
   Windows（`FlashWindowEx` 闪烁一次，已激活时跳过）；Wayland 无对应协议走默认空操作。
