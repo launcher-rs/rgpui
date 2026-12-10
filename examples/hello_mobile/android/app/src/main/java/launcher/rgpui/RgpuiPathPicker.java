@@ -103,11 +103,23 @@ public final class RgpuiPathPicker extends Activity {
         }
     }
 
+    private boolean launched = false;
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         synchronized (RgpuiPathPicker.class) { request = pending; }
         if (request == null) { finish(); return; }
-        if (state != null) return;
+    }
+
+    /**
+     * 必须在 onResume 之后才拉起系统选择器：在 onCreate 里调 startActivityForResult
+     * 时本 Activity 的窗口还没 resume，某些 OEM（实测三星 One UI / Android 9）会把它
+     * 和上层 DocumentsUI 一起置成 "stopped but visible"，触摸不投递、结果也回不来。
+     */
+    @Override protected void onResume() {
+        super.onResume();
+        if (launched || request == null) return;
+        launched = true;
         try {
             Intent intent;
             int code;
@@ -377,7 +389,9 @@ public final class RgpuiPathPicker extends Activity {
     }
 
     @Override protected void onDestroy() {
-        if (isFinishing() && request != null) request.complete(null, null);
+        // 用户按返回 / 最近任务划掉 / 系统回收等异常路径一律放行等待方，
+        // 否则 Rust 侧的 CountDownLatch 会一直等到 300s 超时。
+        if (request != null) request.complete(null, null);
         super.onDestroy();
     }
 }
