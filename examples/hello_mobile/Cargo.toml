@@ -31,6 +31,9 @@ rgpui-ios.workspace = true
 # 热更新阶段 0：转发到 rgpui 的补丁通道（Android 真机编译验证）。
 # 未开启时 hot_reload::connect() 是空实现，正常构建不受影响。
 hot-reload = ["rgpui/hot-reload"]
+# Linux 桌面补丁专用的 cfg 由 CLI 通过 RUSTFLAGS 传入（`--cfg hot_reload_patch`），
+# 不能做成 Cargo feature：feature 会改 crate disambiguator，mangled 符号名随之变化，
+# 补丁 .so 与基线 exe 按符号名 join 时整批渲染边界都会落空。
 
 [lints]
 workspace = true

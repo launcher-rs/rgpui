@@ -20,6 +20,8 @@ mod fat;
 mod fingerprint;
 mod guard;
 mod jump;
+#[cfg(target_os = "linux")]
+mod linux_serve;
 mod serve;
 mod shim;
 mod stub;

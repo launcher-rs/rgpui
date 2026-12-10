@@ -379,14 +379,25 @@ impl X11Client {
             handle
                 .insert_source(force_redraw_source, |event, _, client: &mut X11Client| {
                     if let calloop::channel::Event::Msg(()) = event {
-                        let windows: Vec<_> = client
-                            .0
-                            .borrow()
+                        let state = client.0.borrow();
+                        log::info!(
+                            "热更新强制重绘：共 {} 个窗口，映射状态 {:?}",
+                            state.windows.len(),
+                            state
+                                .windows
+                                .values()
+                                .map(|w| w.is_mapped)
+                                .collect::<Vec<_>>()
+                        );
+                        // 不过滤 is_mapped：X 窗口已映射但 MapNotify 可能被 XIM 过滤 /
+                        // 在事件循环接管前就送达，内部标志会停在 false；强制重绘对
+                        // 未映射窗口也是无害的空操作，宁可多刷一次也不能漏掉真窗口。
+                        let windows: Vec<_> = state
                             .windows
                             .values()
-                            .filter(|window| window.is_mapped)
                             .map(|window| window.window.clone())
                             .collect();
+                        drop(state);
                         log::info!("热更新强制重绘：刷新 {} 个窗口", windows.len());
                         for window in windows {
                             window.refresh(RequestFrameOptions {

@@ -34,6 +34,27 @@ pub struct HelloMobile {
 /// 属于「内容改动」，编辑守卫判定为可出补丁；改结构则会要求重装 APK。
 const BUILD_STAMP: u32 = 3;
 
+/// Linux 桌面热补丁的 ASLR 哨兵（`subsecond::apply_patch` 从补丁 .so 里取 `main`）。
+///
+/// 只在 CLI 传入 `--cfg hot_reload_patch` 时编进 cdylib：基线 exe 用的是 std 生成的真实 `main`，
+/// 两个同名符号同时进 exe 会冲突；补丁 .so 里没有真实 main，必须有这个哨兵，
+/// 否则 subsecond 在 `lib.get(b"main").unwrap()` 处直接 panic。
+/// Android 的哨兵在 `rgpui_android::aslr_anchor`，这里只管 Linux 桌面。
+#[cfg(all(hot_reload_patch, target_os = "linux"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    // 顺带引用保活静态，防止优化器把整段去掉。
+    let _ = &KEEP_APP_CODE;
+    0
+}
+
+/// 保活：cdylib 默认隐藏本 crate 的非 no_mangle 符号，没有任何引用时
+/// 链接器会把 `HelloMobile::render` 等单态化实例整段 GC 掉，补丁 .so 里
+/// 就只剩依赖库的代码——跳板表按符号名 join 时自然找不到渲染边界。
+#[cfg(all(hot_reload_patch, target_os = "linux"))]
+#[used]
+static KEEP_APP_CODE: fn(&mut App) = open_main_window;
+
 impl Render for HelloMobile {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let platform = target_platform();

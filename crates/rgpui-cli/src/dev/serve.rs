@@ -25,20 +25,30 @@
 //! 这样不会把结构改动送进应用、在 `view type must match` 上 abort（P6）。
 
 use std::collections::HashMap;
+#[cfg(not(target_os = "linux"))]
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+#[cfg(not(target_os = "linux"))]
+use anyhow::bail;
+use anyhow::{Context, Result};
 
 use crate::dev::devserver::{ClientInfo, Server};
-use crate::dev::fingerprint::{Analysis, Report, analyze, diff};
+#[cfg(not(target_os = "linux"))]
+use crate::dev::fingerprint::diff;
+use crate::dev::fingerprint::{Analysis, Report, analyze};
 use crate::dev::jump;
+#[cfg(not(target_os = "linux"))]
 use crate::dev::shim;
+#[cfg(not(target_os = "linux"))]
 use crate::dev::symbols;
+#[cfg(not(target_os = "linux"))]
 use crate::dev::thin;
-use crate::dev::watch::{self, Watcher};
+use crate::dev::watch;
+#[cfg(not(target_os = "linux"))]
+use crate::dev::watch::Watcher;
 
 pub struct Options {
     pub package: Option<String>,
@@ -57,130 +67,140 @@ pub struct Options {
 }
 
 pub fn run(opts: Options) -> Result<()> {
-    let root = std::env::current_dir().context("读不到当前目录")?;
-    let state = root.join(".rgpui");
-    std::fs::create_dir_all(&state).with_context(|| format!("建不了 {}", state.display()))?;
+    // Linux 桌面走 ELF .so 补丁链路（plain cargo + 完整重编），不走 MSVC 的
+    // 链接垫片 / thin 补丁；命令形状与 Windows 完全一致，调用方无需感知。
+    #[cfg(target_os = "linux")]
+    return crate::dev::linux_serve::run(opts);
 
-    preflight(&opts, &root);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let root = std::env::current_dir().context("读不到当前目录")?;
+        let state = root.join(".rgpui");
+        std::fs::create_dir_all(&state).with_context(|| format!("建不了 {}", state.display()))?;
 
-    // 先起服务再起应用：应用的 connect() 只探测一次，服务没起来就直接放弃了。
-    let bind: SocketAddr = SocketAddr::from(([127, 0, 0, 1], opts.port));
-    let server = Server::start(bind)?;
-    println!("[serve] devserver 监听 ws://{}/_dioxus", server.addr());
+        preflight(&opts, &root);
 
-    let (baseline_exe, _) = prepare_baseline(&opts, &state, false)?;
-    println!("[serve] 基线：{}", baseline_exe.display());
+        // 先起服务再起应用：应用的 connect() 只探测一次，服务没起来就直接放弃了。
+        let bind: SocketAddr = SocketAddr::from(([127, 0, 0, 1], opts.port));
+        let server = Server::start(bind)?;
+        println!("[serve] devserver 监听 ws://{}/_dioxus", server.addr());
 
-    let mut app = if opts.no_spawn {
-        None
-    } else {
-        Some(spawn_app(&baseline_exe, &server, &root)?)
-    };
+        let (baseline_exe, _) = prepare_baseline(&opts, &state, false)?;
+        println!("[serve] 基线：{}", baseline_exe.display());
 
-    println!("[serve] 等应用连接（它需要调 rgpui::hot_reload::connect()）……");
-    let client = wait_for_client(&server, &mut app, Duration::from_secs(120), None);
-    match client {
-        Some(client) => println!("[serve] 已接上：{}", client.summary()),
-        None => eprintln!(
-            "[serve] 还没等到应用（120 秒）。补丁会在它连上后照常下发；\
+        let mut app = if opts.no_spawn {
+            None
+        } else {
+            Some(spawn_app(&baseline_exe, &server, &root)?)
+        };
+
+        println!("[serve] 等应用连接（它需要调 rgpui::hot_reload::connect()）……");
+        let client = wait_for_client(&server, &mut app, Duration::from_secs(120), None);
+        match client {
+            Some(client) => println!("[serve] 已接上：{}", client.summary()),
+            None => eprintln!(
+                "[serve] 还没等到应用（120 秒）。补丁会在它连上后照常下发；\
              检查应用是否调了 connect()、以及 RGPUI_DEVSERVER_ADDR 是否被覆盖。"
-        ),
-    }
-
-    let dirs = if opts.src.is_empty() {
-        watch::default_dirs(&root)
-    } else {
-        opts.src.clone()
-    };
-    let mut watcher = Watcher::new(dirs.clone())?;
-    let mut fingerprints = fingerprint_baseline(&dirs);
-    println!(
-        "[serve] 盯 {} 个目录（{} 个源码文件）：{}",
-        dirs.len(),
-        fingerprints.len(),
-        dirs.iter()
-            .map(|dir| dir.display().to_string())
-            .collect::<Vec<_>>()
-            .join("、")
-    );
-    println!("[serve] 保存源码即打补丁。Ctrl+C 退出（应用进程需要手动关）。");
-
-    loop {
-        std::thread::sleep(opts.interval);
-
-        if let Some(child) = app.as_mut() {
-            if let Some(status) = child.try_wait().context("查询应用进程状态失败")? {
-                eprintln!("[serve] 应用已退出（{status}），停止监听");
-                return Ok(());
-            }
+            ),
         }
 
-        let changed = watcher.tick();
-        if changed.is_empty() {
-            continue;
-        }
-        // 去抖：编辑器一次保存常常产生一串 mtime，等它安静下来再动手。
-        let mut changed = changed;
+        let dirs = if opts.src.is_empty() {
+            watch::default_dirs(&root)
+        } else {
+            opts.src.clone()
+        };
+        let mut watcher = Watcher::new(dirs.clone())?;
+        let mut fingerprints = fingerprint_baseline(&dirs);
+        println!(
+            "[serve] 盯 {} 个目录（{} 个源码文件）：{}",
+            dirs.len(),
+            fingerprints.len(),
+            dirs.iter()
+                .map(|dir| dir.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、")
+        );
+        println!("[serve] 保存源码即打补丁。Ctrl+C 退出（应用进程需要手动关）。");
+
         loop {
-            std::thread::sleep(Duration::from_millis(300));
-            let more = watcher.tick();
-            if more.is_empty() {
-                break;
-            }
-            changed.extend(more);
-        }
+            std::thread::sleep(opts.interval);
 
-        println!("\n[serve] 检测到改动：{}", watch::describe(&changed));
-        let mut report = Report::default();
-        // 指纹先算不提交：链接/下发失败时保留旧指纹，下一次保存才能重试同一次改动。
-        let mut updates = Vec::new();
-        for path in &changed {
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            if let Some(child) = app.as_mut() {
+                if let Some(status) = child.try_wait().context("查询应用进程状态失败")? {
+                    eprintln!("[serve] 应用已退出（{status}），停止监听");
+                    return Ok(());
+                }
+            }
+
+            let changed = watcher.tick();
+            if changed.is_empty() {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(path) else {
-                continue; // 编辑器写到一半，下次 tick 再看
-            };
-            let Ok(new) = analyze(&source) else {
-                continue; // 语法中间态（比如刚打了半个括号）
-            };
-            let old = fingerprints
-                .entry(path.clone())
-                .or_insert_with(|| analyze("").expect("空源码可解析"));
-            merge_report(&mut report, diff(old, &new));
-            updates.push((path.clone(), new));
-        }
-        if report.needs_restart() {
-            for change in &report.structural {
-                println!(
-                    "  ↻ {}：{}（要重建，实体状态会丢）",
-                    change.slot.display(),
-                    change.verb
-                );
+            // 去抖：编辑器一次保存常常产生一串 mtime，等它安静下来再动手。
+            let mut changed = changed;
+            loop {
+                std::thread::sleep(Duration::from_millis(300));
+                let more = watcher.tick();
+                if more.is_empty() {
+                    break;
+                }
+                changed.extend(more);
             }
-            match restart_app(&opts, &state, &server, &root, &mut app) {
+
+            println!("\n[serve] 检测到改动：{}", watch::describe(&changed));
+            let mut report = Report::default();
+            // 指纹先算不提交：链接/下发失败时保留旧指纹，下一次保存才能重试同一次改动。
+            let mut updates = Vec::new();
+            for path in &changed {
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(path) else {
+                    continue; // 编辑器写到一半，下次 tick 再看
+                };
+                let Ok(new) = analyze(&source) else {
+                    continue; // 语法中间态（比如刚打了半个括号）
+                };
+                let old = fingerprints
+                    .entry(path.clone())
+                    .or_insert_with(|| analyze("").expect("空源码可解析"));
+                merge_report(&mut report, diff(old, &new));
+                updates.push((path.clone(), new));
+            }
+            if report.needs_restart() {
+                for change in &report.structural {
+                    println!(
+                        "  ↻ {}：{}（要重建，实体状态会丢）",
+                        change.slot.display(),
+                        change.verb
+                    );
+                }
+                match restart_app(&opts, &state, &server, &root, &mut app) {
+                    Ok(()) => commit_fingerprints(&mut fingerprints, updates),
+                    Err(error) => {
+                        eprintln!("[serve] 重启失败：{error:#}（指纹保留，下次保存会重试）")
+                    }
+                }
+                continue;
+            }
+            if report.is_silent() {
+                println!("[serve] 内容没变，跳过（多半是编辑器保存时的临时写入）");
+                continue;
+            }
+            let Some(client) = server.patchable() else {
+                eprintln!("[serve] 跳过：没有可补丁的应用（未连接，或 aslr_reference 为 0）");
+                continue;
+            };
+            match rebuild_and_send(&opts, &state, &server, client) {
                 Ok(()) => commit_fingerprints(&mut fingerprints, updates),
-                Err(error) => eprintln!("[serve] 重启失败：{error:#}（指纹保留，下次保存会重试）"),
+                Err(error) => eprintln!("[serve] 补丁失败：{error:#}（指纹保留，下次保存会重试）"),
             }
-            continue;
-        }
-        if report.is_silent() {
-            println!("[serve] 内容没变，跳过（多半是编辑器保存时的临时写入）");
-            continue;
-        }
-        let Some(client) = server.patchable() else {
-            eprintln!("[serve] 跳过：没有可补丁的应用（未连接，或 aslr_reference 为 0）");
-            continue;
-        };
-        match rebuild_and_send(&opts, &state, &server, client) {
-            Ok(()) => commit_fingerprints(&mut fingerprints, updates),
-            Err(error) => eprintln!("[serve] 补丁失败：{error:#}（指纹保留，下次保存会重试）"),
         }
     }
 }
 
 /// 只有真的生效（补丁下发 / 结构重启）才推进指纹。
-fn commit_fingerprints(
+pub(crate) fn commit_fingerprints(
     fingerprints: &mut HashMap<PathBuf, Analysis>,
     updates: Vec<(PathBuf, Analysis)>,
 ) {
@@ -192,6 +212,7 @@ fn commit_fingerprints(
 /// 把「运行中的那份 exe/pdb」定下来。
 ///
 /// 给了 `--exe` 就直接复制它；否则先跑一次胖构建。
+#[cfg(not(target_os = "linux"))]
 fn prepare_baseline(opts: &Options, state: &Path, force_build: bool) -> Result<(PathBuf, PathBuf)> {
     let source = match &opts.exe {
         Some(exe) if !force_build => exe.clone(),
@@ -230,7 +251,7 @@ fn prepare_baseline(opts: &Options, state: &Path, force_build: bool) -> Result<(
     Ok((exe, pdb))
 }
 
-fn spawn_app(exe: &Path, server: &Server, root: &Path) -> Result<Child> {
+pub(crate) fn spawn_app(exe: &Path, server: &Server, root: &Path) -> Result<Child> {
     Command::new(exe)
         .current_dir(root)
         .env("RGPUI_DEVSERVER_ADDR", server.endpoint())
@@ -242,7 +263,7 @@ fn spawn_app(exe: &Path, server: &Server, root: &Path) -> Result<Child> {
 }
 
 /// 轮询等第一个「有 aslr_reference 的客户端」；应用中途退出了就不再等。
-fn wait_for_client(
+pub(crate) fn wait_for_client(
     server: &Server,
     app: &mut Option<Child>,
     timeout: Duration,
@@ -267,40 +288,64 @@ fn wait_for_client(
 }
 
 /// 启动前给几句人话预检。只警告不拦：有些项目故意不用标准 profile 名。
-fn preflight(opts: &Options, root: &Path) {
-    let manifest = root.join("Cargo.toml");
-    let Ok(text) = std::fs::read_to_string(&manifest) else {
-        eprintln!("[preflight] 读不了 {}，跳过清单检查", manifest.display());
-        return;
-    };
-    let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(&text) else {
-        eprintln!("[preflight] {} 解析失败，跳过清单检查", manifest.display());
-        return;
-    };
-
-    match table
-        .get("profile")
-        .and_then(|profiles| profiles.get(&opts.profile))
-        .and_then(|profile| profile.get("inherits"))
-        .and_then(toml::Value::as_str)
-    {
-        Some("dev") => {}
-        other => eprintln!(
-            "[preflight] [profile.{}] 的 inherits = {other:?}，不是 dev；\n\
-             \x20 热补丁埋点依赖 debug_assertions，构建出来可能收不到补丁",
+pub(crate) fn preflight(opts: &Options, root: &Path) {
+    // profile 只在 workspace 根定义，feature 转发在应用 crate 里——从示例目录
+    // 启动时 root 是应用 crate，向上找各自的清单，别再报「inherits = None」的假警。
+    let profile_manifest = nearest_manifest(root, |table| {
+        table
+            .get("profile")
+            .and_then(|profiles| profiles.get(&opts.profile))
+            .is_some()
+    });
+    if let Some(manifest) = profile_manifest {
+        if let Ok(text) = std::fs::read_to_string(&manifest)
+            && let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(&text)
+        {
+            let inherits = table
+                .get("profile")
+                .and_then(|profiles| profiles.get(&opts.profile))
+                .and_then(|profile| profile.get("inherits"))
+                .and_then(toml::Value::as_str);
+            if inherits != Some("dev") {
+                eprintln!(
+                    "[preflight] {} 的 [profile.{}] inherits = {inherits:?}，不是 dev；\n\
+                     \x20 热补丁埋点依赖 debug_assertions，构建出来可能收不到补丁",
+                    manifest.display(),
+                    opts.profile
+                );
+            }
+        }
+    } else {
+        eprintln!(
+            "[preflight] {} 及其上级都没有 [profile.{}]，热补丁埋点可能失效",
+            root.display(),
             opts.profile
-        ),
+        );
     }
 
-    let forwarded = table
-        .get("features")
-        .and_then(|features| features.get("hot-reload"))
-        .and_then(toml::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(toml::Value::as_str)
-                .any(|item| item == "rgpui/hot-reload" || item.ends_with("/hot-reload"))
+    let feature_manifest = nearest_manifest(root, |table| {
+        table
+            .get("features")
+            .and_then(|features| features.get("hot-reload"))
+            .is_some()
+    });
+    let forwarded = feature_manifest
+        .as_ref()
+        .and_then(|manifest| std::fs::read_to_string(manifest).ok())
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("features")
+                .and_then(|f| f.get("hot-reload"))
+                .cloned()
+        })
+        .and_then(|feature| {
+            feature.as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .any(|item| item == "rgpui/hot-reload" || item.ends_with("/hot-reload"))
+            })
         })
         .unwrap_or(false);
     if !forwarded {
@@ -311,15 +356,36 @@ fn preflight(opts: &Options, root: &Path) {
     }
 
     // exe 导出 main 是 subsecond 的运行时基准，早发现胜过等应用连上来才发现。
-    if let Some(exe) = &opts.exe
-        && let Err(error) = jump::main_export_rva(exe)
-    {
-        eprintln!("[preflight] {}: {error}", exe.display());
+    if let Some(exe) = &opts.exe {
+        let result = if cfg!(target_os = "windows") {
+            jump::main_export_rva(exe).map(|_| ())
+        } else {
+            jump::main_elf_address(exe).map(|_| ())
+        };
+        if let Err(error) = result {
+            eprintln!("[preflight] {}: {error}", exe.display());
+        }
     }
 }
 
+/// 从当前目录向上找第一份满足条件的 Cargo.toml（workspace 根 / 应用 crate 各找各的）。
+fn nearest_manifest(root: &Path, matches: impl Fn(&toml::Value) -> bool) -> Option<PathBuf> {
+    let mut dir = Some(root);
+    while let Some(current) = dir {
+        let manifest = current.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&manifest)
+            && let Ok(value) = toml::from_str::<toml::Value>(&text)
+            && matches(&value)
+        {
+            return Some(manifest);
+        }
+        dir = current.parent();
+    }
+    None
+}
+
 /// 建一份「当前源码的结构指纹」，之后每次改动只跟它比增量。
-fn fingerprint_baseline(dirs: &[PathBuf]) -> HashMap<PathBuf, Analysis> {
+pub(crate) fn fingerprint_baseline(dirs: &[PathBuf]) -> HashMap<PathBuf, Analysis> {
     watch::rust_files(dirs)
         .into_iter()
         .filter_map(|path| {
@@ -330,7 +396,7 @@ fn fingerprint_baseline(dirs: &[PathBuf]) -> HashMap<PathBuf, Analysis> {
         .collect()
 }
 
-fn merge_report(into: &mut Report, more: Report) {
+pub(crate) fn merge_report(into: &mut Report, more: Report) {
     into.structural.extend(more.structural);
     into.bodies.extend(more.bodies);
 }
@@ -339,6 +405,7 @@ fn merge_report(into: &mut Report, more: Report) {
 ///
 /// 不能只发补丁：新增/删除条目和改签名会改内存布局，应用侧在
 /// `view type must match` 上 panic（P6）；也不能原地覆盖运行中的 exe（Windows 锁文件）。
+#[cfg(not(target_os = "linux"))]
 fn restart_app(
     opts: &Options,
     state: &Path,
@@ -380,6 +447,7 @@ fn restart_app(
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn probe_options(opts: &Options) -> shim::ProbeOptions {
     shim::ProbeOptions {
         package: opts.package.clone(),
@@ -393,6 +461,7 @@ fn probe_options(opts: &Options) -> shim::ProbeOptions {
 }
 
 /// 一次完整补丁：编译 → thin 链接 → 跳板表 → 下发。
+#[cfg(not(target_os = "linux"))]
 fn rebuild_and_send(
     opts: &Options,
     state: &Path,

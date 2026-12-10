@@ -417,6 +417,13 @@ fn rewrite_for_patch(args: &[OsString], log_dir: &Path) -> Result<Vec<OsString>,
 
 /// 找真正的链接器：显式变量 → vswhere 找到的 MSVC → 拒绝 Git 自带的假 link.exe。
 fn resolve_real_linker() -> Result<PathBuf, String> {
+    // 非 Windows 没有 MSVC link.exe，但 cc/clang 就是 rustc 的默认链接器：
+    // 垫片在 Linux 上照常「记录 + 转发」，让 dev build/link-probe 可用。
+    if cfg!(not(target_os = "windows")) {
+        return Ok(PathBuf::from(
+            std::env::var_os("RGPUI_SHIM_REAL").unwrap_or_else(|| "cc".into()),
+        ));
+    }
     if let Some(explicit) = std::env::var_os("RGPUI_SHIM_REAL") {
         let path = PathBuf::from(explicit);
         if path.is_file() {

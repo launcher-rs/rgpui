@@ -9,7 +9,11 @@
 fn main() {
     use rgpui::App;
 
+    rgpui::init_logging();
     rgpui_platform::application().run(|cx: &mut App| {
+        // 热更新接入：桌面入口此前漏了这一步，devserver 永远等不到应用连接。
+        // 未开 hot-reload feature / release 构建下 connect() 是空实现，正常打包不受影响。
+        rgpui::hot_reload::connect();
         hello_mobile::open_main_window(cx);
     });
 }

@@ -68,7 +68,7 @@ pub fn build(opts: &Options) -> Result<Artifact> {
 }
 
 /// 从 cargo 的 JSON 流里挑出最后一个带 `executable` 的 compiler-artifact。
-fn last_executable(stdout: &str) -> Option<PathBuf> {
+pub(crate) fn last_executable(stdout: &str) -> Option<PathBuf> {
     let mut found: Option<PathBuf> = None;
     for line in stdout.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {

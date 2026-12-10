@@ -44,7 +44,7 @@ apply_patch  →  repair_stack_probe_thunks  →  request_redraw
 | 平台 | 状态 | 说明 |
 |---|---|---|
 | Windows | ✅ 端到端实测 | 完整链路：`rgpui dev serve`（胖构建/PDB/PE 跳板表/devserver）+ `repair_stack_probe_thunks` + `PostMessageW` 重绘钩子 |
-| Linux | ⏸ 钩子已实现，待 Linux 虚拟机端到端实测 | `subsecond`/`dioxus-devtools` 在 unix 上能编译；`LinuxCommon` 已注册 calloop channel 重绘钩子，X11/Wayland 主循环收到后强制所有窗口 `request_frame(force_render: true)`。验证步骤见 `docs/mobile/linux-vm-verification.md` |
+| Linux | ✅ 端到端实测（Xorg/xrdp 虚拟机，llvmpipe Vulkan） | `rgpui dev serve` 在 Linux 自动走 ELF 链路：plain cargo（带 `--export-dynamic` 导出 `main`）构建基线 exe → `cargo build --lib --cfg hot_reload_patch` 编出带 `main` 哨兵 + 保活静态的补丁 .so → `.symtab` 跳板表 → WebSocket 下发；`LinuxCommon` 的 calloop 钩子收到后强制所有窗口 `request_frame(force_render: true)`。实测连续两次补丁（常量 + 字符串）无输入自动生效，进程不重启。验证记录见 `docs/mobile/linux-vm-verification.md` |
 | macOS | ⚠️ 机制可用，未端到端实测 | `subsecond`/`dioxus-devtools` 在 unix 上都能编译；重绘钩子未注册（补丁装载后需动一下窗口才刷新），mach-o 跳板寄存器问题待确认 |
 | Android | ✅ 端到端实测（真机 Samsung SM-N9500 / Android 9 / arm64-v8a） | `hot-reload` feature 在 `aarch64-linux-android` 编译通过；`android_main` 已调 `connect()` 并注册跨线程帧请求，Manifest 已开 INTERNET。`main` 哨兵 + `RTLD_GLOBAL` 已解决 `aslr=0`（`rgpui_android::aslr_anchor`）；ELF `.symtab` 跳板表已实现（`symbols::load_elf` + `jump::native`）；CLI 下发由 `rgpui android dev` 收口：`cargo ndk` 重编 patch .so → adb push 到 `/data/local/tmp/rgpui/` → 改 `jump_table.lib` 为设备路径 → WebSocket 下发。实测改 `const` + 改字符串字面量各一次，界面在 1 帧内跟着变，点击计数状态保留 |
 
@@ -408,7 +408,7 @@ dx 对「内容相同、只改 mtime」的写入会按内容判重跳过，`touc
 > 在这台机器上能构建成功的前提（去掉后 Fat 构建的 proc-macro 链接报 `LNK1104`，而同样的代码
 > `cargo build` 能过）。详见 P12 末尾。
 
-### P8 Linux 已补重绘钩子（待虚拟机端到端验证）／macOS 仍缺 —— ⏸ 部分未解
+### P8 Linux 重绘钩子已端到端验证／macOS 仍缺 —— ⏸ 部分未解
 
 `repair_stack_probe_thunks` 是 `target_os = "windows"` 专属。重绘钩子现在有三个平台注册：
 Windows（`PostMessageW(WM_GPUI_FORCE_UPDATE_WINDOW)`）、Android
@@ -423,9 +423,14 @@ Linux 实现（`crates/rgpui-linux/src/linux/`）：
   调平台窗口的 `request_frame(force_render: true)`，下一帧直接用补丁后的代码重绘。
 - 不依赖鼠标/键盘事件；headless 后端没有窗口，注册钩子也不会有可见效果。
 
-**端到端验证留待 Linux 虚拟机**：本开发机没有 Linux 桌面 target / 显示会话，
-已用 rustfmt 解析 + 交叉 target 安装检查语法，真实 `cargo run` + `dx serve`
-热更新步骤见 `docs/mobile/linux-vm-verification.md`。
+**端到端验证已在 Xorg/xrdp 虚拟机完成**：`rgpui dev serve` 在 Linux 不用 MSVC 垫片 /
+thin 补丁，改走完整 .so 重编（见 `crates/rgpui-cli/src/dev/linux_serve.rs`）。三个注意点：
+基线要 `-Wl,--export-dynamic` 把 `main` 放进 dynsym；补丁 .so 要 `#[no_mangle] main`
+哨兵和一个 `#[used]` 静态保活应用代码；哨兵用 `--cfg hot_reload_patch` 而不是 Cargo
+feature（feature 会改 crate disambiguator，符号名对不上基线）。X11 强制重绘不再按
+`is_mapped` 过滤——MapNotify 可能在事件循环接管前送达，内部标志会停在 false。
+实测两次补丁界面无输入自动变化，日志出现「已投递强制重绘事件 / 刷新 N 个窗口 / 边界已重定向」。
+步骤与判定见 `docs/mobile/linux-vm-verification.md`。
 
 macOS 仍需单独补钩子，并确认 mach-o 侧是否存在类似 P1 的跳板寄存器问题。
 
@@ -556,9 +561,9 @@ so 里是另一份 `log` 静态，没有 logger 时宏直接是空操作。验�
    连续保存会连续触发重启，目前靠 `RESTART_REMINDER`（20s）给第二次保存加提示来缓解。
 3. **补丁合并 / 去抖**：在 dx 之外加一层，把短时间内的多次内容变化合成一次补丁，
    直接消掉 P5 的多轮串行。若 dx 侧改动受限，可以在本地 wrapper 里做。
-4. **Linux / macOS 的重绘钩子**：Linux 钩子已落地（`LinuxCommon::new` + X11/Wayland
-   calloop channel），待在 Linux 虚拟机按 `docs/mobile/linux-vm-verification.md` 端到端验证；
-   macOS 仍需在 `rgpui-macos` 注册 `set_redraw_hook`，并确认是否存在同类跳板寄存器污染。
+4. **Linux / macOS 的重绘钩子**：Linux 钩子已端到端验证（`LinuxCommon::new` + X11/Wayland
+   calloop channel，见 `docs/mobile/linux-vm-verification.md`）；macOS 仍需在
+   `rgpui-macos` 注册 `set_redraw_hook`，并确认是否存在同类跳板寄存器污染。
 5. **补丁耗时剖析**：在 dx 的补丁管线里分段计时（cargo 增量编译 / 跳板表生成 / dylib 链接），
    确认 6s 的真正分布。现在只能确定「不是链接器」。
 6. **可观测性**：把补丁编号、装载耗时、跳板改写数做成可查询状态（`hot_reload::status()`），
