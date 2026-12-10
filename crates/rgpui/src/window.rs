@@ -2096,38 +2096,40 @@ impl Window {
                 let cached_position: Cell<Point<Pixels>> = Cell::new(Point::default());
                 let last_control_area = Cell::new(None::<WindowControlArea>);
                 Box::new(move || {
-                    let compute_area = |hitboxes: &[Hitbox],
-                                        control_hitboxes: &[(WindowControlArea, Hitbox)],
-                                        position: Point<Pixels>| {
-                        // Hit-test against cached hitboxes (same logic as RenderedFrame::hit_test).
-                        let mut set_hover_hitbox_count = false;
-                        let mut top_id: Option<HitboxId> = None;
-                        for hitbox in hitboxes.iter().rev() {
-                            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-                            if bounds.contains(&position) {
-                                if top_id.is_none() {
-                                    top_id = Some(hitbox.id);
-                                }
-                                if !set_hover_hitbox_count
-                                    && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
-                                {
-                                    set_hover_hitbox_count = true;
-                                }
-                                if hitbox.behavior == HitboxBehavior::BlockMouse {
-                                    break;
+                    let compute_area =
+                        |hitboxes: &[Hitbox],
+                         control_hitboxes: &[(WindowControlArea, Hitbox)],
+                         position: Point<Pixels>| {
+                            // Hit-test against cached hitboxes (same logic as RenderedFrame::hit_test).
+                            let mut set_hover_hitbox_count = false;
+                            let mut top_id: Option<HitboxId> = None;
+                            for hitbox in hitboxes.iter().rev() {
+                                let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+                                if bounds.contains(&position) {
+                                    if top_id.is_none() {
+                                        top_id = Some(hitbox.id);
+                                    }
+                                    if !set_hover_hitbox_count
+                                        && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
+                                    {
+                                        set_hover_hitbox_count = true;
+                                    }
+                                    if hitbox.behavior == HitboxBehavior::BlockMouse {
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        let top_id = top_id?;
-                        control_hitboxes
-                            .iter()
-                            .find_map(|(area, hitbox)| (hitbox.id == top_id).then_some(*area))
-                    };
+                            let top_id = top_id?;
+                            control_hitboxes
+                                .iter()
+                                .find_map(|(area, hitbox)| (hitbox.id == top_id).then_some(*area))
+                        };
 
                     let result = skip_if_app_borrowed(handle.update(&mut cx, |_, window, _cx| {
                         let position = window.platform_window.mouse_position();
                         let hitboxes = window.rendered_frame.hitboxes.clone();
-                        let control_hitboxes = window.rendered_frame.window_control_hitboxes.clone();
+                        let control_hitboxes =
+                            window.rendered_frame.window_control_hitboxes.clone();
                         cached_position.set(position);
                         *cached_hitboxes.borrow_mut() = hitboxes.clone();
                         *cached_control_hitboxes.borrow_mut() = control_hitboxes.clone();
