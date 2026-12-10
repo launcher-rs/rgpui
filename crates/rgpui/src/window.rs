@@ -2089,30 +2089,51 @@ impl Window {
         if cfg!(any(target_os = "windows", target_family = "wasm")) {
             platform_window.on_hit_test_window_control({
                 let mut cx = cx.to_async();
-                // Windows 自绘标题栏的关闭/最小化/最大化按钮没有 on_click 兜底，
-                // 点击是否被识别完全取决于 WM_NCHITTEST 的返回值。这里缓存上一次
-                // 成功算出的控件区域：App 在嵌套消息泵期间被借用时 handle.update
-                // 会失败，此时回退到缓存，避免本次点击被误判成客户区点击而丢失
-                // （表现为「第一次点关闭没反应，再点一次才关」）。
+                // Cache hit-test data so WM_NCHITTEST can be answered even when App is borrowed.
+                let cached_hitboxes: Rc<RefCell<Vec<Hitbox>>> = Rc::new(RefCell::new(Vec::new()));
+                let cached_control_hitboxes: Rc<RefCell<Vec<(WindowControlArea, Hitbox)>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let cached_position: Cell<Point<Pixels>> = Cell::new(Point::default());
                 let last_control_area = Cell::new(None::<WindowControlArea>);
                 Box::new(move || {
-                    let result = skip_if_app_borrowed(handle.update(&mut cx, |_, window, _cx| {
-                        // 用实时光标坐标重新做命中测试，而不是 window.mouse_hit_test。
-                        // 后者只在鼠标事件派发时更新，在重负载/嵌套泵时会滞后于
-                        // WM_NCHITTEST：光标已移到关闭按钮上，命中结果却还停留在旧位置，
-                        // 于是返回 HTCLIENT，点击落空。实时坐标消除了这一帧滞后。
-                        let position = window.platform_window.mouse_position();
-                        let hit_test = window.rendered_frame.hit_test(position);
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            // 只有该区域是最上层 hitbox 时才算窗口控制区。
-                            // 标题栏整条是 Drag 区，但其上还压着快速访问工具栏、文件入口等
-                            // 按钮；若按“包含鼠标”判定，系统会把按钮点击当成标题栏拖拽，
-                            // 这些按钮就永远收不到点击。
-                            if hit_test.ids.first() == Some(&hitbox.id) {
-                                return Some(*area);
+                    let compute_area =
+                        |hitboxes: &[Hitbox],
+                         control_hitboxes: &[(WindowControlArea, Hitbox)],
+                         position: Point<Pixels>| {
+                            // Hit-test against cached hitboxes (same logic as RenderedFrame::hit_test).
+                            let mut set_hover_hitbox_count = false;
+                            let mut top_id: Option<HitboxId> = None;
+                            for hitbox in hitboxes.iter().rev() {
+                                let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+                                if bounds.contains(&position) {
+                                    if top_id.is_none() {
+                                        top_id = Some(hitbox.id);
+                                    }
+                                    if !set_hover_hitbox_count
+                                        && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
+                                    {
+                                        set_hover_hitbox_count = true;
+                                    }
+                                    if hitbox.behavior == HitboxBehavior::BlockMouse {
+                                        break;
+                                    }
+                                }
                             }
-                        }
-                        None
+                            let top_id = top_id?;
+                            control_hitboxes
+                                .iter()
+                                .find_map(|(area, hitbox)| (hitbox.id == top_id).then_some(*area))
+                        };
+
+                    let result = skip_if_app_borrowed(handle.update(&mut cx, |_, window, _cx| {
+                        let position = window.platform_window.mouse_position();
+                        let hitboxes = window.rendered_frame.hitboxes.clone();
+                        let control_hitboxes =
+                            window.rendered_frame.window_control_hitboxes.clone();
+                        cached_position.set(position);
+                        *cached_hitboxes.borrow_mut() = hitboxes.clone();
+                        *cached_control_hitboxes.borrow_mut() = control_hitboxes.clone();
+                        compute_area(&hitboxes, &control_hitboxes, position)
                     }));
                     match result {
                         Some(area) => {
@@ -2120,14 +2141,22 @@ impl Window {
                             area
                         }
                         None => {
-                            // App 被借用或命中测试失败：回退到上一次的结果。
-                            // 这是一条低噪音诊断线，默认不输出；RUST_LOG=debug 打开后
-                            // 可据此确认是否撞上了嵌套消息泵期间的重入。
-                            log::debug!(
-                                "窗口控件命中测试未能实时求值，回退到上一次结果: {:?}",
+                            // App is borrowed; use cached hitboxes + last known mouse position.
+                            let position = cached_position.get();
+                            let hitboxes = cached_hitboxes.borrow();
+                            let control_hitboxes = cached_control_hitboxes.borrow();
+                            let area = compute_area(&hitboxes, &control_hitboxes, position);
+                            if area.is_some() {
+                                last_control_area.set(area);
+                                area
+                            } else {
+                                log::debug!(
+                                    "窗口控件命中测试回退到缓存后仍无命中: last={:?}",
+                                    last_control_area.get()
+                                );
+                                // Keep last_control_area as final fallback (rare: no cache yet).
                                 last_control_area.get()
-                            );
-                            last_control_area.get()
+                            }
                         }
                     }
                 })
