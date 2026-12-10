@@ -148,6 +148,22 @@ HEX/RGB 信息条；启动推流取首帧即停流，全程内存不落盘），
 `trailing_text(...)`、`trailing_icon(...)`、`on_click(fn(&ClickEvent, &mut Window, &mut App))`、
 `disabled(bool)`。移动端设置/列表行。
 
+**Settings 骨架**（`settings.rs`，桌面端设置页三级结构）：
+`SettingsList::new()`（`:24`）、`section(impl IntoElement)`、`gap(Pixels)`、`max_width(Pixels)`；
+`SettingsSection::new(id, title)`（`:91`）、`description`、`row(impl IntoElement)`、`footer`（行间自动
+插 1px 分隔线，`Role::Group` + 标题作 `aria_label`）；`SettingsRow::new(id, title)`（`:193`）、
+`description`、`control(impl IntoElement)`、`on_click(fn(&ClickEvent, &mut Window, &mut App))`、
+`disabled(bool)`。带 `on_click` 的行是 Tab 停靠点，支持 Enter/Space 与 `Click` 无障碍动作；
+行内控件自己消费事件，不会冒泡成整行点击。
+
+**Blocks 区块组合**（`blocks.rs`，页面级排版，不引入新交互）：
+`PageHeader::new(id, title)`（`:22`）、`description`、`action(impl IntoElement)`、`level(usize)`
+（标题按 `Role::Heading` + `aria_level` 暴露，默认 2 级）；
+`FeatureGrid::new(id)`（`:215`）、`item`、`columns(usize)`、`gap`；`FeatureItem::new(id, title)`（`:127`）、
+`description`、`icon(IconName)`；`Callout::new(id, body)`（`:310`）、`severity(CalloutSeverity)`、
+`title`、`action`、`announce(bool)`（默认不设 `aria-live`，`announce(true)` 才播报：
+`Danger` 用 `Assertive`、其余 `Polite`）。`CalloutSeverity`（`:273`）：`Info`/`Success`/`Warning`/`Danger`。
+
 **DrawerNavigation**（`drawer_navigation.rs`）、**AppMenu**（`components/app_menu.rs`，
 `AppMenuBar::new()` `:13`，与 `menu::AppMenuBar` 区分）、**Tree**（`rgpui::tree`，见下）。
 
@@ -225,6 +241,36 @@ action：`OTPBackspace`/`OTPDelete`/`OTPLeft`/`OTPRight`/`OTPHome`/`OTPEnd`/`OTP
 `set_hotkey`（`:143`）、`start_recording`（`:155`）、`stop_recording`（`:161`）、`clear`（`:167`）。
 `HotkeyValue`（`:9`）：`new(key, Modifiers)`（`:18`）、`from_keystroke`（`:26`）、`format_display`（`:47`）。
 
+**Stepper**（`stepper.rs:16`）：`new(value: f64)`（`:31`）、`step(f64)`、`range(min, max)`、
+`precision(usize)`、`disabled(bool)`、`id(impl Into<SharedString>)`、
+`on_change(fn(f64, &mut Window, &mut App))`（`:76`）。无状态：值由父持有，回调只回传按 `step`
+增减并钳制到 `[min, max]` 的新值。两个按钮各为 `Role::SpinButton`、各自是 Tab 停靠点，
+Enter/Space 可激活；边界与禁用时不回调。
+
+**音频控件族**（`knob.rs` / `fader.rs` / `level_meter.rs` / `mixer.rs`）：
+
+- `Knob`（`knob.rs:158`）：`new(&Entity<KnobState>)`（`:168`）、`label`、`size(Pixels)`、`disabled`。
+  状态 `KnobState`（`:19`）：`new()`（`:30`）、`min`/`max`/`step`/`default_value`、`set_value(v, cx)`、
+  `value`/`fraction`。垂直拖动 180px 覆盖全量程；方向键、PageUp/PageDown、Home/End；
+  `Role::Slider` + 数值/范围/步长与增减无障碍动作。
+- `Fader`（`fader.rs:204`）：`new(&Entity<FaderState>)`（`:216`）、`orientation(FaderOrientation)`、
+  `length`、`thickness`、`label`、`disabled`。状态 `FaderState`（`:38`）：`new()`（`:49`）、
+  `set_value`、`set_fraction(0..=1, cx)`、`value`/`fraction`。拖动按「轨道长度覆盖全量程」换算
+  （比 Knob 更适合长行程细调）；竖向向上增大、横向向右增大；同样支持方向键与 `Role::Slider`
+  （含 `aria_orientation`）。
+- `LevelMeter`（`level_meter.rs:121`）：`new(Entity<LevelMeterState>)`（`:135`，**按值**传）、
+  `orientation(LevelMeterOrientation)`、`segments(usize)`、`size(width, height)`、`label`、
+  `show_peak`、`show_clip`。状态（`:20`）：`set_level(f32, cx)`（>1.0 置粘滞削波）、
+  `decay(elapsed, cx)`（宿主按帧推进峰值回落，保持期内不动）、`clear_clip`、`level`/`peak`/`is_clipping`。
+  `Role::Meter` + `aria_value`（百分比）+ `aria_orientation`。
+- `Mixer`（`mixer.rs:324`）：`new()`（`:333`）、`channel(&Entity<MixerChannelState>)`、`gap`、
+  `fader_length`；`MixerChannel::new(&Entity<MixerChannelState>)`（`:158`）、`fader_length`、`dimmed(bool)`。
+  状态 `MixerChannelState::new(name, cx)`（`:24`，内部 `cx.new` 出推子/旋钮/电平表三个子状态）：
+  `gain_db(cx)`/`set_gain_db`（-60..=6 dB，步长 0.5）、`pan(cx)`/`set_pan`（-100..=100）、
+  `set_level`、`is_muted`/`set_muted`/`toggle_mute`、`is_soloed`/`set_soloed`/`toggle_solo`、
+  `fader()`/`pan_control()`/`meter()` 取子状态。只要有通道独奏，其余通道压暗；静音时推子禁用、
+  名字转灰；M/S 按钮带 `aria_toggled` 与 Enter/Space。演示：`media_gallery -- audio_console`。
+
 ## 反馈/动画
 
 **InfiniteScroll**（`infinite_scroll.rs:92`）：`new(Entity<InfiniteScrollState>)`（`:114`）、
@@ -232,7 +278,16 @@ action：`OTPBackspace`/`OTPDelete`/`OTPLeft`/`OTPRight`/`OTPHome`/`OTPEnd`/`OTP
 `set_loaded`（`:60`）、`set_error`（`:67`）、`set_end_reached`（`:72`）。`LoadingState`（`:8`）。
 
 **SortableList**（`sortable_list.rs:92`）：`on_reorder`（`:124`）、`direction(Axis)`（`:133`）、
-`gap`（`:139`）。状态 `SortableListState<T>`（`:50`）。
+`gap`（`:139`）、`on_move_request(from, to)`、`keyboard_reorder(bool)`、`item_label(fn(usize) -> SharedString)`。
+状态 `SortableListState<T>`（`:50`）：`controlled(bool)` 后拖拽与 Alt+方向键只发 `from`/`to`
+（`on_move_request`），由父组件决定是否应用新顺序；非受控模式仍自行改序并回传整表。
+键盘重排需 `keyboard_reorder(true)`，条目为 Tab 停靠点并带 `Role::ListItem`。
+
+**LiveRegion**（`live_region.rs:96`）：`new(Entity<LiveRegionState>)`（`:103`）、`visible(bool)`。
+状态（`:27`）：`announce(message, cx)`（`:46`）、`set_mode(LiveRegionMode, cx)`（`:53`）、
+`clear(cx)`（`:61`）、`message`/`mode`/`revision`/`element_id`。礼貌模式为 `Status` + `Polite`、
+紧急模式为 `Alert` + `Assertive`；默认视觉隐藏（1×1、透明）但仍进无障碍树。
+`LiveRegionMode`（`:18`）：`Polite`/`Assertive`。
 
 **DragDrop**（`drag_drop.rs`）：`Draggable<T>::new(id, DragData<T>)`（`:141`）、
 `DropZone<T>::new(id)`（`:250`）。`DragData<T>::new(data)`（`:42`）、`DropZoneStyle`（`:218`）。
