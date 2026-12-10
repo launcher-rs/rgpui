@@ -19,6 +19,7 @@ pub mod animated_text;
 pub mod app_menu;
 #[cfg(feature = "effects")]
 pub mod aurora;
+pub mod blocks;
 pub mod bottom_nav;
 pub mod bottom_sheet;
 pub mod canvas_component;
@@ -110,6 +111,7 @@ pub use animated_text::*;
 pub use app_menu::*;
 #[cfg(feature = "effects")]
 pub use aurora::*;
+pub use blocks::*;
 pub use bottom_nav::*;
 pub use bottom_sheet::*;
 pub use canvas_component::*;

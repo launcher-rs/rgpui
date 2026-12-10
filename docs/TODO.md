@@ -78,7 +78,7 @@
 | C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ✅ |
 | C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
 | C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ◐（Stepper ✅ / LiveRegion ✅ / Settings ✅ / 其余候选） |
-| C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ◐（controlled Sortable ✅ / LevelMeter ✅ / Knob ✅ / Fader ✅ / Mixer ✅ / Blocks 候选） |
+| C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ◐（controlled Sortable ✅ / LevelMeter ✅ / Knob ✅ / Fader ✅ / Mixer ✅ / Blocks ✅） |
 
 说明：
 
@@ -157,14 +157,20 @@
   复用 `Knob` / `Fader` / `LevelMeter` 三个组件而不重写交互；`MixerChannelState` 把增益（-60..=6 dB，
   步长 0.5）、声像（-100..=100）、电平代理到子状态；`Mixer` 按「只要有通道独奏，其余通道压暗」
   排版（规则抽成 `dimmed_flags` 单独单测），静音时推子禁用、名字转灰；静音/独奏按钮带
-  `aria_toggled` 与 Enter/Space 激活。6 条测试覆盖默认值、钳制、切换、压暗规则、点击与无障碍树。
-  其余 Blocks 区块组合仍为候选，等实际需求再立项。
+  `aria_toggled` 与 Enter/Space 激活。  6 条测试覆盖默认值、钳制、切换、压暗规则、点击与无障碍树。
+  `Blocks` 区块组合已实现：`PageHeader`（标题按 `Role::Heading` + `aria_level` 暴露，可配说明与
+  右侧动作区）、`FeatureGrid` / `FeatureItem`（`grid_cols` 定列，项为 `Group` + 标题/说明）、
+  `Callout`（Info/Success/Warning/Danger 四级，左侧色条 + 浅色底，默认不播报，
+  `announce(true)` 才设 `aria-live`——Danger 用 Assertive、其余 Polite；无标题时用级别名兜底）。
+  7 条测试覆盖标题层级与说明、动作区排布、网格换行、项的无障碍标签、提示条的标签/说明与播报开关。
+  C16 候选至此全部落地。
 
 本轮验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
 `cargo test -p rgpui --lib window::tests`、`cargo test -p rgpui --lib components::stepper`、`cargo test -p rgpui --lib components::live_region`、
 `cargo test -p rgpui --lib components::sortable_list`、`cargo test -p rgpui --lib components::level_meter`、`cargo test -p rgpui --lib components::knob`、
 `cargo test -p rgpui --lib components::fader`、`cargo test -p rgpui --lib components::mixer`、
 `cargo test -p rgpui --lib components::settings`、
+`cargo test -p rgpui --lib components::blocks`、
 `cargo test -p rgpui-windows --lib -- --test-threads=1`、
 `cargo test -p rgpui-android --lib`、`cargo ndk -t arm64-v8a -P 28 check -p rgpui-android`、
 Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并行执行时，剪贴板用例偶发受
