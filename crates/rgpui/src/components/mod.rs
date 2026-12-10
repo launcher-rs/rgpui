@@ -50,6 +50,7 @@ pub mod image_viewer;
 pub mod infinite_scroll;
 pub mod inline_edit;
 pub mod layout_transition;
+pub mod level_meter;
 pub mod list_tile;
 pub mod live_region;
 #[cfg(feature = "effects")]
@@ -136,6 +137,7 @@ pub use inline_edit::{
     Cancel, InlineEdit, InlineEditBlurBehavior, InlineEditState, InlineEditTrigger, Save,
 };
 pub use layout_transition::*;
+pub use level_meter::*;
 pub use list_tile::*;
 pub use live_region::*;
 #[cfg(feature = "effects")]
