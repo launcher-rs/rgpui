@@ -3130,6 +3130,24 @@ impl EntityInputHandler for InputState {
         })
     }
 
+    /// 由平台回写选区（Web 端把浏览器原生拖选同步进框架）。
+    ///
+    /// DOM 模式下用户在输入框里拖出来的选区只存在于浏览器；不回写的话框架内部
+    /// 光标还停在拖拽起点，视觉上「看着选中了」，一打字却插在别处而不是替换选区。
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.disabled || self.read_only {
+            return;
+        }
+        let range = self.range_from_utf16(&range_utf16);
+        self.core.ime_marked_range = None;
+        self.set_selected_range(range, cx);
+    }
+
     fn marked_text_range(
         &self,
         _window: &mut Window,

@@ -13,7 +13,7 @@
 //! [`rgpui::set_dom_font_face`] 注册的内嵌字体注入为 `@font-face`。
 
 use crate::{DomBackend, DomPatch, css, reconcile};
-use rgpui::{DomNode, DomNodeKey, DomNodeKind, DomTree};
+use rgpui::{DomNode, DomNodeKey, DomNodeKind, DomTree, WhiteSpace};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -86,7 +86,7 @@ pub struct WebDomBackend {
     /// 事件委托回调（点击 DOM 元素时按 key 链回调核心）。
     ///
     /// 由平台（`rgpui-web`）在创建后端后通过 [`Self::set_dom_event_handler`] 注入。
-    handler: Rc<RefCell<Option<Box<dyn FnMut(Vec<DomNodeKey>, Event)>>>>,
+    handler: Rc<RefCell<Option<Box<dyn FnMut(Vec<DomNodeKey>, Event, f64, f64)>>>>,
     /// 原生滚动同步回调（可滚动容器 `scroll` 事件后回传 key 链与 scrollLeft/Top）。
     ///
     /// 由平台（`rgpui-web`）在创建后端后通过 [`Self::set_dom_scroll_handler`] 注入。
@@ -171,7 +171,7 @@ impl WebDomBackend {
     /// 设置事件委托回调：点击覆盖层上的 DOM 元素时，按 `data-gpui-id` 反查 key 链并回调。
     ///
     /// `keys` 为文档序（根 → 叶）的 key 链，`event` 为原始 DOM 事件。
-    pub fn set_dom_event_handler(&self, handler: Box<dyn FnMut(Vec<DomNodeKey>, Event)>) {
+    pub fn set_dom_event_handler(&self, handler: Box<dyn FnMut(Vec<DomNodeKey>, Event, f64, f64)>) {
         *self.handler.borrow_mut() = Some(handler);
     }
 
@@ -291,8 +291,24 @@ impl WebDomBackend {
                 if reentrancy.replace(true) {
                     return;
                 }
+                // DOM 模式下 hitbox 停在布局坐标上（浏览器负责滚动显示），因此坐标
+                // 命中需要把视口坐标换算回布局坐标：累加目标元素所有可滚动祖先的
+                // scrollLeft/Top。这样补进来的页签等无 key hitbox 才不会在滚动后错位。
+                let mut offset_x = 0.0_f64;
+                let mut offset_y = 0.0_f64;
+                let mut node = Some(target_node.clone());
+                while let Some(current) = node {
+                    if !host.contains(Some(&current)) {
+                        break;
+                    }
+                    if let Some(el) = current.dyn_ref::<Element>() {
+                        offset_x += el.scroll_left() as f64;
+                        offset_y += el.scroll_top() as f64;
+                    }
+                    node = current.parent_node();
+                }
                 if let Some(on_dom_event) = handler.borrow_mut().as_mut() {
-                    on_dom_event(keys, event);
+                    on_dom_event(keys, event, offset_x, offset_y);
                 }
                 reentrancy.set(false);
                 return;
@@ -609,8 +625,26 @@ impl WebDomBackend {
     /// 避免每帧对每个节点做字符串分配与 DOM 属性写入（大量静态样式的主要开销）。
     fn apply_style(&mut self, element: &Element, node: &DomNode, key: &DomNodeKey) {
         let mut css_text = css::dom_style_to_css(&node.style);
+        // 输入框由框架自己画光标（`data-gpui-caret` 绝对定位节点），浏览器原生
+        // 折叠选区再画一根细 caret 就会闪出第二根：点右侧空白时它落在 placeholder
+        // 末尾，pointerup 清掉折叠选区后又消失。`caret-color` 可继承，容器上透明
+        // 即可隐藏原生 caret，同时保留原生拖选高亮。
+        if let DomNodeKind::Element { attrs, .. } = &node.kind
+            && attrs.iter().any(|(name, _)| name == "data-gpui-input")
+        {
+            css_text.push_str(";caret-color:transparent");
+        }
         if matches!(&node.kind, DomNodeKind::Text { .. }) {
-            css_text.push_str(";user-select:text;white-space:pre-wrap");
+            css_text.push_str(";user-select:text;");
+            // 文本默认保留换行与空白（`pre-wrap`）以便原生复制拿到原文；但
+            // `white-space` 明确要求不换行时（单行输入框用 `pre`）必须让位，
+            // 否则长文本会在输入框内折行、行内光标跳到第二行。
+            if !matches!(
+                node.style.white_space,
+                Some(WhiteSpace::Pre | WhiteSpace::Nowrap)
+            ) {
+                css_text.push_str("white-space:pre-wrap");
+            }
         }
         if self.styles.get(key).map(String::as_str) == Some(css_text.as_str()) {
             return;

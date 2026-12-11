@@ -195,6 +195,11 @@ pub struct DomStyle {
     pub overflow: DomOverflow,
     /// 鼠标光标样式。
     pub cursor: Option<CursorStyle>,
+    /// 是否允许浏览器原生选中文本（`true` → `user-select:text`，`false` → `none`）。
+    ///
+    /// 输入框容器需要为 `true`：用户从文字右侧的空白处起拖时，按压目标是容器而不是
+    /// 文本节点，容器不可选就会退化成「只放了一个光标、拖不出选区」。
+    pub user_select: Option<bool>,
     /// 不透明度。
     pub opacity: Option<f32>,
     /// 图片适配方式。
@@ -449,8 +454,14 @@ impl DomTreeBuilder {
             DomNodeKind::Element { children, .. } => std::mem::take(children),
             _ => Vec::new(),
         };
-        node.style.left = window_origin.x - parent_origin.x;
-        node.style.top = window_origin.y - parent_origin.y;
+        // 只有绝对定位才需要换算：`position:relative` 的 `left/top` 是相对自身
+        // 原本位置的偏移，再减一次父原点会被顶到父容器左上角之外（输入框行内
+        // 光标因此跑到页面左上、输入法候选框悬在页顶的根因）；`Static` 不输出
+        // `left/top`，换算结果无人使用。
+        if node.style.position == DomPosition::Absolute {
+            node.style.left = window_origin.x - parent_origin.x;
+            node.style.top = window_origin.y - parent_origin.y;
+        }
 
         let global_id = GlobalElementId(Arc::from(element_path));
         let mut key = if is_keyed {

@@ -6,8 +6,8 @@ use crate::{
     AnyElement, App, Bounds, Corners, Edges, Element, ElementId, ElementInputHandler, Entity, Font,
     GlobalElementId, Half, HighlightStyle, Hsla, IntoElement, LayoutId, MouseButton,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, Path, PathBuilder, Pixels, Point, Position,
-    ShapedLine, SharedString, Size, Style, TextAlign, TextRun, TextStyle, UnderlineStyle, Window,
-    fill, point, px, relative, size,
+    ShapedLine, SharedString, Size, Style, TextAlign, TextRun, TextStyle, UnderlineStyle,
+    WhiteSpace, Window, fill, point, px, relative, size,
 };
 use ropey::Rope;
 
@@ -15,7 +15,7 @@ use crate::Scrollbar;
 use crate::theme::ActiveTheme as _;
 
 #[cfg(feature = "dom-backend")]
-use crate::{DomNode, DomNodeKind, DomStyle};
+use crate::{DomNode, DomNodeKind, DomPosition, DomStyle};
 
 use super::super::{
     LastLayout, MASK_CHAR, RopeExt as _, RowTopY, TextDecoration, WhitespaceIndicators,
@@ -1265,12 +1265,13 @@ impl Element for TextElement {
         let text_style = window.text_style();
         let rem_size = window.rem_size();
         let fg = text_style.color;
+        let is_empty = self.state.read(cx).core.text.len() == 0;
 
         // DOM 模式下输入框文本需进入 DOM 树（canvas 不可见），否则输入内容无法显示。
         // 复用与 canvas 绘制一致的 display_text 计算（占位符 / 掩码 / 原文）。
         let (display, color) = {
             let state = self.state.read(cx);
-            if state.core.text.len() == 0 {
+            if is_empty {
                 (
                     if self.placeholder.is_empty() {
                         SharedString::default()
@@ -1294,73 +1295,69 @@ impl Element for TextElement {
         };
 
         let font_size_override = self.state.read(cx).font_size_override;
-        let text_size = font_size_override.unwrap_or(text_style.font_size.to_pixels(rem_size));
         if display.is_empty() {
             return None;
         }
 
-        // 光标可见性：聚焦且闪烁光标当前可见（暂停时恒为可见）、未禁用，
-        // 且上一帧已产出文本布局（首帧无布局时退化为不显示光标）。
-        let caret_bounds = {
-            // 先把需要的状态取出（释放对 cx 的不可变借用），再调用会可变借用 cx 的
-            // `layout_cursor`，避免借用冲突。
-            let (focused, blink_visible, disabled, last_layout, scroll_size) = {
-                let state = self.state.read(cx);
-                (
-                    state.focus_handle.is_focused(window),
-                    state.blink_cursor.read(cx).visible(),
-                    state.disabled,
-                    state.last_layout.clone(),
-                    state.scroll_size,
-                )
-            };
-            if focused && blink_visible && !disabled {
-                let state = self.state.read(cx);
-                if state.mode.is_single_line() {
-                    // DOM 模式下 `dom()` 在 prepaint 阶段先于布局计算运行，`state.last_layout`
-                    // 会滞后一帧，在末尾输入时光标偏移超出上一帧布局而落后一个字符。单行输入
-                    // 直接按当前「显示文本」测量光标像素位置，与浏览器输入保持同步；仅当光标
-                    // 位于文本末尾（无选区）时走此精确路径，光标在中间时仍用 `layout_cursor`。
-                    let at_end = state.cursor() == state.core.text.len()
-                        && state.core.selected_range.start == state.core.selected_range.end;
-                    if at_end {
-                        let run = TextRun {
-                            font_size: None,
-                            len: display.len(),
-                            font: text_style.font(),
-                            color: crate::black(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let caret_x = window
-                            .text_system()
-                            .shape_line(display.clone(), text_size, &[run], None)
-                            .width;
-                        let line_height = effective_line_height(state, window);
-                        Some(Bounds {
-                            origin: point(bounds.origin.x + caret_x, bounds.origin.y),
-                            size: size(state.cursor_width(), line_height),
-                        })
-                    } else if let Some(last_layout) = last_layout {
-                        let mut cbounds = bounds;
-                        let (cb, _, _, _) =
-                            self.layout_cursor(&last_layout, &mut cbounds, scroll_size, window, cx);
-                        cb
-                    } else {
-                        None
-                    }
-                } else if let Some(last_layout) = last_layout {
-                    let mut cbounds = bounds;
-                    let (cb, _, _, _) =
-                        self.layout_cursor(&last_layout, &mut cbounds, scroll_size, window, cx);
-                    cb
-                } else {
-                    None
-                }
+        // 先把需要的状态取出（释放对 cx 的不可变借用），再调用会可变借用 cx 的
+        // `layout_cursor`，避免借用冲突。
+        let (focused, blink_visible, disabled, single_line, last_layout, scroll_size) = {
+            let state = self.state.read(cx);
+            (
+                state.focus_handle.is_focused(window),
+                state.blink_cursor.read(cx).visible(),
+                state.disabled,
+                state.mode.is_single_line(),
+                state.last_layout.clone(),
+                state.scroll_size,
+            )
+        };
+        let caret_visible = focused && blink_visible && !disabled;
+
+        // 单行输入的光标不再插进文本流（那会把显示文本拆成两段 span，光标一动
+        // 文本节点就被重建，浏览器原生选区随之失效、视觉上光标也会闪跳）。
+        // 文本始终是容器的第一个子节点且内容稳定，光标是容器内的绝对定位元素，
+        // 由 Web 平台用 Range 量出字形位置后摆放（见 `sync_dom_caret`）。
+        let mut caret_offset_utf16 = None;
+        if focused && !disabled && single_line {
+            let state = self.state.read(cx);
+            let offset = if is_empty {
+                0
+            } else if state.masked {
+                masked_display_offset(&state.core.text, state.cursor())
             } else {
-                None
+                state.cursor().min(state.core.text.len())
             }
+            .min(display.len());
+            let text = display.as_str();
+            let mut offset = offset;
+            while offset > 0 && !text.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            // 传给 Web 层的偏移用 UTF-16 码元（`Range` 的偏移单位），
+            // 含代理对的字符（emoji 等）也能落准。
+            caret_offset_utf16 = Some(text[..offset].encode_utf16().count());
+        }
+
+        // 多行仍用 canvas 同款的绝对定位光标（沿用上一帧文本布局）。
+        let absolute_caret_bounds = if caret_visible && !single_line {
+            last_layout.as_ref().and_then(|layout| {
+                let mut cbounds = bounds;
+                let (cb, _, _, _) =
+                    self.layout_cursor(layout, &mut cbounds, scroll_size, window, cx);
+                cb
+            })
+        } else {
+            None
+        };
+
+        // 单行输入必须禁止折行并保留空白：DOM 模式下文本与行内光标由浏览器排布，
+        // 一旦允许换行，长文本会折到第二行、光标跟着跳行；空白被折叠（默认
+        // `pre-wrap` 之外的 `nowrap`）则字符数与光标偏移脱节。
+        let white_space = if single_line {
+            WhiteSpace::Pre
+        } else {
+            text_style.white_space
         };
 
         // 容器：输入框本身。文本与光标作为其内部子节点。
@@ -1372,10 +1369,15 @@ impl Element for TextElement {
         container_style.font_weight = Some(text_style.font_weight);
         container_style.font_style = Some(text_style.font_style);
         container_style.line_height = Some(effective_line_height(&self.state.read(cx), window));
-        container_style.white_space = Some(text_style.white_space);
+        container_style.white_space = Some(white_space);
+        // 容器本身也要可选：用户从文字右侧空白起拖时，按压目标是容器而不是文本节点，
+        // 容器不可选的话浏览器只放一个光标、拖不出选区（表现为「从后往前选不上」）。
+        container_style.user_select = Some(true);
 
-        // 文本子节点（沿用 from_bounds 绝对定位，作为容器首个子节点）。
+        // 文本子节点（`position:static` 随容器流动，不加绝对定位）：它是容器的
+        // 第一个子节点且内容只在文本变化时更新，浏览器原生选区据此才稳定。
         let mut text_style2 = DomStyle::from_bounds(bounds);
+        text_style2.position = DomPosition::Static;
         text_style2.color = Some(color);
         text_style2.font_size =
             Some(font_size_override.unwrap_or(text_style.font_size.to_pixels(rem_size)));
@@ -1383,23 +1385,60 @@ impl Element for TextElement {
         text_style2.font_weight = Some(text_style.font_weight);
         text_style2.font_style = Some(text_style.font_style);
         text_style2.line_height = Some(effective_line_height(&self.state.read(cx), window));
-        text_style2.white_space = Some(text_style.white_space);
+        text_style2.white_space = Some(white_space);
 
-        let mut children = vec![DomNode {
-            kind: DomNodeKind::Text { text: display },
-            style: text_style2,
+        let text_node = |text: SharedString| DomNode {
+            kind: DomNodeKind::Text { text },
+            style: text_style2.clone(),
             scroll_handle: None,
-        }];
+        };
+        let mut children = vec![text_node(display)];
+        if let Some(offset_utf16) = caret_offset_utf16 {
+            let (cursor_width, caret_height) = {
+                let state = self.state.read(cx);
+                (state.cursor_width(), effective_line_height(state, window))
+            };
+            let mut caret_style = DomStyle::default();
+            // 相对容器绝对定位：`left/top` 先给窗口坐标，`register` 会换算成相对
+            // 容器原点的偏移；Web 平台每帧再用 Range 量到的字形位置覆盖。
+            caret_style.position = DomPosition::Absolute;
+            caret_style.left = bounds.origin.x;
+            caret_style.top = bounds.origin.y;
+            caret_style.width = cursor_width;
+            caret_style.height = caret_height;
+            caret_style.background_color = Some(cx.theme().caret);
+            // 闪烁的隐藏半周用 opacity 隐藏而不是移除节点：节点结构保持不变，
+            // 文本节点不会被重建，选区与光标位置都不会因闪烁被打断。
+            caret_style.opacity = Some(if blink_visible { 1.0 } else { 0.0 });
+            // 光标自身不参与原生选择：否则拖动经过它时选区锚点会落在空 div 上。
+            caret_style.user_select = Some(false);
+            let caret = DomNode {
+                kind: DomNodeKind::Element {
+                    tag: "div",
+                    // Web 平台据此把光标摆到字形位置，并把隐藏 IME input 移过去，
+                    // 使候选词窗口紧贴光标。
+                    attrs: vec![
+                        ("data-gpui-caret".to_string(), "1".to_string()),
+                        (
+                            "data-gpui-caret-offset".to_string(),
+                            offset_utf16.to_string(),
+                        ),
+                    ],
+                    children: Vec::new(),
+                },
+                style: caret_style,
+                scroll_handle: None,
+            };
+            children.push(caret);
+        }
 
-        // 可见光标：纯 DOM 模式下 canvas 不可见，用一个绝对定位的细 div 模拟，
-        // 位置由 canvas 同款的 `layout_cursor` 计算（沿用上一帧文本布局）。
-        if let Some(cb) = caret_bounds {
+        if let Some(cb) = absolute_caret_bounds {
             let mut caret_style = DomStyle::from_bounds(cb);
             caret_style.background_color = Some(cx.theme().caret);
             children.push(DomNode {
                 kind: DomNodeKind::Element {
                     tag: "div",
-                    attrs: Vec::new(),
+                    attrs: vec![("data-gpui-caret".to_string(), "1".to_string())],
                     children: Vec::new(),
                 },
                 style: caret_style,
@@ -1410,7 +1449,9 @@ impl Element for TextElement {
         Some(DomNode {
             kind: DomNodeKind::Element {
                 tag: "div",
-                attrs: Vec::new(),
+                // 标记为输入框：DOM 层所有文本节点都带 `user-select:text`，事件层据此
+                // 区分「点击正文需要保留原生选择」与「点击输入框需要聚焦隐藏 IME input」。
+                attrs: vec![("data-gpui-input".to_string(), "1".to_string())],
                 children,
             },
             style: container_style,

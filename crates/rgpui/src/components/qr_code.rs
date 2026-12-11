@@ -98,6 +98,36 @@ fn generate_modules(data: &str, ec_level: EcLevel) -> Vec<Vec<bool>> {
     }
 }
 
+/// 生成与 canvas 绘制等价的二维码 SVG（纯 DOM 模式使用）。
+///
+/// 以模块为坐标单位（`viewBox="0 0 n n"`），每个深色模块一个 `<rect>`，
+/// `shape-rendering="crispEdges"` 保证缩放后仍为硬边方块、不被抗锯齿糊掉。
+#[cfg(feature = "dom-backend")]
+fn qr_svg(modules: &[Vec<bool>], fg: Hsla, bg: Hsla) -> String {
+    use crate::components::dom_svg::css_color;
+
+    let count = modules.len();
+    if count == 0 {
+        return String::new();
+    }
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {count} {count}" shape-rendering="crispEdges"><rect width="{count}" height="{count}" fill="{}"/>"#,
+        css_color(bg)
+    );
+    let fg_css = css_color(fg);
+    for (row_ix, row) in modules.iter().enumerate() {
+        for (col_ix, &is_dark) in row.iter().enumerate() {
+            if is_dark {
+                svg.push_str(&format!(
+                    r#"<rect x="{col_ix}" y="{row_ix}" width="1" height="1" fill="{fg_css}"/>"#
+                ));
+            }
+        }
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
 impl RenderOnce for QRCodeComponent {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
@@ -107,6 +137,9 @@ impl RenderOnce for QRCodeComponent {
         let bg = self.bg_color.unwrap_or(*theme.tokens.background);
 
         let modules = generate_modules(&self.data, self.error_correction);
+        // 纯 DOM 模式下 canvas 不绘制，需为 canvas 元素附加等价 SVG 的 DOM 节点。
+        #[cfg(feature = "dom-backend")]
+        let dom_modules = modules.clone();
         let paint_data = QRPaintData {
             modules,
             fg_color: fg,
@@ -115,8 +148,8 @@ impl RenderOnce for QRCodeComponent {
 
         let qr_size = self.size;
 
-        let mut root = div().w(qr_size).h(qr_size).child(
-            canvas(
+        let mut root = div().w(qr_size).h(qr_size).child({
+            let mut chart = canvas(
                 move |_, _, _| paint_data,
                 move |bounds, data, window, _cx| {
                     if data.modules.is_empty() {
@@ -150,8 +183,19 @@ impl RenderOnce for QRCodeComponent {
                     }
                 },
             )
-            .size_full(),
-        );
+            .size_full();
+
+            // 纯 DOM 模式下用 data URI 的 `<img>` 呈现二维码。
+            #[cfg(feature = "dom-backend")]
+            {
+                chart = chart.with_dom(move |bounds, _window, _cx| {
+                    let svg = qr_svg(&dom_modules, fg, bg);
+                    crate::components::dom_svg::svg_img_node(bounds, svg)
+                });
+            }
+
+            chart
+        });
         root.style().refine(&user_style);
         root
     }

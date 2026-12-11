@@ -1347,7 +1347,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(feature = "dom-backend")]
     fn on_dom_event(
         &self,
-        _callback: Box<dyn FnMut(Vec<crate::DomNodeKey>, PlatformInput) -> DispatchEventResult>,
+        _callback: Box<
+            dyn FnMut(Vec<crate::DomNodeKey>, PlatformInput, Point<Pixels>) -> DispatchEventResult,
+        >,
     ) {
     }
 
@@ -2134,6 +2136,27 @@ impl PlatformInputHandler {
         self.cx
             .update(|window, cx| self.handler.unmark_text(window, cx))
             .ok();
+    }
+
+    /// 直接把选区设为给定 UTF-16 范围。
+    ///
+    /// Web 平台在浏览器原生拖选结束后用它把选区回写给框架：DOM 里的选区只存在
+    /// 于浏览器，不同步进核心的话，接着输入会插在框架自己的光标处，而不是替换
+    /// 用户看到的那段选中内容。
+    pub fn set_selected_text_range(&mut self, start: usize, end: usize) {
+        let _ = self.cx.update(|window, cx| {
+            let len = self
+                .handler
+                .text_length_utf16(window, cx)
+                .or_else(|| {
+                    self.handler
+                        .text_for_range(0..usize::MAX, &mut None, window, cx)
+                        .map(|text| text.encode_utf16().count())
+                })
+                .unwrap_or(usize::MAX);
+            self.handler
+                .set_selected_text_range(ime_selection_range(start, end, len), window, cx);
+        });
     }
 
     /// 获取指定 UTF-16 范围在屏幕上的边界矩形。

@@ -2080,10 +2080,10 @@ impl Window {
         #[cfg(feature = "dom-backend")]
         platform_window.on_dom_event({
             let mut cx = cx.to_async();
-            Box::new(move |keys, event| {
+            Box::new(move |keys, event, layout_offset| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        window.dispatch_event_for_dom(keys, event, cx)
+                        window.dispatch_event_for_dom(keys, event, layout_offset, cx)
                     })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
@@ -5909,9 +5909,10 @@ impl Window {
         &mut self,
         keys: Vec<crate::DomNodeKey>,
         event: PlatformInput,
+        layout_offset: Point<Pixels>,
         cx: &mut App,
     ) -> DispatchEventResult {
-        self.dispatch_event_inner(event, cx, Some(keys))
+        self.dispatch_event_inner(event, cx, Some((keys, layout_offset)))
     }
 
     /// `dispatch_event` 的内部实现，支持可选的 DOM key 覆盖（事件委托时使用）。
@@ -5920,11 +5921,18 @@ impl Window {
         &mut self,
         event: PlatformInput,
         cx: &mut App,
-        dom_keys: Option<Vec<crate::DomNodeKey>>,
+        dom_keys: Option<(Vec<crate::DomNodeKey>, Point<Pixels>)>,
     ) -> DispatchEventResult {
         #[cfg(feature = "input-latency-histogram")]
         let dispatch_time = Instant::now();
         let update_count_before = self.invalidator.update_count();
+        let (dom_keys_for_hit_test, dom_layout_offset) = match &dom_keys {
+            #[cfg(feature = "dom-backend")]
+            Some((keys, offset)) => (Some(keys.as_slice()), *offset),
+            #[cfg(not(feature = "dom-backend"))]
+            Some(_) => (None, Point::default()),
+            None => (None, Point::default()),
+        };
         // Track input modality for focus-visible styling and hover suppression.
         // Hover is suppressed during keyboard modality so that keyboard navigation
         // doesn't show hover highlights on the item under the mouse cursor.
@@ -6027,7 +6035,12 @@ impl Window {
         };
 
         if let Some(any_mouse_event) = event.mouse_event() {
-            self.dispatch_mouse_event(any_mouse_event, cx, dom_keys.as_deref());
+            self.dispatch_mouse_event(
+                any_mouse_event,
+                cx,
+                dom_keys_for_hit_test,
+                dom_layout_offset,
+            );
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
         } else if let Some(ime_event) = event.ime_event() {
@@ -6055,7 +6068,12 @@ impl Window {
                         first_mouse: false,
                     };
                     self.mouse_position = position;
-                    self.dispatch_mouse_event(&mouse_down, cx, dom_keys.as_deref());
+                    self.dispatch_mouse_event(
+                        &mouse_down,
+                        cx,
+                        dom_keys_for_hit_test,
+                        dom_layout_offset,
+                    );
                 }
                 TouchPhase::Moved => {
                     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -6068,7 +6086,12 @@ impl Window {
                             pressed_button: Some(MouseButton::Left),
                             modifiers: Modifiers::default(),
                         };
-                        self.dispatch_mouse_event(&mouse_move, cx, dom_keys.as_deref());
+                        self.dispatch_mouse_event(
+                            &mouse_move,
+                            cx,
+                            dom_keys_for_hit_test,
+                            dom_layout_offset,
+                        );
                     }
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     {
@@ -6091,7 +6114,12 @@ impl Window {
                                 modifiers: Modifiers::default(),
                                 touch_phase: TouchPhase::Moved,
                             };
-                            self.dispatch_mouse_event(&scroll, cx, dom_keys.as_deref());
+                            self.dispatch_mouse_event(
+                                &scroll,
+                                cx,
+                                dom_keys_for_hit_test,
+                                dom_layout_offset,
+                            );
                         } else {
                             // 未进入拖动前保持位置跟踪（用于点击判定）。
                             self.mouse_position = position;
@@ -6116,7 +6144,12 @@ impl Window {
                     } else {
                         position
                     };
-                    self.dispatch_mouse_event(&mouse_up, cx, dom_keys.as_deref());
+                    self.dispatch_mouse_event(
+                        &mouse_up,
+                        cx,
+                        dom_keys_for_hit_test,
+                        dom_layout_offset,
+                    );
                     // 触摸屏没有悬停：抬手后把指针移出内容区并补一次移动事件，
                     // 让 `.hover(...)` 样式与 tooltip 立刻退场——否则点过的元素会一直
                     // 停在 hover 态（桌面端靠指针移开自动退场，触摸没有这个动作）。
@@ -6129,7 +6162,12 @@ impl Window {
                             pressed_button: None,
                             modifiers: Modifiers::default(),
                         };
-                        self.dispatch_mouse_event(&mouse_move, cx, dom_keys.as_deref());
+                        self.dispatch_mouse_event(
+                            &mouse_move,
+                            cx,
+                            dom_keys_for_hit_test,
+                            dom_layout_offset,
+                        );
                     }
                 }
                 TouchPhase::Cancelled => {
@@ -6160,18 +6198,19 @@ impl Window {
         event: &dyn Any,
         cx: &mut App,
         dom_keys: Option<&[crate::DomNodeKey]>,
+        dom_layout_offset: Point<Pixels>,
     ) {
         let hit_test = {
             #[cfg(feature = "dom-backend")]
             {
                 match dom_keys {
-                    Some(keys) => self.dom_keys_hit_test(keys),
+                    Some(keys) => self.dom_keys_hit_test(keys, dom_layout_offset),
                     None => self.rendered_frame.hit_test(self.mouse_position()),
                 }
             }
             #[cfg(not(feature = "dom-backend"))]
             {
-                let _ = dom_keys;
+                let _ = (dom_keys, dom_layout_offset);
                 self.rendered_frame.hit_test(self.mouse_position())
             }
         };
@@ -6239,8 +6278,18 @@ impl Window {
     ///
     /// 链上所有 key 的 hitbox 都视为命中（hover_hitbox_count 等于命中总数），
     /// 从而绕过坐标 hit-test 的错位问题。
+    ///
+    /// 只有被 `.id()` 标记的元素才会写 `data-gpui-id`，因此 key 链覆盖不到「没有
+    /// 显式 id 的子组件」自身的 hitbox（例如 TabBar 里的 Tab）。`hitbox.is_hovered`
+    /// 依赖这份命中结果，漏掉的 hitbox 会表现为：hover 无高亮、按下无按下态、
+    /// `on_click` 永远不触发（点页签没反应）。这里把坐标命中一并并入，让这类
+    /// 未被打标记的 hitbox 也能拿到 hover 资格。
     #[cfg(feature = "dom-backend")]
-    fn dom_keys_hit_test(&self, keys: &[crate::DomNodeKey]) -> HitTest {
+    fn dom_keys_hit_test(
+        &self,
+        keys: &[crate::DomNodeKey],
+        layout_offset: Point<Pixels>,
+    ) -> HitTest {
         let mut ids = SmallVec::<[HitboxId; 8]>::new();
         for key in keys {
             if let Some(hitbox_ids) = self.rendered_frame.dom_key_hitboxes.get(key) {
@@ -6249,6 +6298,21 @@ impl Window {
                         ids.push(*hitbox_id);
                     }
                 }
+            }
+        }
+        // 坐标命中用于补齐「没有 data-gpui-id 的 hitbox」（例如 TabBar 里的 Tab，
+        // 指针实际落在它内部的绝对定位背景层上，只有坐标能命中它自己）。
+        //
+        // DOM 模式下 hitbox 停在布局坐标上（见 `Div::paint` 的 `paint_offset`），
+        // 所以必须先把视口坐标加上目标元素所有滚动祖先的 scrollLeft/Top，
+        // 换算回布局坐标。否则原生滚动过的容器里坐标会落到「滚动前」的另一个
+        // 元素，同一次点击被算到两个元素头上，表现为「点 A 打开 B / 索引错乱」。
+        let coordinate_hit_test = self
+            .rendered_frame
+            .hit_test(self.mouse_position() + layout_offset);
+        for hitbox_id in coordinate_hit_test.ids.iter() {
+            if !ids.contains(hitbox_id) {
+                ids.push(*hitbox_id);
             }
         }
         HitTest {

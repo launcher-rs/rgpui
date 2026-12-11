@@ -1,6 +1,6 @@
 # rgpui 开发 TODO
 
-更新：2026-12-11
+更新：2026-12-12
 
 状态图例：✅ 已完成 / 🚧 进行中 / ⬜ 未开始 / — 不适用（已判定无需改动）。
 完成项直接给出落地文件与回归测试；本文件不引用仓库外的临时材料。
@@ -62,7 +62,58 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion / Settings / Speech / TouchSelection 已落地，C16 的 controlled Sortable / LevelMeter / Knob / Fader / Mixer / Blocks 已落地，C8 因基础设施已具备、待实际需求立项保留候选。
+原有 TODO 轮次无未完成项；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion / Settings / Speech / TouchSelection 已落地，C16 的 controlled Sortable / LevelMeter / Knob / Fader / Mixer / Blocks 已落地，C8 因基础设施已具备、待实际需求立项保留候选。以下新增项按「可落地性 × 验证成本」排序。
+
+### 外部 surface 与视频互操作（2026-12-12）
+
+| ID | 事项 | 本地对应 | 优先级 | 状态 |
+|---|---|---|---|---|
+| S1 | `SurfaceSource` 增 Linux dma-buf（modifier / 平面布局 / acquire fence / release）与 Windows D3D12 共享纹理变体；渲染器导入路径 | `crates/rgpui/src/elements/surface.rs` + 三端 renderer | P0 | ⬜ |
+| S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` | P0 | ⬜ |
+| S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | ⬜ |
+| S4 | 帧生命周期契约：release 信号由提交完成回调写；3 槽 ring + 一帧提前量 + 超时兜底 + last-good 复用；未呈现帧也要 signal | surface / 帧池模块 | P0 | ⬜ |
+| S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `platform.rs` + 三端 | P1 | ⬜ |
+| S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 保留上一帧）+ `Player` 可选 transport；先接静态帧/解码 demo | `elements/surface.rs` + 新模块 | P2 | ⬜ |
+| S7 | 播放节拍：专用解码线程（非 Send 管线不跨线程）+ 墙钟节拍 + 一次一帧在途 + 不可见不出帧 + seek 合并；接 `frame_throttle` 失焦 33ms | 新媒体模块 + `frame_throttle.rs` | P2 | ⬜ |
+| S8 | 外部视口输入网关：生产者无关事件（surface 局部物理坐标 + scale、越界拖拽、click_count、enter/leave、滚轮单位） | 核心输入层 | P2 | ⬜ |
+| S9 | Guest/headless：宿主控帧，renderer 不跨线程，只把 shareable surface 句柄交给宿主；接 `rgpui scene` 截图 | headless 平台 + `rgpui-tooling` | P3 | ⬜ |
+| S10 | GPU 测试按 feature 门控 + 软件适配器（lavapipe / WARP）+ 无设备跳过；producer demo 拆独立 crate 避免 feature 统一反复重编 | CI + examples | P3 | ⬜ |
+
+落地口径：只搬设计不搬代码；核心 crate 禁用 `unwrap` / `expect` / `panic!`，参考实现里这些用法要改写。S1–S4 是全链路地基，先做这几项再谈播放器。
+
+### AI 编码护栏（2026-12-12）
+
+只取对「agent 写代码」有增量的部分，脚手架 / 非 Rust 迁移 / GPU GUI 模板不做。
+
+| ID | 事项 | 本地对应 | 优先级 | 状态 |
+|---|---|---|---|---|
+| A1 | 即时反模式扫描（不编译、只看 git 改动）：补 clippy 目前看不见的 agent 防呆规则——无实质理由的 `#[allow]` / `#[expect]`、宽 lint group 抑制、`SAFETY` 注释敷衍、`let _ = <fallible>` 静默丢弃、async 里阻塞 IO / 跨 `.await` 持锁、无界 channel、clone 密度、裸 bool 参数、`dbg!` / `todo!` 残留 | `AGENTS.md` + `clippy.toml` + `ci.yml`（或轻量脚本） | P1 | ⬜ |
+| A2 | 验证收据：本地门禁产出 `receipt.json`（git head / rustc / lock hash / verified / failed / degraded / skipped / waivers / unsafe+FFI+asm 计数），对比 base/head 回归即失败；degraded 不得冒充通过 | `ci.yml` + 提交前脚本 | P2 | ⬜ |
+| A3 | 证据链闭环：稳定 case_id + source_hash 锚定 finding；诊断 JSON 区分事实与推断，必带反证与复现；人工批准 diff；verify 分别看 `case_gone` 与 `audit_rule_cleared`——匹配行消失不等于修好 | AI 工作流约定（`AGENTS.md`） | P2 | ⬜ |
+| A4 | 机器可读的锁定决策：把已定的 linker / CI / lints / feature 口径写成 agent 开工前读取的单文件，避免每轮重新推导或改口 | `AGENTS.md` + `.workbuddy/memory/MEMORY.md` | P3 | ⬜ |
+| A5 | MCP-first 结构化调用：若引入 CLI，注册 MCP 后让 agent 直接调 `doctor` / `audit` / `investigate` / `gate` / `inspect`，而不是自己拼命令；工具缺失时降级并显式报告 | `~/.workbuddy/mcp.json`（需先确认引入） | P3 | ⬜ |
+| A6 | 工程体检按需接入：`deps` 查重复 crate / 未 pin git 依赖 / offline audit、`timings` 聚合 workspace 慢 crate、`clean` 管 `./target` 膨胀 | CI / 本地脚本 | P3 | ⬜ |
+
+说明：生产代码禁 `unwrap` / `expect` / `panic!`、unsafe 写 `// SAFETY:`、allow 写理由、诚实报告验证结果这几条咱们 `AGENTS.md` 已有，不重复立项；A1 只补 clippy 目前看不见的 agent 行为模式。A5 涉及改 MCP 配置，落地前先确认是否真的引入这个外部 CLI。
+
+### 多端自适应组件（2026-12-12）
+
+目标：一套组件、一份业务代码，按窗口尺寸 / 输入方式 / 平台风格做少量切换，覆盖移动端、桌面端、Web WASM；不另建移动端组件库。
+
+| ID | 事项 | 本地对应 | 优先级 | 状态 |
+|---|---|---|---|---|
+| M1 | 运行时 `WindowSizeClass` / `FormFactor`：由 `window.viewport_size()` + `scale_factor()` 算逻辑像素，统一断点（compact < 600 / medium 600–839 / expanded ≥ 840），支持覆盖；替代组件里散落的 `IS_MOBILE` 布局判断 | `mobile.rs`、`window.rs`、新 `layout/size_class.rs` | P0 | ⬜ |
+| M2 | 共享 `NavDestination`（id / icon / label / badge / enabled）：`BottomNav`、rail、drawer、`Sidebar` 共用一份数据源，平台切换只换呈现不换状态 | `components/bottom_nav.rs`、新 `components/nav.rs` | P0 | ⬜ |
+| M3 | `AppShell` / `Scaffold` 应用壳：slots = 顶栏 + 导航 + 内容 + FAB + 浮层；compact 底栏 / medium rail / expanded drawer，内容区 `max_w` 限宽并吃安全区 | 新 `components/app_shell.rs`，复用 `bottom_nav` / `drawer_navigation` / `fab` | P0 | ⬜ |
+| M4 | 统一 `AppBar`：leading / title / actions / 可选 bottom bar，顶部安全区内缩；宽屏可与 `TitleBar` 合并（拖拽区 + 窗口按钮），移动端与 WASM 不画原生窗口控件 | 新 `components/app_bar.rs` + `title_bar/` | P0 | ⬜ |
+| M5 | 补 `NavRail` / 常驻 `NavDrawer`：与 `BottomNav` 同协议，支持 hover / 键盘焦点 / 选中态；medium 用 rail，expanded 用 drawer | 新 `components/nav_rail.rs` + `drawer_navigation.rs` | P1 | ⬜ |
+| M6 | 自适应浮层：compact 用 bottom sheet / action sheet，宽屏用居中 dialog；`Toast` / `SnackBar` 位置随尺寸与安全区变化，内容模型复用 | `dialog/`、`components/bottom_sheet.rs`、`elements/toast.rs` | P1 | ⬜ |
+| M7 | 视觉风格层：Material / Cupertino 两套 token 由主题 + 平台选择（iOS/macOS 默认 Cupertino，其余 Material，可显式覆盖），同组件不同度量与形状，不复制组件树 | `theme/`、`mobile.rs` 常量、`elements/{button,switch,slider}` | P1 | ⬜ |
+| M8 | 运行时输入形态 `InputModality`（touch / mouse / keyboard）：按最近事件更新；有触摸时即使编译目标非移动端也走 44pt 命中区，替掉编译期 `HAS_HOVER` 的布局含义 | `mobile.rs`、`window.rs`、`interactive.rs` | P1 | ⬜ |
+| M9 | Web WASM 壳适配：去掉原生窗口按钮 / 菜单假设，处理浏览器缩放、指针坐标、快捷键冲突；一个示例同一份源码跑 Android / iOS / 桌面 / wasm | `examples/` + `docs/rgpui-docs/` | P2 | ⬜ |
+| M10 | 文档口径更新：`10-component-picker.md` 增加「应用壳 / 导航 / 浮层」按意图选择；`12-touch-first.md` 从「移动端专属」改成「按尺寸与输入形态自适应」 | `docs/rgpui-book/` | P2 | ⬜ |
+
+落地口径：断点按**窗口可用宽度**而不是设备类型取（多窗口 / 浏览器缩放会改变宽度）；`IS_MOBILE` 只保留给确实与编译目标绑定的能力（如系统栏、平台 API），不再决定布局。M1–M4 是地基，先做这四项再补 M5–M10。
 
 ### 新增候选（2026-12-10）
 
@@ -397,7 +448,7 @@ Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并�
 
 ## 建议顺序
 
-本轮待办已清空。上一轮列出的三个实测候选已在 2026-11-04 评估并全部判定不做，理由见「已判定不做 → 终端与文本管线候选三项」；下次继续找优化时重新按实测场景占比立项。
+新一批按「外部 surface 与视频互操作」S1–S4 起步：先把句柄、设备借用、导入路径和帧生命周期打通，再上 S6 播放器。多端自适应组件 M1–M4 是另一条地基线（一套代码适配各端），可与 surface 线并行；AI 编码护栏 A1 成本最低、可先插空做。上一轮列出的三个实测候选已在 2026-11-04 评估并全部判定不做，理由见「已判定不做 → 终端与文本管线候选三项」。
 
 ## 明确不做（本轮）
 

@@ -339,6 +339,10 @@ fn render_pie_chart(
 
     // 用矢量填充路径绘制每个扇区（实心扇形 / 环形扇环），替代点阵圆点：
     // 点阵会在圆点之间留下缝隙（透出背景形成白点）与锯齿边缘。
+    // 纯 DOM 模式下 canvas 不绘制，需为 canvas 元素附加等价 SVG 的 DOM 节点。
+    #[cfg(feature = "dom-backend")]
+    let dom_segments = segment_data.clone();
+
     let paint_data = PiePaintData {
         segments: segment_data,
         outer_radius,
@@ -397,6 +401,15 @@ fn render_pie_chart(
             },
         )
         .size_full();
+
+        // 纯 DOM 模式下用 data URI 的 `<img>` 呈现扇区（实心/环形两种形状）。
+        #[cfg(feature = "dom-backend")]
+        {
+            chart = chart.with_dom(move |bounds, _window, _cx| {
+                let svg = pie_chart_svg(bounds, &dom_segments, inner_radius);
+                crate::components::dom_svg::svg_img_node(bounds, svg)
+            });
+        }
 
         // 无障碍：整块图表一个摘要节点（零尺寸，由画布按实际大小填充）。
         if let (Some((id, label)), Some(semantics)) = (a11y, semantics) {
@@ -492,6 +505,65 @@ fn render_single_segment(
     }
 
     container
+}
+
+/// 生成与 canvas 绘制等价的 SVG 字符串（纯 DOM 模式使用）。
+///
+/// 与 `canvas` 闭包里的路径保持一致：实心扇形以圆心收口，环形以内外半径之间的
+/// 扇环收口；相邻扇区保留同样的重叠量，避免抗锯齿接缝。
+#[cfg(feature = "dom-backend")]
+fn pie_chart_svg(
+    bounds: Bounds<Pixels>,
+    segments: &[(f32, f32, Hsla)],
+    inner_radius: f32,
+) -> String {
+    use crate::components::dom_svg::css_color;
+
+    let width = pixels_to_f32(bounds.size.width);
+    let height = pixels_to_f32(bounds.size.height);
+    let center_x = width * 0.5;
+    let center_y = height * 0.5;
+    let outer_radius = width.min(height) * 0.5;
+    let overlap = 0.0035;
+
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
+    );
+    for &(start, sweep, color) in segments {
+        let end = start + sweep + overlap;
+        let steps = ((sweep * outer_radius / 2.0).ceil() as usize).clamp(2, 256);
+        let mut path = String::new();
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let angle = start + (end - start) * t;
+            let cmd = if i == 0 { 'M' } else { 'L' };
+            path.push_str(&format!(
+                "{cmd}{:.2},{:.2} ",
+                center_x + outer_radius * angle.cos(),
+                center_y + outer_radius * angle.sin()
+            ));
+        }
+        if inner_radius > 0.0 {
+            for i in (0..=steps).rev() {
+                let t = i as f32 / steps as f32;
+                let angle = start + (end - start) * t;
+                path.push_str(&format!(
+                    "L{:.2},{:.2} ",
+                    center_x + inner_radius * angle.cos(),
+                    center_y + inner_radius * angle.sin()
+                ));
+            }
+        } else {
+            path.push_str(&format!("L{center_x:.2},{center_y:.2} "));
+        }
+        path.push('Z');
+        svg.push_str(&format!(
+            r#"<path d="{path}" fill="{}"/>"#,
+            css_color(color)
+        ));
+    }
+    svg.push_str("</svg>");
+    svg
 }
 
 /// 渲染空数据占位。

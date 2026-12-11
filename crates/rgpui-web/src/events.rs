@@ -166,6 +166,172 @@ impl WebWindowInner {
         result
     }
 
+    /// 隐藏的 IME input 是否持有焦点，即当前是否正在编辑某个输入框。
+    fn input_is_focused(&self) -> bool {
+        let input_node: &web_sys::Node = self.input_element.as_ref();
+        web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .map(|el| el.is_same_node(Some(input_node)))
+            .unwrap_or(false)
+    }
+
+    /// 把浏览器原生选区铺满当前输入框的显示文本（配合 Ctrl/Cmd+A）。
+    ///
+    /// DOM 模式下输入文字是一个文本节点，原生选区即用户看到的高亮；与框架内的
+    /// `SelectAll` 同步后，接着输入字符才会替换掉整段内容。
+    fn select_dom_input_text(&self) {
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let Ok(Some(host)) = document.query_selector("[data-gpui-input]") else {
+            return;
+        };
+        let Some(text_node) = host
+            .first_element_child()
+            .and_then(|span| span.first_child())
+        else {
+            return;
+        };
+        let Some(selection) = document.get_selection().ok().flatten() else {
+            return;
+        };
+        let len = text_node
+            .text_content()
+            .map(|text| text.encode_utf16().count() as u32)
+            .unwrap_or(0);
+        let _ = selection.set_base_and_extent(&text_node, 0, &text_node, len);
+    }
+
+    /// 用 `Range` 量出光标在该行文本中的字形位置，并把它摆到输入框容器里。
+    ///
+    /// 光标在 Rust 侧只有一个字节偏移，浏览器排版（尤其 CJK 回退字体）与 Rust
+    /// 塑形的度量并不一致，按像素算必然偏；用 `Range` 让浏览器自己报位置，
+    /// 光标与字形、选区三者才严格对齐。
+    ///
+    /// 每帧 DOM 更新后都会调用：`getBoundingClientRect` 会强制一次布局，
+    /// 因此没有光标元素时（未聚焦/多行不显示光标）立刻返回。
+    pub(crate) fn sync_dom_caret(&self) {
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        // 存在原生选区时把自绘光标藏起来：拖选过程中框架内部的光标也在移动，
+        // 若它继续显示，看起来就像「只是光标跟着鼠标跑、并没有选中内容」。
+        if let Ok(Some(selection)) = document.get_selection() {
+            if !selection.is_collapsed() {
+                if let Ok(Some(caret)) = document.query_selector("[data-gpui-caret]") {
+                    if let Ok(caret) = caret.dyn_into::<web_sys::HtmlElement>() {
+                        let _ = caret.style().set_property("opacity", "0");
+                    }
+                }
+                return;
+            }
+        }
+        let Ok(Some(caret)) = document.query_selector("[data-gpui-caret]") else {
+            return;
+        };
+        let Some(offset) = caret
+            .get_attribute("data-gpui-caret-offset")
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            return;
+        };
+        let Ok(Some(host)) = document.query_selector("[data-gpui-input]") else {
+            return;
+        };
+        // 文本是容器的第一个子元素（span），它的首个文本节点就是显示文本。
+        let Some(text_span) = host.first_element_child() else {
+            return;
+        };
+        let Some(text_node) = text_span.first_child() else {
+            return;
+        };
+        let Ok(range) = document.create_range() else {
+            return;
+        };
+        let text_len = text_node
+            .text_content()
+            .map(|text| text.encode_utf16().count() as u32)
+            .unwrap_or(0);
+        // 容器坐标：`left/top` 相对输入框自身，`getBoundingClientRect` 给视口坐标。
+        let host_rect = host.get_bounding_client_rect();
+        let span_rect = text_span.get_bounding_client_rect();
+        let caret_x = if offset == 0 {
+            span_rect.left()
+        } else {
+            let end = offset.min(text_len);
+            if range.set_start(&text_node, 0).is_err() || range.set_end(&text_node, end).is_err() {
+                return;
+            }
+            let prefix = range.get_bounding_client_rect();
+            prefix.left() + prefix.width()
+        };
+        let Ok(caret) = caret.dyn_into::<web_sys::HtmlElement>() else {
+            return;
+        };
+        let style = caret.style();
+        let _ = style.set_property("left", &format!("{}px", caret_x - host_rect.left()));
+        let _ = style.set_property("top", &format!("{}px", span_rect.top() - host_rect.top()));
+        let _ = style.set_property("height", &format!("{}px", span_rect.height()));
+    }
+
+    /// 把隐藏的 IME input 移到真实光标旁，使候选词窗口紧贴光标。
+    ///
+    /// 浏览器只按这个 input 的位置摆放候选框，核心的 `update_ime_position` 回调
+    /// 在这条链路上不会被触发，因此直接读 DOM 里已经摆好的 `[data-gpui-caret]`。
+    pub(crate) fn sync_ime_position(&self) {
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let input_node: &web_sys::Node = self.input_element.as_ref();
+        let focused = document
+            .active_element()
+            .map(|el| el.is_same_node(Some(input_node)))
+            .unwrap_or(false);
+        if !focused {
+            return;
+        }
+        // 光标处于闪烁的隐藏半周时没有光标元素，此时**复用上一次的锚点**：
+        // 若退到输入框起点，候选框会跟着闪烁来回跳（用户看到的就是光标不稳）。
+        let caret = document.query_selector("[data-gpui-caret]").ok().flatten();
+        let (x, y, height) = match caret {
+            Some(el) => {
+                let rect = el.get_bounding_client_rect();
+                let anchor = (rect.left() as f32, rect.top() as f32, rect.height() as f32);
+                // 输入法按隐藏 input 自身的行高摆放候选框，尺寸/字号跟文本行对齐
+                // 才不会出现候选框离光标一条线的高差。
+                if let Some(window) = web_sys::window() {
+                    if let Ok(Some(computed)) = window.get_computed_style(&el) {
+                        let style = self.input_element.style();
+                        if let Ok(font_size) = computed.get_property_value("font-size") {
+                            let _ = style.set_property("font-size", font_size.trim());
+                        }
+                        if let Ok(line_height) = computed.get_property_value("line-height") {
+                            let _ = style.set_property("line-height", line_height.trim());
+                        }
+                    }
+                }
+                anchor
+            }
+            None => match self.ime_anchor.get() {
+                Some(anchor) => anchor,
+                // 首次聚焦、还没有任何锚点时，用输入框容器兜底。
+                None => match document.query_selector("[data-gpui-input]").ok().flatten() {
+                    Some(el) => {
+                        let rect = el.get_bounding_client_rect();
+                        (rect.left() as f32, rect.top() as f32, rect.height() as f32)
+                    }
+                    None => return,
+                },
+            },
+        };
+        self.ime_anchor.set(Some((x, y, height)));
+        let style = self.input_element.style();
+        let _ = style.set_property("left", &format!("{x}px"));
+        let _ = style.set_property("top", &format!("{y}px"));
+        let _ = style.set_property("height", &format!("{}px", height.max(1.0)));
+    }
+
     /// 处理来自 DOM 覆盖层的委托事件（点击 DOM 元素时按 key 链回调）。
     ///
     /// 纯 DOM 模式下点击带 `data-gpui-id` 的元素会走到这里：把原始 DOM 事件转换
@@ -176,7 +342,13 @@ impl WebWindowInner {
     /// 指针事件不调用 `preventDefault`：保留浏览器原生行为（文本 span 的
     /// `user-select:text` 原生选择/复制）；wheel 仍要阻止默认滚动，避免与
     /// rgpui 自绘滚动双重滚动。
-    pub(crate) fn dispatch_dom_event(&self, keys: Vec<rgpui::DomNodeKey>, event: web_sys::Event) {
+    pub(crate) fn dispatch_dom_event(
+        &self,
+        keys: Vec<rgpui::DomNodeKey>,
+        event: web_sys::Event,
+        layout_offset_x: f64,
+        layout_offset_y: f64,
+    ) {
         let event_type = event.type_();
         let input = match event_type.as_str() {
             "pointerdown" => {
@@ -195,40 +367,48 @@ impl WebWindowInner {
                     })
                     .map(|v| v == "text")
                     .unwrap_or(false);
+                // 输入框文本同样带 user-select:text，但它需要隐藏 IME input 持有焦点
+                // 才能收到 composition 事件（否则中文输入法完全打不进去）。输入框容器
+                // 由 TextElement::dom 打上 data-gpui-input，点击其内部节点时单独识别。
+                let mut target_is_input = event
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .and_then(|el| el.closest("[data-gpui-input]").ok().flatten())
+                    .is_some();
                 // DOM 层用绝对定位的元素节点画背景/边框，这些 DIV 盖在文本 span
                 // 之上并抢到 pointerdown；只看 event.target 会把「点在正文上」
                 // 误判成不可选。按坐标向下找同一点的全部元素，若其中存在
                 // user-select:text 的文本 span，同样按原生选择处理。
-                if !target_is_selectable {
+                if !target_is_selectable || !target_is_input {
                     if let Some((window, document)) =
                         web_sys::window().and_then(|w| w.document().map(|d| (w, d)))
                     {
                         let nodes = document
                             .elements_from_point(event.client_x() as f32, event.client_y() as f32);
-                        target_is_selectable = (0..nodes.length())
+                        for el in (0..nodes.length())
                             .filter_map(|i| nodes.get(i).dyn_into::<web_sys::Element>().ok())
-                            .any(|el| {
-                                window
-                                    .get_computed_style(&el)
-                                    .ok()
-                                    .flatten()
-                                    .map(|s| {
-                                        s.get_property_value("user-select").unwrap_or_default()
-                                            == "text"
-                                    })
-                                    .unwrap_or(false)
-                            });
+                        {
+                            if let Some(style) = window.get_computed_style(&el).ok().flatten() {
+                                target_is_selectable |=
+                                    style.get_property_value("user-select").unwrap_or_default()
+                                        == "text";
+                            }
+                            target_is_input |=
+                                el.closest("[data-gpui-input]").ok().flatten().is_some();
+                        }
                     }
                 }
-                // 可选中文本的左键不阻止默认行为（保留浏览器原生选择）；
-                // 右键仍需阻止，否则浏览器默认行为会清除已有选区。
-                if !target_is_selectable || event.button() == 2 {
+                // 左键在文本上、或在输入框内的任何位置都不阻止默认行为：浏览器原生
+                // 拖选必须在 `pointerdown` 的默认行为里启动，一旦被 preventDefault，
+                // 后续拖动只能看到框架自己的光标跟着鼠标跑（从右往左选时最容易撞上：
+                // 起点落在文字右侧的空白处，按坐标找不到 text span 就误判成不可选）。
+                // 右键仍需阻止，否则默认行为会清除已有选区。
+                if (!target_is_selectable && !target_is_input) || event.button() == 2 {
                     event.prevent_default();
                 }
-                // 可选中文本上不做 focus：焦点转移到隐藏 IME input 会打断浏览器
-                // 正在进行的原生拖选，导致「拖了但选不中」。输入框等不可选文本
-                // 的目标仍照常 focus，不影响 IME 输入。
-                if !target_is_selectable {
+                // 普通可选中文本上不做 focus：焦点转移到隐藏 IME input 会打断浏览器
+                // 正在进行的原生拖选。输入框的焦点在 pointerup 时再补上（见下）。
+                if !target_is_selectable && !target_is_input {
                     self.input_element.focus().ok();
                 }
                 let button = dom_mouse_button_to_gpui(event.button());
@@ -252,6 +432,41 @@ impl WebWindowInner {
             }
             "pointerup" => {
                 let event: &web_sys::PointerEvent = event.unchecked_ref();
+                // 点击普通 UI（按钮、页签、目录项）时，浏览器会在被点的文本上留下一个
+                // 折叠的原生选区，看起来就像「点按钮却插进了一个光标」；这里清掉它。
+                // 拖选（非折叠选区）不受影响，输入框内也保留原生光标。
+                if !event_target_is_input(event.as_ref()) {
+                    if let Some(selection) = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.get_selection().ok().flatten())
+                    {
+                        if selection.is_collapsed() {
+                            selection.remove_all_ranges().ok();
+                        }
+                    }
+                }
+                // 拖选结束后把浏览器原生选区回写给框架：DOM 里的选区只存在于浏览器，
+                // 不回写的话内部光标还停在拖拽起点，接着打字会插在别处。
+                if event_target_is_input(event.as_ref()) {
+                    if let Some((start, end)) = dom_input_selection_utf16() {
+                        self.with_input_handler(|handler| {
+                            handler.set_selected_text_range(start, end)
+                        });
+                    }
+                }
+                // 点击输入框时补回隐藏 IME input 的焦点：pointerdown 保留了浏览器默认
+                // 行为以便拖选，默认焦点变化会把它移走，导致 composition 事件收不到。
+                // 有选区时不抢焦点，避免打断原生拖选。
+                if event_target_is_input(event.as_ref())
+                    && web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.get_selection().ok().flatten())
+                        .map(|s| s.is_collapsed())
+                        .unwrap_or(true)
+                {
+                    self.input_element.focus().ok();
+                    self.sync_ime_position();
+                }
                 let button = dom_mouse_button_to_gpui(event.button());
                 let position = mouse_position_from_event(event.as_ref(), &self.canvas);
                 let modifiers = modifiers_from_mouse_event(event, self.is_mac);
@@ -316,7 +531,11 @@ impl WebWindowInner {
         // 取出回调后释放借用再调用，避免 rgpui 回调内部再次借用 callbacks 时重借。
         let callback = self.callbacks.borrow_mut().dom_event.take();
         if let Some(mut callback) = callback {
-            callback(keys, input);
+            callback(
+                keys,
+                input,
+                Point::new(px(layout_offset_x as f32), px(layout_offset_y as f32)),
+            );
             self.callbacks.borrow_mut().dom_event = Some(callback);
         }
     }
@@ -604,14 +823,31 @@ impl WebWindowInner {
 
             let key = dom_key_to_gpui_key(&event);
 
-            if is_modifier_only_key(&key) {
+            // IME 组字期间的按键（包括启动组字的第一次按键：Chrome 下 keyCode=229，
+            // key 也可能是 "Process"）必须完全交给浏览器：对它们调用 preventDefault
+            // 会让 compositionstart 无法触发，中文等输入法就完全打不进去；同时这些
+            // 按键也不应作为普通字符/pending 序列派发给框架，否则会与 composition
+            // 事件重复插入组字内容。
+            let is_ime_key = this.is_composing.get()
+                || event.is_composing()
+                || event.key_code() == 229
+                || key == "process";
+            if is_ime_key || is_modifier_only_key(&key) {
                 return;
             }
 
+            // 输入框聚焦时 Ctrl/Cmd+A 要全选「输入框内容」，而不是像 canvas 时代那样
+            // 让浏览器把整页文本选中。框架自己处理 SelectAll（更新内部选区，后续输入
+            // 才会替换选中内容），浏览器原生选区则铺到输入框文本上以显示高亮。
+            let select_all_in_input =
+                (modifiers.control || modifiers.platform) && key == "a" && this.input_is_focused();
+
             // 函数键（F1-F12）留给浏览器处理（F12 开发者工具等）；
-            // Ctrl/Meta 组合键（Ctrl+C / Ctrl+A 等）也留给浏览器原生处理，
-            // 使 DOM 覆盖层上的文本选择后能正常复制/全选。
-            if !is_function_key(&key) && !modifiers.control && !modifiers.platform {
+            // 其余 Ctrl/Meta 组合键（Ctrl+C 等）也留给浏览器原生处理，
+            // 使 DOM 覆盖层上的文本选择后能正常复制。
+            if select_all_in_input
+                || (!is_function_key(&key) && !modifiers.control && !modifiers.platform)
+            {
                 event.prevent_default();
             }
 
@@ -630,14 +866,14 @@ impl WebWindowInner {
                 prefer_character_input: false,
             }));
 
+            if select_all_in_input {
+                this.select_dom_input_text();
+            }
+
             if let Some(result) = result {
                 if !result.propagate {
                     return;
                 }
-            }
-
-            if this.is_composing.get() || event.is_composing() {
-                return;
             }
 
             if modifiers.is_subset_of(&Modifiers::shift()) {
@@ -671,7 +907,13 @@ impl WebWindowInner {
 
             let key = dom_key_to_gpui_key(&event);
 
-            if is_modifier_only_key(&key) {
+            // 与 keydown 一致：IME 组字按键不拦截、不派发，避免打断组字。
+            if this.is_composing.get()
+                || event.is_composing()
+                || event.key_code() == 229
+                || key == "process"
+                || is_modifier_only_key(&key)
+            {
                 return;
             }
 
@@ -698,6 +940,7 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         self.listen_input("compositionstart", move |_event: JsValue| {
             this.is_composing.set(true);
+            this.sync_ime_position();
         })
     }
 
@@ -707,6 +950,7 @@ impl WebWindowInner {
             let event: web_sys::CompositionEvent = event.unchecked_into();
             let data = event.data().unwrap_or_default();
             this.is_composing.set(true);
+            this.sync_ime_position();
             this.with_input_handler(|handler| {
                 handler.replace_and_mark_text_in_range(None, &data, None);
             });
@@ -848,6 +1092,40 @@ fn dom_key_to_gpui_key(event: &web_sys::KeyboardEvent) -> String {
             other.to_lowercase()
         }
     }
+}
+
+/// 事件目标（或其祖先）是否位于 DOM 输入框内。
+fn event_target_is_input(event: &web_sys::Event) -> bool {
+    event
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|el| el.closest("[data-gpui-input]").ok().flatten())
+        .is_some()
+}
+
+/// 读出输入框内浏览器原生选区的 UTF-16 偏移（相对输入框显示文本）。
+///
+/// 端点可能落在文本节点之外的容器/边框上（例如从文字右侧空白处起拖），这类端点
+/// 折算成文本首/尾，避免把整段选区丢掉。
+fn dom_input_selection_utf16() -> Option<(usize, usize)> {
+    let document = web_sys::window()?.document()?;
+    let selection = document.get_selection().ok()??;
+    if selection.is_collapsed() {
+        return None;
+    }
+    let host = document.query_selector("[data-gpui-input]").ok()??;
+    let text_node = host.first_element_child()?.first_child()?;
+    let total = text_node
+        .text_content()
+        .map(|text| text.encode_utf16().count())
+        .unwrap_or(0);
+    let offset_of = |node: Option<web_sys::Node>, offset: u32, fallback: usize| match node {
+        Some(node) if node.is_same_node(Some(&text_node)) => (offset as usize).min(total),
+        _ => fallback,
+    };
+    let anchor = offset_of(selection.anchor_node(), selection.anchor_offset(), 0);
+    let focus = offset_of(selection.focus_node(), selection.focus_offset(), total);
+    Some((anchor.min(focus), anchor.max(focus)))
 }
 
 fn dom_mouse_button_to_gpui(button: i16) -> MouseButton {

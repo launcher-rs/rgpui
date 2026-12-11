@@ -20,8 +20,9 @@ pub(crate) struct WebWindowCallbacks {
     pub(crate) request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     pub(crate) input: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     /// DOM 事件委托回调：由 DOM 层点击（key 链）触发，绕过坐标命中。
-    pub(crate) dom_event:
-        Option<Box<dyn FnMut(Vec<DomNodeKey>, PlatformInput) -> DispatchEventResult>>,
+    pub(crate) dom_event: Option<
+        Box<dyn FnMut(Vec<DomNodeKey>, PlatformInput, Point<Pixels>) -> DispatchEventResult>,
+    >,
     /// DOM 原生滚动同步回调：可滚动容器的 `scroll` 事件后回传 (key 链, scrollLeft, scrollTop)。
     #[cfg(feature = "dom-backend")]
     pub(crate) dom_scroll: Option<Box<dyn FnMut(Vec<DomNodeKey>, f64, f64)>>,
@@ -65,6 +66,9 @@ pub(crate) struct WebWindowInner {
     pub(crate) last_physical_size: Cell<(u32, u32)>,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
+    /// 最近一次算出的输入法锚点（视口坐标 x, y, 行高）：光标元素因闪烁消失时复用它，
+    /// 避免候选框跟着闪烁在「光标处」和「输入框起点」之间来回跳。
+    pub(crate) ime_anchor: Cell<Option<(f32, f32, f32)>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
     /// DOM 层后端（懒初始化，首次 dom_tree_update 时挂载覆盖层宿主）。
@@ -202,6 +206,7 @@ impl WebWindow {
             last_physical_size: Cell::new((0, 0)),
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
+            ime_anchor: Cell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
             dom_backend: RefCell::new(None),
@@ -714,7 +719,9 @@ impl PlatformWindow for WebWindow {
 
     fn on_dom_event(
         &self,
-        callback: Box<dyn FnMut(Vec<DomNodeKey>, PlatformInput) -> DispatchEventResult>,
+        callback: Box<
+            dyn FnMut(Vec<DomNodeKey>, PlatformInput, Point<Pixels>) -> DispatchEventResult,
+        >,
     ) {
         self.inner.callbacks.borrow_mut().dom_event = Some(callback);
     }
@@ -795,8 +802,8 @@ impl PlatformWindow for WebWindow {
             let new_backend = WebDomBackend::attach_default();
             new_backend.set_dom_event_handler(Box::new({
                 let this = std::rc::Rc::clone(&self.inner);
-                move |keys, event| {
-                    this.dispatch_dom_event(keys, event);
+                move |keys, event, offset_x, offset_y| {
+                    this.dispatch_dom_event(keys, event, offset_x, offset_y);
                 }
             }));
             #[cfg(feature = "dom-backend")]
@@ -811,6 +818,11 @@ impl PlatformWindow for WebWindow {
         if let Some(backend) = backend.as_mut() {
             backend.update(tree);
         }
+        // DOM 已落地，此刻文本与插入点都有了真实字形位置：先把光标摆到字形上，
+        // 再用它把隐藏的 IME input 移过去。浏览器只按这个 input 的位置摆放候选词
+        // 窗口，等 composition 事件来了再移就已经晚了一拍（候选框留在旧位置）。
+        self.inner.sync_dom_caret();
+        self.inner.sync_ime_position();
     }
 
     fn draw(&self, scene: &Scene) {
@@ -855,7 +867,17 @@ impl PlatformWindow for WebWindow {
         Some(self.inner.state.borrow().renderer.gpu_specs())
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    /// 把隐藏的 IME input 移到插入点，让中文等输入法的候选窗口跟随光标出现。
+    /// `bounds` 是画布内的逻辑像素坐标，加上画布在视口中的偏移即为 CSS 坐标。
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        let rect = self.inner.canvas.get_bounding_client_rect();
+        let x = rect.left() as f32 + f32::from(bounds.origin.x);
+        let y =
+            rect.top() as f32 + f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.0;
+        let style = self.inner.input_element.style();
+        let _ = style.set_property("left", &format!("{x}px"));
+        let _ = style.set_property("top", &format!("{y}px"));
+    }
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}
 
