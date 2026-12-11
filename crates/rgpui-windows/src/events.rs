@@ -96,7 +96,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // 将双击视为第二次单击，因为我们自行跟踪双击
             // 如果不与任何元素交互，将回退到 Windows 默认行为
@@ -416,7 +416,17 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
+        self.state.mouse_tracking.set(false);
+        // WM_MOUSELEAVE 也会在指针从客户区移到非客户区（或反过来）时触发。
+        // GPUI 两个区域都处理输入，这种情况不算离开窗口。用 WindowFromPoint
+        // 确认指针确实已不在本窗口上，避免误关 hover 浮层、误发 MouseExited。
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok()
+            && unsafe { WindowFromPoint(cursor) } == handle
+        {
+            return Some(0);
+        }
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -427,6 +437,16 @@ impl WindowsWindowInner {
                 .callbacks
                 .hovered_status_change
                 .set(Some(callback));
+        }
+        // 通知核心层指针已离开：依赖 on_hover(false) 之外、直接听 MouseExited
+        // 的逻辑（如 hover 弹出的浮层）才能在指针快速移出窗口时立刻收起。
+        if let Some(mut func) = self.state.callbacks.input.take() {
+            func(PlatformInput::MouseExited(MouseExitEvent {
+                position: self.state.mouse_position.get(),
+                pressed_button: None,
+                modifiers: current_modifiers(),
+            }));
+            self.state.callbacks.input.set(Some(func));
         }
 
         Some(0)
@@ -1462,8 +1482,7 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.hovered.get() {
-            self.state.hovered.set(true);
+        if !self.state.mouse_tracking.replace(true) {
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1473,6 +1492,8 @@ impl WindowsWindowInner {
                 })
                 .log_err()
             };
+        }
+        if !self.state.hovered.replace(true) {
             if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
                 callback(true);
                 self.state
@@ -1484,6 +1505,15 @@ impl WindowsWindowInner {
     }
 
     fn handle_wm_getobject(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        // 自绘标题栏时 Windows 仍保留 WS_SYSMENU / WS_MINIMIZEBOX / WS_MAXIMIZEBOX
+        // 以支持系统菜单、贴靠布局与窗口动画，并用 WM_NCCALCSIZE 折叠顶部非客户区。
+        // 若对 OBJID_TITLEBAR 走 DefWindowProcW，UIA 会实例化一个离屏的原生
+        // TitleBar 代理（含 MenuBar + Minimize/Maximize/Close），与应用自绘的
+        // 标题按钮并存。返回 E_NOINTERFACE 让 UIA 跳过这个隐藏的原生标题栏，
+        // 客户区的 AccessKit 节点不受影响。
+        if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
+            return Some(result);
+        }
         let result = {
             let mut a11y = self.state.a11y.borrow_mut();
             let a11y = a11y.as_mut()?;
@@ -1862,5 +1892,53 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Option<isize> {
+    // 64 位上对象 ID 可能按有符号或无符号 32 位扩展，统一按低 32 位比较。
+    if hide_title_bar && (lparam.0 as i32) == OBJID_TITLEBAR.0 {
+        Some(E_NOINTERFACE.0 as isize)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hidden_titlebar_getobject_result;
+    use windows::Win32::{
+        Foundation::{E_NOINTERFACE, LPARAM},
+        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+    };
+
+    #[test]
+    fn test_hidden_titlebar_suppresses_native_titlebar_getobject() {
+        // 自绘标题栏 + OBJID_TITLEBAR → E_NOINTERFACE，跳过离屏原生 TitleBar。
+        let sign_extended = LPARAM(OBJID_TITLEBAR.0 as isize);
+        assert_eq!(
+            hidden_titlebar_getobject_result(true, sign_extended),
+            Some(E_NOINTERFACE.0 as isize)
+        );
+        // 零扩展（高 32 位为 0）也要识别。
+        let zero_extended = LPARAM((OBJID_TITLEBAR.0 as u32) as isize);
+        assert_eq!(
+            hidden_titlebar_getobject_result(true, zero_extended),
+            Some(E_NOINTERFACE.0 as isize)
+        );
+    }
+
+    #[test]
+    fn test_hidden_titlebar_leaves_client_and_native_titlebar_alone() {
+        // 客户区 AccessKit 节点不受影响。
+        assert_eq!(
+            hidden_titlebar_getobject_result(true, LPARAM(OBJID_CLIENT.0 as isize)),
+            None
+        );
+        // 原生标题栏窗口（hide_title_bar = false）保留系统 TitleBar 子树。
+        assert_eq!(
+            hidden_titlebar_getobject_result(false, LPARAM(OBJID_TITLEBAR.0 as isize)),
+            None
+        );
     }
 }

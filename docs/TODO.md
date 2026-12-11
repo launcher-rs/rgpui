@@ -1,6 +1,6 @@
 # rgpui 开发 TODO
 
-更新：2026-11-06
+更新：2026-12-11
 
 状态图例：✅ 已完成 / 🚧 进行中 / ⬜ 未开始 / — 不适用（已判定无需改动）。
 完成项直接给出落地文件与回归测试；本文件不引用仓库外的临时材料。
@@ -54,6 +54,9 @@
 | U6 | `7040aa5669` | 合成 COLR emoji 前未清空 render target | ✅ |
 | U7 | `9cb5f90e3c` | 重绘期间未抑制合成的 `WM_MOUSEMOVE` | ✅ |
 | U8 | `bc7041c600` | 独立修饰键序列超时后未 flush | ✅ |
+| U9 | `b63557cb` | Windows 指针离开窗口不发 `MouseExited`，hover 浮层不收起 | ✅ |
+| U10 | `fdaa1e11` | Windows 自绘标题栏时 UIA 树多出离屏原生 TitleBar | ✅ |
+| U11 | `a9978fdb` | taffy 绝对 bounds / origin 两张缓存合并，去掉偶发 panic 的回查 | ✅ |
 
 ## 未完成项
 
@@ -348,6 +351,31 @@ Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并�
 | U6 | `crates/rgpui-windows/src/direct_write.rs`：抽出 `composite_color_layers`，绑定后 `ClearRenderTargetView` | `color_emoji_composites_over_cleared_texture`，去掉 clear 读回 `[255,255,255,255]` |
 | U7 | `crates/rgpui-windows/src/events.rs`：位置未变且无按键按下时忽略合成 `WM_MOUSEMOVE`；`window.rs` 记录最近真实位置 | 需真实窗口重绘复现，逻辑同上游客径 |
 | U8 | `crates/rgpui/src/platform/keystroke.rs` 新增 `is_modifier_key`；`window.rs` 纯修饰键待定序列也置 `needs_timeout` | `key_dispatch.rs` 两条测试，回退 `window.rs` 改动后超时测试失败 |
+
+### U 上游修复核对批 2（U9–U11）
+
+- U9：Windows 此前只在 `WM_MOUSELEAVE` 时把 `hovered` 置 false 并回调，从不发
+  `PlatformInput::MouseExited`；其它后端都发，因此 `on_hover` 打开的浮层在指针快速
+  移出窗口时不会收起。`crates/rgpui-windows/src/events.rs::handle_mouse_leave_msg` 补发
+  `MouseExited`（含位置 / 按键 / 修饰键），核心层 `window.rs` 已有对应分发。同时引入
+  `mouse_tracking` 字段与 `hovered` 解耦：`WM_MOUSELEAVE` 在客户区/非客户区之间移动时
+  也会触发，用 `WindowFromPoint` 确认指针确实离开本窗口才收起 hover，`start_tracking_mouse`
+  改以 `mouse_tracking` 去重注册 `TrackMouseEvent`。验证：`cargo test -p rgpui-windows --lib`
+  33/33 通过（含本轮新增 2 条 TitleBar 测试）。
+- U10：自绘标题栏（`appears_transparent: true` / `titlebar: None`）时，Windows 仍保留
+  `WS_SYSMENU` / `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX` 并用 `WM_NCCALCSIZE` 折叠顶部非客户区；
+  `WM_GETOBJECT` 若对 `OBJID_TITLEBAR` 走默认处理，UIA 会实例化一个离屏原生 `TitleBar`
+  （MenuBar + Minimize/Maximize/Close）与应用自绘标题按钮并存。`WindowsWindowInner` 存
+  `hide_title_bar`，`handle_wm_getobject` 对它 + `OBJID_TITLEBAR` 返回 `E_NOINTERFACE`
+  （按低 32 位比较，兼容有符号/无符号扩展）；`OBJID_CLIENT` / `UiaRootObjectId` 不受影响。
+  新增纯逻辑测试 `events::tests::test_hidden_titlebar_*` 两条。
+- U11：`crates/rgpui/src/taffy.rs` 原用 `absolute_layout_bounds` 与 `absolute_outer_origins`
+  两张 map 分别缓存像素对齐 bounds 与未舍入 origin，子节点定位时先 `layout_bounds(parent)`
+  再回查 origin map 的 `expect("parent absolute outer origin should be cached")`（真实环境
+  偶发触发）。合并为单条 `AbsoluteLayout { bounds, origin }`，递归 `absolute_layout` 直接
+  返回父 origin，去掉回查；cache miss 少一次查找与一次插入，布局结果不变。删掉随之无用的
+  `invariant` 函数。验证：`cargo test -p rgpui --lib` 1068 passed / 1 ignored；
+  `cargo clippy -p rgpui -p rgpui-windows --all-targets -- -D warnings` 通过。
 
 ## 建议顺序
 

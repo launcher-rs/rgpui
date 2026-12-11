@@ -83,6 +83,10 @@ pub struct WindowsWindowState {
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
+    /// 是否已调用 TrackMouseEvent 请求 WM_MOUSELEAVE。与 hovered 分开维护：
+    /// 指针在客户区/非客户区之间移动时 Windows 会发 WM_MOUSELEAVE，此时应重新
+    /// 跟踪而不是判定为真正离开窗口（见 handle_mouse_leave_msg）。
+    pub mouse_tracking: Cell<bool>,
     /// 最近一次真实鼠标位置（逻辑像素），用于过滤窗口重绘时系统合成的移动消息。
     pub(crate) mouse_position: Cell<Point<Pixels>>,
     pub direct_manipulation: DirectManipulationHandler,
@@ -122,6 +126,10 @@ pub(crate) struct WindowsWindowInner {
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) client_decorations: bool,
+    /// 自绘标题栏（appears_transparent / titlebar: None）。为 true 时需在
+    /// WM_GETOBJECT 对 OBJID_TITLEBAR 返回 E_NOINTERFACE，避免 UIA 树里出现
+    /// 离屏的原生 TitleBar 子树。
+    pub(crate) hide_title_bar: bool,
     pub(crate) is_movable: bool,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) validation_number: usize,
@@ -196,6 +204,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
+            mouse_tracking: Cell::new(false),
             mouse_position: Cell::new(Point::default()),
             renderer: RefCell::new(renderer),
             force_render_after_recovery: Cell::new(false),
@@ -297,6 +306,7 @@ impl WindowsWindowInner {
             state,
             handle: context.handle,
             client_decorations: context.client_decorations,
+            hide_title_bar: context.hide_title_bar,
             is_movable: context.is_movable,
             executor: context.executor.clone(),
             validation_number: context.validation_number,
