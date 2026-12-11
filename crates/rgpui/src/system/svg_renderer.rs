@@ -350,12 +350,12 @@ mod tests {
             ("🇺🇸", true),
             // Unicode 14–15 引入的新 emoji：icu 属性表能识别，旧的 regex
             // Unicode 表可能漏掉（见上游 icu_properties 替换 regex 的依据）。
-            ("🫠", true),  // U+1FAE0 melting face
-            ("🫨", true),  // U+1FAE8 shaking face
-            ("🪿", true),  // U+1FABF goose
-            ("🩵", true),  // U+1FA75 light blue heart
-            ("🛜", true),  // U+1F6DC wireless
-            ("🫧", true),  // U+1FAE7 bubbles
+            ("🫠", true), // U+1FAE0 melting face
+            ("🫨", true), // U+1FAE8 shaking face
+            ("🪿", true), // U+1FABF goose
+            ("🩵", true), // U+1FA75 light blue heart
+            ("🛜", true), // U+1F6DC wireless
+            ("🫧", true), // U+1FAE7 bubbles
             // SVG fallback is not cluster-aware yet
             ("©️", false),
             ("♥️", false),
