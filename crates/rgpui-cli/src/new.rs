@@ -511,7 +511,7 @@ pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
         android:label="{display_name}"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false"
         android:supportsRtl="true"
         android:resizeableActivity="true">
@@ -633,7 +633,7 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::cargo_toml;
+    use super::{android_manifest, cargo_toml};
     use crate::config::Config;
 
     #[test]
@@ -645,5 +645,18 @@ mod tests {
         );
         assert!(manifest.contains("rgpui-platform"));
         assert!(manifest.contains("rgpui-android"));
+    }
+
+    #[test]
+    fn generated_android_manifest_shows_system_status_bar() {
+        let manifest = android_manifest("demo", "Demo");
+        assert!(
+            !manifest.contains("Fullscreen"),
+            "全屏主题会隐藏系统状态栏，生成的项目应显示状态栏"
+        );
+        assert!(
+            manifest.contains("Theme.DeviceDefault.NoActionBar"),
+            "应与 mobile_lab 一致使用非全屏主题"
+        );
     }
 }
