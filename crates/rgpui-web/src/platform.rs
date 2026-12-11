@@ -134,6 +134,7 @@ impl Platform for WebPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         let wgpu_context = self.wgpu_context.clone();
+        let browser_window = self.browser_window.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match WgpuContext::new_web().await {
                 Ok(context) => {
@@ -141,7 +142,9 @@ impl Platform for WebPlatform {
                     *wgpu_context.borrow_mut() = Some(context);
                 }
                 Err(err) => {
-                    log::error!("Failed to initialize WebGPU context: {err:#}");
+                    let message = format!("{err:#}");
+                    log::error!("Failed to initialize WebGPU context: {message}");
+                    show_gpu_init_error(&browser_window, &message);
                 }
             }
             on_finish_launching();
@@ -185,7 +188,9 @@ impl Platform for WebPlatform {
 
         let context_ref = self.wgpu_context.borrow();
         let context = context_ref.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("WebGPU context not initialized. Was Platform::run() called?")
+            anyhow::anyhow!(
+                "WebGPU context not initialized (GPU adapter unavailable or initialization failed)"
+            )
         })?;
 
         let window = WebWindow::new(handle, params, context, self.browser_window.clone())?;
@@ -502,6 +507,59 @@ impl WebPlatform {
         }
         false
     }
+}
+
+/// 在页面上显示 GPU 初始化失败信息，避免页面一直停留在加载状态。
+fn show_gpu_init_error(browser_window: &web_sys::Window, detail: &str) {
+    let Some(document) = browser_window.document() else {
+        return;
+    };
+    let Some(loading) = document.get_element_by_id("loading") else {
+        return;
+    };
+
+    loading.set_inner_html("");
+    let Ok(container) = document.create_element("div") else {
+        return;
+    };
+    let _ = container.set_attribute(
+        "style",
+        "max-width: 560px; padding: 24px; line-height: 1.6; text-align: left; color: #222; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;",
+    );
+
+    let Ok(title) = document.create_element("p") else {
+        return;
+    };
+    let _ = title.set_attribute(
+        "style",
+        "font-size: 18px; font-weight: 600; margin-bottom: 12px; color: #111;",
+    );
+    title.set_text_content(Some("无法初始化图形渲染（WebGPU）"));
+    let _ = container.append_child(&title);
+
+    let Ok(body) = document.create_element("p") else {
+        return;
+    };
+    let _ = body.set_attribute(
+        "style",
+        "font-size: 14px; margin-bottom: 12px; color: #333;",
+    );
+    body.set_text_content(Some(
+        "当前环境未提供可用的 WebGPU 适配器，页面无法渲染。请使用支持 WebGPU 的浏览器，或确认显卡/图形驱动可用后重试。",
+    ));
+    let _ = container.append_child(&body);
+
+    let Ok(detail_el) = document.create_element("pre") else {
+        return;
+    };
+    let _ = detail_el.set_attribute(
+        "style",
+        "font-size: 12px; color: #8a1c1c; background: #fff5f5; border: 1px solid #f2d6d6; padding: 10px; border-radius: 6px; white-space: pre-wrap; word-break: break-word; margin: 0;",
+    );
+    detail_el.set_text_content(Some(detail));
+    let _ = container.append_child(&detail_el);
+
+    let _ = loading.append_child(&container);
 }
 
 struct EventListenerHandle {

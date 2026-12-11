@@ -51,7 +51,7 @@ cargo test --test font_coverage   # 守卫：检查子集是否漏字
   用 `?canvas=1` 可关闭 DOM 层、对比问题是否只出现在 DOM 后端。
 - **单线程 Web 平台**：GitHub Pages 无法设置 COOP/COEP，浏览器端使用
   `single_threaded_web()`，不依赖 SharedArrayBuffer。
-- **需要 WebGPU**：浏览器需支持 WebGPU；不支持时页面会停在加载状态。
+- **需要 WebGPU**：浏览器需支持 WebGPU；不支持或拿不到 GPU 适配器时，页面会显示错误说明（可改用支持 WebGPU 的浏览器，或直接运行桌面版 `cargo run`）。
 - 目前是原型，页面内容仍会继续补全；是否替代 mdBook 或与 mdBook 共存，等本地验证后再决定。
 
 ## 部署预留
