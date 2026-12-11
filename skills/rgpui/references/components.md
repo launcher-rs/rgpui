@@ -247,6 +247,20 @@ action：`OTPBackspace`/`OTPDelete`/`OTPLeft`/`OTPRight`/`OTPHome`/`OTPEnd`/`OTP
 增减并钳制到 `[min, max]` 的新值。两个按钮各为 `Role::SpinButton`、各自是 Tab 停靠点，
 Enter/Space 可激活；边界与禁用时不回调。
 
+**SpeechInput**（`speech.rs`）：`new(&Entity<SpeechState>)`、`label`、`on_start/on_stop/on_cancel`。
+只做按钮 + 状态机 + 文本呈现，录音/识别由外部回调接入后写回状态。状态 `SpeechState`：
+`start` → `set_interim` → `stop` → `commit(text)`，另有 `fail` / `cancel` / `reset`；
+阶段 `SpeechPhase::{Idle, Listening, Processing, Error}`。按钮带 `Role::Button` +
+`aria_toggled`（聆听中为 True），Enter/Space 切换、Esc 取消，聆听时显示 `PulseIndicator`。
+
+**TouchSelection**（`touch_selection.rs`，移动端文本选择手柄）：`new(&Entity<TouchSelectionState>)`、
+`start_at` / `end_at` / `menu_at`(Point)、`show_menu(bool)`、`on_handle_drag(handle, point)`、
+`on_action(action)`。两个手柄是 `Role::Slider` 且可拖动/可聚焦，回调把新指针位置交给宿主
+按文本布局换算偏移；浮动菜单为 `Role::Menu`，四项 `Copy/Cut/Paste/SelectAll`（`Role::MenuItem`），
+无选择时菜单不出现。状态 `TouchSelectionState`：`set_text_len` / `select` / `select_all` /
+`clear` / `range`（规范化并钳制到文本长度）/ `begin_drag` / `end_drag`；
+`SelectionHandle::{Start, End}`、`TouchSelectionAction::{Copy, Cut, Paste, SelectAll}`。
+
 **音频控件族**（`knob.rs` / `fader.rs` / `level_meter.rs` / `mixer.rs`）：
 
 - `Knob`（`knob.rs:158`）：`new(&Entity<KnobState>)`（`:168`）、`label`、`size(Pixels)`、`disabled`。

@@ -57,7 +57,7 @@
 
 ## 未完成项
 
-原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion / Settings 已落地，C16 的 controlled Sortable / LevelMeter / Knob / Fader / Mixer 已落地，C8 及两者的其余候选因基础设施已具备或待实际需求立项，保留候选。
+原有 TODO 轮次无未完成项。以下新增项按「可落地性 × 验证成本」排序；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion / Settings / Speech / TouchSelection 已落地，C16 的 controlled Sortable / LevelMeter / Knob / Fader / Mixer / Blocks 已落地，C8 因基础设施已具备、待实际需求立项保留候选。
 
 ### 新增候选（2026-12-10）
 
@@ -77,7 +77,7 @@
 | C12 | cached view 的 a11y 丢失与 deferred 旧帧 range 复用 | cached view / a11y / Scene replay | P2 | ✅* |
 | C13 | 嵌套滚动的 cross-axis delta / axis lock | `list` / `div` 滚动 | P2 | ✅ |
 | C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
-| C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ◐（Stepper ✅ / LiveRegion ✅ / Settings ✅ / 其余候选） |
+| C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ✅（全部落地） |
 | C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ✅（controlled Sortable / LevelMeter / Knob / Fader / Mixer / Blocks 全部落地） |
 
 说明：
@@ -139,7 +139,16 @@
   `aria_label`）→ `SettingsRow`（左侧标题/说明 + 右侧控件；可整行点击的跳转类设置项会成为
   Tab 停靠点，支持 Enter/Space 与 `Click` 无障碍动作，禁用时变灰且不响应点击/键盘）。
   5 条测试覆盖无障碍标签与说明、控件排在标题右侧、点击与回车回调、禁用行不响应、`max_width` 生效。
-  其余 `Speech` 输入、独立 `TouchSelection` 仍为候选，等实际需求再立项。
+  `SpeechInput` 也已实现：只做「按钮 + 状态机 + 文本呈现」，录音与识别由外部通过
+  `on_start`/`on_stop` 回调接入、结果写回 `SpeechState`（`start → set_interim → stop → commit`，
+  另有 `fail`/`cancel`/`reset`）；按钮带 `Role::Button` + `aria_toggled`，Enter/Space 切换、
+  Esc 取消，聆听时挂 `PulseIndicator`。6 条测试覆盖状态流转、非法期临时结果忽略、
+  失败保留已确认文本、点击与键盘切换、无障碍 `toggled`。
+  独立 `TouchSelection` 也已实现：双游标手柄（`Role::Slider`，可拖动/可聚焦）+ 浮动操作菜单
+  （`Role::Menu`，复制/剪切/粘贴/全选为 `MenuItem`），不耦合 `input_ui`；手柄拖动把新指针
+  位置经 `on_handle_drag` 交给宿主按文本布局换算偏移，菜单动作经 `on_action` 上报。
+  `TouchSelectionState` 的选择区间规范化并钳制到文本长度，全选/清空/拖动端状态都有覆盖。
+  9 条测试覆盖钳制、长度收缩、全选、拖动端跟踪、菜单点击、角色、无选择不显菜单与真实拖拽。
 - C16：controlled `Sortable` 已在 `SortableListState::controlled(true)` + `on_move_request` 落地：
   拖拽与 Alt+方向键只发 `from/to`，由父组件决定是否应用新顺序；非受控模式保持原语义。
   键盘重排通过 `keyboard_reorder(true)` 开启，条目是 Tab 停靠点并带 `ListItem` 角色与可配置
@@ -164,7 +173,9 @@
   `announce(true)` 才设 `aria-live`——Danger 用 Assertive、其余 Polite；无标题时用级别名兜底）。
   7 条测试覆盖标题层级与说明、动作区排布、网格换行、项的无障碍标签、提示条的标签/说明与播报开关。
   演示见 `cargo run -p showcase --bin media_gallery -- audio_console`（四条通道条 + 80ms 定时器
-  驱动的模拟电平，可验证拖动、键盘、静音禁用与独奏压暗）。
+  驱动的模拟电平，可验证拖动、键盘、静音禁用与独奏压暗）与
+  `cargo run -p showcase --bin media_gallery -- input_console`（语音按钮的聆听态切换 +
+  拖动文本手柄改选区 + 浮动菜单动作）。
   C16 候选至此全部落地。
 
 本轮验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
@@ -172,7 +183,8 @@
 `cargo test -p rgpui --lib components::sortable_list`、`cargo test -p rgpui --lib components::level_meter`、`cargo test -p rgpui --lib components::knob`、
 `cargo test -p rgpui --lib components::fader`、`cargo test -p rgpui --lib components::mixer`、
 `cargo test -p rgpui --lib components::settings`、
-`cargo test -p rgpui --lib components::blocks`、
+`cargo test -p rgpui --lib components::blocks`、`cargo test -p rgpui --lib components::speech`、
+`cargo test -p rgpui --lib components::touch_selection`、
 `cargo test -p rgpui-windows --lib -- --test-threads=1`、
 `cargo test -p rgpui-android --lib`、`cargo ndk -t arm64-v8a -P 28 check -p rgpui-android`、
 Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并行执行时，剪贴板用例偶发受

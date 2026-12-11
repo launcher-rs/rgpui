@@ -1,7 +1,7 @@
 //! 图片 / 窗口 / 列表 示例集合。
 //!
 //! 用法：cargo run -p showcase --bin media_gallery -- <demo>
-//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console
+//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console / input_console
 //! 不带参数时默认运行 image_loading，传 --list 打印清单。
 
 #![cfg_attr(target_family = "wasm", no_main)]
@@ -4034,6 +4034,165 @@ mod audio_console {
     }
 }
 
+mod input_console {
+    //! 输入交互演示：`SpeechInput`（语音输入状态机）与 `TouchSelection`（文本选择手柄 + 菜单）。
+    //!
+    //! 验证要点：点击/回车切换语音按钮的聆听态；拖动文本两端手柄改变选择区间；
+    //! 点浮动菜单的复制/剪切/粘贴/全选观察下方动作提示，全选会真正写回选择状态。
+
+    use rgpui::components::{
+        SelectionHandle, SpeechInput, SpeechState, TouchSelection, TouchSelectionAction,
+        TouchSelectionState,
+    };
+    use rgpui::{
+        AnyView, App, Bounds, Context, Entity, IntoElement, ParentElement as _, Render,
+        SharedString, Styled as _, Window, WindowBounds, WindowOptions, div, point, prelude::*, px,
+        size, v_flex,
+    };
+    use rgpui_platform::application;
+
+    const SAMPLE: &str = "触摸并选择这段文本，然后拖动两端的手柄调整选区。";
+
+    struct Console {
+        speech: Entity<SpeechState>,
+        selection: Entity<TouchSelectionState>,
+        action: Entity<SharedString>,
+    }
+
+    impl Console {
+        fn new(cx: &mut Context<Self>) -> Self {
+            Self {
+                speech: cx.new(|_| SpeechState::new()),
+                selection: cx.new(|cx| {
+                    let mut state = TouchSelectionState::new();
+                    state.set_text_len(SAMPLE.chars().count(), cx);
+                    state.select(2, 10, cx);
+                    state
+                }),
+                action: cx.new(|_| "尚未执行操作".into()),
+            }
+        }
+    }
+
+    impl Render for Console {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let speech_start = self.speech.clone();
+            let speech_status = self.speech.clone();
+            let speech_cancel = self.speech.clone();
+            let selection = self.selection.clone();
+            let selection_for_drag = self.selection.clone();
+            let action_for_menu = self.action.clone();
+            let selection_for_action = self.selection.clone();
+
+            v_flex()
+                .id("input-console")
+                .size_full()
+                .gap(px(20.))
+                .p(px(24.))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .text_xl()
+                        .font_semibold()
+                        .child("输入交互：语音与文本选择"),
+                )
+                .child(
+                    div().flex().items_center().gap(px(12.)).child(
+                        SpeechInput::new(&self.speech)
+                            .on_start(move |_, cx| {
+                                speech_start
+                                    .update(cx, |state, cx| state.set_interim("正在聆听…", cx));
+                            })
+                            .on_stop(move |_, cx| {
+                                speech_status.update(cx, |state, cx| {
+                                    state.commit("这是一段模拟的识别结果", cx)
+                                });
+                            })
+                            .on_cancel(move |_, cx| {
+                                speech_cancel.update(cx, |state, cx| state.cancel(cx));
+                            }),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("selection-stage")
+                        .relative()
+                        .w_full()
+                        .h(px(160.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(cx.theme().tokens.border.color)
+                        .child(div().text_sm().child(SAMPLE))
+                        .child(
+                            div()
+                                .mt(px(12.))
+                                .text_xs()
+                                .text_color(cx.theme().tokens.muted_foreground.color)
+                                .child("拖动两端手柄（第 10px ≈ 1 个字符），或点菜单项。"),
+                        )
+                        .child(
+                            TouchSelection::new(&selection)
+                                .start_at(point(px(24.), px(24.)))
+                                .end_at(point(px(120.), px(24.)))
+                                .menu_at(point(px(24.), px(64.)))
+                                .on_handle_drag(move |handle, position, _, cx| {
+                                    let index =
+                                        ((f32::from(position.y) - 24.0) / 10.0).max(0.0) as usize;
+                                    selection_for_drag.update(cx, |state, cx| {
+                                        let (start, end) = (state.start(), state.end());
+                                        match handle {
+                                            SelectionHandle::Start => {
+                                                state.select(index.min(end), end, cx)
+                                            }
+                                            SelectionHandle::End => {
+                                                state.select(start, index.max(start), cx)
+                                            }
+                                        }
+                                    });
+                                })
+                                .on_action(move |action, _, cx| {
+                                    action_for_menu.update(cx, |label, cx| {
+                                        *label = format!("已执行：{}", action.label()).into();
+                                        cx.notify();
+                                    });
+                                    if action == TouchSelectionAction::SelectAll {
+                                        selection_for_action
+                                            .update(cx, |state, cx| state.select_all(cx));
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().tokens.muted_foreground.color)
+                        .child(self.action.read(cx).clone()),
+                )
+        }
+    }
+
+    pub fn run_example() {
+        application().run(|cx: &mut App| {
+            rgpui::theme::init(cx);
+            let bounds = Bounds::centered(None, size(px(640.0), px(420.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(Console::new),
+            )
+            .unwrap();
+            cx.activate(true);
+        });
+    }
+
+    pub fn build(_window: &mut Window, cx: &mut App) -> AnyView {
+        cx.new(Console::new).into()
+    }
+}
+
 struct GalleryApp {
     titles: Vec<&'static str>,
     /// 当前示例的介绍与用法。
@@ -4057,6 +4216,7 @@ impl GalleryApp {
             "data_table",
             "tree",
             "audio_console",
+            "input_console",
         ];
         let builds: &[fn(&mut Window, &mut App) -> AnyView] = &[
             image_loading::build,
@@ -4072,6 +4232,7 @@ impl GalleryApp {
             data_table::build,
             tree::build,
             audio_console::build,
+            input_console::build,
         ];
         let views = builds.iter().map(|build| build(window, cx)).collect();
         Self {
@@ -4151,6 +4312,7 @@ fn run() {
             "data_table" => data_table::run_example(),
             "tree" => tree::run_example(),
             "audio_console" => audio_console::run_example(),
+            "input_console" => input_console::run_example(),
             _ => eprintln!("未知 demo：{name}"),
         }
         return;
