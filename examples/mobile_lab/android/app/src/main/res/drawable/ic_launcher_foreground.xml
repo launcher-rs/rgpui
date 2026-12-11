@@ -1,10 +1,12 @@
-<!-- 自适应图标前景：矢量 R 字母，最小工程占位，正式图标用 Image Asset 替换。 -->
+<?xml version="1.0" encoding="utf-8"?>
+<!-- rgpui 默认 logo：白色连笔 R（右下腿卷出 u 环），直接取自官方 logo SVG 的 lettermark。
+     自适应图标前景，视口与源 SVG 一致（1024），图形位于中心安全区内，不自带底框。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
     <path
-        android:fillColor="#3B82F6"
-        android:pathData="M54,18 L90,90 L72,90 L64,74 L44,74 L36,90 L18,90 L54,18 ZM54,38 L47,60 L61,60 L54,38 Z" />
+        android:fillColor="#FFFFFF"
+        android:pathData="M362 343H598C670 343 725 390 729 455 732 527 672 591 598 591H543L642 689C661 708 684 718 706 716 722 715 729 706 725 693 722 682 713 673 708 664 701 653 703 641 711 632 721 621 737 618 751 626 776 640 791 666 788 696 784 747 739 778 674 778 618 778 577 761 540 722L450 631C439 620 431 615 422 615L399 727C393 759 376 775 344 775H295L327 614C337 557 383 514 444 514H575C605 514 626 498 626 475C626 452 607 436 579 436H444C404 436 369 443 339 457L357 351C358 346 359 343 362 343Z" />
 </vector>
