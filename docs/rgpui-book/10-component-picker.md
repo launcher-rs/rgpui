@@ -21,6 +21,8 @@
 | 从下拉列表里选一个 | `Select` / `ComboboxState` | 自己画浮层 + 列表 |
 | 输入验证码 / OTP | `OtpInput` | 多个 `Input` 手动拼接 |
 | 输入标签并回显 | `TagInput` | `Input` + 自己画 chips |
+| 数字增减（带边界/禁用态） | `Stepper` | 两个 `Button` 手动钳制数值 |
+| 语音输入按钮 | `SpeechInput` / `SpeechState` | 自己画麦克风按钮 + 维护聆听状态 |
 
 ```rust
 use rgpui::{Switch, prelude::*};
@@ -75,6 +77,10 @@ Switch::new("live")
 | 折叠面板 | `Accordion` / `Collapsible` | — |
 | 空状态 | `EmptyState` | 一坨居中的文字和图标 |
 | 分组框 | `GroupBox` / `DescriptionList` | `div` + 手写标题边框 |
+| 页面标题 + 说明 + 动作区 | `PageHeader` | 手写标题行 + 绝对定位按钮 |
+| 功能特性网格 | `FeatureGrid` / `FeatureItem` | 手写固定列宽的卡片网格 |
+| 提示条 / 通知横幅 | `Callout`（四级严重度，可选 `aria-live` 播报） | `div` + 手动画左侧色条 |
+| 设置页（分组 + 行 + 控件） | `SettingsList` / `SettingsSection` / `SettingsRow` | 自己拼标题/说明/分隔线 |
 | 快捷键提示 | `Kbd` | 普通文字模拟按键 |
 
 ## 输入与数据
@@ -89,6 +95,9 @@ Switch::new("live")
 | 搜索面板 | `SearchPanelState` |
 | 表单标签与字段布局 | `Form` / `Field` |
 | 拖拽排序的列表 | `SortableList` / `SortableListState` |
+| 音量旋钮 / 推子 / 电平表 / 调音台 | `Knob` / `Fader` / `LevelMeter` / `Mixer` |
+| 屏幕阅读器实时播报 | `LiveRegion` / `LiveRegionState` |
+| 移动端文本选择手柄 + 操作菜单 | `TouchSelection` / `TouchSelectionState` |
 | 数字滚动 / 打字机 / 倒计时 | `AnimatedCounter` / `TypeWriter` / `Countdown` |
 | 聊天消息流 | `ChatView` / `Bubble` / `MessageScroller` |
 | 二维码 | `QRCode` |
