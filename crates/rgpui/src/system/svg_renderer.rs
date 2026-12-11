@@ -4,6 +4,7 @@ use crate::{
     AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
     swap_rgba_pa_to_bgra,
 };
+use icu_properties::{CodePointSetData, props::EmojiPresentation};
 use image::Frame;
 use resvg::tiny_skia::Pixmap;
 use smallvec::SmallVec;
@@ -11,19 +12,6 @@ use std::{
     hash::Hash,
     sync::{Arc, LazyLock, OnceLock},
 };
-
-/// 内部不变量：结果为 `Err` 说明前提被破坏（字面正则必可编译），必须立刻暴露。
-///
-/// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量
-/// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
-#[inline]
-#[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
-fn invariant_result<T, E>(result: Result<T, E>, message: &str) -> T {
-    match result {
-        Ok(value) => value,
-        Err(_) => panic!("{message}"),
-    }
-}
 
 /// 内部不变量：值为 `None` 说明前提被破坏（位图尺寸与缓冲长度一致），必须立刻暴露。
 ///
@@ -61,15 +49,9 @@ const EMOJI_FONT_FAMILIES: &[&str] = &[
 const EMOJI_FONT_FAMILIES: &[&str] = &[];
 
 fn is_emoji_presentation(c: char) -> bool {
-    static EMOJI_PRESENTATION_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
-        // 字面正则必可编译
-        invariant_result(
-            regex::Regex::new("\\p{Emoji_Presentation}"),
-            "emoji 正则字面量必可编译",
-        )
-    });
-    let mut buf = [0u8; 4];
-    EMOJI_PRESENTATION_REGEX.is_match(c.encode_utf8(&mut buf))
+    // 用 Unicode Emoji_Presentation 属性直接查表：不再为单个码点编译正则，
+    // 也覆盖 regex Unicode 表偏旧时漏掉的新 emoji。
+    CodePointSetData::new::<EmojiPresentation>().contains(c)
 }
 
 fn font_has_char(db: &usvg::fontdb::Database, id: usvg::fontdb::ID, ch: char) -> bool {
@@ -366,6 +348,14 @@ mod tests {
             ("😀", true),
             ("✅", true),
             ("🇺🇸", true),
+            // Unicode 14–15 引入的新 emoji：icu 属性表能识别，旧的 regex
+            // Unicode 表可能漏掉（见上游 icu_properties 替换 regex 的依据）。
+            ("🫠", true),  // U+1FAE0 melting face
+            ("🫨", true),  // U+1FAE8 shaking face
+            ("🪿", true),  // U+1FABF goose
+            ("🩵", true),  // U+1FA75 light blue heart
+            ("🛜", true),  // U+1F6DC wireless
+            ("🫧", true),  // U+1FAE7 bubbles
             // SVG fallback is not cluster-aware yet
             ("©️", false),
             ("♥️", false),

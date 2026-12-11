@@ -57,6 +57,8 @@
 | U9 | `b63557cb` | Windows 指针离开窗口不发 `MouseExited`，hover 浮层不收起 | ✅ |
 | U10 | `fdaa1e11` | Windows 自绘标题栏时 UIA 树多出离屏原生 TitleBar | ✅ |
 | U11 | `a9978fdb` | taffy 绝对 bounds / origin 两张缓存合并，去掉偶发 panic 的回查 | ✅ |
+| U12 | `2ab305e8` | SVG emoji 判定用 `icu_properties` 替代 regex（减小体积、覆盖新码点） | ✅ |
+| U13 | `a55e0b3c` | Windows 字体名在当前 locale 与 en-US 都找不到时回退到第一个名字 | ✅ |
 
 ## 未完成项
 
@@ -376,6 +378,22 @@ Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并�
   返回父 origin，去掉回查；cache miss 少一次查找与一次插入，布局结果不变。删掉随之无用的
   `invariant` 函数。验证：`cargo test -p rgpui --lib` 1068 passed / 1 ignored；
   `cargo clippy -p rgpui -p rgpui-windows --all-targets -- -D warnings` 通过。
+
+### U 上游修复核对批 3（U12–U13）
+
+- U12：`crates/rgpui/src/system/svg_renderer.rs::is_emoji_presentation` 原来为单个码点
+  编译 `regex`（`\p{Emoji_Presentation}`），既增加体积又依赖偏旧的 Unicode 表。改用
+  `icu_properties::CodePointSetData::new::<EmojiPresentation>().contains(c)`，在
+  `crates/rgpui/Cargo.toml` 加 `icu_properties = 2.4.0`（`compiled_data`，lock 中已有该
+  包，无新增传递依赖）。删除随之无用的 `invariant_result` 辅助函数（`util/mod.rs` 里的
+  `EMOJI_REGEX` 语义不同——检测任意 emoji/ZWJ，保持不动）。测试补 6 个 Unicode 14–15
+  新 emoji（🫠🫨🪿🩵🛜🫧）断言为 true，icu 表能识别而旧 regex 表可能漏掉。
+- U13：`crates/rgpui-windows/src/direct_write.rs::get_name` 在 locale 找不到、再试
+  `en-US` 也找不到时直接 `ensure!` 报错，导致只有制作语言名字的字体（例如仅有繁体
+  中文名的中文字体）被 `get_font_names_from_collection` 整个跳过。改为第三个兜底：
+  取 `IDWriteLocalizedStrings` 的第一个名字（count > 0 才回退）。移植上游的
+  COM mock 测试 `font_names_fall_back_to_the_first_name`，覆盖「有 en-US 名时优先」
+  「仅繁中名时取第一个」「无名字仍报错」三条。
 
 ## 建议顺序
 
