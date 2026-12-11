@@ -6723,6 +6723,7 @@ dependencies = [
  "heapless",
  "http",
  "http-body",
+ "icu_properties",
  "icu_segmenter",
  "image",
  "indexmap",
