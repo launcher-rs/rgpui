@@ -83,12 +83,26 @@ pub(super) fn doc_page(
         .gap(px(18.0))
         .child(
             div()
-                .text_size(px(28.0))
-                .text_color(theme.foreground)
-                .child(title),
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w(px(4.0))
+                        .h(px(28.0))
+                        .rounded(px(3.0))
+                        .bg(theme.primary),
+                )
+                .child(
+                    div()
+                        .text_size(px(28.0))
+                        .text_color(theme.foreground)
+                        .child(title),
+                ),
         )
         .child(
             div()
+                .pl(px(16.0))
                 .text_size(px(15.0))
                 .text_color(theme.muted_foreground)
                 .child(summary),
@@ -130,9 +144,22 @@ fn section_card(theme: &Theme, title: &'static str, content: AnyElement) -> AnyE
         .gap(px(8.0))
         .child(
             div()
-                .text_size(px(12.0))
-                .text_color(theme.muted_foreground)
-                .child(title),
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(theme.primary),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.muted_foreground)
+                        .child(title),
+                ),
         )
         .child(Card::new().child(div().w_full().min_w_0().child(content)))
         .into_any_element()
@@ -148,6 +175,8 @@ pub(super) fn code_block(theme: &Theme, title: &'static str, code: &'static str)
         .rounded(px(8.0))
         .border_1()
         .border_color(theme.border)
+        .border_l(px(3.0))
+        .border_color(theme.primary)
         .bg(theme.muted)
         .child(
             // 代码允许折行：窄屏下横向滚动容器会多插一层装饰 DIV 盖住文本 span，

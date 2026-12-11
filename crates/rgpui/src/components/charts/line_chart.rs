@@ -27,6 +27,12 @@ fn get_chart_color(index: usize) -> Hsla {
     rgb(CHART_COLORS[index % CHART_COLORS.len()]).into()
 }
 
+/// Pixels → f32（DOM 回退生成 SVG 时用）。
+#[cfg(feature = "dom-backend")]
+fn pixels_to_f32(p: Pixels) -> f32 {
+    p / px(1.0)
+}
+
 /// 折线图数据点。
 #[derive(Clone, Debug)]
 pub struct LineChartPoint {
@@ -334,6 +340,118 @@ struct PaintData {
     padding_bottom: f32,
 }
 
+/// 纯 DOM 模式下渲染折线图所需的数据快照。
+#[cfg(feature = "dom-backend")]
+struct DomLineChart {
+    series: Vec<LineChartSeries>,
+    show_grid: bool,
+    smooth: bool,
+    grid_color: Hsla,
+    padding_left: f32,
+    padding_right: f32,
+    padding_top: f32,
+    padding_bottom: f32,
+    data_range: DataRange,
+}
+
+#[cfg(feature = "dom-backend")]
+impl DomLineChart {
+    fn to_svg(&self, bounds: Bounds<Pixels>) -> String {
+        use crate::components::dom_svg::css_color;
+
+        let width = pixels_to_f32(bounds.size.width);
+        let height = pixels_to_f32(bounds.size.height);
+        let left = self.padding_left;
+        let right = width - self.padding_right;
+        let top = self.padding_top;
+        let bottom = height - self.padding_bottom;
+        let chart_width = right - left;
+        let chart_height = bottom - top;
+
+        let mut parts = Vec::new();
+        parts.push(format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"##
+        ));
+
+        if self.show_grid && chart_width > 0.0 && chart_height > 0.0 {
+            let grid = css_color(self.grid_color.opacity(0.3));
+            for i in 0..=5 {
+                let y = top + chart_height * (i as f32 / 5.0);
+                parts.push(format!(
+                    r##"<line x1="{left}" y1="{y}" x2="{right}" y2="{y}" stroke="{grid}" stroke-width="1"/>"##
+                ));
+            }
+            for i in 0..=5 {
+                let x = left + chart_width * (i as f32 / 5.0);
+                parts.push(format!(
+                    r##"<line x1="{x}" y1="{top}" x2="{x}" y2="{bottom}" stroke="{grid}" stroke-width="1"/>"##
+                ));
+            }
+        }
+
+        for (index, s) in self.series.iter().enumerate() {
+            if s.points.is_empty() || chart_width <= 0.0 || chart_height <= 0.0 {
+                continue;
+            }
+            let color = css_color(s.color.unwrap_or_else(|| get_chart_color(index)));
+            let points: Vec<(f32, f32)> = s
+                .points
+                .iter()
+                .map(|p| {
+                    let x = left + chart_width * self.data_range.normalize_x(p.x);
+                    let y = bottom - chart_height * self.data_range.normalize_y(p.y);
+                    (x, y)
+                })
+                .collect();
+
+            let path = if self.smooth && points.len() >= 3 {
+                // 与 canvas 分支一致的平滑曲线：相邻点间用中点作为控制点。
+                let mut d = format!("M {:.2} {:.2}", points[0].0, points[0].1);
+                for i in 0..points.len() - 1 {
+                    let (px0, py0) = points[i];
+                    let (px1, py1) = points[i + 1];
+                    let ctrl_x = (px0 + px1) * 0.5;
+                    d.push_str(&format!(
+                        " C {ctrl_x:.2} {py0:.2}, {ctrl_x:.2} {py1:.2}, {px1:.2} {py1:.2}"
+                    ));
+                }
+                d
+            } else {
+                let mut d = format!("M {:.2} {:.2}", points[0].0, points[0].1);
+                for (x, y) in points.iter().skip(1) {
+                    d.push_str(&format!(" L {x:.2} {y:.2}"));
+                }
+                d
+            };
+
+            if s.fill_area && points.len() >= 2 {
+                let area = format!(
+                    "{path} L {:.2} {bottom:.2} L {:.2} {bottom:.2} Z",
+                    points.last().map(|p| p.0).unwrap_or(left),
+                    points[0].0
+                );
+                parts.push(format!(
+                    r##"<path d="{area}" fill="{color}" fill-opacity="0.15"/>"##
+                ));
+            }
+            parts.push(format!(
+                r##"<path d="{path}" fill="none" stroke="{color}" stroke-width="2"/>"##
+            ));
+
+            if s.show_points {
+                for (x, y) in &points {
+                    parts.push(format!(
+                        r##"<circle cx="{x:.2}" cy="{y:.2}" r="4" fill="{color}"/>"##
+                    ));
+                }
+            }
+        }
+
+        parts.push("</svg>".to_string());
+        parts.join("")
+    }
+}
+
 impl RenderOnce for LineChart {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
@@ -375,6 +493,20 @@ impl RenderOnce for LineChart {
                 .collect()
         } else {
             Vec::new()
+        };
+
+        // 纯 DOM 模式需要一份独立数据：canvas 的 PaintData 会被 move 进绘制闭包。
+        #[cfg(feature = "dom-backend")]
+        let dom_chart = DomLineChart {
+            series: series.clone(),
+            show_grid,
+            smooth,
+            grid_color,
+            padding_left,
+            padding_right,
+            padding_top,
+            padding_bottom,
+            data_range: DataRange::from_series(&series, y_min, y_max),
         };
 
         let paint_data = PaintData {
@@ -538,7 +670,19 @@ impl RenderOnce for LineChart {
                                 }
                             },
                         )
-                        .size_full();
+                        .size_full()
+                        // DOM 回退要用 bounds 生成 SVG：flex_1 容器下 canvas 的
+                        // size_full 可能布局成 0 高度，给出下限确保 bounds 非零。
+                        .min_h(px(200.0));
+
+                        // 纯 DOM 模式下 canvas 绘制不生效，用 data URI 的 <img> 呈现折线。
+                        #[cfg(feature = "dom-backend")]
+                        {
+                            chart = chart.with_dom(move |bounds, _window, _cx| {
+                                let svg = dom_chart.to_svg(bounds);
+                                crate::components::dom_svg::svg_img_node(bounds, svg)
+                            });
+                        }
 
                         // 无障碍：整块图表一个摘要节点（零尺寸，由画布按实际大小填充）。
                         if let (Some((id, label)), Some(semantics)) = (a11y, semantics) {

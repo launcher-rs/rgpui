@@ -29,6 +29,7 @@ use rgpui::{
 
 mod demo_assets;
 mod docs;
+mod docs_theme;
 
 use docs::{Section, registry};
 
@@ -436,8 +437,9 @@ fn header(
     _window: &mut Window,
     cx: &mut Context<DocsApp>,
 ) -> impl IntoElement {
-    let border = cx.theme().border;
-    let is_dark = cx.theme().is_dark();
+    let theme = cx.theme().clone();
+    let border = theme.border;
+    let is_dark = theme.is_dark();
     let actions = h_flex().items_center().gap(px(8.0));
     #[cfg(target_family = "wasm")]
     let actions = actions.child(
@@ -479,16 +481,39 @@ fn header(
                 })),
         );
     }
-    left = left.child(div().text_size(px(18.0)).child("rgpui docs"));
+    left = left.child(
+        h_flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(6.0))
+                    .bg(theme.primary)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(theme.primary_foreground)
+                    .child("R"),
+            )
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .text_color(theme.foreground)
+                    .child("rgpui docs"),
+            ),
+    );
     if !is_narrow {
         left = left.child(
             div()
                 .px(px(7.0))
                 .py(px(2.0))
                 .rounded_full()
-                .bg(cx.theme().muted)
+                .bg(theme.accent)
                 .text_size(px(11.0))
-                .text_color(cx.theme().muted_foreground)
+                .text_color(theme.accent_foreground)
                 .child("WASM 原型"),
         );
     }
@@ -545,9 +570,9 @@ fn sidebar_nav(
     cx: &mut Context<DocsApp>,
 ) -> impl IntoElement {
     let active = this.active;
-    let border = cx.theme().border;
-    let muted = cx.theme().muted;
-    let muted_foreground = cx.theme().muted_foreground;
+    let theme = cx.theme().clone();
+    let border = theme.border;
+    let muted_foreground = theme.muted_foreground;
     let visible = TOP_TABS
         .get(this.active_tab)
         .map(|tab| tab.sections)
@@ -572,13 +597,25 @@ fn sidebar_nav(
         }
 
         nav = nav.child(
-            div()
+            h_flex()
+                .items_center()
+                .gap(px(6.0))
                 .px(px(10.0))
                 .pt(px(14.0))
                 .pb(px(4.0))
-                .text_size(px(11.0))
-                .text_color(muted_foreground)
-                .child(section.title),
+                .child(
+                    div()
+                        .w(px(3.0))
+                        .h(px(11.0))
+                        .rounded(px(2.0))
+                        .bg(theme.primary),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(muted_foreground)
+                        .child(section.title),
+                ),
         );
 
         for (page_ix, page) in section.pages.iter().enumerate() {
@@ -603,8 +640,13 @@ fn sidebar_nav(
                     .py(px(7.0))
                     .rounded(px(6.0))
                     .text_size(px(13.0))
-                    .when(selected, |this| this.bg(muted))
-                    .hover(|this| this.bg(muted))
+                    .when(selected, |this| {
+                        this.bg(theme.accent)
+                            .text_color(theme.accent_foreground)
+                            .border_l(px(2.0))
+                            .border_color(theme.primary)
+                    })
+                    .when(!selected, |this| this.hover(|this| this.bg(theme.muted)))
                     .on_click(on_click)
                     .child(title),
             );
@@ -684,6 +726,8 @@ fn main() {
         // 必须先注册 Theme 全局状态；WASM 分支下面要改 theme.font_family，
         // 若放在后面会 panic「no state of type rgpui::theme::Theme exists」。
         rgpui::theme::init(cx);
+        // 用文档站品牌色板覆盖默认的黑白灰主题；切换浅色/深色时仍保持同一套色板。
+        docs_theme::init(cx);
 
         #[cfg(target_family = "wasm")]
         {
