@@ -1629,8 +1629,15 @@ impl PlatformWindow for AndroidPlatformWindow {
             };
             let action_handler = A11yActionHandler(action);
 
-            let adapter = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::bridge::with_env(|env| {
+            // `catch_unwind` 必须放在 `with_env` 的闭包**内部**：accesskit_android
+            // 在 Android 9 上 `FindClass` 失败会 `unwrap()` panic，JNI 此时留下一个
+            // pending `ClassNotFoundException`。如果等 `with_env` 把栈展开掉再另起
+            // 一次 attach 去清，异常已经残留在 JVM 线程状态里；Activity 销毁时
+            // android-activity glue 重新 attach 该线程会带着这个异常失败，触发
+            // `Failed to attach thread to JVM` panic → SIGABRT（真机按返回关键盘
+            // 关 IME 时稳定复现）。所以在 panic 的同一个 `JNIEnv` 上就地清掉。
+            let adapter = super::bridge::with_env(|env| {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let host = super::bridge::activity_decor_view(env)?;
                     if host.is_null() {
                         return Err("decorView 为空，无法注入无障碍".into());
@@ -1641,28 +1648,42 @@ impl PlatformWindow for AndroidPlatformWindow {
                         activation_handler,
                         action_handler,
                     ))
-                })
-            }));
+                }));
+                match result {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        // `describe_pending_exception` 会读并清空当前线程的 pending
+                        // 异常；这一句是本修复的关键，不可省略。
+                        let detail = super::bridge::describe_pending_exception(env);
+                        Err(format!(
+                            "无障碍适配器初始化 panic（该 Android 版本无法加载 accesskit Delegate），已降级为无无障碍：{detail}"
+                        ))
+                    }
+                }
+            });
 
+            // `with_env` 会把闭包的 `Result<T, String>` 摊平，所以这里直接是
+            // `Result<InjectingAdapter, String>`：Err 既可能是闭包内的降级错误，
+            // 也可能是 JNI 附着失败。
             match adapter {
-                Ok(Ok(adapter)) => {
+                Ok(adapter) => {
                     *self.a11y.borrow_mut() = Some(adapter);
                     *A11Y_STATE.lock() = Some(shared);
                     log::info!("无障碍适配器已注入 decorView");
                 }
-                Ok(Err(error)) => {
+                Err(error) => {
                     *A11Y_STATE.lock() = None;
-                    log::warn!("无障碍适配器初始化失败：{error}");
-                }
-                Err(_) => {
-                    *A11Y_STATE.lock() = None;
-                    let detail = super::bridge::with_env(|env| {
+                    // panic 路径已在同一个 JNIEnv 上清过异常；这里再兜一次，
+                    // 覆盖 JNI 附着失败分支可能残留的异常。
+                    let _ = super::bridge::with_env(|env| {
                         Ok(super::bridge::describe_pending_exception(env))
-                    })
-                    .unwrap_or_else(|error| error);
-                    log::error!(
-                        "无障碍适配器初始化 panic（该 Android 版本无法加载 accesskit Delegate），已降级为无无障碍：{detail}"
-                    );
+                    });
+                    // 失败原因里已带降级说明（panic 路径）或原始 JNI 错误。
+                    if error.contains("已降级为无无障碍") {
+                        log::error!("{error}");
+                    } else {
+                        log::warn!("无障碍适配器初始化失败：{error}");
+                    }
                 }
             }
 
