@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use rgpui::ResultExt;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HANDLE, HWND},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -102,6 +102,9 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    /// 外部共享纹理表面：复用多色精灵的采样着色器（`t_sprite` + `s_sprite`），
+    /// 但用独立实例缓冲，避免与场景里的图集精灵混在同一批。
+    surface_sprites: PipelineState<PolychromeSprite>,
     /// anti-overdraw 不透明通道：着色器 + 无混合 + 写深度态。
     /// 实例数据直接读 `quad_pipeline` 的全量缓冲视图，不另设缓冲。
     opaque_quads: OpaqueQuadPipeline,
@@ -533,16 +536,107 @@ impl BatchRenderer<'_> {
         )
     }
 
-    fn draw_surfaces(&self, surfaces: &[PaintSurface]) -> Result<()> {
+    /// 导入一帧外部共享纹理，返回绑定了整幅纹理的精灵实例与 SRV。
+    ///
+    /// 失败时返回 `None` 并跳过这一帧：外部句柄由生产者持有，可能在渲染前已失效
+    /// （播放结束、设备丢失、生产者销毁），此时不能 panic 也不能让整帧渲染失败。
+    /// `fence_value > 0` 的显式跨 API fence 同步尚未接入（需 D3D12 fence 对象，
+    /// 见 TODO S5），当前只支持隐式同步；带 fence 的帧同样跳过并留一条 debug 日志。
+    fn import_surface(
+        &self,
+        surface: &PaintSurface,
+    ) -> Option<(PolychromeSprite, ID3D11ShaderResourceView)> {
+        // Windows 上 SurfaceSource 只有 SharedTexture 一个变体，解构必然成功。
+        let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source;
+        if frame.fence_value != 0 {
+            log::debug!(
+                "skip surface with explicit fence {} (cross-API fence sync not wired yet)",
+                frame.fence_value
+            );
+            return None;
+        }
+        if frame.handle == 0 {
+            return None;
+        }
+
+        // handle 是 legacy DXGI 共享句柄（IDXGIResource::GetSharedHandle 的返回值），
+        // 用 ID3D11Device::OpenSharedResource 导入为 2D 纹理，再建着色器资源视图。
+        let mut texture: Option<ID3D11Texture2D> = None;
+        unsafe {
+            self.device
+                .OpenSharedResource(HANDLE(frame.handle as *mut core::ffi::c_void), &mut texture)
+        }
+        .ok()?;
+        let texture = texture?;
+        let mut srv = None;
+        if unsafe {
+            self.device
+                .CreateShaderResourceView(&texture, None, Some(&mut srv))
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let srv = srv?;
+
+        let size = frame.size;
+        let sprite = PolychromeSprite {
+            order: surface.order,
+            pad: 0,
+            grayscale: false,
+            opacity: 1.0,
+            bounds: surface.bounds,
+            content_mask: surface.content_mask,
+            corner_radii: Corners::default(),
+            // 整张纹理当成一块 tile；to_tile_position 会用纹理实际尺寸归一化。
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Polychrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(DevicePixels(0), DevicePixels(0)),
+                    size,
+                },
+            },
+            transformation: TransformationMatrix::unit(),
+        };
+        Some((sprite, srv))
+    }
+
+    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
         if surfaces.is_empty() {
             return Ok(());
         }
-        // D3D12 共享纹理的导入路径还没接（TODO S1 / S3）：先把这一笔跳过，
-        // 不能当成错误返回，否则整帧渲染会失败、窗口直接白屏。
-        log::trace!(
-            "skip {} external surface(s): D3D12 shared texture import not wired yet",
-            surfaces.len()
-        );
+
+        // Windows 上 SurfaceSource 只有 SharedTexture 一个变体（见 surface/mod.rs），
+        // 句柄是生产者导出的 legacy DXGI 共享句柄（IDXGIResource::GetSharedHandle）。
+        // 复用多色精灵的采样着色器：把整张导入纹理当成一块 tile，UV 覆盖 0..1。
+        // 每个 surface 有不同的纹理句柄，SRV 一次只能绑一张，故逐个绘制（surface 数量很少）。
+        // 逐帧重新 OpenSharedResource 拿到同一底层资源的新 COM 引用，帧末自动释放，
+        // 不跨帧缓存——句柄的所有权与生命周期始终在生产者手里（见 SharedTextureFrame）。
+        for surface in surfaces {
+            let Some((sprite, srv)) = self.import_surface(surface) else {
+                continue;
+            };
+            self.pipelines.surface_sprites.update_buffer(
+                self.device,
+                self.context,
+                slice::from_ref(&sprite),
+            )?;
+            self.pipelines.surface_sprites.draw_range_with_texture(
+                self.device,
+                self.context,
+                slice::from_ref(&Some(srv)),
+                slice::from_ref(&self.viewport),
+                slice::from_ref(&self.globals.global_params_buffer),
+                slice::from_ref(&self.globals.sampler),
+                0,
+                1,
+            )?;
+        }
         Ok(())
     }
 }
@@ -1190,6 +1284,14 @@ impl DirectXRenderPipelines {
             ShaderModule::PolychromeSprite,
             16,
             create_blend_state(device)?,
+            non_quad_depth_state.clone(),
+        )?;
+        let surface_sprites = PipelineState::new(
+            device,
+            "surface_sprite_pipeline",
+            ShaderModule::PolychromeSprite,
+            16,
+            create_blend_state(device)?,
             non_quad_depth_state,
         )?;
 
@@ -1203,6 +1305,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surface_sprites,
             opaque_quads,
         })
     }
@@ -3172,6 +3275,169 @@ mod readback_tests {
                 }
             }
             panic!("帧 B：partial 与整帧像素不一致（未定位到首处差异）");
+        }
+    }
+
+    /// 外部共享纹理导入端到端（WARP）：
+    /// 建一张带已知红色像素的 DXGI 共享纹理，走 `OpenSharedResource` 导入 + 精灵采样
+    /// 绘到离屏目标，读回断言像素确实是红色。覆盖 S3 Windows 导入/采样的机械路径。
+    /// 显式 fence 同步（fence_value > 0）尚未接入，不在本测试范围（见 TODO S5）。
+    #[test]
+    fn shared_texture_surface_imports_and_draws() {
+        use rgpui::{
+            Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, SharedTextureFrame,
+            SurfaceSource, point, size,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+            D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+            ID3D11ShaderResourceView, ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIResource;
+
+        let Some((device, device_context)) = create_warp_device() else {
+            return;
+        };
+
+        // 1) 建一张 4x4 的 BGRA 共享纹理，全部填成不透明红色。
+        //    DEFAULT 用途的纹理不能直接 Map，先用 STAGING 写再 CopySubresourceRegion。
+        let shared_desc = D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: super::RENDER_TARGET_FORMAT,
+            SampleDesc: super::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+        let mut shared = None;
+        unsafe { device.CreateTexture2D(&shared_desc, None, Some(&mut shared)) }
+            .expect("共享纹理应能创建");
+        let shared: ID3D11Texture2D = shared.expect("共享纹理不能为空");
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32 | D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..shared_desc
+        };
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("staging 纹理应能创建");
+        let staging: ID3D11Texture2D = staging.expect("staging 纹理不能为空");
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            device_context
+                .Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .expect("staging 应能 Map 写入");
+        }
+        for row in 0..4usize {
+            let dest = unsafe { (mapped.pData as *mut u8).add(row * mapped.RowPitch as usize) };
+            for col in 0..4usize {
+                // BGRA: 源像素红色 = B0 G0 R255 A255。
+                unsafe {
+                    let px = dest.add(col * 4);
+                    *px = 0;
+                    *px.add(1) = 0;
+                    *px.add(2) = 255;
+                    *px.add(3) = 255;
+                }
+            }
+        }
+        unsafe {
+            device_context.Unmap(&staging, 0);
+            device_context.CopySubresourceRegion(&shared, 0, 0, 0, 0, &staging, 0, None);
+        }
+
+        // 2) 拿到 legacy DXGI 共享句柄，构造一帧 PaintSurface。
+        let dxgi: IDXGIResource = shared.cast().expect("共享纹理应能转 IDXGIResource");
+        let handle = unsafe { dxgi.GetSharedHandle().expect("应能拿到共享句柄") };
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(4.0), ScaledPixels(4.0)),
+        };
+        let surface = PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            source: SurfaceSource::SharedTexture(SharedTextureFrame::new(
+                handle.0 as isize,
+                size(DevicePixels(4), DevicePixels(4)),
+                super::RENDER_TARGET_FORMAT.0 as u32,
+            )),
+        };
+
+        // 3) 走真实 BatchRenderer 导入 + 绘制到离屏目标。
+        let mut pipelines = DirectXRenderPipelines::new(&device).expect("管线应能创建");
+        let globals = DirectXGlobalElements::new(&device).expect("全局参数应能创建");
+        update_buffer(
+            &device_context,
+            globals.global_params_buffer.as_ref().unwrap(),
+            &[GlobalParams {
+                gamma_ratios: [1.0, 0.0, 0.0, 0.0],
+                viewport_size: [4.0, 4.0],
+                grayscale_enhanced_contrast: 0.0,
+                subpixel_enhanced_contrast: 0.0,
+                is_bgr: 0,
+                quad_count: 0,
+                _pad: [0; 2],
+            }],
+        )
+        .expect("全局参数应能上传");
+
+        let target = create_offscreen_render_target(&device, 4, 4).expect("离屏目标应能创建");
+        let mut view = None;
+        unsafe { device.CreateRenderTargetView(&target, None, Some(&mut view)) }
+            .expect("渲染目标视图应能创建");
+        let view = view.expect("渲染目标视图不能为空");
+        let dsv = create_depth_stencil_and_view(&device, 4, 4)
+            .expect("深度视图应能创建")
+            .expect("深度视图不能为空");
+        let mut viewport = set_viewport(&device_context, 4.0, 4.0);
+        // surface 走非 quad 深度态（Greater 测试）：深度钉在 quad 游标中点 0.5，
+        // 大于清屏的 0.0 才能通过深度测试（与 draw_scene 的设法一致）。
+        viewport.MinDepth = 0.5;
+        viewport.MaxDepth = 0.5;
+        let rtv_slot = Some(view.clone());
+        unsafe {
+            device_context.OMSetRenderTargets(Some(slice::from_ref(&rtv_slot)), Some(&dsv));
+            device_context.ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0]);
+            device_context.ClearDepthStencilView(
+                &dsv,
+                windows::Win32::Graphics::Direct3D11::D3D11_CLEAR_DEPTH.0,
+                0.0,
+                0,
+            );
+        }
+        set_rasterizer_state(&device, &device_context).expect("光栅化状态应能设置");
+
+        let atlas_views = |_| -> Option<[Option<ID3D11ShaderResourceView>; 1]> { None };
+        let mut renderer = BatchRenderer {
+            device: &device,
+            context: &device_context,
+            pipelines: &mut pipelines,
+            globals: &globals,
+            viewport,
+            atlas_views: &atlas_views,
+        };
+        renderer
+            .draw_surfaces(slice::from_ref(&surface))
+            .expect("surface 绘制应成功");
+
+        // 4) 读回：像素应是从外部纹理采样出的红色，而非清屏的黑色。
+        let image = read_render_target(&device, &device_context, &target, 4, 4)
+            .expect("离屏目标应能读回像素");
+        for pixel in image.pixels() {
+            assert_eq!(pixel.0, [255, 0, 0, 255], "导入的外部纹理应采样成红色");
         }
     }
 }

@@ -153,13 +153,16 @@ impl SurfaceSource {
 
     /// 当前渲染后端是否已接入这条句柄路径。
     ///
-    /// 目前 macOS 已通；Linux / Windows 的导入路径还在接（见 TODO S1 / S3），
-    /// 调用方可以据此决定「没有画面时退回占位图」还是「继续显示上一帧」。
+    /// macOS（CoreVideo）与 Windows（D3D11 `OpenSharedResource`）已接入；
+    /// Linux 的 dma-buf 导入路径还在接（见 TODO S3）。调用方可以据此决定
+    /// 「没有画面时退回占位图」还是「继续显示上一帧」。
     pub fn is_renderable(&self) -> bool {
         match self {
             #[cfg(target_os = "macos")]
             SurfaceSource::CoreVideo(_) => true,
-            #[allow(unreachable_patterns)] // 同上：单变体目标上兜底分支不可达
+            #[cfg(target_os = "windows")]
+            SurfaceSource::SharedTexture(_) => true,
+            #[allow(unreachable_patterns)] // 平台变体数量随 cfg 变化，兜底分支只在部分目标不可达
             _ => false,
         }
     }

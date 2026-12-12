@@ -70,7 +70,7 @@
 |---|---|---|---|---|
 | S1 | `SurfaceSource` 增 Linux dma-buf（modifier / 平面布局 / acquire fence）与 Windows D3D12 共享纹理变体；`PaintSurface` 改持 `SurfaceSource`、`Window::paint_surface` 三端可用（渲染器导入路径另计 S3） | `elements/surface/mod.rs`、`scene.rs`、`window.rs`、三端 renderer | P0 | ✅ |
 | S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` | P0 | ⬜ |
-| S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | ⬜ |
+| S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | 🚧（Windows 导入已接，见下） |
 | S4 | 帧生命周期契约：`SurfaceFramePool` 3 槽 ring + 一帧提前量 + 生成号防误放 + 250ms 超时兜底 + `stats().timed_out` 观测；未呈现帧同样走 `release` | `elements/surface/frame_pool.rs` | P0 | ✅ |
 | S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `platform.rs` + 三端 | P1 | ⬜ |
 | S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 沿用上一帧）+ `StaticSurfaceProducer`；`Player` 播放器与 transport 仍未做 | `elements/surface/producer.rs` | P2 | ✅ |
@@ -81,7 +81,25 @@
 
 落地口径：只搬设计不搬代码；核心 crate 禁用 `unwrap` / `expect` / `panic!`，参考实现里这些用法要改写。
 
-进度：S1（句柄层 + 场景层）、S4（帧池）、S6（生产者 seam）、S7（节拍器）、S8（输入网关）已落地并通过单测。剩下 S2 / S3 是「paint 期借设备 + 三端纹理导入」，必须真机 GPU 验证（Windows DXGI 共享纹理、Linux dma-buf import、macOS 已通）；S5 选卡、S9 headless、S10 GPU 测试门控同属平台侧，留到能跑真机时接。
+进度：S1（句柄层 + 场景层）、S4（帧池）、S6（生产者 seam）、S7（节拍器）、S8（输入网关）已落地并通过单测。
+
+#### S3 Windows 导入子集（2026-12-12，🚧）
+
+`DirectXRenderer::draw_surfaces` 原先是空跳过 stub。本轮接入 legacy DXGI 共享句柄的导入路径：
+`SharedTextureFrame.handle` → `ID3D11Device::OpenSharedResource` → SRV → 复用多色精灵采样着色器绘到
+`surface.bounds`。新增独立 `surface_sprites` 管线（避免与图集精灵混批），`is_renderable()` 在 Windows
+上改为 true。导入失败 / 无效句柄 / `fence_value > 0` 都跳过该帧 surface 而非 panic 或让整帧失败
+（外部句柄归生产者所有，播放结束或设备丢失时可能失效）。句柄按 **legacy DXGI shared handle**
+（`IDXGIResource::GetSharedHandle` 返回值）解释，不是 D3D12 资源指针。
+
+验证：`shared_texture_surface_imports_and_draws`（WARP）建一张填纯红的 4x4 共享纹理，走真实
+`OpenSharedResource` → `BatchRenderer::draw_surfaces` → 离屏读回，断言像素为红色。这覆盖导入与采样的
+机械路径，**不等于真机通过**。仍未接：① D3D12 fence 显式跨 API 同步（`fence_value > 0` 当前跳过，
+需 D3D12 fence 对象，与 S5 设备身份相关）；② 同设备快路径（渲染器设备直接采样、不绕共享句柄）；
+③ Linux dma-buf import。三者都要真机 GPU 验证，留到接入真实生产者（Player / 解码器）时再推进，
+故 S3 整体保持 🚧。
+
+剩余 S2（paint 期借设备）、S5（选卡）、S9（headless）、S10（GPU 测试门控）同属平台侧，留到能跑真机时接。
 
 ### AI 编码护栏（2026-12-12）
 
