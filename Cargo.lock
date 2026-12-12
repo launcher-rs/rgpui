@@ -8228,6 +8228,7 @@ dependencies = [
  "rgpui",
  "rgpui-markdown",
  "rgpui-platform",
+ "rgpui-windows",
  "serde_json",
 ]
 

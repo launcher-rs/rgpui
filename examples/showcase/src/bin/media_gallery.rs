@@ -1,7 +1,7 @@
 //! 图片 / 窗口 / 列表 示例集合。
 //!
 //! 用法：cargo run -p showcase --bin media_gallery -- <demo>
-//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console / input_console
+//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console / input_console / video_texture（Windows）
 //! 不带参数时默认运行 image_loading，传 --list 打印清单。
 
 #![cfg_attr(target_family = "wasm", no_main)]
@@ -4290,6 +4290,213 @@ impl Render for GalleryApp {
     }
 }
 
+mod video_texture {
+    //! Windows 共享纹理视频源 demo（TODO S3）：真实生产者把 DXGI 共享纹理交给
+    //! `SurfaceProducer` seam，渲染器跨设备导入并绘制。画面是合成的滚动彩条动画
+    //! （自产像素，不是解码器输出；解码线程仍属 TODO S7）。
+    //! 用法：cargo run -p showcase --bin media_gallery -- video_texture
+
+    use rgpui::{
+        App, Bounds, Button, ButtonVariants, Context, IntoElement, ParentElement, Render, Surface,
+        SurfaceProducer, SurfaceSource, Window, WindowBounds, WindowOptions, div, prelude::*, px,
+        rgb, size,
+    };
+    use rgpui_platform::application;
+
+    #[cfg(target_os = "windows")]
+    use rgpui_windows::SharedTextureVideoProducer;
+    #[cfg(target_os = "windows")]
+    use std::time::Duration;
+
+    const WIDTH: u32 = 320;
+    const HEIGHT: u32 = 240;
+
+    struct VideoTexture {
+        /// 真实生产者；建不出 WARP 设备时为 None（降级到说明文字，不 panic）。
+        #[cfg(target_os = "windows")]
+        producer: Option<SharedTextureVideoProducer>,
+        #[cfg(target_os = "windows")]
+        paused: bool,
+        /// 最近一帧：producer 返回 None 时沿用（last-good），避免画面闪断。
+        #[cfg(target_os = "windows")]
+        last_frame: Option<SurfaceSource>,
+    }
+
+    impl VideoTexture {
+        fn new() -> Self {
+            #[cfg(target_os = "windows")]
+            {
+                let producer = match SharedTextureVideoProducer::new(WIDTH, HEIGHT, 30.0) {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        log::warn!("共享纹理视频源初始化失败，降级为说明文字：{err:#}");
+                        None
+                    }
+                };
+                Self {
+                    producer,
+                    paused: false,
+                    last_frame: None,
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Self {}
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        fn tick(&mut self, cx: &mut Context<Self>) {
+            // 帧推进放在异步 tick 里，而不是 render 里：render 可能一帧被调用多次，
+            // 在 render 里调 next_frame 会重复 mark_presented 打乱节拍（S7 约定）。
+            let mut new_frame = false;
+            if let Some(producer) = &mut self.producer {
+                if let Some(frame) = producer.next_frame() {
+                    self.last_frame = Some(frame);
+                    new_frame = true;
+                }
+            }
+            if new_frame {
+                cx.notify();
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+            self.paused = !self.paused;
+            if let Some(producer) = &mut self.producer {
+                producer.set_paused(self.paused);
+            }
+            cx.notify();
+        }
+    }
+
+    impl Render for VideoTexture {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            #[cfg(target_os = "windows")]
+            {
+                let mut content = div().flex().flex_col().size_full().gap_4().p_6().child(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .child("共享纹理视频源（S3 · Windows）"),
+                );
+
+                // render 只读 last_frame；取帧由异步 tick 驱动（见 tick 注释）。
+                match &self.last_frame {
+                    Some(source) => {
+                        let element: Surface = rgpui::surface(source.clone());
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgpui::black())
+                                .rounded_md()
+                                .overflow_hidden()
+                                .child(element.w(px(WIDTH as f32)).h(px(HEIGHT as f32))),
+                        );
+                    }
+                    None => {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgpui::red())
+                                .child("共享纹理生产者不可用（WARP 设备创建失败）"),
+                        );
+                    }
+                }
+
+                let paused = self.paused;
+                content.child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            Button::new("toggle-pause")
+                                .label(if paused { "继续" } else { "暂停" })
+                                .when(paused, |b| b.primary())
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(rgb(0x999999))
+                                .child("滚动彩条由独立 D3D11 设备合成，经 DXGI 共享句柄跨设备导入"),
+                        ),
+                )
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_semibold()
+                            .child("共享纹理视频源（S3）"),
+                    )
+                    .child(
+                        div().text_sm().text_color(rgb(0x999999)).child(
+                            "此 demo 仅 Windows 可用：DXGI 共享纹理导入路径见 docs/TODO.md S3",
+                        ),
+                    )
+            }
+        }
+    }
+
+    pub fn run_example() {
+        env_logger::init();
+        application().run(|cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(720.0), px(520.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: true,
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx: &mut Context<VideoTexture>| {
+                        #[cfg(target_os = "windows")]
+                        {
+                            cx.spawn(async move |this, cx| {
+                                loop {
+                                    // 用 16ms 轮询（约 60Hz），clock 按 30fps 墙钟出帧：
+                                    // 两个独立周期会有轻微漂移，轮询更密可把画面延迟压到一帧内。
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(16))
+                                        .await;
+                                    if this.update(cx, |video, cx| video.tick(cx)).is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                        VideoTexture::new()
+                    })
+                },
+            )
+            .unwrap();
+            cx.activate(true);
+        });
+    }
+}
+
 fn run() {
     // 传 -- <demo> 时保留原有独立窗口行为；不带参数时打开 gallery 导航界面。
     if let Some(name) = std::env::args().nth(1) {
@@ -4313,6 +4520,7 @@ fn run() {
             "tree" => tree::run_example(),
             "audio_console" => audio_console::run_example(),
             "input_console" => input_console::run_example(),
+            "video_texture" => video_texture::run_example(),
             _ => eprintln!("未知 demo：{name}"),
         }
         return;

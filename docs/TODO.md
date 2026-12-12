@@ -96,8 +96,21 @@
 `OpenSharedResource` → `BatchRenderer::draw_surfaces` → 离屏读回，断言像素为红色。这覆盖导入与采样的
 机械路径，**不等于真机通过**。仍未接：① D3D12 fence 显式跨 API 同步（`fence_value > 0` 当前跳过，
 需 D3D12 fence 对象，与 S5 设备身份相关）；② 同设备快路径（渲染器设备直接采样、不绕共享句柄）；
-③ Linux dma-buf import。三者都要真机 GPU 验证，留到接入真实生产者（Player / 解码器）时再推进，
-故 S3 整体保持 🚧。
+③ Linux dma-buf import。三者都要真机 GPU 验证，故 S3 整体保持 🚧。
+
+##### 真实生产者落地（2026-12-12，`rgpui-windows`）
+
+`shared_texture_producer.rs` 的 `SharedTextureVideoProducer` 是 `SurfaceProducer` 的**首个真实实现者**
+（此前只有单测手造帧）：独立 WARP D3D11 设备 → 3 张 `MISC_SHARED` BGRA8 纹理轮转 → CPU 写滚动彩条
+（按 `PlaybackClock` 30fps 节拍，非白非黑的调色板）→ `GetSharedHandle` → `SharedTextureFrame`
+（`fence_value=0`）。写入后必须 `Flush()`，否则跨设备导入读到全 0（A3 证据链实测抓到并修复）。
+showcase 的 `media_gallery -- video_texture` 接它显示动画，其他平台给文字占位。
+
+验证：`cross_device_readback_sees_producer_pixels` 用**第二个独立 WARP 设备** `OpenSharedResource`
+导入生产者的 handle，读回 x=8,y=2 的像素断言等于同设备读回的 BGRA `(50,150,245,255)`——
+既证伪了「全黑/全白填充」，也验证了 S3 的跨设备导入链路能拿到生产者真实像素。
+边界：合成动画源不是解码器输出（ffmpeg/VAAPI 解码线程仍属 S7），真机跨硬件设备 + D3D12 fence
+仍未验证，故 S3 保持 🚧。
 
 剩余 S2（paint 期借设备）、S5（选卡）、S9（headless）、S10（GPU 测试门控）同属平台侧，留到能跑真机时接。
 

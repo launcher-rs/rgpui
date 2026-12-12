@@ -22,6 +22,10 @@ rand.workspace = true
 hdrhistogram = { workspace = true, optional = true }
 lsp-types = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# video_texture demo 的真实共享纹理生产者（DXGI 共享句柄）；非 Windows 平台不引入。
+rgpui-windows.workspace = true
+
 [features]
 # 默认开启套件基座，保证 workspace 的 check/test 会编译这些模块。
 default = [
