@@ -93,10 +93,18 @@
 | A2 | 验证收据：本地门禁产出 `receipt.json`（git head / rustc / lock hash / verified / failed / degraded / skipped / waivers / unsafe+FFI+asm 计数），对比 base/head 回归即失败；degraded 不得冒充通过 | `scripts/verify-receipt.py` + `ci.yml` + `AGENTS.md` + `scripts/receipt-waivers.json` | P2 | ✅ |
 | A3 | 证据链闭环：稳定 case_id + source_hash 锚定 finding；诊断 JSON 区分事实与推断，必带反证与复现；人工批准 diff；verify 分别看 `case_gone` 与 `audit_rule_cleared`——匹配行消失不等于修好 | `AGENTS.md` + `scripts/diagnosis-template.json` | P2 | ✅ |
 | A4 | 机器可读的锁定决策：`AGENTS.md` 增「锁定口径」表（版本分支 / clippy 口径 / 格式 / 核心禁 panic / allow 规则 / 测试范围 / 离线依赖），开工直接照表 | `AGENTS.md` | P3 | ✅ |
-| A5 | MCP-first 结构化调用：若引入 CLI，注册 MCP 后让 agent 直接调 `doctor` / `audit` / `investigate` / `gate` / `inspect`，而不是自己拼命令；工具缺失时降级并显式报告 | `~/.workbuddy/mcp.json`（需先确认引入） | P3 | ⬜ |
+| A5 | MCP-first 结构化调用：若引入 CLI，注册 MCP 后让 agent 直接调 `doctor` / `audit` / `investigate` / `gate` / `inspect`，而不是自己拼命令；工具缺失时降级并显式报告 | —（不引入，见下） | P3 | — |
 | A6 | 工程体检按需接入：`deps` 查重复 crate / 未 pin git 依赖 / offline audit、`timings` 聚合 workspace 慢 crate、`clean` 管 `./target` 膨胀 | CI / 本地脚本 | P3 | ⬜ |
 
-说明：生产代码禁 `unwrap` / `expect` / `panic!`、unsafe 写 `// SAFETY:`、allow 写理由、诚实报告验证结果这几条咱们 `AGENTS.md` 已有，不重复立项；A1 只补 clippy 目前看不见的 agent 行为模式。A5 涉及改 MCP 配置，落地前先确认是否真的引入这个外部 CLI。
+说明：生产代码禁 `unwrap` / `expect` / `panic!`、unsafe 写 `// SAFETY:`、allow 写理由、诚实报告验证结果这几条咱们 `AGENTS.md` 已有，不重复立项；A1 只补 clippy 目前看不见的 agent 行为模式。
+
+A5 判定不引入 MCP（2026-12-12）：理由有三。① agent 真正需要的审计 / 验证 / 诊断能力已由 A1
+`agent-audit.py`、A2 `verify-receipt.py`、A3 诊断 JSON 覆盖，都是纯本地脚本、命令行直调，
+MCP 协议层在这里只是多一层包装，没有增量。② `rgpui-cli` 现有命令是 `doctor` / `new` /
+`config` / `dev` / `scene` + 各平台子命令（`crates/rgpui-cli/src/cli.rs`），A5 设想的
+`audit` / `investigate` / `gate` / `inspect` 并不存在，等于要先造一套 CLI 再给它注册 MCP，
+成本高而收益未证。③ MCP 配置落在用户级 `~/.workbuddy/mcp.json`，属会话外部依赖，与本项目
+「离线可复现、CI 自包含」的口径相悖。将来若确实要造这套审计 CLI，再单独立项评估；本批不做。
 
 #### A2 落地说明
 
