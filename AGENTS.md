@@ -90,6 +90,60 @@ CI 的 hygiene job 跑 `selftest` + `emit --profile quick --strict` 并上传收
 （quick 平台无关、无需系统库；full 的 clippy --workspace 依赖 webview/gtk，由 check job
 三平台矩阵覆盖）；跨 event 的 base/head 对比刻意不放在 CI，避免依赖不稳定的 base 收据来源。
 
+## 证据链闭环（诊断与修复 bug 的固定流程）
+
+诊断类任务（尤其跨会话、现象复杂、要改多处的 bug）按这套流程走。它来自
+`docs/linux-platform-audit.md` §3 的误诊复盘：当时证据链看起来完整、结论却是错的
+（把「poll 超时」这个结果当成「present 走不通」的证据，因果倒置；`strings` 找到诊断串
+只证明代码存在、不证明被执行；换 X server 现象一致只排除 WM，不证明是 X server 的锅）。
+**核心原则：匹配行出现不等于执行，匹配行消失不等于修好。**
+
+### 1. 锚定 finding
+
+每个 finding 用两样东西锚定，缺一不可：
+
+- `case_id`：稳定标识（如 `wgpu-present-2026-12-06`），跨会话复用、不随文件改名漂移。
+- `source_hash`：锚点所在**源码内容**的 sha256（取诊断针对的函数/代码块，不是行号）。
+  行号会随编辑漂移，内容哈希不会；verify 时先重算 hash，确认看的还是同一段代码。
+  整文件锚点用 `git hash-object <file>`（git 自带 sha1，稳定且免额外工具）；若要纯 sha256
+  对齐收据口径则 `sha256sum <file>`。代码块级锚点把该函数原文挑出来喂给同一个算法，
+  两种方式二选一但要全程一致，且记在 `anchor.note` 里。
+
+### 2. 诊断 JSON：事实与推断分离
+
+复杂诊断写一份 JSON（模板见 `scripts/diagnosis-template.json`），字段语义固定：
+
+| 字段 | 含义 | 硬要求 |
+|---|---|---|
+| `case_id` / `source_hash` | 上面两样锚点 | 必填 |
+| `facts` | 直接观测到的事实 | 每条带 `evidence`（命令输出 / 日志 / 源码片段的可引用位置），不得夹带解释 |
+| `inferences` | 由事实推出的判断 | 每条列 `from_facts`（引用 fact 下标）；推断不得写进 facts |
+| `falsifier` | 反证：什么观察会推翻根因结论 | 必填，写具体可执行判据，不许「再看看」 |
+| `reproduction` | 复现步骤 | 必填，别人照做应能重现现象 |
+| `status` | `open` / `fixed` / `wontfix` | 关闭前必须通过第 4 步 verify |
+
+**事实/推断分离是硬约束**：「DRI3 缺失」是 fact，「DRI3 缺失导致画面为空」是 inference。
+上例里前者为真、后者为假——把推断冒充事实正是那次误诊的起点。inferences 必须能被
+falsifier 证伪；写不出反证的根因等于没诊断完。
+
+### 3. 人工批准 diff
+
+AI 生成修复 diff 后**不自动应用、不自动提交**：先展示 diff + 对应诊断 JSON，等人工确认
+「修复落到锚定的 case 上、且与 falsifier 不矛盾」再落地。诊断代码（插桩 DEBUG 日志等）
+验证完必须回滚，不留生产代码里。
+
+### 4. verify：case_gone 与 audit_rule_cleared 分开判
+
+验证修复是否生效，必须同时报告两个独立信号，不许混为一谈：
+
+- `audit_rule_cleared`：锚点源码仍在（`source_hash` 命中或已确认合法改写），审计规则 /
+  复现步骤在**原样覆盖**下不再命中——这才是「修好」的证据。
+- `case_gone`：case 的锚点或匹配行消失（文件删、代码重构、规则被删、hash 失配）。**这不等于修好**，
+  只说明证据不见了，必须重新锚定后再判；拿 `case_gone` 冒充 `audit_rule_cleared` 是禁止的。
+
+这与 A2 收据「检查消失不等于修好」是同一条哲学：verify 输出里两者都要有明确字段，
+`case_gone` 不得计入修复通过数。
+
 ## 锁定口径（开工前先读，别每轮重新推导）
 
 | 事项 | 口径 |

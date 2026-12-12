@@ -91,7 +91,7 @@
 |---|---|---|---|---|
 | A1 | 即时反模式扫描（不编译、只看 git 改动）：`scripts/agent-audit.py` 覆盖无理由 `#[allow]` / 宽 lint 组、空话 `SAFETY`、`let _ =` 静默丢错、async 阻塞、锁跨 `.await`、无界 channel、裸 bool 参数、clone 密度、`dbg!` / `todo!` / `unimplemented!` 残留 | `scripts/agent-audit.py` + `AGENTS.md` | P1 | ✅ |
 | A2 | 验证收据：本地门禁产出 `receipt.json`（git head / rustc / lock hash / verified / failed / degraded / skipped / waivers / unsafe+FFI+asm 计数），对比 base/head 回归即失败；degraded 不得冒充通过 | `scripts/verify-receipt.py` + `ci.yml` + `AGENTS.md` + `scripts/receipt-waivers.json` | P2 | ✅ |
-| A3 | 证据链闭环：稳定 case_id + source_hash 锚定 finding；诊断 JSON 区分事实与推断，必带反证与复现；人工批准 diff；verify 分别看 `case_gone` 与 `audit_rule_cleared`——匹配行消失不等于修好 | AI 工作流约定（`AGENTS.md`） | P2 | ⬜ |
+| A3 | 证据链闭环：稳定 case_id + source_hash 锚定 finding；诊断 JSON 区分事实与推断，必带反证与复现；人工批准 diff；verify 分别看 `case_gone` 与 `audit_rule_cleared`——匹配行消失不等于修好 | `AGENTS.md` + `scripts/diagnosis-template.json` | P2 | ✅ |
 | A4 | 机器可读的锁定决策：`AGENTS.md` 增「锁定口径」表（版本分支 / clippy 口径 / 格式 / 核心禁 panic / allow 规则 / 测试范围 / 离线依赖），开工直接照表 | `AGENTS.md` | P3 | ✅ |
 | A5 | MCP-first 结构化调用：若引入 CLI，注册 MCP 后让 agent 直接调 `doctor` / `audit` / `investigate` / `gate` / `inspect`，而不是自己拼命令；工具缺失时降级并显式报告 | `~/.workbuddy/mcp.json`（需先确认引入） | P3 | ⬜ |
 | A6 | 工程体检按需接入：`deps` 查重复 crate / 未 pin git 依赖 / offline audit、`timings` 聚合 workspace 慢 crate、`clean` 管 `./target` 膨胀 | CI / 本地脚本 | P3 | ⬜ |
@@ -114,6 +114,21 @@ fmt 检查逐 crate 跑并跳过 rgpui-linux，与 CI hygiene 口径一致（sta
 CI 的 hygiene job 跑 `selftest` + `emit --profile quick --strict` 并把收据上传 artifact
 （quick 平台无关、无需系统库；full 的 clippy `--workspace` 依赖 webview/gtk，由 check job 三平台矩阵覆盖），
 供 PR 的 base 侧下载后比对；不在 CI 里做跨 event 的 base/head 对比（事件里没有稳定的 base 收据来源，硬接会脆）。
+
+#### A3 落地说明
+
+`AGENTS.md` 新增「证据链闭环」章节，落地为纯工作流约定 + 可复制的诊断 JSON 模板
+（`scripts/diagnosis-template.json`，合法 JSON，`_usage` / `_status_values` 等下划线字段是填写提示）。
+方法论文案取自 `docs/linux-platform-audit.md` §3 的误诊复盘（证据链完整但结论错：poll 超时是
+结果被当证据、因果倒置；`strings` 命中只证明代码存在不证明执行；换 X server 一致只排除 WM），
+核心原则「匹配行出现不等于执行，匹配行消失不等于修好」。
+约定四步：① 每个 finding 用稳定 `case_id` + 源码内容 `source_hash`（非行号）锚定；
+② 诊断 JSON 的 `facts`（带 evidence）与 `inferences`（带 `from_facts`）严格分离，`falsifier`
+（反证判据）与 `reproduction` 必填，写不出反证的根因视为没诊断完；
+③ AI 生成 diff 不自动应用/提交，人工确认后才落地，插桩诊断代码验证后回滚；
+④ verify 分开报 `audit_rule_cleared`（锚点仍在、原样覆盖下规则不再命中）与
+`case_gone`（锚点/匹配行消失——不等于修好，须重新锚定），后者不计入修复通过数。
+与 A2 收据「检查消失不等于修好」同一哲学；纯文档项，不引入脚本/CI 依赖，避免 A2 那类环境脆弱性。
 
 ### 多端自适应组件（2026-12-12）
 

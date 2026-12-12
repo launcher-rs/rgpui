@@ -1,0 +1,34 @@
+{
+  "_usage": "复杂 bug 诊断时复制本文件填写；字段语义见 AGENTS.md「证据链闭环」。facts 与 inferences 严格分离，falsifier / reproduction 必填。",
+  "case_id": "short-stable-slug-YYYY-MM-DD",
+  "source_hash": "<锚点函数/代码块的源码内容 sha256；取原文计算，非行号>",
+  "anchor": {
+    "path": "crates/<crate>/src/<file>.rs",
+    "symbol": "<函数名或代码块描述>",
+    "note": "行号会漂移，仅作辅助；以 source_hash 为准"
+  },
+  "facts": [
+    {
+      "observation": "<直接观测到的事实，不带解释；例：poll device 返回 Timeout>",
+      "evidence": "<命令输出 / 日志 / 源码片段的可引用位置；例：RUST_LOG=debug 下的某行>"
+    }
+  ],
+  "inferences": [
+    {
+      "judgment": "<由事实推出的判断；例：帧未被 present 导致交换链被占用>",
+      "from_facts": [0],
+      "confidence": "high | medium | low"
+    }
+  ],
+  "falsifier": "<什么观察会推翻上面的根因结论；写具体可执行判据，例：显式 present 后 poll 仍 Timeout>",
+  "reproduction": "<复现步骤；别人照做应能重现现象，含环境与命令>",
+  "status": "open",
+  "_status_values": ["open", "fixed", "wontfix"],
+  "verify": {
+    "_note": "第 4 步 verify 结果：case_gone 与 audit_rule_cleared 分开判，前者不得计入修复通过",
+    "audit_rule_cleared": false,
+    "case_gone": false,
+    "reanchored": false,
+    "evidence": "<修复后复跑复现步骤 / 审计规则的实际输出>"
+  }
+}
