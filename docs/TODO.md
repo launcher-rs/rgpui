@@ -110,7 +110,9 @@ rustc/cargo 版本、各 `Cargo.lock` sha256、逐项状态、`unsafe`/FFI/`asm`
 failed/degraded/skipped 或消失即失败——「这是一份门禁自身的证据链，匹配行消失不等于修好」。
 waiver 只豁免「base 未豁免、head 新写理由」的降级，持久化在 `scripts/receipt-waivers.json`。
 `selftest` 为不依赖 cargo 的纯逻辑自测（状态语义、回归、waiver、注释清除）。
-CI 的 hygiene job 跑 `selftest` + `emit --profile full --strict` 并把收据上传 artifact，
+fmt 检查逐 crate 跑并跳过 rgpui-linux，与 CI hygiene 口径一致（stable rustfmt 解析不了它的 2024 语法）。
+CI 的 hygiene job 跑 `selftest` + `emit --profile quick --strict` 并把收据上传 artifact
+（quick 平台无关、无需系统库；full 的 clippy `--workspace` 依赖 webview/gtk，由 check job 三平台矩阵覆盖），
 供 PR 的 base 侧下载后比对；不在 CI 里做跨 event 的 base/head 对比（事件里没有稳定的 base 收据来源，硬接会脆）。
 
 ### 多端自适应组件（2026-12-12）

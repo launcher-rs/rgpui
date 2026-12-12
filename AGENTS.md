@@ -86,8 +86,9 @@ python scripts/verify-receipt.py check --receipt receipt.json --strict
 failed / degraded / skipped 或消失即失败——「匹配行消失不等于修好」也适用于门禁本身。
 waiver 只能豁免「新增且写理由」的降级，`scripts/receipt-waivers.json`（JSON 数组，
 `[{"check":"名称","reason":"理由"}]`）持久化，临时豁免用 `--waiver 名称:理由`。
-CI 的 hygiene job 跑 `selftest` + `emit --profile full --strict` 并上传收据供对比；
-跨 event 的 base/head 对比刻意不放在 CI，避免依赖不稳定的 base 收据来源。
+CI 的 hygiene job 跑 `selftest` + `emit --profile quick --strict` 并上传收据供对比
+（quick 平台无关、无需系统库；full 的 clippy --workspace 依赖 webview/gtk，由 check job
+三平台矩阵覆盖）；跨 event 的 base/head 对比刻意不放在 CI，避免依赖不稳定的 base 收据来源。
 
 ## 锁定口径（开工前先读，别每轮重新推导）
 

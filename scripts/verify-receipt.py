@@ -57,11 +57,21 @@ STATUSES = ("verified", "failed", "degraded", "skipped")
 FAILING = ("failed", "degraded")
 
 # 门禁定义。profile=quick 的是秒级、每次提交都能跑的；full 另加 clippy 与核心单测。
+# 与 CI hygiene job 的 cargo fmt 口径完全一致：逐 crate 跑，跳过 rgpui-linux
+# （它的 Rust 2024 edition 语法 stable rustfmt 解析会失败）。`cargo fmt --all`
+# 在本机可能通过，但在 CI 的 stable 工具链下会挂，故统一用这份清单。
+FMT_CRATES = (
+    "rgpui", "rgpui-3d", "rgpui-android", "rgpui-character", "rgpui-cli", "rgpui-dom",
+    "rgpui-ios", "rgpui-macros", "rgpui-markdown", "rgpui-platform", "rgpui-term",
+    "rgpui-tooling", "rgpui-web", "rgpui-wgpu", "rgpui-windows", "showcase",
+)
+
 CHECKS = {
     "fmt": {
-        "argv": ["cargo", "fmt", "--all", "--", "--check"],
+        "argv": ["cargo", "fmt", "--all", "--", "--check"],  # 仅作展示，实际走 per_crate
         "profiles": ("quick", "full"),
         "timeout": 300,
+        "per_crate": FMT_CRATES,
     },
     "agent-audit": {
         "argv": [sys.executable, "scripts/agent-audit.py", "--json"],
@@ -261,10 +271,26 @@ def parse_name_reason(raw: str) -> tuple[str, str]:
     return name, reason
 
 
+def check_fmt_per_crate(crates: tuple[str, ...], timeout: int | None
+                        ) -> tuple[int, str, bool]:
+    """逐 crate 跑 fmt（跳过 rgpui-linux），与 CI 口径一致；任一失败即整体失败。"""
+    failed = []
+    for crate in crates:
+        code, output, timed_out = run(["cargo", "fmt", "-p", crate, "--", "--check"], timeout)
+        if timed_out or code != 0:
+            failed.append(f"{crate}: {output.strip()[-500:]}")
+    if failed:
+        return 1, "\n".join(failed), False
+    return 0, f"{len(crates)} 个 crate 格式检查通过（跳过 rgpui-linux）", False
+
+
 def run_check(name: str, spec: dict) -> dict:
     """跑单个门禁，返回带 status 的结果条目。"""
     started = time.monotonic()
-    code, output, timed_out = run(spec["argv"], spec.get("timeout"))
+    if spec.get("per_crate"):
+        code, output, timed_out = check_fmt_per_crate(spec["per_crate"], spec.get("timeout"))
+    else:
+        code, output, timed_out = run(spec["argv"], spec.get("timeout"))
     elapsed = round((time.monotonic() - started) * 1000)
     entry = {
         "status": "verified",

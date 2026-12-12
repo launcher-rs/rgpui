@@ -293,10 +293,12 @@ jobs:
       - name: Emit verification receipt
         # 结构化收据：git head / rustc / lock hash / 逐项门禁状态 / unsafe+FFI+asm 计数。
         # --strict 让 failed / degraded 都不能冒充通过（命令退出 0 也不够）。
-        # 与 agent-audit 只扫 diff 互补：这里真实跑门禁并记录环境指纹。
+        # 只跑 quick（fmt + agent-audit + guards）：这些平台无关、无需系统库。
+        # full profile 的 clippy --workspace 需要 webview/gtk 等系统库，由上方 check
+        # job 的三平台矩阵覆盖，hygiene 不重复（那里没装这些依赖）。
         run: |
           python3 scripts/verify-receipt.py selftest
-          python3 scripts/verify-receipt.py emit --profile full --strict --out receipt.json
+          python3 scripts/verify-receipt.py emit --profile quick --strict --out receipt.json
 
       - name: Upload verification receipt
         # 供 PR 的 base 侧下载后做回归对比（verify-receipt.py compare --base <base> --head receipt.json）。
