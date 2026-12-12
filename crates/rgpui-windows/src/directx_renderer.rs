@@ -537,6 +537,12 @@ impl BatchRenderer<'_> {
         if surfaces.is_empty() {
             return Ok(());
         }
+        // D3D12 共享纹理的导入路径还没接（TODO S1 / S3）：先把这一笔跳过，
+        // 不能当成错误返回，否则整帧渲染会失败、窗口直接白屏。
+        log::trace!(
+            "skip {} external surface(s): D3D12 shared texture import not wired yet",
+            surfaces.len()
+        );
         Ok(())
     }
 }

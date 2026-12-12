@@ -49,6 +49,34 @@ cargo fmt --all                    # 提交前格式化
 
 **测试范围原则**：开发/调试时只测受影响的 crate、模块或示例，不默认跑全量 `--workspace`。优先 `cargo test -p <pkg>`、`cargo test -p <pkg> <test_name>`、`cargo check -p <pkg> --target ...` 等精确命令；只有在改动跨 crate、合并前或 CI 需要时才扩大范围。Android/模拟器验证同理，优先构建和启动受影响的示例/应用，不重复全量构建无关目标。
 
+## Agent 反模式扫描
+
+`scripts/agent-audit.py` 不编译、只读 `git diff`，补 clippy 看不见的偷懒写法：
+
+```bash
+python scripts/agent-audit.py            # HEAD → 工作区，有 error 级发现即退出 1
+python scripts/agent-audit.py --base origin/main
+python scripts/agent-audit.py --all      # 全仓体检（默认不判失败）
+```
+
+检查项：`#[allow]` / `#[expect]` 没写理由、宽 lint 组抑制（`warnings` / `clippy::all`）、
+`// SAFETY:` 空话、`let _ =` 吞掉可失败返回值、async 里阻塞调用、锁守卫跨 `.await`、
+无界 channel、裸 bool 参数、`dbg!` / `todo!` / `unimplemented!` 残留、单文件 clone 密度。
+它只是启发式：命中要人判断，别为了过脚本把代码写歪；确定性检查仍归 clippy 与编译器。
+
+## 锁定口径（开工前先读，别每轮重新推导）
+
+| 事项 | 口径 |
+|---|---|
+| 版本分支 | 1.9.0 在 `feat/1.9.0` 上开发，先不合 main；移动端已并入 |
+| clippy | `cargo clippy --workspace --all-targets --offline -- -D warnings`；单包命令会漏 feature 门控代码 |
+| 格式 | `cargo fmt --all`；CI 只跑一次 hygiene job |
+| 核心 crate | 禁 `unwrap` / `expect` / `panic!`（crate 根 `#![deny]`）；unsafe 必须写 `// SAFETY:` 说明前置条件 |
+| allow | 必须写具体理由；禁止宽 lint 组（`warnings` / `clippy::all` / `clippy::pedantic`） |
+| 测试范围 | 默认只测改动 crate；只有跨 crate 或合并前才 `--workspace` |
+| 依赖 | CI 用 `--offline`，新增依赖要先确认本地缓存与 CI 都能拉到 |
+| 提交 | 版本分支上直接提交推送；合 main 走 PR，等 CI 全绿，别用 `--auto` |
+
 ## Clippy 规则
 
 workspace 级 `deny`：`dbg_macro`、`todo`、`declare_interior_mutable_const`、

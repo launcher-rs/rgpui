@@ -1485,8 +1485,8 @@ impl WgpuRenderer {
                                     &mut pass,
                                 ),
                             PrimitiveBatch::Surfaces(_surfaces) => {
-                                // Surfaces are macOS-only for video playback
-                                // Not implemented for Linux/wgpu
+                                // dma-buf / 共享纹理导入还没接（TODO S1 / S3）。
+                                // 跳过而不是报错：外部帧缺失只是没画面，不该拖垮整帧。
                                 true
                             }
                         };

@@ -1199,7 +1199,7 @@ impl From<PolychromeSprite> for Primitive {
     }
 }
 
-/// 绘制表面 — 用于平台原生表面渲染（如 macOS CVPixelBuffer）。
+/// 绘制表面 — 用于平台原生表面渲染（macOS CoreVideo / Linux dma-buf / Windows 共享纹理）。
 #[derive(Clone, Debug)]
 pub struct PaintSurface {
     /// 绘制顺序。
@@ -1208,9 +1208,8 @@ pub struct PaintSurface {
     pub bounds: Bounds<ScaledPixels>,
     /// 内容裁剪蒙版。
     pub content_mask: ContentMask<ScaledPixels>,
-    #[cfg(target_os = "macos")]
-    /// 平台原生图像缓冲区。
-    pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
+    /// 平台表面句柄。渲染器负责导入成纹理；未接入的目标按跳过着色处理。
+    pub source: crate::SurfaceSource,
 }
 
 impl From<PaintSurface> for Primitive {

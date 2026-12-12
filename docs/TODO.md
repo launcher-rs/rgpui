@@ -68,18 +68,20 @@
 
 | ID | 事项 | 本地对应 | 优先级 | 状态 |
 |---|---|---|---|---|
-| S1 | `SurfaceSource` 增 Linux dma-buf（modifier / 平面布局 / acquire fence / release）与 Windows D3D12 共享纹理变体；渲染器导入路径 | `crates/rgpui/src/elements/surface.rs` + 三端 renderer | P0 | ⬜ |
+| S1 | `SurfaceSource` 增 Linux dma-buf（modifier / 平面布局 / acquire fence）与 Windows D3D12 共享纹理变体；`PaintSurface` 改持 `SurfaceSource`、`Window::paint_surface` 三端可用（渲染器导入路径另计 S3） | `elements/surface/mod.rs`、`scene.rs`、`window.rs`、三端 renderer | P0 | ✅ |
 | S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` | P0 | ⬜ |
 | S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | ⬜ |
-| S4 | 帧生命周期契约：release 信号由提交完成回调写；3 槽 ring + 一帧提前量 + 超时兜底 + last-good 复用；未呈现帧也要 signal | surface / 帧池模块 | P0 | ⬜ |
+| S4 | 帧生命周期契约：`SurfaceFramePool` 3 槽 ring + 一帧提前量 + 生成号防误放 + 250ms 超时兜底 + `stats().timed_out` 观测；未呈现帧同样走 `release` | `elements/surface/frame_pool.rs` | P0 | ✅ |
 | S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `platform.rs` + 三端 | P1 | ⬜ |
-| S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 保留上一帧）+ `Player` 可选 transport；先接静态帧/解码 demo | `elements/surface.rs` + 新模块 | P2 | ⬜ |
-| S7 | 播放节拍：专用解码线程（非 Send 管线不跨线程）+ 墙钟节拍 + 一次一帧在途 + 不可见不出帧 + seek 合并；接 `frame_throttle` 失焦 33ms | 新媒体模块 + `frame_throttle.rs` | P2 | ⬜ |
-| S8 | 外部视口输入网关：生产者无关事件（surface 局部物理坐标 + scale、越界拖拽、click_count、enter/leave、滚轮单位） | 核心输入层 | P2 | ⬜ |
+| S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 沿用上一帧）+ `StaticSurfaceProducer`；`Player` 播放器与 transport 仍未做 | `elements/surface/producer.rs` | P2 | ✅ |
+| S7 | 播放节拍：`PlaybackClock` 按墙钟推进、不可见不出帧、暂停后重新对齐不补播、seek 合并、迟到帧计数；专用解码线程与帧通道仍待接真实解码器 | `elements/surface/playback.rs` | P2 | ✅ |
+| S8 | 外部视口输入网关：`SurfaceInputMapper` 窗口坐标 → 表面局部物理像素、越界拖拽保留原始坐标、`click_count` 透传、行/页滚轮归一为像素 | `elements/surface/input.rs` | P2 | ✅ |
 | S9 | Guest/headless：宿主控帧，renderer 不跨线程，只把 shareable surface 句柄交给宿主；接 `rgpui scene` 截图 | headless 平台 + `rgpui-tooling` | P3 | ⬜ |
 | S10 | GPU 测试按 feature 门控 + 软件适配器（lavapipe / WARP）+ 无设备跳过；producer demo 拆独立 crate 避免 feature 统一反复重编 | CI + examples | P3 | ⬜ |
 
-落地口径：只搬设计不搬代码；核心 crate 禁用 `unwrap` / `expect` / `panic!`，参考实现里这些用法要改写。S1–S4 是全链路地基，先做这几项再谈播放器。
+落地口径：只搬设计不搬代码；核心 crate 禁用 `unwrap` / `expect` / `panic!`，参考实现里这些用法要改写。
+
+进度：S1（句柄层 + 场景层）、S4（帧池）、S6（生产者 seam）、S7（节拍器）、S8（输入网关）已落地并通过单测。剩下 S2 / S3 是「paint 期借设备 + 三端纹理导入」，必须真机 GPU 验证（Windows DXGI 共享纹理、Linux dma-buf import、macOS 已通）；S5 选卡、S9 headless、S10 GPU 测试门控同属平台侧，留到能跑真机时接。
 
 ### AI 编码护栏（2026-12-12）
 
@@ -87,10 +89,10 @@
 
 | ID | 事项 | 本地对应 | 优先级 | 状态 |
 |---|---|---|---|---|
-| A1 | 即时反模式扫描（不编译、只看 git 改动）：补 clippy 目前看不见的 agent 防呆规则——无实质理由的 `#[allow]` / `#[expect]`、宽 lint group 抑制、`SAFETY` 注释敷衍、`let _ = <fallible>` 静默丢弃、async 里阻塞 IO / 跨 `.await` 持锁、无界 channel、clone 密度、裸 bool 参数、`dbg!` / `todo!` 残留 | `AGENTS.md` + `clippy.toml` + `ci.yml`（或轻量脚本） | P1 | ⬜ |
+| A1 | 即时反模式扫描（不编译、只看 git 改动）：`scripts/agent-audit.py` 覆盖无理由 `#[allow]` / 宽 lint 组、空话 `SAFETY`、`let _ =` 静默丢错、async 阻塞、锁跨 `.await`、无界 channel、裸 bool 参数、clone 密度、`dbg!` / `todo!` / `unimplemented!` 残留 | `scripts/agent-audit.py` + `AGENTS.md` | P1 | ✅ |
 | A2 | 验证收据：本地门禁产出 `receipt.json`（git head / rustc / lock hash / verified / failed / degraded / skipped / waivers / unsafe+FFI+asm 计数），对比 base/head 回归即失败；degraded 不得冒充通过 | `ci.yml` + 提交前脚本 | P2 | ⬜ |
 | A3 | 证据链闭环：稳定 case_id + source_hash 锚定 finding；诊断 JSON 区分事实与推断，必带反证与复现；人工批准 diff；verify 分别看 `case_gone` 与 `audit_rule_cleared`——匹配行消失不等于修好 | AI 工作流约定（`AGENTS.md`） | P2 | ⬜ |
-| A4 | 机器可读的锁定决策：把已定的 linker / CI / lints / feature 口径写成 agent 开工前读取的单文件，避免每轮重新推导或改口 | `AGENTS.md` + `.workbuddy/memory/MEMORY.md` | P3 | ⬜ |
+| A4 | 机器可读的锁定决策：`AGENTS.md` 增「锁定口径」表（版本分支 / clippy 口径 / 格式 / 核心禁 panic / allow 规则 / 测试范围 / 离线依赖），开工直接照表 | `AGENTS.md` | P3 | ✅ |
 | A5 | MCP-first 结构化调用：若引入 CLI，注册 MCP 后让 agent 直接调 `doctor` / `audit` / `investigate` / `gate` / `inspect`，而不是自己拼命令；工具缺失时降级并显式报告 | `~/.workbuddy/mcp.json`（需先确认引入） | P3 | ⬜ |
 | A6 | 工程体检按需接入：`deps` 查重复 crate / 未 pin git 依赖 / offline audit、`timings` 聚合 workspace 慢 crate、`clean` 管 `./target` 膨胀 | CI / 本地脚本 | P3 | ⬜ |
 
@@ -448,7 +450,7 @@ Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并�
 
 ## 建议顺序
 
-新一批按「外部 surface 与视频互操作」S1–S4 起步：先把句柄、设备借用、导入路径和帧生命周期打通，再上 S6 播放器。多端自适应组件 M1–M10 已全部落地（档位、共享导航、应用壳、顶栏、rail/drawer、自适应浮层、风格族、输入形态、mobile_lab 示例、文档口径）；surface 线仍按 S1–S4 起步。AI 编码护栏 A1 成本最低、可先插空做。上一轮列出的三个实测候选已在 2026-11-04 评估并全部判定不做，理由见「已判定不做 → 终端与文本管线候选三项」。
+「外部 surface 与视频互操作」的纯逻辑层（S1 句柄、S4 帧池、S6 生产者 seam、S7 节拍器、S8 输入网关）已落地；下一步是 S2/S3 的 paint 期借设备与三端纹理导入，需真机 GPU 验证。多端自适应组件 M1–M10 已全部落地（档位、共享导航、应用壳、顶栏、rail/drawer、自适应浮层、风格族、输入形态、mobile_lab 示例、文档口径）；surface 线仍按 S1–S4 起步。AI 编码护栏 A1 成本最低、可先插空做。上一轮列出的三个实测候选已在 2026-11-04 评估并全部判定不做，理由见「已判定不做 → 终端与文本管线候选三项」。
 
 ## 明确不做（本轮）
 

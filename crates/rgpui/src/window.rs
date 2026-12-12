@@ -57,8 +57,6 @@ use crate::rgpui_util::post_inc;
 use crate::rgpui_util::{ResultExt, log_err, measure};
 use crate::scheduler::Instant;
 use anyhow::{Context as _, Result, anyhow};
-#[cfg(target_os = "macos")]
-use core_video::pixel_buffer::CVPixelBuffer;
 use derive_more::{Deref, DerefMut};
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -5401,11 +5399,16 @@ impl Window {
         Ok(())
     }
 
-    /// 在当前 z-index 将表面绘制到下一帧的场景中。
+    /// 在当前 z-index 将外部表面绘制到下一帧的场景中。
     ///
-    /// 此方法只能作为元素绘制的绘制阶段的一部分调用。
-    #[cfg(target_os = "macos")]
-    pub fn paint_surface(&mut self, bounds: Bounds<Pixels>, image_buffer: CVPixelBuffer) {
+    /// 此方法只能作为元素绘制的绘制阶段的一部分调用。句柄按平台不同
+    /// （macOS CoreVideo / Linux dma-buf / Windows 共享纹理），由渲染器导入成纹理；
+    /// 目标平台尚未接入导入路径时场景里仍会记录这一笔，渲染器自行跳过。
+    pub fn paint_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        source: impl Into<crate::SurfaceSource>,
+    ) {
         use crate::PaintSurface;
 
         self.invalidator.debug_assert_paint();
@@ -5416,7 +5419,7 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            source: source.into(),
         });
     }
 

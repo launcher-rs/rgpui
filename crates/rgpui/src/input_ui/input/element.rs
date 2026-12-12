@@ -2,12 +2,14 @@ use smallvec::SmallVec;
 use std::ops::Range;
 use std::rc::Rc;
 
+#[cfg(feature = "dom-backend")]
+use crate::WhiteSpace;
 use crate::{
     AnyElement, App, Bounds, Corners, Edges, Element, ElementId, ElementInputHandler, Entity, Font,
     GlobalElementId, Half, HighlightStyle, Hsla, IntoElement, LayoutId, MouseButton,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, Path, PathBuilder, Pixels, Point, Position,
-    ShapedLine, SharedString, Size, Style, TextAlign, TextRun, TextStyle, UnderlineStyle,
-    WhiteSpace, Window, fill, point, px, relative, size,
+    ShapedLine, SharedString, Size, Style, TextAlign, TextRun, TextStyle, UnderlineStyle, Window,
+    fill, point, px, relative, size,
 };
 use ropey::Rope;
 
