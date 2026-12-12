@@ -5925,6 +5925,11 @@ impl Window {
     ) -> DispatchEventResult {
         #[cfg(feature = "input-latency-histogram")]
         let dispatch_time = Instant::now();
+        // 记录最近一次输入形态：命中区与悬停反馈随鼠标 / 触摸 / 键盘切换，
+        // 不再只依赖编译期 IS_MOBILE。
+        if let Some(modality) = crate::mobile::InputModality::from_platform_input(&event) {
+            crate::mobile::report_input_modality(modality);
+        }
         let update_count_before = self.invalidator.update_count();
         let (dom_keys_for_hit_test, dom_layout_offset) = match &dom_keys {
             #[cfg(feature = "dom-backend")]

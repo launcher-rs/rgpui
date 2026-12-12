@@ -102,18 +102,18 @@
 
 | ID | 事项 | 本地对应 | 优先级 | 状态 |
 |---|---|---|---|---|
-| M1 | 运行时 `WindowSizeClass` / `FormFactor`：由 `window.viewport_size()` + `scale_factor()` 算逻辑像素，统一断点（compact < 600 / medium 600–839 / expanded ≥ 840），支持覆盖；替代组件里散落的 `IS_MOBILE` 布局判断 | `mobile.rs`、`window.rs`、新 `layout/size_class.rs` | P0 | ⬜ |
-| M2 | 共享 `NavDestination`（id / icon / label / badge / enabled）：`BottomNav`、rail、drawer、`Sidebar` 共用一份数据源，平台切换只换呈现不换状态 | `components/bottom_nav.rs`、新 `components/nav.rs` | P0 | ⬜ |
-| M3 | `AppShell` / `Scaffold` 应用壳：slots = 顶栏 + 导航 + 内容 + FAB + 浮层；compact 底栏 / medium rail / expanded drawer，内容区 `max_w` 限宽并吃安全区 | 新 `components/app_shell.rs`，复用 `bottom_nav` / `drawer_navigation` / `fab` | P0 | ⬜ |
-| M4 | 统一 `AppBar`：leading / title / actions / 可选 bottom bar，顶部安全区内缩；宽屏可与 `TitleBar` 合并（拖拽区 + 窗口按钮），移动端与 WASM 不画原生窗口控件 | 新 `components/app_bar.rs` + `title_bar/` | P0 | ⬜ |
-| M5 | 补 `NavRail` / 常驻 `NavDrawer`：与 `BottomNav` 同协议，支持 hover / 键盘焦点 / 选中态；medium 用 rail，expanded 用 drawer | 新 `components/nav_rail.rs` + `drawer_navigation.rs` | P1 | ⬜ |
-| M6 | 自适应浮层：compact 用 bottom sheet / action sheet，宽屏用居中 dialog；`Toast` / `SnackBar` 位置随尺寸与安全区变化，内容模型复用 | `dialog/`、`components/bottom_sheet.rs`、`elements/toast.rs` | P1 | ⬜ |
-| M7 | 视觉风格层：Material / Cupertino 两套 token 由主题 + 平台选择（iOS/macOS 默认 Cupertino，其余 Material，可显式覆盖），同组件不同度量与形状，不复制组件树 | `theme/`、`mobile.rs` 常量、`elements/{button,switch,slider}` | P1 | ⬜ |
-| M8 | 运行时输入形态 `InputModality`（touch / mouse / keyboard）：按最近事件更新；有触摸时即使编译目标非移动端也走 44pt 命中区，替掉编译期 `HAS_HOVER` 的布局含义 | `mobile.rs`、`window.rs`、`interactive.rs` | P1 | ⬜ |
-| M9 | Web WASM 壳适配：去掉原生窗口按钮 / 菜单假设，处理浏览器缩放、指针坐标、快捷键冲突；一个示例同一份源码跑 Android / iOS / 桌面 / wasm | `examples/` + `docs/rgpui-docs/` | P2 | ⬜ |
-| M10 | 文档口径更新：`10-component-picker.md` 增加「应用壳 / 导航 / 浮层」按意图选择；`12-touch-first.md` 从「移动端专属」改成「按尺寸与输入形态自适应」 | `docs/rgpui-book/` | P2 | ⬜ |
+| M1 | 运行时 `WindowSizeClass` / `FormFactor`：由 `window.viewport_size()`（逻辑像素）统一断点（compact < 600 / medium 600–839 / expanded ≥ 840），支持覆盖；替代组件里散落的 `IS_MOBILE` 布局判断 | `mobile.rs`、`window.rs`、新 `layout/size_class.rs` | P0 | ✅ |
+| M2 | 共享 `NavDestination`（id / icon / label / badge / enabled）：底栏、rail、drawer、`Sidebar` 共用一份数据源，平台切换只换呈现不换状态 | `components/bottom_nav.rs`、新 `components/nav.rs` | P0 | ✅ |
+| M3 | `AppShell` / `Scaffold` 应用壳：slots = 顶栏 + 导航 + 内容 + FAB + 浮层；compact 底栏 / medium rail / expanded drawer，内容区 `max_w` 限宽并吃安全区 | 新 `components/app_shell.rs`，复用 `bottom_nav` / `drawer_navigation` / `fab` | P0 | ✅ |
+| M4 | 统一 `AppBar`：leading / title / actions / 可选 bottom bar，顶部安全区内缩；宽屏可与 `TitleBar` 合并（拖拽区 + 窗口按钮），移动端与 WASM 不画原生窗口控件 | 新 `components/app_bar.rs` + `title_bar/` | P0 | ✅ |
+| M5 | 补 `NavRail` / 常驻 `NavDrawer`：与 `BottomNav` 同协议，支持 hover / 键盘焦点 / 选中态；medium 用 rail，expanded 用 drawer | 新 `components/nav_rail.rs` + `drawer_navigation.rs` | P1 | ✅ |
+| M6 | 自适应浮层：compact 用 bottom sheet / action sheet，宽屏用居中 dialog；`Toast` / `SnackBar` 位置随尺寸与安全区变化，内容模型复用 | `dialog/`、`components/bottom_sheet.rs`、`elements/toast.rs` | P1 | ✅ |
+| M7 | 视觉风格层：Material / Cupertino 两套 token 由主题 + 平台选择（iOS/macOS 默认 Cupertino，其余 Material，可显式覆盖），同组件不同度量与形状，不复制组件树 | `theme/`、`mobile.rs` 常量、`elements/{button,switch,slider}` | P1 | ✅ |
+| M8 | 运行时输入形态 `InputModality`（touch / mouse / keyboard）：按最近事件更新；有触摸时即使编译目标非移动端也走 44pt 命中区，替掉编译期 `HAS_HOVER` 的布局含义 | `mobile.rs`、`window.rs`、`interactive.rs` | P1 | ✅ |
+| M9 | Web WASM 壳适配：去掉原生窗口按钮 / 菜单假设，处理浏览器缩放、指针坐标、快捷键冲突；一个示例同一份源码跑 Android / iOS / 桌面 / wasm | `examples/` + `docs/rgpui-docs/` | P2 | ✅ |
+| M10 | 文档口径更新：`10-component-picker.md` 增加「应用壳 / 导航 / 浮层」按意图选择；`12-touch-first.md` 从「移动端专属」改成「按尺寸与输入形态自适应」 | `docs/rgpui-book/` | P2 | ✅ |
 
-落地口径：断点按**窗口可用宽度**而不是设备类型取（多窗口 / 浏览器缩放会改变宽度）；`IS_MOBILE` 只保留给确实与编译目标绑定的能力（如系统栏、平台 API），不再决定布局。M1–M4 是地基，先做这四项再补 M5–M10。
+落地口径：断点按**窗口可用宽度**而不是设备类型取（多窗口 / 浏览器缩放会改变宽度）；`IS_MOBILE` 只保留给确实与编译目标绑定的能力（如系统栏、平台 API），不再决定布局。M1–M10 全部落地：`layout/size_class.rs`（档位）、`components/{nav,nav_rail,app_bar,app_shell,adaptive_modal}.rs`（壳与导航）、`mobile.rs`（输入形态 + 命中区）、`theme/style_family.rs`（Material / Cupertino），示例 `examples/mobile_lab` 已用 `AppShell` 跑同一份源码。
 
 ### 新增候选（2026-12-10）
 
@@ -448,7 +448,7 @@ Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并�
 
 ## 建议顺序
 
-新一批按「外部 surface 与视频互操作」S1–S4 起步：先把句柄、设备借用、导入路径和帧生命周期打通，再上 S6 播放器。多端自适应组件 M1–M4 是另一条地基线（一套代码适配各端），可与 surface 线并行；AI 编码护栏 A1 成本最低、可先插空做。上一轮列出的三个实测候选已在 2026-11-04 评估并全部判定不做，理由见「已判定不做 → 终端与文本管线候选三项」。
+新一批按「外部 surface 与视频互操作」S1–S4 起步：先把句柄、设备借用、导入路径和帧生命周期打通，再上 S6 播放器。多端自适应组件 M1–M10 已全部落地（档位、共享导航、应用壳、顶栏、rail/drawer、自适应浮层、风格族、输入形态、mobile_lab 示例、文档口径）；surface 线仍按 S1–S4 起步。AI 编码护栏 A1 成本最低、可先插空做。上一轮列出的三个实测候选已在 2026-11-04 评估并全部判定不做，理由见「已判定不做 → 终端与文本管线候选三项」。
 
 ## 明确不做（本轮）
 

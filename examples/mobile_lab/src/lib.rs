@@ -2,7 +2,8 @@
 //!
 //! 目标不是业务流程，而是把移动端常用基础能力放进一个可点击、可观察日志的示例里。
 
-use rgpui::components::bottom_nav::{BottomNav, BottomNavItem};
+use rgpui::components::app_shell::AppShell;
+use rgpui::components::bottom_nav::BottomNavItem;
 use rgpui::components::fab::Fab;
 use rgpui::components::list_tile::ListTile;
 use rgpui::input_ui::{Input, InputState};
@@ -1041,45 +1042,38 @@ impl Render for MobileLab {
 
         // dp 阈值避免误判（键盘收起时应为 0）。
         let keyboard_visible = keyboard_height_dp() > 120.0;
-        let nav = BottomNav::new("mobile-lab-nav")
-            .items([
-                BottomNavItem::new("system", IconName::Info, "系统"),
-                BottomNavItem::new("files", IconName::Folder, "文件"),
-                BottomNavItem::new("permissions", IconName::Settings, "权限"),
-                BottomNavItem::new("network", IconName::Globe, "网络"),
-            ])
-            .selected(match page {
-                LabPage::System => "system",
-                LabPage::Files => "files",
-                LabPage::Permissions => "permissions",
-                LabPage::Network => "network",
-            })
-            .on_select(cx.listener(|this, id: &rgpui::SharedString, _, cx| {
-                this.page = match id.as_ref() {
-                    "files" => LabPage::Files,
-                    "permissions" => LabPage::Permissions,
-                    "network" => LabPage::Network,
-                    _ => LabPage::System,
-                };
-                if this.page == LabPage::Network {
-                    // 自动冒烟：验证剪贴板写入链路（读取在部分 Android 环境可能受限）。
-                    let probe = format!(
-                        "rgpui-clipboard-probe-{}",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis()
-                    );
-                    cx.write_to_clipboard(rgpui::ClipboardItem::new_string(probe.clone()));
-                    this.log(
-                        format!("剪贴板写入冒烟已执行: {} chars", probe.chars().count()),
-                        cx,
-                    );
-                }
-                cx.notify();
-            }));
+        let selected = match page {
+            LabPage::System => "system",
+            LabPage::Files => "files",
+            LabPage::Permissions => "permissions",
+            LabPage::Network => "network",
+        };
+        let on_select = cx.listener(|this, id: &rgpui::SharedString, _, cx| {
+            this.page = match id.as_ref() {
+                "files" => LabPage::Files,
+                "permissions" => LabPage::Permissions,
+                "network" => LabPage::Network,
+                _ => LabPage::System,
+            };
+            if this.page == LabPage::Network {
+                // 自动冒烟：验证剪贴板写入链路（读取在部分 Android 环境可能受限）。
+                let probe = format!(
+                    "rgpui-clipboard-probe-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                );
+                cx.write_to_clipboard(rgpui::ClipboardItem::new_string(probe.clone()));
+                this.log(
+                    format!("剪贴板写入冒烟已执行: {} chars", probe.chars().count()),
+                    cx,
+                );
+            }
+            cx.notify();
+        });
 
-        let mut root = div()
+        let root = div()
             .flex()
             .flex_col()
             .size_full()
@@ -1097,60 +1091,64 @@ impl Render for MobileLab {
                         }
                     }
                 }),
-            )
-            .child(self.render_header(&window_info))
+            );
+
+        let scroll = div()
+            .id("mobile-lab-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scrollbar()
+            .p(px(12.0))
+            .gap(px(12.0))
+            .child(content)
             .child(
                 div()
-                    .id("mobile-lab-scroll")
                     .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scrollbar()
-                    .p(px(12.0))
-                    .gap(px(12.0))
-                    .child(content)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(action_button(
-                                "logs-copy",
-                                "复制日志",
-                                rgb(0x2563eb),
-                                cx.listener(|this, _, _, cx| this.copy_logs(cx)),
-                            ))
-                            .child(action_button(
-                                "logs-clear",
-                                "清空日志",
-                                rgb(0x64748b),
-                                cx.listener(|this, _, _, cx| this.clear_logs(cx)),
-                            )),
-                    )
-                    .child(self.render_logs()),
-            );
-        // 键盘弹出时隐藏底部导航/FAB，避免被键盘顶起占用空间。
-        if !keyboard_visible {
-            root = root
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .px(px(16.0))
-                        .py(px(8.0))
-                        .child(
-                            Fab::new("mobile-lab-fab", IconName::Plus).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.log("FAB 点击：可用于快速新建/测试动作", cx);
-                                },
-                            )),
-                        ),
-                )
-                .child(nav);
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(action_button(
+                        "logs-copy",
+                        "复制日志",
+                        rgb(0x2563eb),
+                        cx.listener(|this, _, _, cx| this.copy_logs(cx)),
+                    ))
+                    .child(action_button(
+                        "logs-clear",
+                        "清空日志",
+                        rgb(0x64748b),
+                        cx.listener(|this, _, _, cx| this.clear_logs(cx)),
+                    )),
+            )
+            .child(self.render_logs());
+
+        // 键盘弹出时隐藏导航与 FAB，避免被键盘顶起占用空间。
+        if keyboard_visible {
+            return root.child(self.render_header(&window_info)).child(scroll);
         }
-        root
+
+        // 一份导航数据：窄窗口底栏、中等窗口图标 rail、宽窗口常驻抽屉。
+        root.child(
+            AppShell::new("mobile-lab-shell")
+                .destinations([
+                    BottomNavItem::new("system", IconName::Info, "系统"),
+                    BottomNavItem::new("files", IconName::Folder, "文件"),
+                    BottomNavItem::new("permissions", IconName::Settings, "权限"),
+                    BottomNavItem::new("network", IconName::Globe, "网络"),
+                ])
+                .selected(selected)
+                .on_select(on_select)
+                .top_bar(self.render_header(&window_info))
+                .content(scroll)
+                .fab(
+                    Fab::new("mobile-lab-fab", IconName::Plus).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.log("FAB 点击：可用于快速新建/测试动作", cx);
+                        },
+                    )),
+                ),
+        )
     }
 }
 

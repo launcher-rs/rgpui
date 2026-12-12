@@ -17,6 +17,8 @@ pub mod registry;
 pub mod schema;
 /// 主题设置模块。
 pub mod settings;
+/// 视觉风格族（Material / Cupertino）。
+pub mod style_family;
 mod theme_color;
 
 pub use color::*;
@@ -24,6 +26,7 @@ pub use highlight::*;
 pub use registry::*;
 pub use schema::*;
 pub use settings::*;
+pub use style_family::*;
 pub use theme_color::*;
 
 /// 初始化主题系统，注册默认主题并加载主题模式。
@@ -102,6 +105,9 @@ pub struct Theme {
     pub list: crate::theme::settings::ListSettings,
     /// Sheet 设置。
     pub sheet: SheetSettings,
+    /// 视觉风格族：组件读它切换度量与形状，不复制组件树。
+    #[serde(default)]
+    pub style_family: StyleFamily,
 }
 
 impl Default for Theme {
@@ -281,6 +287,7 @@ impl From<&ThemeColor> for Theme {
             dark_theme: Rc::new(ThemeConfig::default()),
             highlight_theme: HighlightTheme::default_light(),
             sheet: SheetSettings::default(),
+            style_family: StyleFamily::from_platform(),
         }
     }
 }

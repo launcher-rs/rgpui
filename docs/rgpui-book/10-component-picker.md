@@ -78,10 +78,20 @@ Switch::new("live")
 | 空状态 | `EmptyState` | 一坨居中的文字和图标 |
 | 分组框 | `GroupBox` / `DescriptionList` | `div` + 手写标题边框 |
 | 页面标题 + 说明 + 动作区 | `PageHeader` | 手写标题行 + 绝对定位按钮 |
+| 一套代码适配多端的应用骨架 | `AppShell`：按窗口宽度自动切底栏 / rail / 抽屉，统一吃安全区 | 移动端 / 桌面端各写一套 shell |
+| 应用顶栏 | `AppBar`：leading / 标题 / 动作，自动内缩安全区；桌面可放进自绘 `TitleBar` | 自己拼标题行 + 手动躲状态栏 |
+| 共享导航目的地 | `NavDestination`：底栏、rail、抽屉共用一份数据 | 每个平台复制一份菜单配置 |
+| 侧边导航（图标 rail / 常驻抽屉） | `NavRail`；`NavRail::drawer(id)` 带文字标签，支持 hover、Tab 焦点、Enter / Space 激活 | 自己拼一列图标块 |
+| 浮层（窄屏底部弹层 / 宽屏居中对话框） | `AdaptiveModal`：按窗口档位自动切换呈现，正文与动作只写一份 | 移动端、桌面端各写一套弹框 |
+| 视觉风格（Material / Cupertino） | `Theme::style_family`：组件按风格族切圆角、顶栏高度、弹层宽度 | 复制第二套组件树 |
 | 功能特性网格 | `FeatureGrid` / `FeatureItem` | 手写固定列宽的卡片网格 |
 | 提示条 / 通知横幅 | `Callout`（四级严重度，可选 `aria-live` 播报） | `div` + 手动画左侧色条 |
 | 设置页（分组 + 行 + 控件） | `SettingsList` / `SettingsSection` / `SettingsRow` | 自己拼标题/说明/分隔线 |
 | 快捷键提示 | `Kbd` | 普通文字模拟按键 |
+
+> 多端判定口径：布局档位看窗口宽度（`WindowSizeClass`，600 / 840 逻辑像素），
+> 命中区看最近输入形态（`mobile::touch_target()`）。不要用编译期 `IS_MOBILE`
+> 决定布局，也不要为移动端单独维护一套组件树。
 
 ## 输入与数据
 

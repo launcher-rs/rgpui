@@ -337,6 +337,9 @@ pub mod line_break;
 /// 移动端交互约束：最小点击目标（44pt）、无 hover 的替代通道、滚动条常隐，核心，无 feature 门控。
 pub mod mobile;
 
+/// 多端自适应布局：按窗口可用宽度推导尺寸档位，核心，无 feature 门控。
+pub mod layout;
+
 /// 动画子模块 - 值驱动（弹簧）原语 + 上层动画 DSL + 核心动画桥接
 pub mod animation;
 
@@ -633,6 +636,8 @@ pub use interactive::*;
 use key_dispatch::*;
 /// 重导出快捷键映射相关类型
 pub use keymap::*;
+/// 重导出多端布局档位
+pub use layout::{FormFactor, WindowSizeClass};
 /// 重导出路径构建器
 pub use path_builder::*;
 /// 重导出平台抽象层相关类型

@@ -9,6 +9,7 @@
 
 use crate::App;
 
+pub mod adaptive_modal;
 pub mod animated_collapsible;
 pub mod animated_counter;
 pub mod animated_list;
@@ -16,7 +17,9 @@ pub mod animated_presence;
 pub mod animated_progress;
 pub mod animated_switch;
 pub mod animated_text;
+pub mod app_bar;
 pub mod app_menu;
+pub mod app_shell;
 #[cfg(feature = "effects")]
 pub mod aurora;
 pub mod blocks;
@@ -60,6 +63,8 @@ pub mod live_region;
 pub mod marquee;
 pub mod mermaid;
 pub mod mixer;
+pub mod nav;
+pub mod nav_rail;
 pub mod navigation_menu;
 pub mod notification_center;
 pub mod number_ticker;
@@ -103,6 +108,7 @@ pub mod waveform;
 #[cfg(feature = "charts")]
 pub mod charts;
 
+pub use adaptive_modal::*;
 pub use animated_collapsible::*;
 pub use animated_counter::*;
 pub use animated_list::*;
@@ -110,7 +116,9 @@ pub use animated_presence::*;
 pub use animated_progress::*;
 pub use animated_switch::*;
 pub use animated_text::*;
+pub use app_bar::*;
 pub use app_menu::*;
+pub use app_shell::*;
 #[cfg(feature = "effects")]
 pub use aurora::*;
 pub use blocks::*;
@@ -154,6 +162,8 @@ pub use live_region::*;
 pub use marquee::*;
 pub use mermaid::*;
 pub use mixer::*;
+pub use nav::*;
+pub use nav_rail::*;
 pub use navigation_menu::*;
 pub use notification_center::*;
 pub use number_ticker::*;

@@ -1,50 +1,19 @@
-//! 底部导航栏组件（Material 风格，适合移动端主导航）。
+//! 底部导航栏组件（窄窗口主导航）。
 
+use super::nav::NavDestination;
 use crate::{prelude::FluentBuilder as _, *};
 use std::sync::Arc;
 
-/// 底部导航项。
-#[derive(Clone)]
-pub struct BottomNavItem {
-    /// 项标识。
-    pub id: SharedString,
-    /// 图标。
-    pub icon: IconName,
-    /// 文本标签。
-    pub label: SharedString,
-    /// 可选角标文本。
-    pub badge: Option<SharedString>,
-}
+/// 底部导航项；与 rail / drawer 共用同一份目的地模型。
+pub type BottomNavItem = NavDestination;
 
-impl BottomNavItem {
-    /// 创建底部导航项。
-    pub fn new(
-        id: impl Into<SharedString>,
-        icon: IconName,
-        label: impl Into<SharedString>,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            icon,
-            label: label.into(),
-            badge: None,
-        }
-    }
-
-    /// 设置角标文本。
-    pub fn badge(mut self, badge: impl Into<SharedString>) -> Self {
-        self.badge = Some(badge.into());
-        self
-    }
-}
-
-/// 底部导航栏（Material 风格，适合移动端主导航）。
+/// 底部导航栏（窄窗口主导航）。
 #[derive(IntoElement)]
 pub struct BottomNav {
     /// 元素 ID。
     id: ElementId,
     /// 导航项。
-    items: Vec<BottomNavItem>,
+    items: Vec<NavDestination>,
     /// 当前选中项 ID。
     selected: Option<SharedString>,
     /// 选中回调。
@@ -66,7 +35,7 @@ impl BottomNav {
     }
 
     /// 设置导航项。
-    pub fn items(mut self, items: impl IntoIterator<Item = BottomNavItem>) -> Self {
+    pub fn items(mut self, items: impl IntoIterator<Item = NavDestination>) -> Self {
         self.items = items.into_iter().collect();
         self
     }
@@ -121,7 +90,14 @@ impl RenderOnce for BottomNav {
             })
             .children(self.items.into_iter().map(|item| {
                 let is_selected = selected.as_ref() == Some(&item.id);
-                let color = if is_selected { primary } else { muted };
+                let enabled = item.enabled;
+                let color = if !enabled {
+                    muted
+                } else if is_selected {
+                    primary
+                } else {
+                    muted
+                };
                 let item_id = item.id.clone();
                 let on_select = on_select.clone();
                 let badge = item.badge.clone();
@@ -136,7 +112,7 @@ impl RenderOnce for BottomNav {
                     .gap(px(4.0))
                     .py(px(10.0))
                     .min_h(px(64.0))
-                    .cursor_pointer()
+                    .when(enabled, |this| this.cursor_pointer())
                     .child(
                         div()
                             .relative()
@@ -167,9 +143,11 @@ impl RenderOnce for BottomNav {
                             .text_color(color)
                             .child(item.label),
                     )
-                    .when_some(on_select, |d, on_select| {
-                        d.on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                            on_select(&item_id, window, cx);
+                    .when(enabled, |d| {
+                        d.when_some(on_select, |d, on_select| {
+                            d.on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                                on_select(&item_id, window, cx);
+                            })
                         })
                     })
             }))

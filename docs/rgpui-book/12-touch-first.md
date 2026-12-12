@@ -1,36 +1,52 @@
 # 触摸优先约束
 
-> 面向 Android / iOS 的界面编写规则。桌面端可以只做「鼠标 + 键盘」，移动端必须
-> 额外满足触摸的物理限制：手指比光标粗、没有悬停、没有右键、没有精确像素。
+> 按**窗口尺寸 + 输入形态**自适应的界面编写规则，不是移动端专属。触摸的物理限制
+> （手指比光标粗、没有悬停、没有右键、没有精确像素）在任何尺寸下都可能成立：
+> 触屏笔记本、外接鼠标的平板、缩放后的 WASM 页面都会跨越这些边界。
 > 本文给出一组可执行的最小规则，以及 rgpui 已经内建的兜底行为。
+
+布局分支不要只看 `IS_MOBILE`：窗口宽度用 `rgpui::layout::WindowSizeClass`
+（600 / 840 逻辑像素断点），桌面窄窗口、分屏平板和缩放后的 WASM 页面都会得到
+正确档位。`IS_MOBILE` 只保留给真正与编译目标绑定的能力（系统栏、平台 API）。
 
 ## 1. 判定入口
 
-平台差异不要散落在业务代码里，统一查 `rgpui::mobile`：
+平台差异不要散落在业务代码里，统一查 `rgpui::mobile` 与 `rgpui::layout`：
 
 ```rust
-use rgpui::mobile::{self, IS_MOBILE, HAS_HOVER, MIN_TAP_TARGET, min_tap_target};
+use rgpui::layout::WindowSizeClass;
+use rgpui::mobile::{self, InputModality};
 
-if IS_MOBILE {
-    // 移动端专属布局：抽屉导航、底部操作条、更大的行高
+// 布局档位看窗口宽度（逻辑像素），不看设备类型。
+match WindowSizeClass::from_window(window) {
+    WindowSizeClass::Compact => { /* 底栏 + 单栏 */ }
+    WindowSizeClass::Medium => { /* 图标 rail */ }
+    WindowSizeClass::Expanded => { /* 常驻抽屉 + 限宽内容 */ }
 }
+
+// 命中区看最近一次输入形态；触摸 44pt，鼠标 32pt。
+div().min_h(mobile::touch_target())
 ```
 
-| 项 | 含义 | 桌面 | 移动 |
-|---|---|---|---|
-| `IS_MOBILE` | 编译期常量，当前目标是否 Android / iOS | `false` | `true` |
-| `HAS_HOVER` | 是否存在指针悬停 | `true` | `false` |
-| `MIN_TAP_TARGET` | 最小点击目标边长（逻辑像素） | — | `44.0` |
-| `min_tap_target()` | 同上，`Pixels` 形式，直接喂 `.min_h()` | — | — |
+| 项 | 含义 | 取值 |
+|---|---|---|
+| `WindowSizeClass` | 窗口档位（< 600 / 600–839 / ≥ 840 逻辑像素） | `Compact` / `Medium` / `Expanded` |
+| `InputModality` | 最近一次输入的形态，由窗口事件自动更新 | `Mouse` / `Touch` / `Keyboard` |
+| `last_input_modality()` | 读取当前形态 | 默认 `Mouse` |
+| `prefers_touch_targets()` | 是否按触摸布局：移动端目标恒 `true`，桌面在触摸后也变 `true` | `bool` |
+| `touch_target()` | 命中区边长：触摸 `44.0`，鼠标 `32.0` | `Pixels` |
+| `IS_MOBILE` | 编译期常量，当前目标是否 Android / iOS | 仅用于系统栏 / 平台 API |
+| `HAS_HOVER` | 编译期默认的悬停能力，运行期请用 `last_input_modality().has_hover()` | `bool` |
 
-这些常量都在编译期求值，桌面端不会为移动分支付出任何运行时开销。
+`IS_MOBILE` / `HAS_HOVER` 仍在编译期求值，但**不参与布局分支**：同一个桌面程序
+接了触摸屏也应放宽命中区，同一台平板插上鼠标也应恢复紧凑密度。
 
 ## 2. 最小点击目标 44pt
 
 Material Design 建议 48dp、Apple HIG 建议 44pt，rgpui 取公共下限 **44 逻辑像素**。
 命中区小于它，用户就会觉得「明明点到了却没反应」。
 
-内置组件已按此兜底（仅在 `IS_MOBILE` 时生效，桌面端密度不变）：
+内置组件已按此兜底（`prefers_touch_targets()` 为真时生效，桌面端鼠标形态下密度不变）：
 
 | 组件 | 移动端行为 |
 |---|---|
@@ -46,7 +62,7 @@ div()
     .id("row")
     .flex()
     .items_center()
-    .when(mobile::IS_MOBILE, |this| this.min_h(min_tap_target()))
+    .min_h(mobile::touch_target())
     .on_click(cx.listener(|this, _, _, cx| { /* ... */ }))
 ```
 
