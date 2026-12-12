@@ -290,3 +290,21 @@ jobs:
         # 否则就是"实现了没人调"。存量例外见同目录 allowlist。
         run: python3 .github/scripts/check_platform_calls.py
 
+      - name: Emit verification receipt
+        # 结构化收据：git head / rustc / lock hash / 逐项门禁状态 / unsafe+FFI+asm 计数。
+        # --strict 让 failed / degraded 都不能冒充通过（命令退出 0 也不够）。
+        # 与 agent-audit 只扫 diff 互补：这里真实跑门禁并记录环境指纹。
+        run: |
+          python3 scripts/verify-receipt.py selftest
+          python3 scripts/verify-receipt.py emit --profile full --strict --out receipt.json
+
+      - name: Upload verification receipt
+        # 供 PR 的 base 侧下载后做回归对比（verify-receipt.py compare --base <base> --head receipt.json）。
+        # 不直接在这里做跨 event 的 base/head 对比：CI 事件里没有稳定的 base 收据来源，硬接会脆。
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-receipt
+          path: receipt.json
+          retention-days: 14
+          if-no-files-found: error
+

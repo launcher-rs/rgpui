@@ -64,6 +64,31 @@ python scripts/agent-audit.py --all      # 全仓体检（默认不判失败）
 无界 channel、裸 bool 参数、`dbg!` / `todo!` / `unimplemented!` 残留、单文件 clone 密度。
 它只是启发式：命中要人判断，别为了过脚本把代码写歪；确定性检查仍归 clippy 与编译器。
 
+## 验证收据（verify-receipt）
+
+`scripts/verify-receipt.py` 把「跑过哪些门禁、结果如何、当时什么环境」固化成
+`receipt.json`（本地产物，已 gitignore），并做 base/head 回归阻断：
+
+```bash
+python scripts/verify-receipt.py selftest                    # 逻辑自测，不跑 cargo
+python scripts/verify-receipt.py emit --profile quick        # 秒级：fmt + agent-audit + guards
+python scripts/verify-receipt.py emit --profile full --strict  # 加 clippy + 核心三包测试
+python scripts/verify-receipt.py emit --base old/receipt.json  # 对比，base 已验证项变差即失败
+python scripts/verify-receipt.py compare --base a.json --head b.json
+python scripts/verify-receipt.py check --receipt receipt.json --strict
+```
+
+收据含：git head/分支/脏工作区、rustc/cargo 版本、各 `Cargo.lock` 的 sha256、
+逐项状态（verified / failed / degraded / skipped）、waivers、`unsafe`/FFI/`asm`
+启发式计数。**状态语义严格区分**：`degraded`（退出 0 但覆盖不全，如 agent-audit
+有 warn、输出含降级信号）绝不并入 `verified`，`--strict` 下 failed/degraded 都失败；
+`skipped` 必须写理由。回归规则：base 里 verified 的检查在 head 里变成
+failed / degraded / skipped 或消失即失败——「匹配行消失不等于修好」也适用于门禁本身。
+waiver 只能豁免「新增且写理由」的降级，`scripts/receipt-waivers.json`（JSON 数组，
+`[{"check":"名称","reason":"理由"}]`）持久化，临时豁免用 `--waiver 名称:理由`。
+CI 的 hygiene job 跑 `selftest` + `emit --profile full --strict` 并上传收据供对比；
+跨 event 的 base/head 对比刻意不放在 CI，避免依赖不稳定的 base 收据来源。
+
 ## 锁定口径（开工前先读，别每轮重新推导）
 
 | 事项 | 口径 |
@@ -75,6 +100,7 @@ python scripts/agent-audit.py --all      # 全仓体检（默认不判失败）
 | allow | 必须写具体理由；禁止宽 lint 组（`warnings` / `clippy::all` / `clippy::pedantic`） |
 | 测试范围 | 默认只测改动 crate；只有跨 crate 或合并前才 `--workspace` |
 | 依赖 | CI 用 `--offline`，新增依赖要先确认本地缓存与 CI 都能拉到 |
+| 验证收据 | 改门禁脚本 / 提交前跑 `verify-receipt.py emit --strict`；degraded 不算通过，base 已验证项变差即回归 |
 | 提交 | 版本分支上直接提交推送；合 main 走 PR，等 CI 全绿，别用 `--auto` |
 
 ## Clippy 规则

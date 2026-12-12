@@ -7,6 +7,10 @@ docs/rgpui-docs/target-fresh/
 temp
 stderr.txt
 stdout.txt
+# 验证收据：本地门禁产出，不进版本库
+receipt.json
+__pycache__/
+*.pyc
 .idea
 *.log
 examples/rgpui_story/dist/

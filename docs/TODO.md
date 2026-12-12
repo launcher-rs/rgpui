@@ -90,13 +90,28 @@
 | ID | 事项 | 本地对应 | 优先级 | 状态 |
 |---|---|---|---|---|
 | A1 | 即时反模式扫描（不编译、只看 git 改动）：`scripts/agent-audit.py` 覆盖无理由 `#[allow]` / 宽 lint 组、空话 `SAFETY`、`let _ =` 静默丢错、async 阻塞、锁跨 `.await`、无界 channel、裸 bool 参数、clone 密度、`dbg!` / `todo!` / `unimplemented!` 残留 | `scripts/agent-audit.py` + `AGENTS.md` | P1 | ✅ |
-| A2 | 验证收据：本地门禁产出 `receipt.json`（git head / rustc / lock hash / verified / failed / degraded / skipped / waivers / unsafe+FFI+asm 计数），对比 base/head 回归即失败；degraded 不得冒充通过 | `ci.yml` + 提交前脚本 | P2 | ⬜ |
+| A2 | 验证收据：本地门禁产出 `receipt.json`（git head / rustc / lock hash / verified / failed / degraded / skipped / waivers / unsafe+FFI+asm 计数），对比 base/head 回归即失败；degraded 不得冒充通过 | `scripts/verify-receipt.py` + `ci.yml` + `AGENTS.md` + `scripts/receipt-waivers.json` | P2 | ✅ |
 | A3 | 证据链闭环：稳定 case_id + source_hash 锚定 finding；诊断 JSON 区分事实与推断，必带反证与复现；人工批准 diff；verify 分别看 `case_gone` 与 `audit_rule_cleared`——匹配行消失不等于修好 | AI 工作流约定（`AGENTS.md`） | P2 | ⬜ |
 | A4 | 机器可读的锁定决策：`AGENTS.md` 增「锁定口径」表（版本分支 / clippy 口径 / 格式 / 核心禁 panic / allow 规则 / 测试范围 / 离线依赖），开工直接照表 | `AGENTS.md` | P3 | ✅ |
 | A5 | MCP-first 结构化调用：若引入 CLI，注册 MCP 后让 agent 直接调 `doctor` / `audit` / `investigate` / `gate` / `inspect`，而不是自己拼命令；工具缺失时降级并显式报告 | `~/.workbuddy/mcp.json`（需先确认引入） | P3 | ⬜ |
 | A6 | 工程体检按需接入：`deps` 查重复 crate / 未 pin git 依赖 / offline audit、`timings` 聚合 workspace 慢 crate、`clean` 管 `./target` 膨胀 | CI / 本地脚本 | P3 | ⬜ |
 
 说明：生产代码禁 `unwrap` / `expect` / `panic!`、unsafe 写 `// SAFETY:`、allow 写理由、诚实报告验证结果这几条咱们 `AGENTS.md` 已有，不重复立项；A1 只补 clippy 目前看不见的 agent 行为模式。A5 涉及改 MCP 配置，落地前先确认是否真的引入这个外部 CLI。
+
+#### A2 落地说明
+
+`scripts/verify-receipt.py`（纯标准库，与 `agent-audit.py` 同风格）把真实门禁结果固化为
+`receipt.json`（gitignore 的本地产物）：`emit --profile quick|full` 分别跑
+fmt + agent-audit + guards 与再加 clippy + 核心三包测试；收据含 git head/分支/脏工作区、
+rustc/cargo 版本、各 `Cargo.lock` sha256、逐项状态、`unsafe`/FFI/`asm` 启发式计数。
+状态语义严格区分：`degraded`（退出 0 但覆盖不全，如 agent-audit 有 warn）绝不并入
+`verified`，`--strict` 下 failed/degraded 都失败，`skipped` 必须写理由。
+`emit --base <receipt>` / `compare` 做回归拦截：base 里 verified 的检查在 head 里变成
+failed/degraded/skipped 或消失即失败——「这是一份门禁自身的证据链，匹配行消失不等于修好」。
+waiver 只豁免「base 未豁免、head 新写理由」的降级，持久化在 `scripts/receipt-waivers.json`。
+`selftest` 为不依赖 cargo 的纯逻辑自测（状态语义、回归、waiver、注释清除）。
+CI 的 hygiene job 跑 `selftest` + `emit --profile full --strict` 并把收据上传 artifact，
+供 PR 的 base 侧下载后比对；不在 CI 里做跨 event 的 base/head 对比（事件里没有稳定的 base 收据来源，硬接会脆）。
 
 ### 多端自适应组件（2026-12-12）
 
