@@ -4296,19 +4296,23 @@ mod video_texture {
     //! （自产像素，不是解码器输出；解码线程仍属 TODO S7）。
     //! 用法：cargo run -p showcase --bin media_gallery -- video_texture
 
+    // 公共 import：两个平台分支都要用。Windows-only 的类型 / 常量在下面单独 cfg 导入。
     use rgpui::{
-        App, Bounds, Button, ButtonVariants, Context, IntoElement, ParentElement, Render, Surface,
-        SurfaceProducer, SurfaceSource, Window, WindowBounds, WindowOptions, div, prelude::*, px,
-        rgb, size,
+        App, Bounds, Context, IntoElement, ParentElement, Render, Window, WindowBounds,
+        WindowOptions, div, prelude::*, px, rgb, size,
     };
     use rgpui_platform::application;
 
+    #[cfg(target_os = "windows")]
+    use rgpui::{Button, ButtonVariants, Surface, SurfaceProducer, SurfaceSource};
     #[cfg(target_os = "windows")]
     use rgpui_windows::SharedTextureVideoProducer;
     #[cfg(target_os = "windows")]
     use std::time::Duration;
 
+    #[cfg(target_os = "windows")]
     const WIDTH: u32 = 320;
+    #[cfg(target_os = "windows")]
     const HEIGHT: u32 = 240;
 
     struct VideoTexture {
@@ -4437,6 +4441,8 @@ mod video_texture {
             }
             #[cfg(not(target_os = "windows"))]
             {
+                // 非 Windows 只显示说明，cx 未使用（Windows 分支用于按钮 listener）。
+                let _ = &cx;
                 div()
                     .flex()
                     .flex_col()
@@ -4471,6 +4477,8 @@ mod video_texture {
                 },
                 |_, cx| {
                     cx.new(|cx: &mut Context<VideoTexture>| {
+                        #[cfg(not(target_os = "windows"))]
+                        let _ = &cx; // 非 Windows 无 tick 循环，cx 未使用。
                         #[cfg(target_os = "windows")]
                         {
                             cx.spawn(async move |this, cx| {
