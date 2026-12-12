@@ -156,6 +156,7 @@ AI 生成修复 diff 后**不自动应用、不自动提交**：先展示 diff +
 | 测试范围 | 默认只测改动 crate；只有跨 crate 或合并前才 `--workspace` |
 | 依赖 | CI 用 `--offline`，新增依赖要先确认本地缓存与 CI 都能拉到 |
 | 验证收据 | 改门禁脚本 / 提交前跑 `verify-receipt.py emit --strict`；degraded 不算通过，base 已验证项变差即回归 |
+| 工程体检 | 按需跑 `python scripts/project-health.py deps\|timings\|clean`；deps 只报不阻塞（error 才退出 1），clean 默认只读、清理走 cargo clean；不进 CI |
 | 提交 | 版本分支上直接提交推送；合 main 走 PR，等 CI 全绿，别用 `--auto` |
 
 ## Clippy 规则

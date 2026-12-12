@@ -111,7 +111,7 @@
 | A2 | 验证收据：本地门禁产出 `receipt.json`（git head / rustc / lock hash / verified / failed / degraded / skipped / waivers / unsafe+FFI+asm 计数），对比 base/head 回归即失败；degraded 不得冒充通过 | `scripts/verify-receipt.py` + `ci.yml` + `AGENTS.md` + `scripts/receipt-waivers.json` | P2 | ✅ |
 | A3 | 证据链闭环：稳定 case_id + source_hash 锚定 finding；诊断 JSON 区分事实与推断，必带反证与复现；人工批准 diff；verify 分别看 `case_gone` 与 `audit_rule_cleared`——匹配行消失不等于修好 | `AGENTS.md` + `scripts/diagnosis-template.json` | P2 | ✅ |
 | A4 | 机器可读的锁定决策：`AGENTS.md` 增「锁定口径」表（版本分支 / clippy 口径 / 格式 / 核心禁 panic / allow 规则 / 测试范围 / 离线依赖），开工直接照表 | `AGENTS.md` | P3 | ✅ |
-| A6 | 工程体检按需接入：`deps` 查重复 crate / 未 pin git 依赖 / offline audit、`timings` 聚合 workspace 慢 crate、`clean` 管 `./target` 膨胀 | CI / 本地脚本 | P3 | ⬜ |
+| A6 | 工程体检按需接入：`deps` 查重复 crate / 未 pin git 依赖 / offline audit、`timings` 聚合 workspace 慢 crate、`clean` 管 `./target` 膨胀 | `scripts/project-health.py` | P3 | ✅ |
 
 说明：生产代码禁 `unwrap` / `expect` / `panic!`、unsafe 写 `// SAFETY:`、allow 写理由、诚实报告验证结果这几条咱们 `AGENTS.md` 已有，不重复立项；A1 只补 clippy 目前看不见的 agent 行为模式。
 
@@ -146,6 +146,24 @@ CI 的 hygiene job 跑 `selftest` + `emit --profile quick --strict` 并把收据
 ④ verify 分开报 `audit_rule_cleared`（锚点仍在、原样覆盖下规则不再命中）与
 `case_gone`（锚点/匹配行消失——不等于修好，须重新锚定），后者不计入修复通过数。
 与 A2 收据「检查消失不等于修好」同一哲学；纯文档项，不引入脚本/CI 依赖，避免 A2 那类环境脆弱性。
+
+#### A6 落地说明
+
+`scripts/project-health.py`（纯标准库，与 A1/A2 同风格，按需手动跑）：
+- `deps`：用 `tomllib` 扫根 + 全部 workspace members 的 manifest，查① 未 pin 的 git 依赖
+  （须 `rev`/`tag`，`branch` 不算）、② 绕过 `workspace.dependencies` 写死版本/来源、
+  ③ 同一 crate 的版本漂移；再用 `cargo metadata --offline --locked --no-deps` 验证锁文件
+  可离线解析，并核对 `Cargo.lock` 里 git 源 pin 到 40 位 commit。error 退出 1，warning 只提示，
+  `--strict` 让任何 finding 都退出 1。当前仓库 0 error / 12 warning（CLI 与几个示例写死版本）。
+- `timings`：聚合 `cargo build --timings` 的 `cargo-timing-*.json`，同名 crate 累加耗时排序，
+  定位慢 crate；无数据时提示先生成。
+- `clean`：只读报告 `./target` 各构建目录占用；真正清理须显式 `--apply`，且一律走
+  `cargo clean`（`--package` / `--profile` / `--all`）或只删旧计时 JSON（保留最新一份），
+  不直接递归删目录。
+- `selftest`：不读仓库、不跑 cargo 的纯逻辑自测。
+
+刻意不进 CI：A6 是「按需体检」，git 依赖/版本漂移是人工判断项，塞进 hygiene job 只会重蹈
+A2 初版 full profile 那种环境脆弱性；需要时本地跑一次即可。
 
 ### 多端自适应组件（2026-12-12）
 
