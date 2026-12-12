@@ -5399,6 +5399,20 @@ impl Window {
         Ok(())
     }
 
+    /// 在绘制阶段借出窗口自己的底层渲染设备。
+    ///
+    /// 设备以类型擦除的 `&mut dyn Any` 交给回调，平台 crate 会导出具体的可
+    /// downcast 句柄类型（Windows 为 `rgpui_windows::WindowsRenderDevice`）。
+    /// 供外部渲染器复用同一 GPU 设备创建纹理，免去共享句柄的跨设备拷贝。
+    ///
+    /// 只能作为元素绘制阶段的一部分调用。当前平台无真实渲染设备 / 设备忙或丢失时
+    /// 返回 `Err`，调用方须据此降级（显示占位图或沿用上一帧），不要 panic。
+    /// 回调不认识的类型应直接忽略并返回 `Ok(())`。
+    pub fn with_render_device(&mut self, callback: &mut dyn FnMut(&mut dyn Any)) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        self.platform_window.with_render_device(callback)
+    }
+
     /// 在当前 z-index 将外部表面绘制到下一帧的场景中。
     ///
     /// 此方法只能作为元素绘制的绘制阶段的一部分调用。句柄按平台不同

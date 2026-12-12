@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     num::NonZeroIsize,
     path::PathBuf,
@@ -1180,6 +1181,19 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+    }
+
+    fn with_render_device(&self, callback: &mut dyn FnMut(&mut dyn Any)) -> Result<()> {
+        // 绘制阶段渲染器可能已被 borrow（例如回调里再次触发借出），用 try_borrow
+        // 把「设备忙」转成可恢复错误，而不是 panic。
+        let renderer = self
+            .state
+            .renderer
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("D3D11 渲染设备当前忙"))?;
+        let mut handle = renderer.borrowed_render_device()?;
+        callback(&mut handle as &mut dyn Any);
+        Ok(())
     }
 
     #[cfg(feature = "test-support")]

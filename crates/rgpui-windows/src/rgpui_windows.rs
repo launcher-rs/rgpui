@@ -27,6 +27,7 @@ mod native_menu;
 mod notifications;
 mod platform;
 mod power;
+mod render_device;
 mod shared_texture_producer;
 mod system_info;
 mod system_settings;
@@ -62,6 +63,10 @@ pub(crate) use wrapper::*;
 
 /// Windows 平台实现，实现了 RGPUI 的 `Platform` trait
 pub use platform::WindowsPlatform;
+
+/// paint 阶段从窗口借出的 D3D11 设备句柄（见 TODO S2）。
+/// 用 `downcast_mut::<WindowsRenderDevice>()` 从 `Window::with_render_device` 的回调里取得。
+pub use render_device::WindowsRenderDevice;
 
 /// 真实视频纹理生产者：把 DXGI 共享纹理交给 `SurfaceProducer` seam（见 TODO S3）。
 pub use shared_texture_producer::SharedTextureVideoProducer;

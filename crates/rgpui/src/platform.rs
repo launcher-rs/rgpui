@@ -82,6 +82,7 @@ use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
+    any::Any,
     fmt::{self, Debug},
     ops::Range,
     path::{Path, PathBuf},
@@ -1317,6 +1318,20 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     /// 将渲染场景提交到窗口进行绘制。
     fn draw(&self, scene: &Scene);
+
+    /// 在绘制阶段把底层渲染设备借给调用方（类型擦除为 `&mut dyn Any`）。
+    ///
+    /// 供外部渲染器（如 3D 视口、视频解码器）复用窗口自己的 GPU 设备，
+    /// 免去共享纹理句柄的跨设备拷贝。对象类型由平台定义并在对应平台 crate 导出，
+    /// 调用方 `downcast_mut::<T>()` 取用；不认识该类型的平台什么也不做并返回 `Ok(())`。
+    ///
+    /// 默认实现返回可恢复错误：离屏 / 测试平台没有真实渲染设备，调用方应把
+    /// `Err` 当作「本平台不支持借设备」正常降级，绝不能因此 panic（见 TODO S2）。
+    /// 各平台实现须保证：设备忙 / 已丢失时也返回 `Err`，不 panic。
+    fn with_render_device(&self, _callback: &mut dyn FnMut(&mut dyn Any)) -> Result<()> {
+        Err(anyhow::anyhow!("当前平台无可借出的渲染设备"))
+    }
+
     /// 通知平台当前帧已完成渲染。
     fn completed_frame(&self) {}
     /// 返回精灵图集（用于图标、表情符号等位图渲染）。

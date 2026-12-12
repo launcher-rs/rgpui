@@ -702,6 +702,21 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
+    /// 借出底层 D3D11 设备与即时上下文（类型擦除后交给外部渲染器）。
+    ///
+    /// `devices` 为 `None` 表示设备丢失或尚未初始化，返回可恢复错误；不 panic。
+    /// COM 引用计数 clone 由调用方持有，窗口关闭后依然有效。
+    pub(crate) fn borrowed_render_device(&self) -> Result<WindowsRenderDevice> {
+        let devices = self
+            .devices
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("D3D11 设备不可用（设备丢失或尚未初始化）"))?;
+        Ok(WindowsRenderDevice {
+            device: devices.device.clone(),
+            device_context: devices.device_context.clone(),
+        })
+    }
+
     fn pre_draw(&self, clear_color: &[f32; 4], quad_count: usize) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
