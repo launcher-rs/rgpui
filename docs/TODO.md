@@ -112,6 +112,23 @@
 
 仍未接的 ① D3D12 fence ② 同设备快路径 ③ Linux dma-buf 是代码缺口（非验证缺口），S3 整体保持 🚧。
 
+2026-12-14 落地 ② 同设备快路径（C18，A3 诊断 `scripts/diagnosis-same-device-texture-fastpath.json`）：
+当生产者用 S2 借到的窗口设备在同一 D3D11 设备上建纹理时，不必再绕 legacy 共享句柄 +
+`OpenSharedResource`。`SharedTextureFrame` 加 `local_texture` 标志（保持 `Clone/Copy/Hash`）：
+- `new()` 保持 legacy 语义不变（`handle` = DXGI shared handle），向后兼容；
+- `new_local_texture(ptr, ...)` 标记 `handle` 为 `ID3D11Texture2D` 的 IUnknown 指针，由生产者在
+  paint 期借设备创建并持有 COM 引用；`import_surface` 见标志后用 `from_raw_borrowed` 借出、立即
+  `clone` 成强引用再建 SRV，省掉跨设备导入往返。
+
+验证：`same_device_texture_fastpath_draws_red`（WARP）用一张**不带 MISC_SHARED** 的普通同设备
+纹理标为 local，走 `draw_surfaces` 读回不透明红——强反证：若仍走 `OpenSharedResource`，非共享纹理
+导入必然失败读回黑，测试即失败。`shared_texture_frame_local_flag_is_explicit` 纯逻辑断言 `new()`
+默认 legacy、`new_local_texture()` 才置位、`with_fence` 保留标志。既有
+`shared_texture_surface_imports_and_draws`（legacy 路径）必须继续通过，验证向后兼容。
+边界：raw 指针有效性无法在渲染侧鉴别，生产者把跨设备/已释放纹理误标 local 属 unsafe 契约违约，
+由 `new_local_texture` 文档约定；null 指针仍被 `handle==0` 检查挡住安全跳过。S3 的 ① D3D12 fence
+与 ③ Linux dma-buf 仍是代码缺口，S3 整体保持 🚧。
+
 ##### 真实生产者落地（2026-12-12，`rgpui-windows`）
 
 `shared_texture_producer.rs` 的 `SharedTextureVideoProducer` 是 `SurfaceProducer` 的**首个真实实现者**
@@ -140,8 +157,11 @@ panic），导出可 downcast 的 `WindowsRenderDevice { device, device_context 
 `wrong_type_downcast_returns_none` 证明类型不匹配时安全返回 `None`。
 
 仍未接：macOS `MTLDevice` / Linux wgpu device / Web / Android 走默认 `Err`（编译自然通过，
-无需改动）；真正的「同设备快路径」——外部渲染器用借到的设备直接产出纹理、渲染器本帧
-直接采样而不绕 `OpenSharedResource`——属于 S3 第②项，需真机 GPU 验证。故 S2 整体保持 🚧。
+无需改动）。2026-12-14：S3 第②项「同设备快路径」的**渲染侧**已落地（见 S3 段落 C18：
+`SharedTextureFrame::new_local_texture` + `import_surface` 跳过 `OpenSharedResource`），S2 借设备机制
+正是它的前提。仍未接的是**生产者侧**：让 `SurfaceProducer` 真的用借到的窗口设备产出纹理
+（现有 `SharedTextureVideoProducer` 仍用独立设备 + 共享句柄），以及 macOS/Linux/Web/Android 的
+设备借出实现。故 S2 整体保持 🚧。
 
 #### S5 设备身份与枚举（2026-12-12，🚧）
 

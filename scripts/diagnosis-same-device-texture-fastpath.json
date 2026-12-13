@@ -1,0 +1,50 @@
+{
+  "case_id": "same-device-texture-fastpath-2026-12-14",
+  "source_hash": "3af667411f82353faed8e166813e77b5ea68785f9989d328ba7e3421c09f49d4",
+  "anchor": {
+    "path": "crates/rgpui-windows/src/directx_renderer.rs",
+    "symbol": "BatchRenderer::import_surface（当前无条件 OpenSharedResource 的分支）",
+    "note": "整文件 sha256；行号会漂移，以 source_hash 为准。辅助锚点 surface/mod.rs 的 SharedTextureFrame = 5ddb12c4a7a3951bf337389ba6ab70ed579e396d3119d7b02bc7ac569f0ad9cc"
+  },
+  "facts": [
+    {
+      "observation": "Windows 上 SurfaceSource 只有 SharedTexture 一个变体，SharedTextureFrame 只携带 legacy DXGI shared handle（isize）+ size + format + fence_value",
+      "evidence": "crates/rgpui/src/elements/surface/mod.rs:88-116 SharedTextureFrame 定义；:123-133 SurfaceSource 枚举 Windows 仅 SharedTexture 变体"
+    },
+    {
+      "observation": "import_surface 对每个 surface 无条件调用 ID3D11Device::OpenSharedResource(handle) 导入纹理，再建 SRV；没有『纹理已在渲染器设备上』的分支",
+      "evidence": "crates/rgpui-windows/src/directx_renderer.rs:562-570 无条件 OpenSharedResource(HANDLE(frame.handle...))"
+    },
+    {
+      "observation": "S2 已提供 Window::with_render_device 借出 WindowsRenderDevice{device, device_context}，外部渲染器可 downcast 后复用窗口设备建纹理",
+      "evidence": "crates/rgpui/src/window.rs:5420 with_render_device 转发；crates/rgpui-windows/src/render_device.rs:14-19 WindowsRenderDevice；:32-74 borrowed_handle_downcasts_and_device_is_usable 单测"
+    },
+    {
+      "observation": "SharedTextureVideoProducer 使用独立 WARP 设备生产纹理，经 CPU staging 写像素 + GetSharedHandle 导出，渲染器再 OpenSharedResource 导入",
+      "evidence": "crates/rgpui-windows/src/shared_texture_producer.rs:5 模块文档；:198-214 next_frame"
+    }
+  ],
+  "inferences": [
+    {
+      "judgment": "当生产者用借到的窗口设备（S2）在同一 D3D11 设备上建纹理时，走 legacy shared handle + OpenSharedResource 是多余的一跳：同设备纹理可直接建 SRV 采样，省掉共享句柄往返与设备间同步",
+      "from_facts": [0, 1, 2],
+      "confidence": "high"
+    },
+    {
+      "judgment": "要支持快路径又保持 core crate 不依赖 D3D11 类型，最简做法是在 SharedTextureFrame 加一个 bool 标志：true 时 handle 解释为 ID3D11Texture2D 的 IUnknown 指针，由生产者持有 COM 引用保证渲染期有效；false 时保持 legacy shared handle 语义不变（向后兼容）",
+      "from_facts": [0, 3],
+      "confidence": "high"
+    }
+  ],
+  "falsifier": "若 local 路径读回的像素与写入值不一致，则『同设备可直接采样』结论被推翻，测试必须失败。null 指针（handle=0）必须被现有 handle==0 检查挡住，安全跳过、不 panic。把另一台设备创建的有效纹理误标为 local 属于生产者契约违约（unsafe），不作为反证用例——raw 指针有效性无法在渲染侧鉴别，契约见 new_local_texture 文档。反向：若 legacy 路径（local=false）因本次改动读回失败，则向后兼容被破坏。",
+  "reproduction": "1) cargo test -p rgpui-windows --lib same_device_texture --offline -- --nocapture：用不带 MISC_SHARED 的同设备纹理→new_local_texture→draw_surfaces→离屏读回断言红（若仍走 OpenSharedResource 则读回黑，测试失败）；2) cargo test -p rgpui-windows --lib shared_texture_frame_local_flag --offline：断言 new() 默认 legacy、new_local_texture() 才置位、with_fence 保留标志；3) cargo test -p rgpui-windows --lib shared_texture_surface_imports_and_draws 保证 legacy 路径仍通过。",
+  "status": "fixed",
+  "_status_values": ["open", "fixed", "wontfix"],
+  "verify": {
+    "_note": "第 4 步 verify：case_gone 与 audit_rule_cleared 分开判，前者不得计入修复通过",
+    "audit_rule_cleared": true,
+    "case_gone": false,
+    "reanchored": true,
+    "evidence": "锚点文件仍在且合法改写：directx_renderer.rs 修复后 sha256=62f46574f52d6f0e969e39c917f4e33cd848c0cc65300b110139b2ef0797d2f3（原 3af66741...），块内确认含 if frame.is_local_texture() 分支；surface/mod.rs 修复后 sha256=cf95613141d328c9f5a60e4e56f7e875e737c48c79e982b12f575dccb8409f76，含 new_local_texture。正向：same_device_texture_fastpath_draws_red 1 passed（WARP 真执行，读回 [255,0,0,255]）；shared_texture_frame_local_flag_is_explicit 1 passed；legacy shared_texture_surface_imports_and_draws 1 passed。反证：把 local 分支临时改回无条件 OpenSharedResource 后，同设备用例 FAILED，读回 [0,0,0,255]，随后已还原。"
+  }
+}

@@ -94,18 +94,41 @@ pub struct SharedTextureFrame {
     pub format: u32,
     /// 显式同步的 fence 值：渲染前等待 `fence >= fence_value` 再采样。
     pub fence_value: u64,
+    /// `handle` 的解释方式：false = legacy DXGI 共享句柄（跨设备导入）；
+    /// true = 纹理已在渲染器设备上，`handle` 是 `ID3D11Texture2D` 的
+    /// IUnknown 指针（走同设备快路径，省掉 `OpenSharedResource`）。
+    pub local_texture: bool,
 }
 
 #[cfg(target_os = "windows")]
 impl SharedTextureFrame {
-    /// 构造一帧描述；`handle` 由生产者保证在 release 前有效。
+    /// 构造一帧跨设备共享纹理描述；`handle` 由生产者保证在 release 前有效。
     pub fn new(handle: isize, size: Size<DevicePixels>, format: u32) -> Self {
         Self {
             handle,
             size,
             format,
             fence_value: 0,
+            local_texture: false,
         }
+    }
+
+    /// 构造一帧同设备纹理：`handle` 是 `ID3D11Texture2D` 的 IUnknown 指针
+    /// （`as_raw()` 的数值），纹理必须用渲染器的设备创建、且生产者持有 COM
+    /// 引用保证渲染期有效。渲染器会跳过 `OpenSharedResource` 直接建 SRV。
+    pub fn new_local_texture(texture_ptr: isize, size: Size<DevicePixels>, format: u32) -> Self {
+        Self {
+            handle: texture_ptr,
+            size,
+            format,
+            fence_value: 0,
+            local_texture: true,
+        }
+    }
+
+    /// 这帧是否走同设备快路径（`handle` 为 IUnknown 指针而非共享句柄）。
+    pub fn is_local_texture(&self) -> bool {
+        self.local_texture
     }
 
     /// 加上显式同步的 fence 值。
