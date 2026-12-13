@@ -35,6 +35,7 @@ use rgpui::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs,
     io::Read,
@@ -1021,10 +1022,21 @@ pub fn run(registry: &SceneRegistry, options: &RunOptions) -> Result<(RunOutput,
     // Windows 的 `current_platform(true)` 刻意不初始化 DirectWrite，文字会整段消失；
     // 用 wgpu 自带的 CosmicTextSystem 读系统字体，保证无头截图里文字可见。
     let text_system = Arc::new(rgpui_wgpu::CosmicTextSystem::new("fallback"));
+    // 渲染器初始化失败必须带根因暴露。原先这里的 `.ok()` 把错误吞成 `None`，
+    // 无可用 GPU / 驱动缺失时最终只报泛泛的 "no HeadlessRenderer configured"，
+    // 掩盖真正原因——与 A2 收据 / S10「失败不得伪装成通过」的口径冲突。
+    let renderer = WgpuHeadlessRenderer::new(device_size).map_err(|err| {
+        anyhow!(
+            "无法初始化无头 GPU 渲染器：{err}；请确认本机有可用 GPU 或软件适配器（llvmpipe / WARP）"
+        )
+    })?;
+    // scene 工具只打开一个窗口，渲染器工厂只会被调用一次；`take()` 交出这唯一的实例，
+    // 避免重复建设备，也让「工厂拿不到渲染器」成为不可能发生的状态。
+    let renderer = RefCell::new(Some(
+        Box::new(renderer) as Box<dyn rgpui::PlatformHeadlessRenderer>
+    ));
     let mut cx = HeadlessAppContext::with_platform(text_system, Arc::new(()), move || {
-        WgpuHeadlessRenderer::new(device_size)
-            .ok()
-            .map(|renderer| Box::new(renderer) as Box<dyn rgpui::PlatformHeadlessRenderer>)
+        renderer.borrow_mut().take()
     });
 
     let handle: AnyWindowHandle = cx
