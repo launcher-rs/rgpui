@@ -272,6 +272,7 @@ A2 初版 full profile 那种环境脆弱性；需要时本地跑一次即可。
 | C14 | `request_attention`（X11 urgency / Windows flash / macOS bounce） | Platform trait + 三端实现 | P3 | ✅ |
 | C15 | 组件缺口：Stepper / LiveRegion / 通用 Settings / Speech / TouchSelection | `crates/rgpui/src/` | P3 | ✅（全部落地） |
 | C16 | 组件候选：controlled Sortable / 音频组件 / Blocks 区块组合 | 组件库 | P3 | ✅（controlled Sortable / LevelMeter / Knob / Fader / Mixer / Blocks 全部落地） |
+| C17 | Windows 子进程树清理 parity：`Child` 用 Job Object 替代进程组 | `crates/rgpui/src/util/process.rs` | P2 | ✅（Job Object + KILL_ON_JOB_CLOSE + 两条 Win32 单测，见下） |
 
 说明：
 
@@ -379,6 +380,21 @@ A2 初版 full profile 那种环境脆弱性；需要时本地跑一次即可。
   `cargo run -p showcase --bin media_gallery -- input_console`（语音按钮的聆听态切换 +
   拖动文本手柄改选区 + 浮动菜单动作）。
   C16 候选至此全部落地。
+- C17：`util::process::Child` 的类型文档承诺「所有子进程在进程终止时被杀死」，但只有
+  Unix 分支兑现（spawn 时 `setsid` 建新会话、kill 时 `killpg(SIGKILL)`），Windows 分支的
+  `spawn` / `kill` 各留一条 `TODO(windows)`，只调 `process.kill()`——直接子进程被杀、
+  孙进程残留（CLI 另写的 `taskkill /F /T` 印证此为真实痛点）。本轮用 Windows Job Object
+  补齐 parity：`CreateJobObjectW` + `SetInformationJobObject(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)`
+  + `OpenProcess(PROCESS_SET_QUOTA|PROCESS_TERMINATE)` + `AssignProcessToJobObject`，作业句柄用
+  `OwnedHandle` RAII 持有，`kill` 用 `TerminateJobObject` 终止整棵树（含孙进程），`into_inner`
+  交出所有权前先清 KILL_ON_JOB_CLOSE 避免误杀已交出的进程；错误全部走可恢复 `Result`，核心
+  crate 无 `unwrap` / `expect`。两条 Win32 单测：`windows_spawn_assigns_process_to_job_object`
+  验证直接子进程进入作业、`windows_kill_terminates_every_process_in_job` 枚举作业内 PID 逐个
+  确认 kill 后全部退出。反证：临时把 `kill` 改回只调 `process.kill()`，后一条测试如期失败
+  （孙进程 PID 仍存活），证明测试非假通过；修复后两条均通过。workspaces 的 windows feature
+  白名单加 `Win32_System_JobObjects`。诊断 JSON 见 `scripts/diagnosis-win-child-tree-kill.json`。
+  边界：spawn 与 assign 之间有数微秒窗口，窗口内派生的极短命孙进程可能不在作业内；对长驻
+  服务进程不影响（派生即继承作业）。
 
 本轮验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
 `cargo test -p rgpui --lib window::tests`、`cargo test -p rgpui --lib components::stepper`、`cargo test -p rgpui --lib components::live_region`、

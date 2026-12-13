@@ -1,0 +1,60 @@
+{
+  "case_id": "win-child-tree-kill-2026-12-13",
+  "source_hash": "256dc4c169e5cad0f192ac544e35e21a28af355737973609c4f09f5afba5f455",
+  "anchor": {
+    "path": "crates/rgpui/src/util/process.rs",
+    "symbol": "Child::spawn / Child::kill 的 #[cfg(windows)] 分支",
+    "note": "锚点为整文件源码 sha256（2467 bytes）；行号会漂移，以 source_hash 为准"
+  },
+  "facts": [
+    {
+      "observation": "util::process::Child 的类型文档承诺「通过使用进程组确保所有子进程在进程终止时被杀死」。",
+      "evidence": "crates/rgpui/src/util/process.rs:4-5 文档注释原文"
+    },
+    {
+      "observation": "Unix 分支 spawn 调用 set_pre_exec_to_start_new_session（setsid），kill 调用 killpg(SIGKILL)，两级清理到位。",
+      "evidence": "process.rs:25-46 与 :77-84；util/mod.rs:502-517 的 pre_exec setsid"
+    },
+    {
+      "observation": "Windows 分支 spawn 与 kill 各有一条 TODO(windows)，kill 只调用 self.process.kill()，无任何进程组/作业对象机制。",
+      "evidence": "process.rs:48-71（TODO 在 :55）与 :86-91（TODO 在 :88）"
+    },
+    {
+      "observation": "CLI 侧为同类问题另写了一套 taskkill /F /T，注释明确指出 adb server 是孙进程、/T 才是关键。",
+      "evidence": "crates/rgpui-cli/src/proc.rs:113-129 kill_tree 及注释"
+    },
+    {
+      "observation": "windows crate 0.62 提供 CreateJobObjectW / SetInformationJobObject(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) / AssignProcessToJobObject / TerminateJobObject，且带 ExtendedLimitInformation 结构体。",
+      "evidence": "~/.cargo/registry/.../windows-0.62.2/src/Windows/Win32/System/JobObjects/mod.rs:18,73,2,83,192"
+    }
+  ],
+  "inferences": [
+    {
+      "judgment": "Windows 上 Child::kill 只杀直接子进程，孙进程（如被启动程序再派生的 adb server）会残留，与类型文档承诺的「整个进程组终止」不一致——这是跨平台 parity 缺口，不是设计选择。",
+      "from_facts": [0, 1, 2, 3],
+      "confidence": "high"
+    },
+    {
+      "judgment": "用 Job Object + KILL_ON_JOB_CLOSE 是 Windows 上与 Unix 进程组等价的标准机制；子进程 handle 用 OpenProcess(PROCESS_SET_QUOTA|PROCESS_TERMINATE) 获取后 AssignProcessToJobObject 加入。",
+      "from_facts": [4],
+      "confidence": "high"
+    },
+    {
+      "judgment": "Job Object 句柄须做到 RAII：在 spawn 成功后创建并 assign；kill 先 TerminateJobObject 再回退到 process.kill()，保证孙进程一并终止。错误全部返回可恢复 Result，核心 crate 不 panic。",
+      "from_facts": [2, 4],
+      "confidence": "high"
+    }
+  ],
+  "falsifier": "以下任一观察推翻结论：① Windows Job Object API 在本仓库 windows 0.62 feature 白名单下不可编译；② 单测证明 TerminateJobObject 后孙进程仍存活且未收到终止；③ 发现 Child 在 Windows 上另有未计入的进程组清理路径。",
+  "reproduction": "环境：Windows，本机已装 Rust。修复前复现缺口：cargo test -p rgpui --lib util::process::tests::windows_job_object_kills_descendant_process -- --nocapture（新增用例），旧实现仅有 process.kill()，孙进程 PID 在 kill 后仍可 OpenProcess 成功即为缺口。修复后同命令应通过：孙进程在 kill 后无法再 OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) 或 GetExitCodeProcess 返回非 STILL_ACTIVE。",
+  "status": "fixed",
+  "_status_values": ["open", "fixed", "wontfix"],
+  "verify": {
+    "_note": "第 4 步 verify：case_gone 与 audit_rule_cleared 分开判；合法改写后重锚定 hash",
+    "audit_rule_cleared": true,
+    "case_gone": false,
+    "reanchored": true,
+    "new_source_hash": "d829e3f5cd621c37a06f8b1768ecfa552543976a697b91379d47b9de16ec18df",
+    "evidence": "修复后两条单测均通过（windows_spawn_assigns_process_to_job_object / windows_kill_terminates_every_process_in_job，本机 Win32 真执行非 SKIP）；反证：临时把 kill 改回只调 process.kill() 后，后一条测试失败并显示孙进程 PID 19588 仍存活，证明缺口真实且测试非假通过。旧锚点 TODO(windows) 随合法改写消失（case_gone=false 不计入修复数），新块含 TerminateJobObject/AssignProcessToJobObject 已重锚定。agent-audit 0 error/0 warn，guards 9/9，cargo check --all-targets 通过。"
+  }
+}
