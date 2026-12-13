@@ -143,6 +143,8 @@ impl MetalRenderer {
     /// Metal 没有软件模拟器，driver 字段用固定标识（无 wgpu 那样的驱动字符串）。
     pub fn gpu_specs(&self) -> rgpui::GpuSpecs {
         rgpui::GpuSpecs {
+            // Metal 侧稳定设备身份（GPU registry ID）尚未接入 TODO S5，保持 Unknown。
+            device_id: Default::default(),
             is_software_emulated: false,
             device_name: self.device.name().to_owned(),
             driver_name: "Metal".to_owned(),

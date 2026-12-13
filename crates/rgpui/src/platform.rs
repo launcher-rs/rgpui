@@ -56,8 +56,8 @@ pub use crate::scheduler::RunnableMeta;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Font, FontId, FontMetrics, FontRun,
-    ForegroundExecutor, GlyphId, GpuSpecs, Hsla, ImageSource, Keymap, LineLayout, Pixels,
-    PlatformInput, Point, Priority, RenderGlyphParams, RenderImage, RenderImageParams,
+    ForegroundExecutor, GlyphId, GpuDeviceInfo, GpuSpecs, Hsla, ImageSource, Keymap, LineLayout,
+    Pixels, PlatformInput, Point, Priority, RenderGlyphParams, RenderImage, RenderImageParams,
     RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer,
     SystemWindowTab, Task, Window, WindowControlArea, hash, point, px, size,
 };
@@ -369,6 +369,16 @@ pub trait Platform: 'static {
             )))
             .ok();
         sources_rx
+    }
+
+    /// 枚举本机可渲染的物理 GPU 摘要，供建窗前的能力谓词筛选（见 TODO S5）。
+    ///
+    /// 只返回身份与软件标记，不含名字 / 显存等需要重查询的字段；调用方据此
+    /// 选择目标 GPU，选定后再查询能力。默认返回空列表：离屏 / 测试 / 尚未接入
+    /// 的平台没有可枚举的真实 GPU，调用方应把空列表当作「无候选、用默认设备」。
+    /// 顺序不保证稳定，调用方应按 [`crate::GpuDeviceId`] 而非下标匹配。
+    fn available_gpus(&self) -> Vec<GpuDeviceInfo> {
+        Vec::new()
     }
 
     /// 根据窗口参数创建平台原生窗口，返回 `PlatformWindow` 实例。

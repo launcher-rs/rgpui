@@ -1128,7 +1128,13 @@ impl DirectXRenderer {
         .context("Failed to get gpu driver info")
         .log_err()
         .unwrap_or("Unknown Driver".to_string());
+        // 稳定身份取 DXGI LUID，不用设备名字（同名 OEM 卡 / 改名都会让名字失准）。
+        let adapter_luid = desc.AdapterLuid;
         Ok(GpuSpecs {
+            device_id: GpuDeviceId::WindowsLuid {
+                low: adapter_luid.LowPart,
+                high: adapter_luid.HighPart,
+            },
             is_software_emulated,
             device_name,
             driver_name,

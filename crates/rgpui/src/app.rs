@@ -1486,6 +1486,14 @@ impl App {
             .cloned()
     }
 
+    /// 枚举当前系统可用的物理 GPU，供建窗前按能力选卡。
+    ///
+    /// 顺序不保证稳定，调用方应按 [`crate::GpuDeviceId`] 而非下标匹配。
+    /// 离屏 / 测试平台返回空列表，调用方据此走软件渲染降级。
+    pub fn available_gpus(&self) -> Vec<crate::GpuDeviceInfo> {
+        self.platform.available_gpus()
+    }
+
     /// 返回系统当前的热状态。
     pub fn thermal_state(&self) -> ThermalState {
         self.platform.thermal_state()

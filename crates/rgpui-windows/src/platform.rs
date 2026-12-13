@@ -486,6 +486,10 @@ impl Platform for WindowsPlatform {
         ThermalState::Nominal
     }
 
+    fn available_gpus(&self) -> Vec<GpuDeviceInfo> {
+        enumerate_gpus()
+    }
+
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         on_finish_launching();
         if !self.headless {

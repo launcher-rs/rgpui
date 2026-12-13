@@ -72,7 +72,7 @@
 | S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` + `rgpui-windows` | P0 | 🚧（核心 + Windows D3D11 已落地，见下） |
 | S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | 🚧（Windows 导入已接，见下） |
 | S4 | 帧生命周期契约：`SurfaceFramePool` 3 槽 ring + 一帧提前量 + 生成号防误放 + 250ms 超时兜底 + `stats().timed_out` 观测；未呈现帧同样走 `release` | `elements/surface/frame_pool.rs` | P0 | ✅ |
-| S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `platform.rs` + 三端 | P1 | ⬜ |
+| S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `platform.rs` + 三端 | P1 | 🚧（稳定身份 + 枚举已落地，见下） |
 | S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 沿用上一帧）+ `StaticSurfaceProducer`；`Player` 播放器与 transport 仍未做 | `elements/surface/producer.rs` | P2 | ✅ |
 | S7 | 播放节拍：`PlaybackClock` 按墙钟推进、不可见不出帧、暂停后重新对齐不补播、seek 合并、迟到帧计数；专用解码线程与帧通道仍待接真实解码器 | `elements/surface/playback.rs` | P2 | ✅ |
 | S8 | 外部视口输入网关：`SurfaceInputMapper` 窗口坐标 → 表面局部物理像素、越界拖拽保留原始坐标、`click_count` 透传、行/页滚轮归一为像素 | `elements/surface/input.rs` | P2 | ✅ |
@@ -129,7 +129,23 @@ panic），导出可 downcast 的 `WindowsRenderDevice { device, device_context 
 无需改动）；真正的「同设备快路径」——外部渲染器用借到的设备直接产出纹理、渲染器本帧
 直接采样而不绕 `OpenSharedResource`——属于 S3 第②项，需真机 GPU 验证。故 S2 整体保持 🚧。
 
-剩余 S5（选卡）、S9（headless）、S10（GPU 测试门控）同属平台侧，留到能跑真机时接。
+#### S5 设备身份与枚举（2026-12-12，🚧）
+
+核心定义 `GpuDeviceId`（Windows LUID `(low, high)` / Linux DRM render node `(major, minor)` / `Unknown`），
+刻意**不含名字**——同名 OEM 卡、驱动改名、多语言都会让名字失准。`GpuDeviceInfo` 只带身份 +
+`is_software_emulated`（建窗前能力谓词的廉价字段），`GpuSpecs.device_id` 记录窗口实际用的卡身份。
+`Platform::available_gpus()` 默认返回空列表：离屏 / 测试 / 未接入平台按「无候选、用默认设备」降级。
+
+Windows：`enumerate_gpus()` 用 `DXGI_ADAPTER_DESC1::AdapterLuid` 取身份、`DXGI_ADAPTER_FLAG_SOFTWARE`
+取软件标记；`WindowsPlatform::available_gpus()` 转发，`GpuSpecs.device_id` 填真实 LUID。
+验证：`enumerated_gpu_ids_are_stable_and_known` 断言两次枚举身份与软件标记完全一致（强反证：用名字 /
+不稳定值会失败），`software_adapters_are_marked` 断言 WARP 被标记为 software。
+
+仍未接：真正的「建窗前能力谓词选卡」——应用给出谓词、框架按 `GpuDeviceId` 选卡建窗、能力查询后置——
+需要多 GPU 真机验证；Linux render node / macOS registry ID / wgpu 跨后端身份也未接（保持 `Unknown`）。
+故 S5 整体保持 🚧。
+
+剩余 S9（headless）、S10（GPU 测试门控）同属平台侧，留到能跑真机时接。
 
 ### AI 编码护栏（2026-12-12）
 
@@ -547,7 +563,7 @@ Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并�
 
 ## 建议顺序
 
-「外部 surface 与视频互操作」的纯逻辑层（S1 句柄、S4 帧池、S6 生产者 seam、S7 节拍器、S8 输入网关）已落地；S2 的核心 API + Windows D3D11 借设备已接（macOS/Linux/Web/Android 走默认 Err），下一步是 S3 的同设备快路径与三端纹理导入，需真机 GPU 验证。多端自适应组件 M1–M10 已全部落地（档位、共享导航、应用壳、顶栏、rail/drawer、自适应浮层、风格族、输入形态、mobile_lab 示例、文档口径）；surface 线仍按 S1–S4 起步。AI 编码护栏 A1 成本最低、可先插空做。上一轮列出的三个实测候选已在 2026-11-04 评估并全部判定不做，理由见「已判定不做 → 终端与文本管线候选三项」。
+「外部 surface 与视频互操作」的纯逻辑层（S1 句柄、S4 帧池、S6 生产者 seam、S7 节拍器、S8 输入网关）已落地；S2 的核心 API + Windows D3D11 借设备、S5 的稳定设备身份 + Windows LUID 枚举已接（macOS/Linux/Web/Android 走默认降级），下一步是 S3 同设备快路径与 S5 建窗前谓词选卡，均需真机 GPU 验证。多端自适应组件 M1–M10 已全部落地（档位、共享导航、应用壳、顶栏、rail/drawer、自适应浮层、风格族、输入形态、mobile_lab 示例、文档口径）；surface 线仍按 S1–S4 起步。AI 编码护栏 A1 成本最低、可先插空做。上一轮列出的三个实测候选已在 2026-11-04 评估并全部判定不做，理由见「已判定不做 → 终端与文本管线候选三项」。
 
 ## 明确不做（本轮）
 

@@ -982,12 +982,62 @@ where
     }
 }
 
+/// 物理 GPU 的稳定身份，用于跨适配器匹配（见 TODO S5）。
+///
+/// 刻意**不含设备名字**：驱动可能对同一物理卡报出不同名字（多语言、OEM 定制、
+/// 驱动升级改名），名字无法作为身份。各平台用系统级的稳定标识：
+/// Windows 用 DXGI `LUID`，Linux 用 DRM render node 的 `(major, minor)` 设备号。
+/// 身份不变则视为同一张卡，可用于「建窗前按能力选卡、多窗共享同一物理 GPU」。
+#[derive(
+    Default, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum GpuDeviceId {
+    /// Windows DXGI 适配器 LUID（`LUID { LowPart, HighPart }`）。
+    WindowsLuid {
+        /// `LUID.LowPart`。
+        low: u32,
+        /// `LUID.HighPart`（DXGI 上报为 i32）。
+        high: i32,
+    },
+    /// Linux DRM render node 的 `(major, minor)` 设备号（如 `/dev/dri/renderD128`）。
+    LinuxRenderNode {
+        /// 主设备号。
+        major: u32,
+        /// 次设备号。
+        minor: u32,
+    },
+    /// 平台没有可用的稳定身份，或尚未接入（macOS / Web / 测试平台）。
+    #[default]
+    Unknown,
+}
+
+impl GpuDeviceId {
+    /// 是否携带了可用的稳定身份。
+    pub fn is_known(self) -> bool {
+        !matches!(self, GpuDeviceId::Unknown)
+    }
+}
+
+/// 一块可用物理 GPU 的摘要，供建窗前的能力谓词筛选（见 TODO S5）。
+///
+/// 只带身份与「是否软件模拟」，刻意不带名字 / 显存等易变或需额外查询的信息：
+/// 谓词应在**建窗前**用最廉价的字段筛掉候选，重的能力查询放到选定设备之后。
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GpuDeviceInfo {
+    /// 稳定身份；`Unknown` 的条目无法用于跨适配器匹配。
+    pub id: GpuDeviceId,
+    /// 是否为软件模拟适配器（如 WARP / llvmpipe）。
+    pub is_software_emulated: bool,
+}
+
 /// GPU 规格信息 - 描述 rgpui 运行所在的 GPU 硬件信息。
 ///
 /// 包含 GPU 是否为软件模拟、设备名称、驱动程序名称和详细信息。
 /// 可通过 [`App::gpu_specs`] 方法获取。
 #[derive(Default, Debug, serde::Serialize, serde::Deserialize, Clone)]
 pub struct GpuSpecs {
+    /// 本窗口实际使用的物理 GPU 身份；未接入的平台为 `Unknown`。
+    pub device_id: GpuDeviceId,
     /// GPU 是否为软件模拟（如 `llvmpipe`）在 CPU 上运行。
     /// 当此值为 `true` 时，渲染性能可能显著下降。
     pub is_software_emulated: bool,

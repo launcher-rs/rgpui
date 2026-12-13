@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use itertools::Itertools;
 use rgpui::util::ResultExt;
+use rgpui::{GpuDeviceId, GpuDeviceInfo};
 use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
@@ -88,6 +89,50 @@ impl DirectXDevices {
             device_context,
         })
     }
+}
+
+/// 枚举本机可渲染的 DXGI 适配器摘要（见 TODO S5）。
+///
+/// 身份取 `DXGI_ADAPTER_DESC1::AdapterLuid`——系统级稳定标识，不依赖设备名字；
+/// 软件标记取 `DXGI_ADAPTER_FLAG_SOFTWARE`。工厂都建不起来时返回空列表，
+/// 让调用方按「无候选」走默认设备，而不是把环境问题变成错误。
+pub(crate) fn enumerate_gpus() -> Vec<GpuDeviceInfo> {
+    let Ok(factory) = get_dxgi_factory(check_debug_layer_available()) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let mut index = 0u32;
+    loop {
+        // SAFETY: factory 是本函数刚成功创建的 IDXGIFactory；index 从 0 起单调递增，
+        // EnumAdapters 对越界索引返回 DXGI_ERROR_NOT_FOUND 而非越界访问，返回的
+        // IDXGIAdapter 指针由 Result 拥有，生命周期受 factory 约束。
+        // 越过末尾即以 DXGI_ERROR_NOT_FOUND 收尾。
+        let Ok(adapter) = (unsafe { factory.EnumAdapters(index) }) else {
+            break;
+        };
+        let Ok(adapter) = adapter.cast::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>() else {
+            index += 1;
+            continue;
+        };
+        // SAFETY: adapter 是上方 EnumAdapters 成功返回的合法 IDXGIAdapter1，
+        // 已 cast 成功；GetDesc1 只读取该适配器自身的描述符，输出由调用方持有。
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            index += 1;
+            continue;
+        };
+        let luid = desc.AdapterLuid;
+        result.push(GpuDeviceInfo {
+            id: GpuDeviceId::WindowsLuid {
+                low: luid.LowPart,
+                high: luid.HighPart,
+            },
+            is_software_emulated: (desc.Flags
+                & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)
+                != 0,
+        });
+        index += 1;
+    }
+    result
 }
 
 /// 检查调试层是否可用（仅在 debug 模式下）
@@ -240,5 +285,45 @@ fn get_device(
         Err(anyhow::anyhow!(
             "GPU/驱动程序不支持所需的 StructuredBuffer 特性"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 物理 GPU 身份必须稳定：同一进程两次枚举应得到完全相同的 LUID 序列。
+    /// 若身份用了名字 / 枚举顺序以外的易变量，这条就会失败（强反证）。
+    #[test]
+    fn enumerated_gpu_ids_are_stable_and_known() {
+        let first = enumerate_gpus();
+        if first.is_empty() {
+            // 极少数环境连 DXGI factory 都建不起来，跳过而非制造噪声。
+            return;
+        }
+        assert!(
+            first.iter().all(|info| info.id.is_known()),
+            "枚举到的适配器都必须有稳定 LUID，不能是 Unknown"
+        );
+        let second = enumerate_gpus();
+        assert_eq!(
+            first, second,
+            "同一物理 GPU 集合两次枚举的身份与软件标记应完全一致"
+        );
+    }
+
+    /// 软件适配器必须被标记出来：建窗前能力谓词靠它筛掉 WARP。
+    /// WARP 在所有 Windows 上都存在，枚举里应至少有一条 software 标记。
+    #[test]
+    fn software_adapters_are_marked() {
+        let gpus = enumerate_gpus();
+        if gpus.is_empty() {
+            // 与稳定性测试一致：factory 建不起来时跳过，不制造环境噪声。
+            return;
+        }
+        assert!(
+            gpus.iter().any(|info| info.is_software_emulated),
+            "WARP 软件适配器应出现在枚举中并被标记为 software"
+        );
     }
 }

@@ -979,6 +979,8 @@ impl WgpuRenderer {
 
     pub fn gpu_specs(&self) -> GpuSpecs {
         GpuSpecs {
+            // wgpu 跨后端的稳定设备身份（DXGI LUID / DRM render node）尚未接入 TODO S5。
+            device_id: Default::default(),
             is_software_emulated: self.adapter_info.device_type == wgpu::DeviceType::Cpu,
             device_name: self.adapter_info.name.clone(),
             driver_name: self.adapter_info.driver.clone(),
