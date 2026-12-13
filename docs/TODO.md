@@ -83,7 +83,7 @@
 
 进度：S1（句柄层 + 场景层）、S4（帧池）、S6（生产者 seam）、S7（节拍器）、S8（输入网关）已落地并通过单测。
 
-#### S3 Windows 导入子集（2026-12-12，🚧）
+#### S3 Windows 导入子集（2026-12-12，🚧；2026-12-13 补真机验证）
 
 `DirectXRenderer::draw_surfaces` 原先是空跳过 stub。本轮接入 legacy DXGI 共享句柄的导入路径：
 `SharedTextureFrame.handle` → `ID3D11Device::OpenSharedResource` → SRV → 复用多色精灵采样着色器绘到
@@ -97,6 +97,20 @@
 机械路径，**不等于真机通过**。仍未接：① D3D12 fence 显式跨 API 同步（`fence_value > 0` 当前跳过，
 需 D3D12 fence 对象，与 S5 设备身份相关）；② 同设备快路径（渲染器设备直接采样、不绕共享句柄）；
 ③ Linux dma-buf import。三者都要真机 GPU 验证，故 S3 整体保持 🚧。
+
+2026-12-13 更正「本机只有 WARP」的误判并补真机验证：物理机是**双硬件 GPU**
+（NVIDIA GTX 1050 Ti + Intel UHD 630，显示器跑在 Intel 上）+ WARP，`enumerate_gpus()`
+实测枚举为 2 条 `software=false` + 1 条 `software=true`。新增三条真机测试：
+- `hardware_gpu_selection_matches_enumerated_luid`：按硬件 LUID 在指定 adapter 建设备，
+  反查 `IDXGIDevice::GetAdapter` 的 LUID 与枚举值一致、两卡身份不同——S5 选卡机制真机通过。
+- `hardware_shared_texture_import_same_adapter`：同一硬件卡两个独立设备 + 写入端 `Flush()`，
+  `OpenSharedResource` 导入读回红色 `(0,0,255,255)`——S3 跨设备链路在**硬件设备**上真机通过，
+  不再只靠 WARP。不 `Flush` 时读回全 0（对照实验实测），与 producer 同款约束。
+- `hardware_cross_adapter_legacy_shared_handle_behavior`：两块不同厂商卡之间 legacy
+  DXGI shared handle 跨 adapter 导入返回 `0x80070057`（E_INVALIDARG），固化为可观测能力边界；
+  属 WDDM 驱动层限制，框架的「跳过该帧 surface 而非 panic」处理正确。
+
+仍未接的 ① D3D12 fence ② 同设备快路径 ③ Linux dma-buf 是代码缺口（非验证缺口），S3 整体保持 🚧。
 
 ##### 真实生产者落地（2026-12-12，`rgpui-windows`）
 
@@ -140,6 +154,11 @@ Windows：`enumerate_gpus()` 用 `DXGI_ADAPTER_DESC1::AdapterLuid` 取身份、`
 取软件标记；`WindowsPlatform::available_gpus()` 转发，`GpuSpecs.device_id` 填真实 LUID。
 验证：`enumerated_gpu_ids_are_stable_and_known` 断言两次枚举身份与软件标记完全一致（强反证：用名字 /
 不稳定值会失败），`software_adapters_are_marked` 断言 WARP 被标记为 software。
+
+2026-12-13 真机补强：`hardware_gpu_selection_matches_enumerated_luid` 在双硬件 GPU
+（NVIDIA 1050 Ti LUID 57821 + Intel UHD 630 LUID 56698）上按枚举 LUID 在指定 adapter
+建 D3D11 设备，反查 `IDXGIDevice::GetAdapter` 身份与选中卡一致、两卡身份不同——证明
+「按 `GpuDeviceId` 选卡」的底层机制在真机成立（此前只验枚举稳定性，未验按身份建设备）。
 
 仍未接：真正的「建窗前能力谓词选卡」——应用给出谓词、框架按 `GpuDeviceId` 选卡建窗、能力查询后置——
 需要多 GPU 真机验证；Linux render node / macOS registry ID / wgpu 跨后端身份也未接（保持 `Unknown`）。

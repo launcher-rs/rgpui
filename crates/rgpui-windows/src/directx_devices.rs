@@ -291,6 +291,7 @@ fn get_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
     /// 物理 GPU 身份必须稳定：同一进程两次枚举应得到完全相同的 LUID 序列。
     /// 若身份用了名字 / 枚举顺序以外的易变量，这条就会失败（强反证）。
@@ -331,5 +332,337 @@ mod tests {
             gpus.iter().any(|info| info.is_software_emulated),
             "WARP 软件适配器应出现在枚举中并被标记为 software"
         );
+    }
+
+    /// 收集非软件（硬件）adapter。真机选卡与跨卡纹理测试共用。
+    /// 建不出 DXGI 工厂时返回空列表，调用方据此走可观测 SKIP。
+    fn hardware_adapters() -> Vec<IDXGIAdapter1> {
+        let Ok(factory) = get_dxgi_factory(false) else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        for index in 0u32.. {
+            // SAFETY: factory 为刚成功创建的 IDXGIFactory；index 递增，EnumAdapters
+            // 越界返回 DXGI_ERROR_NOT_FOUND 而非越界访问，返回句柄受 factory 约束。
+            let Ok(adapter) = (unsafe { factory.EnumAdapters(index) }) else {
+                break;
+            };
+            let Ok(adapter) = adapter.cast::<IDXGIAdapter1>() else {
+                continue;
+            };
+            // SAFETY: adapter 是枚举成功返回的合法 IDXGIAdapter1，GetDesc1 只读自身描述符。
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)
+                != 0
+            {
+                continue;
+            }
+            result.push(adapter);
+        }
+        result
+    }
+
+    /// S5 真机选卡：按枚举到的硬件 adapter 建 D3D11 设备，再从设备的
+    /// `IDXGIDevice::GetAdapter` 反查其 LUID，断言与建设备时指定的卡一致；
+    /// 两块不同硬件卡必须得到两个不同身份。
+    ///
+    /// 这是「建窗前按 GpuDeviceId 选卡」的底层机制验证：若选卡能力只认名字或
+    /// 建设备时忽略传入 adapter（退回默认卡），这条就会失败。
+    #[test]
+    fn hardware_gpu_selection_matches_enumerated_luid() {
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+
+        let adapters = hardware_adapters();
+        if adapters.len() < 2 {
+            crate::gpu_test_support::report_skip(
+                "hardware_gpu_selection_matches_enumerated_luid",
+                &format!("需要至少两块硬件 GPU 验证选卡，实际 {} 块", adapters.len()),
+            );
+            return;
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        for adapter in adapters.iter().take(2) {
+            // SAFETY: adapter 为本函数枚举到的合法 IDXGIAdapter1。
+            let enum_luid = (unsafe { adapter.GetDesc1() })
+                .map(|d| (d.AdapterLuid.LowPart, d.AdapterLuid.HighPart))
+                .expect("硬件 adapter 应能读取描述符");
+
+            let mut context: Option<ID3D11DeviceContext> = None;
+            let device = get_device(adapter, Some(&mut context), None, false)
+                .expect("硬件 adapter 应能创建 D3D11 设备");
+
+            // SAFETY: device 为刚创建的合法设备，cast 到 IDXGIDevice 后 GetAdapter
+            // 返回该设备实际绑定的 adapter；句柄生命周期受 device 约束。
+            let dxgi_device: IDXGIDevice = device.cast().expect("设备应能转 IDXGIDevice");
+            let actual = unsafe { dxgi_device.GetAdapter() }
+                .and_then(|a| a.cast::<IDXGIAdapter1>())
+                .and_then(|a| unsafe { a.GetDesc1() })
+                .map(|d| (d.AdapterLuid.LowPart, d.AdapterLuid.HighPart))
+                .expect("应能反查设备实际使用的 adapter LUID");
+
+            assert_eq!(
+                actual, enum_luid,
+                "设备实际使用的卡应与建设备时指定的硬件 adapter 一致"
+            );
+            seen.insert(actual);
+        }
+        assert_eq!(seen.len(), 2, "两块不同硬件卡应得到两个不同的 LUID 身份");
+    }
+
+    /// 在指定设备上建一张 4x4 的全红 BGRA8 共享纹理，返回纹理与 legacy 共享句柄。
+    fn write_red_shared_texture(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+    ) -> (ID3D11Texture2D, windows::Win32::Foundation::HANDLE) {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+            IDXGIResource,
+        };
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+        let mut shared = None;
+        // SAFETY: desc 描述合法的 4x4 BGRA8 纹理；device 有效。
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut shared)) }
+            .expect("共享纹理应能创建");
+        let shared: ID3D11Texture2D = shared.expect("共享纹理非空");
+
+        let mut staging_desc = desc;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.BindFlags = 0;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
+        staging_desc.MiscFlags = 0;
+        let mut staging = None;
+        // SAFETY: staging_desc 是合法的 CPU 可写纹理描述。
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("staging 纹理应能创建");
+        let staging: ID3D11Texture2D = staging.expect("staging 纹理非空");
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: staging 为 STAGING 且 CPU_ACCESS_WRITE，Map WRITE 合法；映射期只写本行内 4 像素。
+        unsafe {
+            context
+                .Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .expect("staging 应能 Map 写入")
+        };
+        for row in 0..4usize {
+            let dest = unsafe { (mapped.pData as *mut u8).add(row * mapped.RowPitch as usize) };
+            for col in 0..4usize {
+                // BGRA 不透明红：B=0 G=0 R=255 A=255。
+                let px = unsafe { dest.add(col * 4) };
+                unsafe {
+                    *px = 0;
+                    *px.add(1) = 0;
+                    *px.add(2) = 255;
+                    *px.add(3) = 255;
+                }
+            }
+        }
+        // SAFETY: Unmap 后不再触碰映射指针；CopySubresourceRegion 源/目标同为 4x4 BGRA8。
+        // Flush 提交拷贝命令——跨设备导入方 OpenSharedResource 后才能读到新像素；
+        // 不 Flush 时导入方读到全 0（与生产者 SharedTextureVideoProducer 同一约束）。
+        unsafe {
+            context.Unmap(&staging, 0);
+            context.CopySubresourceRegion(&shared, 0, 0, 0, 0, &staging, 0, None);
+            context.Flush();
+        }
+        let dxgi: IDXGIResource = shared.cast().expect("共享纹理应能转 IDXGIResource");
+        // SAFETY: shared 持有 D3D11_RESOURCE_MISC_SHARED，GetSharedHandle 返回其 legacy 句柄。
+        let handle = unsafe { dxgi.GetSharedHandle() }.expect("应能导出共享句柄");
+        (shared, handle)
+    }
+
+    /// 从纹理读回 (x, y) 处 BGRA 像素。
+    fn readback_bgra(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        x: usize,
+        y: usize,
+    ) -> (u8, u8, u8, u8) {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        // SAFETY: desc 是合法的 CPU 可读 staging 纹理描述。
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
+            .expect("读回 staging 应能创建");
+        let staging: ID3D11Texture2D = staging.expect("读回 staging 非空");
+        // SAFETY: 源纹理与 staging 同为 4x4 BGRA8，拷贝区域合法。
+        unsafe { context.CopySubresourceRegion(&staging, 0, 0, 0, 0, texture, 0, None) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: staging 为 STAGING 且 CPU_ACCESS_READ，Map READ 合法。
+        unsafe {
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("读回 staging 应能 Map")
+        };
+        let px = unsafe {
+            let p = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize + x * 4);
+            (
+                p.add(0).read(),
+                p.add(1).read(),
+                p.add(2).read(),
+                p.add(3).read(),
+            )
+        };
+        unsafe { context.Unmap(&staging, 0) };
+        px
+    }
+
+    /// S3 真机跨设备导入（同一物理卡、两个独立设备）：卡 A 写入全红共享纹理，
+    /// 卡 A 上另一个 D3D11 设备通过 legacy shared handle 导入并读回，断言红色。
+    ///
+    /// 与既有 WARP↔WARP 测试互补——那条只证机械链路，这条证**硬件设备**的
+    /// CopySubresourceRegion + Flush + OpenSharedResource 真机路径。只需要一块硬件卡。
+    /// 写入端 Flush 是硬约束：不 Flush 时导入方读到全 0（A3 已实测，见 producer 同款逻辑）。
+    #[test]
+    fn hardware_shared_texture_import_same_adapter() {
+        use windows::Win32::Foundation::HANDLE;
+
+        let adapters = hardware_adapters();
+        let Some(adapter) = adapters.first() else {
+            crate::gpu_test_support::report_skip(
+                "hardware_shared_texture_import_same_adapter",
+                "本机无硬件 GPU（仅有软件适配器），无法验证硬件跨设备导入",
+            );
+            return;
+        };
+
+        let mut context_a: Option<ID3D11DeviceContext> = None;
+        let device_a =
+            get_device(adapter, Some(&mut context_a), None, false).expect("硬件卡应能创建设备 A");
+        let context_a = context_a.expect("设备 A 上下文非空");
+        let (_keep_alive, handle) = write_red_shared_texture(&device_a, &context_a);
+
+        // 同一 adapter 上再建一个独立设备：走真实跨设备共享句柄，而非同一设备内部引用。
+        let mut context_b: Option<ID3D11DeviceContext> = None;
+        let device_b =
+            get_device(adapter, Some(&mut context_b), None, false).expect("硬件卡应能创建设备 B");
+        let context_b = context_b.expect("设备 B 上下文非空");
+
+        let mut imported: Option<ID3D11Texture2D> = None;
+        // SAFETY: handle 来自仍在作用域内的共享纹理；同一 adapter 上 OpenSharedResource 受 WDDM 支持。
+        unsafe { device_b.OpenSharedResource(HANDLE(handle.0), &mut imported) }
+            .expect("同卡跨设备打开共享句柄应成功");
+        let imported: ID3D11Texture2D = imported.expect("导入纹理非空");
+
+        let px = readback_bgra(&device_b, &context_b, &imported, 2, 2);
+        eprintln!("同卡跨设备导入读回 BGRA = {px:?}");
+        assert_eq!(px, (0, 0, 255, 255), "设备 B 应读到设备 A 写入的不透明红色");
+    }
+
+    /// S3 真机能力边界记录：两块不同硬件卡之间，legacy DXGI shared handle
+    /// （D3D11_RESOURCE_MISC_SHARED + GetSharedHandle）跨 adapter 导入的行为。
+    ///
+    /// 实测（NVIDIA GTX 1050 Ti ↔ Intel UHD 630，2026-12-13）：
+    /// `OpenSharedResource` 返回 0x80070057（E_INVALIDARG），导入被 WDDM 拒绝——
+    /// legacy shared handle 不保证跨不同物理 adapter 可用。这是 Windows 驱动层限制，
+    /// 不是框架缺陷；框架对该错误的处理是跳过该帧 surface 而非 panic（见 draw_surfaces）。
+    /// 本测试把「双卡存在 + 跨卡导入的实际结果」固化为可观测事实，供 A3 证据链引用；
+    /// 无论导入成功与否都不判失败——它记录边界，不是断言某厂商组合必须支持。
+    #[test]
+    fn hardware_cross_adapter_legacy_shared_handle_behavior() {
+        use windows::Win32::Foundation::HANDLE;
+
+        let adapters = hardware_adapters();
+        if adapters.len() < 2 {
+            crate::gpu_test_support::report_skip(
+                "hardware_cross_adapter_legacy_shared_handle_behavior",
+                &format!("需要两块硬件 GPU 记录跨卡行为，实际 {} 块", adapters.len()),
+            );
+            return;
+        }
+
+        let name_of = |adapter: &IDXGIAdapter1| -> String {
+            unsafe { adapter.GetDesc1() }
+                .map(|d| {
+                    String::from_utf16_lossy(&d.Description)
+                        .trim_matches('\0')
+                        .to_string()
+                })
+                .unwrap_or_default()
+        };
+        let luid_of = |adapter: &IDXGIAdapter1| -> (u32, i32) {
+            unsafe { adapter.GetDesc1() }
+                .map(|d| (d.AdapterLuid.LowPart, d.AdapterLuid.HighPart))
+                .unwrap_or_default()
+        };
+        eprintln!(
+            "[cross-adapter] A={:?} LUID={:?} / B={:?} LUID={:?}",
+            name_of(&adapters[0]),
+            luid_of(&adapters[0]),
+            name_of(&adapters[1]),
+            luid_of(&adapters[1])
+        );
+
+        let mut context_a: Option<ID3D11DeviceContext> = None;
+        let device_a = get_device(&adapters[0], Some(&mut context_a), None, false)
+            .expect("硬件卡 A 应能创建设备");
+        let context_a = context_a.expect("设备 A 上下文非空");
+        let (_keep_alive, handle) = write_red_shared_texture(&device_a, &context_a);
+
+        let mut context_b: Option<ID3D11DeviceContext> = None;
+        let device_b = get_device(&adapters[1], Some(&mut context_b), None, false)
+            .expect("硬件卡 B 应能创建设备");
+        let context_b = context_b.expect("设备 B 上下文非空");
+
+        let mut imported: Option<ID3D11Texture2D> = None;
+        // SAFETY: handle 有效；跨 adapter 是否成功由驱动决定，失败是可观测事实不作断言。
+        let result = unsafe { device_b.OpenSharedResource(HANDLE(handle.0), &mut imported) };
+        match result {
+            Ok(()) => {
+                let imported = imported.expect("导入纹理非空");
+                let px = readback_bgra(&device_b, &context_b, &imported, 2, 2);
+                eprintln!("[cross-adapter] OpenSharedResource 成功，读回 BGRA={px:?}");
+            }
+            Err(err) => {
+                eprintln!(
+                    "[cross-adapter] OpenSharedResource 被拒绝：{err}（legacy shared handle 跨 adapter 的能力边界）"
+                );
+            }
+        }
+        // 本测试只固化观测，不对厂商组合的跨卡能力下断言。
     }
 }
