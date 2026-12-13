@@ -216,7 +216,8 @@ impl SurfaceProducer for SharedTextureVideoProducer {
     }
 }
 
-fn create_warp_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+/// 创建 WARP 软件 D3D11 设备，供生产者构造与 GPU 测试共用（见 `gpu_test_support`）。
+pub(crate) fn create_warp_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device: Option<ID3D11Device> = None;
     let mut device_context: Option<ID3D11DeviceContext> = None;
     unsafe {
@@ -292,14 +293,16 @@ fn size(w: DevicePixels, h: DevicePixels) -> Size<DevicePixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_test_support::{report_skip, skip_if_no_gpu, warp_device};
     use std::time::Duration;
 
     #[test]
     fn producer_emits_frames_on_beat_and_pauses() {
-        let Ok(mut producer) = SharedTextureVideoProducer::new(16, 16, 30.0) else {
-            // 极少数环境连 WARP 都建不起来，跳过而非制造噪声（与 renderer 测试一致）。
+        if skip_if_no_gpu("producer_emits_frames_on_beat_and_pauses") {
             return;
-        };
+        }
+        let mut producer =
+            SharedTextureVideoProducer::new(16, 16, 30.0).expect("WARP 可用时 producer 应能构造");
 
         // 首帧立即出。
         let first = producer.next_frame().expect("首帧应立即产出");
@@ -335,9 +338,11 @@ mod tests {
 
     #[test]
     fn three_slots_rotate_before_reusing() {
-        let Ok(mut producer) = SharedTextureVideoProducer::new(8, 8, 1000.0) else {
+        if skip_if_no_gpu("three_slots_rotate_before_reusing") {
             return;
-        };
+        }
+        let mut producer =
+            SharedTextureVideoProducer::new(8, 8, 1000.0).expect("WARP 可用时 producer 应能构造");
         // 高频节拍下连续取 3 帧应轮换 3 个不同槽位（句柄不同），第 4 帧才回到第一张。
         let mut handles = Vec::new();
         for _ in 0..3 {
@@ -411,9 +416,11 @@ mod tests {
     fn cross_device_readback_sees_producer_pixels() {
         use windows::Win32::Foundation::HANDLE;
 
-        let Ok(mut producer) = SharedTextureVideoProducer::new(16, 16, 30.0) else {
+        if skip_if_no_gpu("cross_device_readback_sees_producer_pixels") {
             return;
-        };
+        }
+        let mut producer =
+            SharedTextureVideoProducer::new(16, 16, 30.0).expect("WARP 可用时 producer 应能构造");
         let Some(SurfaceSource::SharedTexture(frame)) = producer.next_frame() else {
             panic!("首帧应产出");
         };
@@ -430,7 +437,13 @@ mod tests {
         );
 
         // 对照 2：第二个独立 WARP 设备，通过 shared handle 导入后读回。
-        let (device, context) = create_warp_device().expect("第二个 WARP 设备应能创建");
+        let Some((device, context)) = warp_device() else {
+            report_skip(
+                "cross_device_readback_sees_producer_pixels",
+                "第二个 WARP 设备无法创建，跳过跨设备对照",
+            );
+            return;
+        };
         let mut imported: Option<ID3D11Texture2D> = None;
         unsafe {
             device.OpenSharedResource(

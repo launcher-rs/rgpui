@@ -21,41 +21,19 @@ pub struct WindowsRenderDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_test_support::warp_device_or_skip;
     use std::any::Any;
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT, D3D11CreateDevice,
-    };
+    use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-
-    fn warp_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-        let mut device = None;
-        let mut context = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }
-        .ok()?;
-        Some((device?, context?))
-    }
 
     /// core 只传 `&mut dyn Any`，平台句柄必须能被 downcast 回具体类型并真正可用。
     /// 强反证：在借出的设备上建纹理成功——若句柄里的 device 是空壳就过不了。
     #[test]
     fn borrowed_handle_downcasts_and_device_is_usable() {
-        let Some((device, context)) = warp_device() else {
+        let Some((device, context)) =
+            warp_device_or_skip("borrowed_handle_downcasts_and_device_is_usable")
+        else {
             return;
         };
         let mut handle = WindowsRenderDevice {

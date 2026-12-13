@@ -298,7 +298,10 @@ mod tests {
     fn enumerated_gpu_ids_are_stable_and_known() {
         let first = enumerate_gpus();
         if first.is_empty() {
-            // 极少数环境连 DXGI factory 都建不起来，跳过而非制造噪声。
+            crate::gpu_test_support::report_skip(
+                "enumerated_gpu_ids_are_stable_and_known",
+                "DXGI factory 无法创建，没有可枚举的适配器",
+            );
             return;
         }
         assert!(
@@ -318,7 +321,10 @@ mod tests {
     fn software_adapters_are_marked() {
         let gpus = enumerate_gpus();
         if gpus.is_empty() {
-            // 与稳定性测试一致：factory 建不起来时跳过，不制造环境噪声。
+            crate::gpu_test_support::report_skip(
+                "software_adapters_are_marked",
+                "DXGI factory 无法创建，没有可枚举的适配器",
+            );
             return;
         }
         assert!(

@@ -77,7 +77,7 @@
 | S7 | 播放节拍：`PlaybackClock` 按墙钟推进、不可见不出帧、暂停后重新对齐不补播、seek 合并、迟到帧计数；专用解码线程与帧通道仍待接真实解码器 | `elements/surface/playback.rs` | P2 | ✅ |
 | S8 | 外部视口输入网关：`SurfaceInputMapper` 窗口坐标 → 表面局部物理像素、越界拖拽保留原始坐标、`click_count` 透传、行/页滚轮归一为像素 | `elements/surface/input.rs` | P2 | ✅ |
 | S9 | Guest/headless：宿主控帧，renderer 不跨线程，只把 shareable surface 句柄交给宿主；接 `rgpui scene` 截图 | headless 平台 + `rgpui-tooling` | P3 | ⬜ |
-| S10 | GPU 测试按 feature 门控 + 软件适配器（lavapipe / WARP）+ 无设备跳过；producer demo 拆独立 crate 避免 feature 统一反复重编 | CI + examples | P3 | ⬜ |
+| S10 | GPU 测试按 feature 门控 + 软件适配器（lavapipe / WARP）+ 无设备跳过；producer demo 拆独立 crate 避免 feature 统一反复重编 | CI + examples | P3 | 🚧（Windows 侧统一 WARP 辅助 + 可观测跳过已落地，见下） |
 
 落地口径：只搬设计不搬代码；核心 crate 禁用 `unwrap` / `expect` / `panic!`，参考实现里这些用法要改写。
 
@@ -145,7 +145,21 @@ Windows：`enumerate_gpus()` 用 `DXGI_ADAPTER_DESC1::AdapterLuid` 取身份、`
 需要多 GPU 真机验证；Linux render node / macOS registry ID / wgpu 跨后端身份也未接（保持 `Unknown`）。
 故 S5 整体保持 🚧。
 
-剩余 S9（headless）、S10（GPU 测试门控）同属平台侧，留到能跑真机时接。
+#### S10 GPU 测试的 WARP 辅助与可观测跳过（2026-12-13，🚧）
+
+Windows 侧三处依赖 WARP 的单测（`render_device` / `shared_texture_producer` / `directx_devices`）
+过去各复制一份设备创建代码，且建不出 WARP 时静默 `return`——报告显示 pass 却什么都没验证，
+正是 A2 收据「skipped 不得冒充 verified」要防的。本轮：
+- 新增 `gpu_test_support`：WARP 创建统一复用生产函数 `create_warp_device`（唯一入口，消除重复
+  D3D11 调用）；提供 `warp_device` / `warp_device_or_skip` / `skip_if_no_gpu` / `report_skip`。
+- 三处测试的静默 `return` 全部改为带测试名的 `[gpu-test] SKIP <名字>: <理由>` 日志，`--nocapture`
+  下可观测；`cross_device_readback` 第二设备的 `expect` 也改为可观测跳过。
+- 验证：43 个 Windows 单测全过（本机 WARP 可用，跳过分支未触发，测试真正执行）。
+
+仍未做：GPU 测试按 Cargo feature 门控（而非运行时跳过）、lavapipe 侧同类辅助、producer demo
+拆独立 crate 避免 feature 统一反复重编。故 S10 整体保持 🚧。
+
+剩余 S9（headless）属平台侧，留到能跑真机时接。
 
 ### AI 编码护栏（2026-12-12）
 

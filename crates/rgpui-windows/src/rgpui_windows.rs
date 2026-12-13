@@ -22,6 +22,8 @@ mod events;
 mod fast;
 mod focused_window;
 mod global_hotkey;
+#[cfg(test)]
+mod gpu_test_support;
 mod keyboard;
 mod native_menu;
 mod notifications;
