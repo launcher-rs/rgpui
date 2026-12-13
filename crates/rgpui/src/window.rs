@@ -3019,6 +3019,15 @@ impl Window {
             .render_to_image(&self.rendered_frame.scene)
     }
 
+    /// 主动释放本窗口无头渲染器持有的 GPU context。
+    ///
+    /// 与 [`Window::render_to_image`] 同属测试支持：截图取完像素后调用，让设备、
+    /// 队列和图集纹理在上下文析构前就释放，便于观测与验证。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn release_headless_renderer(&mut self) {
+        self.platform_window.release_headless_renderer();
+    }
+
     /// 设置窗口的内容大小。
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);

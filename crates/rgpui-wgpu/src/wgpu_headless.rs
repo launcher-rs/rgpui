@@ -16,6 +16,9 @@ use std::sync::Arc;
 /// 返回的那一个，否则图元拿不到纹理。
 pub struct WgpuHeadlessRenderer {
     renderer: WgpuRenderer,
+    /// GPU context 是否已主动释放。置位后渲染入口返回可恢复错误，
+    /// 避免 `WgpuRenderer::resources()` 在已 take 的资源上 panic。
+    gpu_context_released: bool,
 }
 
 impl WgpuHeadlessRenderer {
@@ -25,7 +28,10 @@ impl WgpuHeadlessRenderer {
     pub fn new(size: Size<DevicePixels>) -> anyhow::Result<Self> {
         // transparent=false 让混合走非预乘的 ALPHA_BLENDING，回读出来的 RGBA 才是直 alpha
         let renderer = WgpuRenderer::new_headless(size, false)?;
-        Ok(Self { renderer })
+        Ok(Self {
+            renderer,
+            gpu_context_released: false,
+        })
     }
 
     /// 渲染场景并回读 RGBA8 像素，供不需要 `RgbaImage` 的调用方使用。
@@ -40,6 +46,9 @@ impl WgpuHeadlessRenderer {
                 size.width.0,
                 size.height.0
             );
+        }
+        if self.gpu_context_released {
+            anyhow::bail!("无头渲染器的 GPU context 已释放，无法再渲染；请新建渲染器");
         }
         self.renderer.render_scene_to_pixels_at(scene, size)
     }
@@ -64,5 +73,52 @@ impl PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
+    }
+
+    fn destroy_gpu_context(&mut self) {
+        if self.gpu_context_released {
+            return;
+        }
+        self.gpu_context_released = true;
+        // 先清图集缓存的离屏纹理，再 take 掉 device/queue/pipelines；
+        // 之后任何渲染入口都会在 render_to_pixels 里拿到可恢复错误。
+        self.renderer.sprite_atlas().clear();
+        self.renderer.destroy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rgpui::{DevicePixels, PlatformHeadlessRenderer, size};
+
+    fn scene() -> Scene {
+        Scene::default()
+    }
+
+    #[test]
+    fn destroy_gpu_context_is_idempotent_and_blocks_rendering() {
+        let target = size(DevicePixels(4), DevicePixels(4));
+        let mut renderer = match WgpuHeadlessRenderer::new(target) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                eprintln!(
+                    "[gpu-test] SKIP destroy_gpu_context_is_idempotent_and_blocks_rendering: {error}"
+                );
+                return;
+            }
+        };
+        renderer.destroy_gpu_context();
+        assert!(renderer.gpu_context_released);
+        // 重复释放不能 panic，也不重复 take 资源。
+        renderer.destroy_gpu_context();
+        // 释放后再渲染必须是可恢复错误，而不是在已 take 的资源上 panic。
+        let result = renderer.render_scene_to_image(&scene(), target);
+        assert!(result.is_err(), "释放 GPU context 后渲染应返回错误");
+        let message = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(message.contains("已释放"), "错误信息应说明原因: {message}");
     }
 }

@@ -1491,6 +1491,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
+    /// 主动释放本窗口持有的无头渲染器 GPU context（仅测试用途）。
+    ///
+    /// 默认空实现：只有配置了 [`PlatformHeadlessRenderer`] 的测试窗口需要覆写。
+    #[cfg(any(test, feature = "test-support"))]
+    fn release_headless_renderer(&mut self) {}
+
     /// 将给定场景渲染到纹理并返回 RGBA 像素数据（仅测试用途）。
     /// 不会将帧呈现到屏幕，用于视觉测试。
     #[cfg(any(test, feature = "test-support"))]
@@ -1577,6 +1583,13 @@ pub trait PlatformHeadlessRenderer {
 
     /// 返回此渲染器使用的精灵图集
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+
+    /// 主动释放渲染器持有的 GPU 资源（设备句柄、管线、离屏纹理）。
+    ///
+    /// 无头截图链路在取完图像后调用它，让 GPU context 在进程退出前就释放，
+    /// 而不是等上下文/窗口作用域结束时隐式 drop。默认空实现兼容不持 GPU
+    /// 资源的渲染器；实现方应保证本方法幂等且调用后本渲染器不再用于渲染。
+    fn destroy_gpu_context(&mut self) {}
 }
 
 /// 带元数据的可运行任务类型别名。

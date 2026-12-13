@@ -369,6 +369,16 @@ impl PlatformWindow for TestWindow {
         Some(self)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn release_headless_renderer(&mut self) {
+        let mut state = self.0.lock();
+        // take 出来再显式释放：之后本窗口再 render_to_image 会拿到可恢复错误，
+        // 而不是在已释放的 GPU 资源上继续绘制。
+        if let Some(mut renderer) = state.renderer.take() {
+            renderer.destroy_gpu_context();
+        }
+    }
+
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
         unimplemented!()

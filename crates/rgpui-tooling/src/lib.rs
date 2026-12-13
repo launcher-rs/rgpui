@@ -1141,6 +1141,15 @@ pub fn run(registry: &SceneRegistry, options: &RunOptions) -> Result<(RunOutput,
         serde_json::json!({ "image": [image.width(), image.height()] }),
     );
 
+    // C8：像素已拿到，主动释放无头渲染器的 GPU context，而不是等函数返回时
+    // 上下文/窗口作用域结束的隐式 drop。锚点写进 trace 便于验证释放确实发生。
+    cx.release_headless_renderer(handle)?;
+    trace.push(
+        scene.name,
+        "gpu_context_released",
+        serde_json::json!({ "released": true }),
+    );
+
     Ok((
         RunOutput {
             scene: scene.name.to_owned(),

@@ -173,6 +173,16 @@ impl HeadlessAppContext {
         app.update_window(window, |_, window, _| window.render_to_image())?
     }
 
+    /// 主动释放指定无头窗口渲染器持有的 GPU context。
+    ///
+    /// 截图完成后调用可让设备/队列/图集纹理在上下文析构前就释放，
+    /// 而不是依赖作用域结束时的隐式 drop。重复调用安全（内部 take 后为空操作）。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn release_headless_renderer(&mut self, window: AnyWindowHandle) -> Result<()> {
+        let mut app = self.app.borrow_mut();
+        app.update_window(window, |_, window, _| window.release_headless_renderer())
+    }
+
     /// 返回文本系统。
     pub fn text_system(&self) -> &Arc<TextSystem> {
         &self.text_system
