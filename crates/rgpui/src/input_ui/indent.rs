@@ -122,7 +122,7 @@ impl TextElement {
         let mut last_indents = vec![];
 
         let cursor_offset = state.cursor().min(state.core.text.len());
-        let cursor_line = state.core.text.offset_to_point(cursor_offset).row as usize;
+        let cursor_line = state.core.text.offset_to_point(cursor_offset).row;
         let cursor_indent = tab_size.indent_count(&state.core.text.slice_line(cursor_line));
         let active_level = if tab_size.tab_size > 0 && cursor_indent >= tab_size.tab_size {
             ((cursor_indent / tab_size.tab_size) - 1) * tab_size.tab_size

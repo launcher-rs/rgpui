@@ -2148,7 +2148,7 @@ impl InputState {
         // 鼠标右键：记录命中行；gutter 内右键保留当前选区且不移动光标。
         if event.button == MouseButton::Right {
             let line = self.core.text.offset_to_point(offset).row;
-            self.context_menu_line = Some(line as usize);
+            self.context_menu_line = Some(line);
             let in_gutter = self.is_gutter_click(event.position);
             if in_gutter {
                 self.selecting = false;

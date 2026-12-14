@@ -1192,7 +1192,7 @@ impl TextElement {
         let mut base = compose_decoration_collections(
             Vec::new(),
             state.core.decorations.iter(),
-            visible_byte_range.clone(),
+            visible_byte_range,
         )
         .unwrap_or_default();
 

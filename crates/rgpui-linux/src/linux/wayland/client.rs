@@ -1764,7 +1764,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.enter_token = Some(());
-                if state.keyboard_shortcuts_inhibited && state.keyboard_shortcuts_inhibitor.is_none() {
+                if state.keyboard_shortcuts_inhibited
+                    && state.keyboard_shortcuts_inhibitor.is_none()
+                {
                     if let Some(manager) = state.globals.keyboard_shortcuts_inhibit_manager.clone()
                     {
                         let inhibitor = manager.inhibit_shortcuts(

@@ -495,6 +495,9 @@ mod editor {
                     },
                     HoverContent::Text("演示悬停：假 provider".to_string()),
                 ],
+                summary: None,
+                link: None,
+                immediate: false,
             })))
         }
     }

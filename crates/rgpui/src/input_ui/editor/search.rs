@@ -172,12 +172,11 @@ impl EditorState {
             .collect();
         let decorations = normalize(&text, decorations);
         if let Some(collection) = existing {
-            let changed = self.input.update(cx, |state, _| {
-                collection.set_in_place(&mut state.core.decorations, decorations)
+            // `set_in_place` 的返回值只表示「内容是否变化」；集合已存在即被原地更新，
+            // 无需据此再做动作（匹配清空时 decorations 亦为空，此处一并清掉）。
+            self.input.update(cx, |state, _| {
+                collection.set_in_place(&mut state.core.decorations, decorations);
             });
-            if !changed {
-                // 仍确保集合存在。
-            }
         } else {
             let created = self.input.update(cx, |state, cx| {
                 if decorations.is_empty() {
@@ -188,14 +187,6 @@ impl EditorState {
             });
             if let Some(collection) = created {
                 self.search_decoration = Some(collection);
-            }
-        }
-        if self.search_decoration.is_some() && self.search.matches().is_empty() {
-            // 清空时移除装饰内容。
-            if let Some(collection) = self.search_decoration.clone() {
-                let _ = self.input.update(cx, |state, _| {
-                    collection.set_in_place(&mut state.core.decorations, Vec::new())
-                });
             }
         }
     }
