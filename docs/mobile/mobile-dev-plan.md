@@ -263,14 +263,13 @@ rgpui-ios（新 crate，M1 仅桩）
   全部暂缓：只保 `hello_mobile` 一个可跑示例，其余等 M3-7 之后
   按需单列，不在本版本展开。
 
-### M4. iOS 跟进 + 发布（本机无设备，只保 CI + 文档）
+### M4. 发布收尾
 
-- [ ] M4-1. `rgpui-ios` 真实现（`UIKit` + Metal via `rgpui-wgpu` +
-      CoreText/系统字体），`--target aarch64-apple-ios(-sim)` check + 冒烟。
-- [ ] M4-2. 双端 `hello_mobile` 一致 + `migration-guide-1.3-to-1.4.md`
-      （新增平台分支、Android 打包、触摸优先约束）。
-- [ ] M4-3. CHANGELOG 移动端节 + `cargo publish --dry-run`（新增两 crate）+
+- [ ] M4-3. CHANGELOG 移动端节 + `cargo publish --dry-run`（新增 Android crate）+
       AGENTS.md 索引/清单收尾 + single PR 合入 main（Squash）。
+
+> 原 M4-1（iOS 真实现）与 M4-2（双端一致）已移出本版本范围：本机无 iOS 设备、
+> 不承诺真机验收。`crates/rgpui-ios` 保留结构占位，未来接线方案见 `ios-guide.md`。
 
 ## 4. 触摸优先约束（应用层 cookbook，M3 前写入 `rgpui-book`）
 
@@ -287,15 +286,14 @@ rgpui-ios（新 crate，M1 仅桩）
 | Vulkan 设备差异（Intel 本机崩溃先例） | 真机只认 `adb` 实测；CI 只做 `check` 不跑 GPU 单测 |
 | `ANativeWindow` 重建黑屏/崩溃 | 照搬 `surface_window_addr` 比对 + `replace/recover` 双路径 |
 | 主线程断言（`App` 必须建在 looper 线程） | 平台与 `App` 同线程构造；`host` 双路径记候选不并行开工 |
-| iOS 无真机 | 只保 `check` + 文档，不承诺 M4 真机验收 |
+| iOS 无真机 | 真实现已移出本版本范围；仅保留占位 crate 与接线文档 |
 
 ## 6. 收尾验证（M1 / 总体验收各跑一次）
 
 - `cargo check --workspace` / `cargo fmt --all` /
-  `cargo clippy -p rgpui-platform -p rgpui-android -p rgpui-ios --all-targets -- -D warnings` /
-  `cargo test -p rgpui-platform -p rgpui-android -p rgpui-ios`
+  `cargo clippy --workspace --all-targets -- -D warnings` /
+  `cargo test -p rgpui-platform -p rgpui-android`
 - `cargo check -p rgpui-android --target aarch64-linux-android`（CI；本机有 NDK 可同跑）
-- `cargo check -p rgpui-ios --target aarch64-apple-ios`（CI）
 - Android 真机（M2 起）：`hello_mobile` 首帧 + 触摸 + 键盘 + 深浅色
 - AGENTS.md 完整性清单全过；CHANGELOG 追加移动端节（M4）
 
@@ -334,11 +332,11 @@ rgpui-ios（新 crate，M1 仅桩）
 5. **本版本背不动它的 `components/` + `packages/`**：17k 行 UI 组件与 30 个插件
    本来就不属于 platform 层，不随本次合入。
 
-### 7.2 本版本范围：只做 Android + iOS
+### 7.2 本版本范围：Android 真实现 + iOS 结构占位
 
 - Android：M1 骨架 → M2 真机点亮 → M3 体验对齐（本机可验，全量投入）。
-- iOS：M1 结构桩（保证 `--target aarch64-apple-ios check` 通过）→ M4 真实现
-  （无真机，只保 CI + 文档，不承诺真机验收）。
+- iOS：仅 M1 结构桩（`crates/rgpui-ios` 0.0.1 占位）；真实现已移出本版本范围，
+  接线方案保留在 `ios-guide.md` 供未来参考。
 - 其他平台（鸿蒙等）：本版本不建 crate、不写实现，只按 §7.3 留好扩展位。
 
 ### 7.3 扩展新平台时照此办理（以鸿蒙为例）

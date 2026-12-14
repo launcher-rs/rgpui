@@ -1,7 +1,8 @@
-# iOS 接入指南（M1 预留，M4 实现）
+# iOS 接入参考（M1 结构占位，真实现已移出当前版本范围）
 
-> 本机无 iOS 设备：iOS 目前只是独立占位 crate，不接入平台门面，也不参与
-> 其他 crate 的依赖解析；真机实现在 M4。本文档给出最小接线形状，M4 按此填实现。
+> iOS 真实现已移出 1.9.0 待办：本机无设备、不承诺真机验收。
+> `crates/rgpui-ios` 保留为独立占位 crate，不接入平台门面，也不参与
+> 其他 crate 的依赖解析。本文档保留最小接线形状，供未来纳入范围时参考。
 
 ## M1 状态
 
@@ -12,7 +13,7 @@
 - CLI 生成模板与移动示例不再声明 `rgpui-ios`，下游锁文件不会因占位 crate
   更新 Git 修订。
 - `examples/hello_mobile`：iOS 真机入口符号 `rgpui_ios_register_app` 仍保留占位。
-- CI：`mobile-ios` job 已暂停，待有设备并实现后再恢复。
+- CI：`mobile-ios` job 已暂停，当前版本不计划恢复。
 
 ```bash
 # 仅占位 crate 自身可单独检查；平台门面在 iOS 目标会明确报错
@@ -20,7 +21,7 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 cargo check -p rgpui-ios --target aarch64-apple-ios
 ```
 
-## M4 接线清单（有设备时照此做）
+## 未来接线清单（纳入范围时照此做）
 
 1. **渲染**：`rgpui-wgpu` Metal 后端 + `CAMetalLayer`（参考
    `temp/gpui-mobile/src/ios/window.rs`），`IosPlatformWindow` 实现
