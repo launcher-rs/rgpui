@@ -54,6 +54,10 @@ Editor::new(&editor)
 | `set_font_size(Option<Pixels>, cx)` / `font_size()` | `:355` / `:350` | 字号 |
 | `outline() -> &[DocumentSymbol]` | `:363` | 大纲缓存 |
 | `goto_symbol(&DocumentSymbol, cx)` | `:368` | 跳符号 |
+| `syntax_styles(range, cx) -> Vec<(Range<usize>, HighlightStyle)>` | | 按字节范围只读高亮样式 |
+| `fold_candidates_version(cx) -> u64` | | 折叠候选版本号（缓存失效判断） |
+| `apply_edits(&[(Range<usize>, String)], window, cx)` | | 程序化批量编辑（一次撤销单元，可离屏） |
+| `undo_edit(window, cx)` / `redo_edit(window, cx)` | | 公开撤销/重做（可离屏） |
 | `set_vim_enabled(bool, cx)` / `vim_enabled(cx)` / `vim_mode(cx)` | `:218`/`:234`/`:239` | Vim |
 | `set_rulers(Vec<usize>, cx)` / `set_ruler_color` | `:179` / `:186` | 标尺 |
 | `set_gutter_style(GutterStyle, cx)` / `gutter_style(cx)` | `:194` / `:202` | 行号沟槽样式 |
@@ -83,7 +87,9 @@ Editor::new(&editor)
 - **多光标**（`editor/multicursor.rs`）：`has_multiple_cursors()`（`:24`）、
   `extra_selections()`（`:29`）、`clear_extra_cursors(cx)`（`:34`）；
   action `AddCursorAbove`/`AddCursorBelow`。
-- **自动闭合**：`auto_close.rs`；`InputState::auto_close_pairs(bool)`（`state.rs:758`）。
+- **自动闭合**：`auto_close.rs`；`InputState::auto_close_pairs(bool)` 开关；
+  `surround_selection(bool)` / `set_surround_selection(enabled, cx)` / `surround_selection_enabled()`
+  控制输入开括号时是否环绕选区；`auto_close_pair_at(offset, ch) -> bool` 在任意偏移检查配对规则。
 - **括号匹配**：`bracket_match.rs`；`bracket_match(bool)`（`:772`）。
 - **当前行**：`current_line.rs`；`current_line_highlight(bool)`（`:810`）。
 
@@ -94,6 +100,7 @@ Editor::new(&editor)
 | 方法 | 位置 |
 |------|------|
 | `set_completion_provider(...)` | `:215` |
+| `set_completion_insert_handler(Option<CompletionInsertHandler>, cx)` | | 宿主自行展开补全插入（单次撤销单元由宿主负责） |
 | `set_diagnostics_provider(...)` | `:309` |
 | `set_hover_provider(...)` | `:323` |
 | `set_formatting_provider(...)` / `set_rename_provider(...)` | `:337` / `:683` |
@@ -109,7 +116,7 @@ Editor::new(&editor)
 | `completion_menu_active()` / `select_next_completion(cx)` / `select_previous_completion(cx)` | `:970`/`:975`/`:985` |
 | `diagnostics() -> &[DiagnosticEntry]` | `:838` |
 | `request_diagnostics(window, cx)` | `:995` |
-| `request_hover(offset, window, cx)` / `dismiss_hover(cx)` / `hover_state()` | `:1084`/`:1121`/`:843` |
+| `request_hover(offset, window, cx)` / `dismiss_hover(cx)` / `hover_state()` | | `HoverProvider::immediate()` 可跳过延时；`HoverResponse.summary/link/immediate` 供宿主立即渲染 |
 
 **位置编码必须照抄服务器的协商结果。** LSP 的 `Position.character` 单位由服务器
 `initialize` 结果里的 `capabilities.position_encoding` 决定（缺省 **UTF-16 码元**），
@@ -152,6 +159,7 @@ editor.update(cx, |state, cx| state.set_position_encoding(encoding, cx));
 ## 粘性顶栏
 
 `editor/sticky_scroll.rs`（`impl EditorState`）：`sticky_stack(cx)`（`:28`）、
+`sticky_stack_for_offset(offset)` / `sticky_line_at(offset) -> Option<usize>`、
 `set_sticky_scroll(bool, cx)`（`:47`）、`sticky_scroll_enabled()`（`:53`）、
 `set_sticky_position(StickyPosition, cx)`（`:59`）、`sticky_position()`（`:65`）。
 `StickyPosition`（`mod.rs:45`）。
@@ -175,10 +183,13 @@ editor.update(cx, |state, cx| state.set_position_encoding(encoding, cx));
 `set_gutter_column_enabled(bool, cx)`（`:97`）、`gutter_column_enabled(cx)`（`:105`）、
 `gutter_providers(cx)`（`:111`）。
 
-## Minimap/Vim/标尺
+## Minimap/Vim/标尺/搜索
 
 - **Minimap**（`editor/minimap.rs`）：`set_minimap_enabled(bool, cx)`（`:118`）、
   `minimap_enabled()`（`:124`）。
+- **搜索匹配器**（`editor/search.rs`）：`SearchMatch`/`SearchMatcher`/`FnSearchMatcher`；
+  `EditorState::set_search_matcher`/`set_search_matches`/`search_matches`/
+  `refresh_search_matches`/`replace_search_match`（匹配结果高亮与 minimap 共用同一份）。
 - **Vim**（`editor/vim.rs`，三态）：`VimMode::{Normal, Insert, Visual}`（`:43`，
   默认 Normal）；`VimKey`（`mod.rs:46`）；`EditorState::set_vim_enabled` 等。
 - **标尺 + 括号彩虹**：标尺在 `input_ui/indent.rs`；括号彩虹在 `editor/bracket_match.rs`；

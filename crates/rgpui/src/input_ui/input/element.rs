@@ -1175,7 +1175,7 @@ impl TextElement {
         lines
     }
 
-    /// 计算文本装饰样式（不含语法高亮）。
+    /// 计算文本装饰样式（含可见行样式提供者叠加）。
     fn highlight_lines(
         &self,
         visible_buffer_lines: &[usize],
@@ -1189,12 +1189,27 @@ impl TextElement {
             return None;
         }
 
-        let _ = visible_buffer_lines;
-        compose_decoration_collections(
+        let mut base = compose_decoration_collections(
             Vec::new(),
             state.core.decorations.iter(),
-            visible_byte_range,
+            visible_byte_range.clone(),
         )
+        .unwrap_or_default();
+
+        if let Some(provider) = &state.visible_line_style_provider {
+            for &line in visible_buffer_lines {
+                let start = state.core.text.line_start_offset(line);
+                let end = state.core.text.line_end_offset(line);
+                let mut extra = provider(line, start..end);
+                if !extra.is_empty() {
+                    base.append(&mut extra);
+                }
+            }
+            // 保持按起始位置有序，便于后续合并/绘制。
+            base.sort_by_key(|(range, _)| (range.start, range.end));
+        }
+
+        if base.is_empty() { None } else { Some(base) }
     }
 }
 
@@ -1216,7 +1231,7 @@ pub(crate) struct PrepaintState {
     current_row: Option<usize>,
     /// 选区路径（主选区 + 额外选区）。
     selection_paths: Vec<Path>,
-    indent_guides_path: Option<Path>,
+    indent_guides_path: Option<(Path, Option<Path>)>,
     /// 标尺路径（O5；`None` 即关闭；颜色 paint 阶段读 state）。
     #[cfg(feature = "editor")]
     rulers_path: Option<Path>,
@@ -2030,8 +2045,22 @@ impl Element for TextElement {
         }
 
         // 绘制缩进参考线
-        if let Some(path) = prepaint.indent_guides_path.take() {
-            window.paint_path(path, cx.theme().border.opacity(0.85));
+        if let Some((normal, active)) = prepaint.indent_guides_path.take() {
+            let (color, active_color) = {
+                let state = self.state.read(cx);
+                (
+                    state
+                        .indent_guide_color
+                        .unwrap_or_else(|| cx.theme().border.opacity(0.85)),
+                    state
+                        .indent_guide_active_color
+                        .unwrap_or_else(|| cx.theme().border.opacity(1.0)),
+                )
+            };
+            window.paint_path(normal, color);
+            if let Some(active) = active {
+                window.paint_path(active, active_color);
+            }
         }
 
         // 绘制标尺（O5；列竖线，颜色读 state，`None` 跟主题边框色）

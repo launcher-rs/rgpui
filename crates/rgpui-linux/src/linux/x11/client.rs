@@ -1663,6 +1663,18 @@ impl LinuxClient for X11Client {
         Box::new(state.keyboard_layout.clone())
     }
 
+    fn is_wayland(&self) -> bool {
+        false
+    }
+
+    fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        false
+    }
+
+    fn set_next_activation_token(&self, token: String) {
+        self.0.borrow_mut().common.pending_activation_token = Some(token);
+    }
+
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         let state = self.0.borrow();
         let setup = state.xcb_connection.setup();

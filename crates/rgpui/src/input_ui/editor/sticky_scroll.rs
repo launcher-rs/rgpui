@@ -27,10 +27,15 @@ impl EditorState {
     /// 当前大纲栈（包含光标的最内层链，外层在前；无大纲返回空）。
     pub fn sticky_stack(&self, cx: &App) -> Vec<crate::highlight::DocumentSymbol> {
         let cursor = self.cursor(cx);
+        self.sticky_stack_for_offset(cursor)
+    }
+
+    /// 指定字节偏移处的大纲栈（外层在前；无大纲返回空）。
+    pub fn sticky_stack_for_offset(&self, offset: usize) -> Vec<crate::highlight::DocumentSymbol> {
         let mut stack: Vec<crate::highlight::DocumentSymbol> = self
             .outline
             .iter()
-            .filter(|symbol| symbol.range.start <= cursor && cursor <= symbol.range.end)
+            .filter(|symbol| symbol.range.start <= offset && offset <= symbol.range.end)
             .cloned()
             .collect();
         // 外层在前：起点升序，起点相同长度降序（外层范围大）。
@@ -41,6 +46,13 @@ impl EditorState {
                 .then((b.range.end - b.range.start).cmp(&(a.range.end - a.range.start)))
         });
         stack
+    }
+
+    /// 判断某个字节偏移落在哪条固定（sticky）行上；无 sticky 上下文时返回 `None`。
+    pub fn sticky_line_at(&self, offset: usize) -> Option<usize> {
+        self.sticky_stack_for_offset(offset)
+            .last()
+            .map(|symbol| symbol.start_row)
     }
 
     /// 设置粘性滚动开关（默认开，仅 `Editor` 渲染顶栏用）。
@@ -221,6 +233,24 @@ mod tests {
                 .map(|s| s.name.to_string())
                 .collect::<Vec<_>>()),
             vec!["Outer".to_string(), "inner".to_string()]
+        );
+    }
+
+    /// sticky_line_at 返回最内层 sticky 符号的起始行。
+    #[rgpui::test]
+    fn sticky_line_at_uses_innermost_symbol(cx: &mut crate::TestAppContext) {
+        let editor = with_nested(cx);
+        assert_eq!(
+            editor.read_with(cx, |state, _| state.sticky_line_at(7)),
+            Some(0)
+        );
+        assert_eq!(
+            editor.read_with(cx, |state, _| state.sticky_line_at(15)),
+            Some(0)
+        );
+        assert_eq!(
+            editor.read_with(cx, |state, _| state.sticky_line_at(25)),
+            None
         );
     }
 

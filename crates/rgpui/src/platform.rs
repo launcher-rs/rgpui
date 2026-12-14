@@ -676,6 +676,24 @@ pub trait Platform: 'static {
             version: String::new(),
         }
     }
+
+    /// 是否运行在 Wayland。
+    fn is_wayland(&self) -> bool {
+        false
+    }
+
+    /// Wayland 键盘快捷键抑制能力是否可用。
+    fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        false
+    }
+
+    /// 启用/关闭键盘快捷键抑制（Wayland 聚焦 surface）；返回是否生效。
+    fn set_keyboard_shortcuts_inhibited(&self, _inhibited: bool) -> bool {
+        false
+    }
+
+    /// 设置下次窗口激活要消费的外部 activation token（一次性）。
+    fn set_next_activation_token(&self, _token: String) {}
 }
 
 /// 平台显示器句柄，代表一个物理显示器或笔记本屏幕。

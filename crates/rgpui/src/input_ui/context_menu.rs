@@ -119,6 +119,11 @@ impl InputState {
         !self.core.history.undos().is_empty()
     }
 
+    /// 最近一次右键菜单对应的 buffer 行（0 起始）；gutter 右键时光标不会移动。
+    pub fn context_menu_line(&self) -> Option<usize> {
+        self.context_menu_line
+    }
+
     /// 是否可重做（右键菜单重做项的启用依据）。
     pub fn can_redo(&self) -> bool {
         !self.core.history.redos().is_empty()

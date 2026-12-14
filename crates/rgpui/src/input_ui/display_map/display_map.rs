@@ -31,6 +31,8 @@ pub struct DisplayMap {
     wrap_map: WrapMap,
     /// 折叠层。
     fold_map: FoldMap,
+    /// 折叠候选版本号：候选集合发生变化时递增，缓存据此判断是否需要刷新。
+    fold_candidates_version: u64,
 }
 
 impl DisplayMap {
@@ -39,6 +41,7 @@ impl DisplayMap {
         Self {
             wrap_map: WrapMap::new(font, font_size, wrap_width),
             fold_map: FoldMap::new(),
+            fold_candidates_version: 0,
         }
     }
 
@@ -132,6 +135,7 @@ impl DisplayMap {
 
     /// 设置折叠候选（来自 tree-sitter/LSP）。
     pub fn set_fold_candidates(&mut self, candidates: Vec<FoldRange>) {
+        self.fold_candidates_version = self.fold_candidates_version.wrapping_add(1);
         self.fold_map.set_candidates(candidates);
         self.rebuild_fold_projection();
     }
@@ -176,6 +180,12 @@ impl DisplayMap {
     #[inline]
     pub fn fold_candidates(&self) -> &[FoldRange] {
         self.fold_map.fold_candidates()
+    }
+
+    /// 折叠候选版本号。候选集合被替换或增量合并后递增，缓存可据此判断是否需要刷新。
+    #[inline]
+    pub fn fold_candidates_version(&self) -> u64 {
+        self.fold_candidates_version
     }
 
     /// 清除所有折叠。
@@ -224,6 +234,7 @@ impl DisplayMap {
         let new_candidates = super::folding::extract_fold_ranges_in_range(tree, edit_byte_range);
         self.fold_map
             .merge_candidates_for_edit(new_start_line, new_end_line, new_candidates);
+        self.fold_candidates_version = self.fold_candidates_version.wrapping_add(1);
     }
 
     /// 更新文本（增量或全量）。

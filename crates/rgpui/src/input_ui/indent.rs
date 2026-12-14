@@ -104,7 +104,7 @@ impl TextElement {
         last_layout: &LastLayout,
         text_style: &TextStyle,
         window: &mut Window,
-    ) -> Option<Path> {
+    ) -> Option<(Path, Option<Path>)> {
         if !state.mode.has_indent_guides() {
             return None;
         }
@@ -114,9 +114,21 @@ impl TextElement {
 
         let tab_size = state.mode.tab_size();
         let line_height = last_layout.line_height;
-        let mut builder = PathBuilder::stroke(px(1.));
+        let stroke_width = state.indent_guide_width.unwrap_or(px(1.));
+        let mut builder = PathBuilder::stroke(stroke_width);
+        let mut active_builder = PathBuilder::stroke(stroke_width);
+        let mut has_active = false;
         let mut offset_y = last_layout.visible_top;
         let mut last_indents = vec![];
+
+        let cursor_offset = state.cursor().min(state.core.text.len());
+        let cursor_line = state.core.text.offset_to_point(cursor_offset).row as usize;
+        let cursor_indent = tab_size.indent_count(&state.core.text.slice_line(cursor_line));
+        let active_level = if tab_size.tab_size > 0 && cursor_indent >= tab_size.tab_size {
+            ((cursor_indent / tab_size.tab_size) - 1) * tab_size.tab_size
+        } else {
+            usize::MAX
+        };
 
         for (&buffer_line, line_layout) in last_layout
             .visible_buffer_lines
@@ -125,38 +137,55 @@ impl TextElement {
         {
             let line = state.core.text.slice_line(buffer_line);
             let mut current_indents = vec![];
-            if line.len() > 0 {
-                let indent_count = tab_size.indent_count(&line);
-                for offset in (0..indent_count).step_by(tab_size.tab_size) {
-                    let x = if indent_count > 0 {
-                        indent_width * offset as f32 / tab_size.tab_size as f32
-                    } else {
-                        px(0.)
-                    };
-
+            let row_h = line_height * line_layout.wrapped_lines.len().max(1) as f32;
+            let line_indent_count = if line.len() > 0 {
+                tab_size.indent_count(&line)
+            } else {
+                // 空白行延续引导线：沿用上一行缩进。
+                last_indents.len() * tab_size.tab_size
+            };
+            if line_indent_count > 0 && tab_size.tab_size > 0 {
+                for offset in (0..line_indent_count).step_by(tab_size.tab_size) {
+                    let x = indent_width * offset as f32 / tab_size.tab_size as f32;
                     let pos = point(x + last_layout.line_number_width, offset_y);
-
-                    builder.move_to(pos);
-                    builder.line_to(point(pos.x, pos.y + line_height));
+                    let is_active = active_level != usize::MAX
+                        && offset == active_level
+                        && (buffer_line == cursor_line || line_indent_count > active_level);
+                    if is_active {
+                        has_active = true;
+                        active_builder.move_to(pos);
+                        active_builder.line_to(point(pos.x, pos.y + row_h));
+                    } else {
+                        builder.move_to(pos);
+                        builder.line_to(point(pos.x, pos.y + row_h));
+                    }
                     current_indents.push(pos.x);
                 }
-            } else if last_indents.len() > 0 {
+            } else if !last_indents.is_empty() {
                 for x in &last_indents {
                     let pos = point(*x, offset_y);
                     builder.move_to(pos);
-                    builder.line_to(point(pos.x, pos.y + line_height));
+                    builder.line_to(point(pos.x, pos.y + row_h));
                 }
                 current_indents = last_indents.clone();
             }
 
-            offset_y += line_layout.wrapped_lines.len() * line_height;
+            offset_y += row_h;
             last_indents = current_indents;
         }
 
         builder.translate(bounds.origin);
-        // 缩进引导线均已 move_to/line_to 过，路径必可构建
-        let path = invariant_result(builder.build(), "缩进线：路径构建器必非空");
-        Some(path)
+        let normal = invariant_result(builder.build(), "缩进线：路径构建器必非空");
+        let active = if has_active {
+            active_builder.translate(bounds.origin);
+            Some(invariant_result(
+                active_builder.build(),
+                "缩进线：路径构建器必非空",
+            ))
+        } else {
+            None
+        };
+        Some((normal, active))
     }
 
     /// 布局标尺路径（O5）：每列一条贯穿可视高度的竖线。
@@ -239,6 +268,24 @@ impl InputState {
         {
             *l = indent_guides;
         }
+        cx.notify();
+    }
+
+    /// 设置缩进引导线颜色（`None` 跟主题边框色）。
+    pub fn set_indent_guide_color(&mut self, color: Option<Hsla>, cx: &mut Context<Self>) {
+        self.indent_guide_color = color;
+        cx.notify();
+    }
+
+    /// 设置当前缩进块引导线颜色（`None` 使用更强主题边框色）。
+    pub fn set_indent_guide_active_color(&mut self, color: Option<Hsla>, cx: &mut Context<Self>) {
+        self.indent_guide_active_color = color;
+        cx.notify();
+    }
+
+    /// 设置缩进引导线宽度（`None` 默认 1px）。
+    pub fn set_indent_guide_width(&mut self, width: Option<Pixels>, cx: &mut Context<Self>) {
+        self.indent_guide_width = width;
         cx.notify();
     }
 

@@ -875,7 +875,14 @@ impl WaylandWindowStatePtr {
     pub(crate) fn request_activation(&self) {
         let mut state = self.state.borrow_mut();
         let client = state.client.get_client();
-        let supplied_token = client.borrow_mut().common.tray_activation_token.take();
+        let (supplied_token, pending_external_token) = {
+            let mut client = client.borrow_mut();
+            (
+                client.common.tray_activation_token.take(),
+                client.take_pending_activation_token(),
+            )
+        };
+        let supplied_token = supplied_token.or(pending_external_token);
         if !state.mapping.is_visible() {
             if supplied_token.is_some() {
                 state.restore_activation_token = supplied_token;
@@ -896,10 +903,9 @@ impl WaylandWindowStatePtr {
             return;
         }
         if let Some(activation) = &state.globals.activation {
-            // 托盘点击发生在桌面外壳，不能用本窗口的旧鼠标序列号重新申请令牌。
-            // 优先消费宿主传来的令牌；它无需本窗口已设置 app_id。
+            // 优先消费宿主/外部传来的令牌（一次性）；它无需本窗口已设置 app_id。
             if let Some(token) = supplied_token {
-                log::debug!("Activate a Wayland window using a token provided by the tray host");
+                log::debug!("Activate a Wayland window using a supplied activation token");
                 activation.activate(token, &state.surface);
                 return;
             }

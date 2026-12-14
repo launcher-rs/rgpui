@@ -85,7 +85,19 @@ pub fn key_to_native(key: &str) -> Cow<'_, str> {
 
 unsafe fn read_modifiers(native_event: id) -> Modifiers {
     unsafe {
-        let modifiers = native_event.modifierFlags();
+        let window: id = msg_send![native_event, window];
+        let is_active = if window == nil {
+            false
+        } else {
+            let is_key_window: BOOL = msg_send![window, isKeyWindow];
+            is_key_window == YES
+        };
+        // 非激活窗口的鼠标 hover/click 事件可能携带陈旧修饰键，改读系统当前状态。
+        let modifiers: NSEventModifierFlags = if is_active {
+            native_event.modifierFlags()
+        } else {
+            msg_send![class!(NSEvent), modifierFlags]
+        };
         let control = modifiers.contains(NSEventModifierFlags::NSControlKeyMask);
         let alt = modifiers.contains(NSEventModifierFlags::NSAlternateKeyMask);
         let shift = modifiers.contains(NSEventModifierFlags::NSShiftKeyMask);

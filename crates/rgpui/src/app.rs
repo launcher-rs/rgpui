@@ -2836,6 +2836,26 @@ impl App {
         self.platform.os_info()
     }
 
+    /// 是否运行在 Wayland。
+    pub fn is_wayland(&self) -> bool {
+        self.platform.is_wayland()
+    }
+
+    /// Wayland 键盘快捷键抑制能力是否可用。
+    pub fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        self.platform.keyboard_shortcuts_inhibit_available()
+    }
+
+    /// 启用/关闭键盘快捷键抑制（Wayland 聚焦 surface）；返回是否生效。
+    pub fn set_keyboard_shortcuts_inhibited(&self, inhibited: bool) -> bool {
+        self.platform.set_keyboard_shortcuts_inhibited(inhibited)
+    }
+
+    /// 设置下次窗口激活要消费的外部 activation token（一次性）。
+    pub fn set_next_activation_token(&self, token: String) {
+        self.platform.set_next_activation_token(token);
+    }
+
     /// 返回系统空闲时长（自上次用户输入以来），无法判定时为 `None`。
     pub fn system_idle_time(&self) -> Option<Duration> {
         self.platform.system_idle_time()
