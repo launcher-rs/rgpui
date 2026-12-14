@@ -56,14 +56,25 @@ pub(crate) struct DirectXDevices {
     pub(crate) device: ID3D11Device,
     /// D3D11 设备上下文
     pub(crate) device_context: ID3D11DeviceContext,
+    /// 建平台时的选卡策略；设备丢失恢复时复用，避免应用选的卡被重置为默认。
+    selection: GpuSelection,
 }
 
 impl DirectXDevices {
     /// 创建新的 DirectX 设备实例，使用平台默认适配器。
     ///
-    /// 供测试与设备丢失恢复使用；建平台时的选卡走 [`Self::new_with_selection`]。
+    /// 供测试使用；建平台时的选卡走 [`Self::new_with_selection`]。
+    #[cfg(test)]
     pub(crate) fn new() -> Result<Self> {
         Self::new_with_selection(&GpuSelection::Default)
+    }
+
+    /// 设备丢失后按原选卡策略重建，避免应用选的卡被重置成默认设备。
+    ///
+    /// 设备丢失只影响 D3D11 device，选卡策略本身与设备无关，重跑一次
+    /// （谓词是只读廉价字段的纯函数）即可拿到同一张卡。
+    pub(crate) fn recreate(&self) -> Result<Self> {
+        Self::new_with_selection(&self.selection)
     }
 
     /// 按建窗前选卡策略创建 DirectX 设备实例（见 TODO S5）。
@@ -97,6 +108,7 @@ impl DirectXDevices {
             dxgi_factory,
             device,
             device_context,
+            selection: selection.clone(),
         })
     }
 }

@@ -213,8 +213,9 @@ Windows：`enumerate_gpus()` 用 `DXGI_ADAPTER_DESC1::AdapterLuid` 取身份、`
   → `get_adapter(factory, debug, target)`。目标身份从 `enumerate_gpus()` 筛出，
   按 `LUID (low, high)` 匹配 adapter，匹配上才建设备（能力查询后置），
   建设备失败或筛不中则降级默认遍历。设备在建平台时确定（早于任何 `open_window`），
-  所以策略必须在 `application` 构造时注入；测试与设备丢失恢复仍走
-  `DirectXDevices::new()`（默认设备）。
+  所以策略必须在 `application` 构造时注入。选卡策略随 `DirectXDevices` 保存，
+  设备丢失恢复走 `recreate()` 复用同一策略（谓词是只读廉价字段的纯函数），
+  避免应用选的硬件卡被重置成默认设备。
 - 验证：7 个纯逻辑单测（集成测试 `tests/gpu_selection.rs`）覆盖默认/硬件/软件/
   精确 id/自定义谓词/Unknown 跳过/Debug；`cargo clippy --workspace --all-targets -D warnings` 全绿。
   按 LUID 在指定 adapter 建设备的底层机制由 `hardware_gpu_selection_matches_enumerated_luid`
