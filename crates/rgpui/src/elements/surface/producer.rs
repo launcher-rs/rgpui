@@ -14,6 +14,20 @@ pub trait SurfaceProducer {
     /// 不要把画面清空：解码器按墙钟节拍出帧，UI 帧率往往比视频帧率高，
     /// `None` 是常态而不是错误。
     fn next_frame(&mut self) -> Option<SurfaceSource>;
+
+    /// 绘制阶段借到平台渲染设备时取帧（TODO S2 生产者侧）。
+    ///
+    /// 某些生产者必须复用窗口自己的 GPU 设备才能产出可用纹理（例如 Windows 上
+    /// 直接建同设备纹理走 C18 快路径），这类实现覆写本方法：在
+    /// [`crate::Window::with_render_device`] 的回调里拿到类型擦除句柄后传入。
+    /// 默认实现退回 [`Self::next_frame`]，因此已有生产者无需改动。
+    ///
+    /// `device` 是平台 crate 导出的可 downcast 句柄（Windows 为
+    /// `rgpui_windows::WindowsRenderDevice`）。不认识该类型时返回 `None` 降级，
+    /// 不要 panic；调用方按 last-good 语义沿用上一帧。
+    fn next_frame_with_device(&mut self, _device: &mut dyn std::any::Any) -> Option<SurfaceSource> {
+        self.next_frame()
+    }
 }
 
 /// 单帧生产者：只交付一次，之后一直返回 `None`。

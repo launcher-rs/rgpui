@@ -3656,6 +3656,55 @@ mod readback_tests {
         }
     }
 
+    /// S2 生产者侧 + C18 渲染侧端到端：借用设备生产者写出的帧能被 `draw_surfaces`
+    /// 真正采样。强反证：若把产出帧误当 legacy 句柄走 OpenSharedResource，普通纹理
+    /// 没有共享句柄，导入失败后读回清屏黑，本测试即失败。
+    #[test]
+    fn borrowed_device_producer_frame_draws_through_local_fastpath() {
+        use crate::{BorrowedTextureVideoProducer, WindowsRenderDevice};
+        use rgpui::{
+            Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, SurfaceProducer,
+            SurfaceSource, point, size,
+        };
+
+        let Some((device, device_context)) = create_warp_device() else {
+            return;
+        };
+        let mut producer =
+            BorrowedTextureVideoProducer::new(16, 16, 30.0).expect("借用设备生产者应能构造");
+        let mut handle = WindowsRenderDevice {
+            device: device.clone(),
+            device_context: device_context.clone(),
+        };
+        let erased: &mut dyn std::any::Any = &mut handle;
+        let Some(SurfaceSource::SharedTexture(frame)) = producer.next_frame_with_device(erased)
+        else {
+            panic!("借到设备后应产出首帧");
+        };
+        assert!(frame.is_local_texture(), "产出帧必须携带 local 标志");
+        assert_eq!(
+            frame.size,
+            size(DevicePixels(16), DevicePixels(16)),
+            "帧的物理尺寸应与生产者配置一致"
+        );
+
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(4.0), ScaledPixels(4.0)),
+        };
+        let surface = PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            source: SurfaceSource::SharedTexture(frame),
+        };
+        let image = draw_surface_to_image(&device, &device_context, &surface);
+        assert!(
+            image.pixels().any(|pixel| pixel.0 != [0, 0, 0, 255]),
+            "local 帧应被采样出真实彩条，而不是清屏黑"
+        );
+    }
+
     /// 标志是显式选择的：默认构造保持 legacy 共享句柄语义，只有 new_local_texture 置位。
     /// 纯 core 逻辑、不需要 GPU，反证「改动破坏 legacy 默认路径」。
     #[test]

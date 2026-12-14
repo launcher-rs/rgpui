@@ -69,8 +69,8 @@
 | ID | 事项 | 本地对应 | 优先级 | 状态 |
 |---|---|---|---|---|
 | S1 | `SurfaceSource` 增 Linux dma-buf（modifier / 平面布局 / acquire fence）与 Windows D3D12 共享纹理变体；`PaintSurface` 改持 `SurfaceSource`、`Window::paint_surface` 三端可用（渲染器导入路径另计 S3） | `elements/surface/mod.rs`、`scene.rs`、`window.rs`、三端 renderer | P0 | ✅ |
-| S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` + `rgpui-windows` | P0 | 🚧（核心 + Windows D3D11 已落地，见下） |
-| S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | 🚧（Windows 导入已接，见下） |
+| S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` + `rgpui-windows` | P0 | 🚧（核心 + Windows 借出与生产者侧已落地，见下） |
+| S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | 🚧（Windows 跨设备导入 + 同设备快路径两端已接，见下） |
 | S4 | 帧生命周期契约：`SurfaceFramePool` 3 槽 ring + 一帧提前量 + 生成号防误放 + 250ms 超时兜底 + `stats().timed_out` 观测；未呈现帧同样走 `release` | `elements/surface/frame_pool.rs` | P0 | ✅ |
 | S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `platform.rs` + 三端 | P1 | 🚧（稳定身份 + 枚举已落地，见下） |
 | S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 沿用上一帧）+ `StaticSurfaceProducer`；`Player` 播放器与 transport 仍未做 | `elements/surface/producer.rs` | P2 | ✅ |
@@ -156,12 +156,33 @@ panic），导出可 downcast 的 `WindowsRenderDevice { device, device_context 
 借出句柄、downcast 回具体类型并用它建纹理——句柄是空壳则过不了；
 `wrong_type_downcast_returns_none` 证明类型不匹配时安全返回 `None`。
 
-仍未接：macOS `MTLDevice` / Linux wgpu device / Web / Android 走默认 `Err`（编译自然通过，
-无需改动）。2026-12-14：S3 第②项「同设备快路径」的**渲染侧**已落地（见 S3 段落 C18：
+2026-12-14：S3 第②项「同设备快路径」的**渲染侧**已落地（见 S3 段落 C18：
 `SharedTextureFrame::new_local_texture` + `import_surface` 跳过 `OpenSharedResource`），S2 借设备机制
-正是它的前提。仍未接的是**生产者侧**：让 `SurfaceProducer` 真的用借到的窗口设备产出纹理
-（现有 `SharedTextureVideoProducer` 仍用独立设备 + 共享句柄），以及 macOS/Linux/Web/Android 的
-设备借出实现。故 S2 整体保持 🚧。
+正是它的前提。
+
+2026-12-14 接上**生产者侧**（A3 诊断 `scripts/diagnosis-s2-borrowed-device-producer.json`）：
+核心 `SurfaceProducer` 增 `next_frame_with_device(&mut dyn Any)` 默认方法（退回 `next_frame`，
+现有实现不受影响）；`rgpui-windows` 新增 `BorrowedTextureVideoProducer`——构造时不建设备，
+只在 `Window::with_render_device` 回调里 downcast `WindowsRenderDevice`，用借到的 D3D11 设备
+建 3 张普通（不带 `MISC_SHARED`）BGRA8 纹理轮转，CPU 写彩条像素后产出 `new_local_texture` 帧。
+同设备同上下文命令有序，无需跨设备 `Flush()` / fence；按设备原始指针检测换卡并整批重建槽位，
+类型不匹配 / 建纹理失败均返回 `None` 沿用上一帧，不 panic。
+showcase `video_texture_borrowed` demo 用自定义元素在 paint 期借设备取帧并 `paint_surface`，
+持续刷新由 `request_animation_frame` + `PlaybackClock` 墙钟节拍控制，不再依赖异步 tick。
+
+验证：`cargo test -p rgpui-windows --lib --offline borrowed_device_producer -- --nocapture`
+两条 WARP 测试真执行通过——`borrowed_device_producer_emits_local_texture_with_real_pixels`
+断言 local 标志、非空指针、无设备 / 错误类型均返回 `None`，并从生产者纹理读回橙色 BGRA
+`(50,150,245,255)`（不是黑 / 白填充）；`borrowed_device_producer_rebuilds_when_device_changes`
+换第二设备后断言纹理指针变化、设备指针更新，并从**产出帧的 local 指针**读回同一橙色。
+后者最初误读轮转前的槽 0 得到 `(0,0,0,0)` 而失败，改为按帧指针读回才通过——这恰好证明
+帧描述里的指针指向刚写的那张纹理，而不是碰巧读到旧槽位。
+`borrowed_device_producer_frame_draws_through_local_fastpath` 端到端通过：producer 产出的
+local 帧交给 `draw_surfaces` 后读回非清屏黑（若误走 legacy `OpenSharedResource` 则必然读回黑）；
+legacy `shared_texture_surface_imports_and_draws` 继续通过，向后兼容未破坏。
+
+仍未接：macOS `MTLDevice` / Linux wgpu device / Web / Android 的设备借出实现，以及真实解码器
+线程（S7）。故 S2 整体保持 🚧。
 
 #### S5 设备身份与枚举（2026-12-12，🚧）
 

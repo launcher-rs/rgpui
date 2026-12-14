@@ -73,4 +73,7 @@ pub use render_device::WindowsRenderDevice;
 /// 真实视频纹理生产者：把 DXGI 共享纹理交给 `SurfaceProducer` seam（见 TODO S3）。
 pub use shared_texture_producer::SharedTextureVideoProducer;
 
+/// 借用 paint 期窗口设备的生产者：用同设备 local 纹理走 C18 快路径（见 TODO S2）。
+pub use shared_texture_producer::BorrowedTextureVideoProducer;
+
 pub(crate) use windows::Win32::Foundation::HWND;

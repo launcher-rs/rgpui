@@ -1,7 +1,7 @@
 //! 图片 / 窗口 / 列表 示例集合。
 //!
 //! 用法：cargo run -p showcase --bin media_gallery -- <demo>
-//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console / input_console / video_texture（Windows）
+//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console / input_console / video_texture / video_texture_borrowed（Windows）
 //! 不带参数时默认运行 image_loading，传 --list 打印清单。
 
 #![cfg_attr(target_family = "wasm", no_main)]
@@ -4304,9 +4304,12 @@ mod video_texture {
     use rgpui_platform::application;
 
     #[cfg(target_os = "windows")]
-    use rgpui::{Button, ButtonVariants, Surface, SurfaceProducer, SurfaceSource};
+    use rgpui::{
+        Button, ButtonVariants, Element, ElementId, Entity, GlobalElementId, InspectorElementId,
+        LayoutId, Style, StyleRefinement, Styled, Surface, SurfaceProducer, SurfaceSource,
+    };
     #[cfg(target_os = "windows")]
-    use rgpui_windows::SharedTextureVideoProducer;
+    use rgpui_windows::{BorrowedTextureVideoProducer, SharedTextureVideoProducer};
     #[cfg(target_os = "windows")]
     use std::time::Duration;
 
@@ -4372,6 +4375,191 @@ mod video_texture {
                 producer.set_paused(self.paused);
             }
             cx.notify();
+        }
+    }
+
+    /// paint 期借窗口设备取帧的 surface 元素（S2 生产者侧）。
+    ///
+    /// 取帧必须发生在 `Window::with_render_device` 回调里：纹理用窗口自己的 D3D11
+    /// 设备创建，产出的 local 帧由渲染器走 C18 快路径直接采样。`None` 时沿用上一帧。
+    #[cfg(target_os = "windows")]
+    struct BorrowedDeviceSurface {
+        entity: Entity<VideoTextureBorrowed>,
+        style: StyleRefinement,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Element for BorrowedDeviceSurface {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, Self::RequestLayoutState) {
+            let mut style = Style::default();
+            style.refine(&self.style);
+            (window.request_layout(style, [], cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: rgpui::Bounds<rgpui::Pixels>,
+            _: &mut Self::RequestLayoutState,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Self::PrepaintState {
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            bounds: rgpui::Bounds<rgpui::Pixels>,
+            _: &mut Self::RequestLayoutState,
+            _: &mut Self::PrepaintState,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            let mut borrowed_frame = None;
+            let mut borrow_error = None;
+            if let Err(err) = window.with_render_device(&mut |device| {
+                borrowed_frame = self.entity.update(cx, |video, _| {
+                    video
+                        .producer
+                        .as_mut()
+                        .and_then(|producer| producer.next_frame_with_device(device))
+                });
+            }) {
+                borrow_error = Some(err.to_string());
+            }
+            let source = match borrowed_frame {
+                Some(frame) => {
+                    self.entity
+                        .update(cx, |video, _| video.last_frame = Some(frame.clone()));
+                    Some(frame)
+                }
+                // 没到节拍 / 设备忙：沿用 last-good，不清屏。
+                None => self.entity.read(cx).last_frame.clone(),
+            };
+            if let Some(source) = source {
+                window.paint_surface(bounds, source);
+            } else if let Some(err) = borrow_error {
+                log::debug!("paint 期借渲染设备失败，暂不绘制表面：{err}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl IntoElement for BorrowedDeviceSurface {
+        type Element = Self;
+        fn into_element(self) -> Self::Element {
+            self
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Styled for BorrowedDeviceSurface {
+        fn style(&mut self) -> &mut StyleRefinement {
+            &mut self.style
+        }
+    }
+
+    /// 借用窗口设备的视频源 demo 视图。不需要异步 tick：节拍由绘制阶段的
+    /// `PlaybackClock` 按墙钟过滤，`request_animation_frame` 负责持续刷新。
+    #[cfg(target_os = "windows")]
+    struct VideoTextureBorrowed {
+        producer: Option<BorrowedTextureVideoProducer>,
+        paused: bool,
+        last_frame: Option<SurfaceSource>,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Render for VideoTextureBorrowed {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.request_animation_frame();
+            let entity = cx.entity();
+            let mut content = div().flex().flex_col().size_full().gap_4().p_6().child(
+                div()
+                    .text_lg()
+                    .font_semibold()
+                    .child("同设备纹理视频源（S2 生产者侧 · Windows）"),
+            );
+            match &self.last_frame {
+                Some(_) => {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgpui::black())
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(
+                                BorrowedDeviceSurface {
+                                    entity,
+                                    style: StyleRefinement::default(),
+                                }
+                                .w(px(WIDTH as f32))
+                                .h(px(HEIGHT as f32)),
+                            ),
+                    );
+                }
+                None => {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgpui::red())
+                            .child("等待 paint 期借出窗口 D3D11 设备…"),
+                    );
+                }
+            }
+            let paused = self.paused;
+            content.child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        Button::new("toggle-borrowed-pause")
+                            .label(if paused { "继续" } else { "暂停" })
+                            .when(paused, |b| b.primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paused = !this.paused;
+                                if let Some(producer) = &mut this.producer {
+                                    producer.set_paused(this.paused);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(0x999999))
+                            .child("滚动彩条由窗口借出的设备合成，local 纹理直接采样"),
+                    ),
+            )
         }
     }
 
@@ -4503,6 +4691,49 @@ mod video_texture {
             cx.activate(true);
         });
     }
+
+    /// 借用设备版本：`cargo run -p showcase --bin media_gallery -- video_texture_borrowed`
+    pub fn run_borrowed_example() {
+        env_logger::init();
+        application().run(|cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(720.0), px(520.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: true,
+                    ..Default::default()
+                },
+                |_, cx| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        cx.new(|_: &mut Context<VideoTextureBorrowed>| {
+                            let producer =
+                                match BorrowedTextureVideoProducer::new(WIDTH, HEIGHT, 30.0) {
+                                    Ok(producer) => Some(producer),
+                                    Err(err) => {
+                                        log::warn!(
+                                            "借用设备视频源初始化失败，降级为等待提示：{err:#}"
+                                        );
+                                        None
+                                    }
+                                };
+                            VideoTextureBorrowed {
+                                producer,
+                                paused: false,
+                                last_frame: None,
+                            }
+                        })
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        cx.new(|_: &mut Context<VideoTexture>| VideoTexture::new())
+                    }
+                },
+            )
+            .unwrap();
+            cx.activate(true);
+        });
+    }
 }
 
 fn run() {
@@ -4529,6 +4760,7 @@ fn run() {
             "audio_console" => audio_console::run_example(),
             "input_console" => input_console::run_example(),
             "video_texture" => video_texture::run_example(),
+            "video_texture_borrowed" => video_texture::run_borrowed_example(),
             _ => eprintln!("未知 demo：{name}"),
         }
         return;
