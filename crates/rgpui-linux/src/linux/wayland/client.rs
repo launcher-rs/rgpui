@@ -36,6 +36,9 @@ use wayland_client::{
         wl_shm_pool, wl_surface,
     },
 };
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
+};
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
@@ -129,6 +132,8 @@ fn take_startup_activation_token_from_environment() -> Option<String> {
 pub struct Globals {
     pub qh: QueueHandle<WaylandClientStatePtr>,
     pub activation: Option<xdg_activation_v1::XdgActivationV1>,
+    pub keyboard_shortcuts_inhibit_manager:
+        Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
     pub compositor: wl_compositor::WlCompositor,
     pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pub data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
@@ -160,6 +165,7 @@ impl Globals {
         let dialog_v = XdgWmDialogV1::interface().version;
         Globals {
             activation: globals.bind(&qh, 1..=1, ()).ok(),
+            keyboard_shortcuts_inhibit_manager: globals.bind(&qh, 1..=1, ()).ok(),
             compositor: globals
                 .bind(
                     &qh,
@@ -279,6 +285,13 @@ pub(crate) struct WaylandClientState {
     cursor: Cursor,
     pending_activation: Option<PendingActivation>,
     startup_activation_token: Option<String>,
+    /// 外部传入的一次性 activation token（供下一次激活消费）。
+    pending_activation_token: Option<String>,
+    /// 是否请求抑制系统键盘快捷键（Wayland）。
+    keyboard_shortcuts_inhibited: bool,
+    /// 当前快捷键抑制器（聚焦 surface）。
+    keyboard_shortcuts_inhibitor:
+        Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
     event_loop: Option<EventLoop<'static, WaylandClientStatePtr>>,
     pub common: LinuxCommon,
 }
@@ -321,6 +334,14 @@ impl WaylandClientState {
             return;
         };
         activation.activate(startup_activation_token, surface);
+    }
+
+    pub(crate) fn set_pending_activation_token(&mut self, token: String) {
+        self.pending_activation_token = Some(token);
+    }
+
+    pub(crate) fn take_pending_activation_token(&mut self) -> Option<String> {
+        self.pending_activation_token.take()
     }
 }
 
@@ -430,6 +451,10 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
+        let closed_is_keyboard_focus = state
+            .keyboard_focused_window
+            .as_ref()
+            .is_some_and(|w| w.ptr_eq(&closed_window));
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -439,6 +464,11 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.keyboard_focused_window = Some(window);
+        }
+        if closed_is_keyboard_focus {
+            if let Some(inhibitor) = state.keyboard_shortcuts_inhibitor.take() {
+                inhibitor.destroy();
+            }
         }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
@@ -822,6 +852,9 @@ impl WaylandClient {
             cursor,
             pending_activation: None,
             startup_activation_token,
+            pending_activation_token: None,
+            keyboard_shortcuts_inhibited: false,
+            keyboard_shortcuts_inhibitor: None,
             event_loop: Some(event_loop),
         }));
 
@@ -834,6 +867,33 @@ impl WaylandClient {
 impl LinuxClient for WaylandClient {
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(self.0.borrow().keyboard_layout.clone())
+    }
+
+    fn is_wayland(&self) -> bool {
+        true
+    }
+
+    fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        self.0
+            .borrow()
+            .globals
+            .keyboard_shortcuts_inhibit_manager
+            .is_some()
+    }
+
+    fn set_keyboard_shortcuts_inhibited(&self, inhibited: bool) -> bool {
+        let mut state = self.0.borrow_mut();
+        state.keyboard_shortcuts_inhibited = inhibited;
+        if !inhibited {
+            if let Some(inhibitor) = state.keyboard_shortcuts_inhibitor.take() {
+                inhibitor.destroy();
+            }
+        }
+        state.globals.keyboard_shortcuts_inhibit_manager.is_some() || !inhibited
+    }
+
+    fn set_next_activation_token(&self, token: String) {
+        self.0.borrow_mut().set_pending_activation_token(token);
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -1331,6 +1391,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 }
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
+delegate_noop!(WaylandClientStatePtr: ignore zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
+delegate_noop!(WaylandClientStatePtr: ignore zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
@@ -1702,6 +1764,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.enter_token = Some(());
+                if state.keyboard_shortcuts_inhibited && state.keyboard_shortcuts_inhibitor.is_none() {
+                    if let Some(manager) = state.globals.keyboard_shortcuts_inhibit_manager.clone()
+                    {
+                        let inhibitor = manager.inhibit_shortcuts(
+                            &surface,
+                            &state.globals.seat,
+                            &state.globals.qh,
+                            (),
+                        );
+                        state.keyboard_shortcuts_inhibitor = Some(inhibitor);
+                    }
+                }
 
                 if let Some(window) = state.keyboard_focused_window.clone() {
                     drop(state);

@@ -24,6 +24,8 @@ pub(super) mod lsp_attach;
 /// 缩略图（开关 + 浮层，O2）。
 pub(super) mod minimap;
 pub(super) mod multicursor;
+/// 搜索匹配器与共享匹配结果（宿主自定义，高亮/minimap 共用）。
+pub(super) mod search;
 /// LSP 语义高亮（provider + 请求 + 高亮器接线）。
 pub(super) mod semantic;
 /// 代码片段最小版（占位解析 + 会话跳转 + 补全联动，M3）。
@@ -42,6 +44,8 @@ pub use extensions::{
     register_editor_extension,
 };
 pub use inlay_hints::{InlayHint, InlayProvider};
+pub use lsp_attach::CompletionInsertHandler;
+pub use search::{FnSearchMatcher, SearchMatch, SearchMatcher};
 pub use state::ChromeGeometry;
 pub use state::EditorState;
 pub use sticky_scroll::StickyPosition;

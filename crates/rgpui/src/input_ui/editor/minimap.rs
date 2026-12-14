@@ -188,6 +188,27 @@ pub(super) fn render_minimap(editor: &Entity<EditorState>, cx: &mut App) -> AnyE
     };
     let bars = minimap_rows(total_rows, MAX_MINIMAP_BARS);
     let max_len = bar_lengths.iter().copied().max().unwrap_or(0);
+    // 搜索匹配标记：与编辑器共享同一份 matches，命中所在 bar 高亮显示。
+    let match_rows: Vec<usize> = editor.read_with(cx, |state, cx| {
+        let matches = state.search_matches();
+        if matches.is_empty() {
+            return Vec::new();
+        }
+        state.input.read_with(cx, |input, _| {
+            let text = input.text();
+            let total_bytes = text.len();
+            if total_bytes == 0 {
+                return Vec::new();
+            }
+            matches
+                .iter()
+                .map(|m| {
+                    let start = m.range.start.min(total_bytes.saturating_sub(1));
+                    text.byte_to_line_idx(start, ropey::LineType::LF)
+                })
+                .collect()
+        })
+    });
     let editor_for_down = editor.clone();
     let editor_for_move = editor.clone();
     let editor_for_up = editor.clone();
@@ -279,6 +300,9 @@ pub(super) fn render_minimap(editor: &Entity<EditorState>, cx: &mut App) -> AnyE
         // 条块只做纯展示（无自身事件，由容器统一处理，整条任意位置都可点/拖）。
         .children(bars.into_iter().enumerate().map(|(ix, bar)| {
             let bright = bar_visible(&bar, &visible);
+            let has_match = match_rows
+                .iter()
+                .any(|row| bar.start <= *row && *row < bar.end);
             // 条块宽度按区间内最长行等比缩放，还原文形状；空行不绘制但保留槽位。
             let len = bar_lengths.get(ix).copied().unwrap_or(0);
             let width = if max_len == 0 || len == 0 {
@@ -286,16 +310,19 @@ pub(super) fn render_minimap(editor: &Entity<EditorState>, cx: &mut App) -> AnyE
             } else {
                 MIN_BAR_WIDTH.max(px(len as f32 / max_len as f32 * BAR_FULL_WIDTH))
             };
+            let color = if has_match {
+                cx.theme().warning.opacity(if bright { 0.9 } else { 0.6 })
+            } else if bright {
+                cx.theme().foreground.opacity(0.55)
+            } else {
+                cx.theme().muted_foreground.opacity(0.35)
+            };
             div()
                 .id(("minimap-bar", ix))
                 .w(width)
                 .h(BAR_HEIGHT)
                 .rounded_full()
-                .bg(if bright {
-                    cx.theme().foreground.opacity(0.55)
-                } else {
-                    cx.theme().muted_foreground.opacity(0.35)
-                })
+                .bg(color)
         }))
         .into_any_element()
 }

@@ -40,6 +40,7 @@ use super::super::{
 use super::super::{
     FoldRange,
     decorations::{TextDecoration, TextDecorationCollection, normalize},
+    editor::auto_close::{matching_closer, matching_opener},
 };
 use super::{
     element::{EditorScrollbarSnapshot, RIGHT_MARGIN, TextElement},
@@ -442,10 +443,22 @@ pub struct InputState {
     pub(super) auto_scroll: AutoScroll,
     /// 右键菜单总开关（默认启用，见 `input_ui/context_menu.rs`）。
     pub(crate) context_menu_enabled: bool,
+    /// 最近一次右键所在的 buffer 行（无右键或无法定位时为 None）。
+    pub(crate) context_menu_line: Option<usize>,
     /// 默认菜单后的追加项（`Input::context_menu_extra` 或 state 层设置写入）。
     pub(crate) context_menu_extra: Option<InputContextMenuBuilder>,
     /// 完全接管菜单（`Input::context_menu_override` 或 state 层设置写入）。
     pub(crate) context_menu_override: Option<InputContextMenuBuilder>,
+    /// 可见行样式提供者：布局期按可见行提供额外样式，叠加在语法/语义样式之上。
+    pub(crate) visible_line_style_provider: Option<
+        std::rc::Rc<dyn Fn(usize, Range<usize>) -> Vec<(Range<usize>, crate::HighlightStyle)>>,
+    >,
+    /// 缩进引导线颜色（`None` 跟主题边框色）。
+    pub(crate) indent_guide_color: Option<crate::Hsla>,
+    /// 当前缩进块引导线颜色（`None` 使用更强的主题边框色）。
+    pub(crate) indent_guide_active_color: Option<crate::Hsla>,
+    /// 缩进引导线宽度（`None` 默认 1px）。
+    pub(crate) indent_guide_width: Option<crate::Pixels>,
     /// 只读模式：保持正常样式，允许移动/选择/复制，拦截一切用户编辑。
     pub(crate) read_only: bool,
     /// 编辑器内联输入框的整套度量快照（见 `EditorMetrics`）。用于去重：
@@ -467,6 +480,9 @@ pub struct InputState {
     ///（`editor` feature 门控）。
     #[cfg(feature = "editor")]
     pub(crate) auto_close_pairs: Option<bool>,
+    /// 输入开括号时是否环绕当前选区并保持内层选中（`editor` feature 门控，默认开）。
+    #[cfg(feature = "editor")]
+    pub(crate) surround_selection: bool,
     /// 括号匹配高亮开关（`editor` feature 门控）。
     #[cfg(feature = "editor")]
     pub(crate) bracket_match_enabled: bool,
@@ -604,8 +620,13 @@ impl InputState {
             cursor_line_end_affinity: false,
             auto_scroll: AutoScroll::default(),
             context_menu_enabled: true,
+            context_menu_line: None,
             context_menu_extra: None,
             context_menu_override: None,
+            visible_line_style_provider: None,
+            indent_guide_color: None,
+            indent_guide_active_color: None,
+            indent_guide_width: None,
             read_only: false,
             editor_metrics: None,
             font_size_override: None,
@@ -615,6 +636,8 @@ impl InputState {
             row_count_override: None,
             #[cfg(feature = "editor")]
             auto_close_pairs: None,
+            #[cfg(feature = "editor")]
+            surround_selection: true,
             #[cfg(feature = "editor")]
             bracket_match_enabled: true,
             #[cfg(feature = "editor")]
@@ -750,6 +773,11 @@ impl InputState {
     /// 当前的高亮器折叠候选（只读）。
     pub fn fold_candidates(&self) -> &[crate::input_ui::FoldRange] {
         self.display_map.fold_candidates()
+    }
+
+    /// 折叠候选版本号。候选集合变化时递增，缓存可据此判断是否需要刷新。
+    pub fn fold_candidates_version(&self) -> u64 {
+        self.display_map.fold_candidates_version()
     }
 
     /// 设置是否显示行号，仅多行生效（单行忽略）。
@@ -947,6 +975,41 @@ impl InputState {
     }
 
     #[cfg(feature = "editor")]
+    /// 设置输入开括号时是否环绕选区（builder 版，默认开）。
+    pub fn surround_selection(mut self, enabled: bool) -> Self {
+        self.surround_selection = enabled;
+        self
+    }
+
+    #[cfg(feature = "editor")]
+    /// 设置输入开括号时是否环绕选区；关闭后开括号只替换选区内容。
+    pub fn set_surround_selection(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.surround_selection = enabled;
+        cx.notify();
+    }
+
+    #[cfg(feature = "editor")]
+    /// 输入开括号时是否环绕选区。
+    pub fn surround_selection_enabled(&self) -> bool {
+        self.surround_selection
+    }
+
+    #[cfg(feature = "editor")]
+    /// 判断在 `offset` 处键入 `ch` 是否会形成自动闭合对。
+    ///
+    /// 与键入拦截共用同一套配对规则，但检查任意偏移，不要求光标正好在那里。
+    pub fn auto_close_pair_at(&self, offset: usize, ch: char) -> bool {
+        if offset > self.core.text.len() {
+            return false;
+        }
+        let next = self.core.text.slice(offset..).chars().next();
+        if matching_opener(ch).is_some() {
+            return next == Some(ch);
+        }
+        matching_closer(ch).is_some_and(|_| !next.is_some_and(|n| n.is_alphanumeric() || n == '_'))
+    }
+
+    #[cfg(feature = "editor")]
     /// 设置括号匹配高亮开关（builder 版，创建时链式调用，默认开）。
     pub fn bracket_match(mut self, enabled: bool) -> Self {
         self.bracket_match_enabled = enabled;
@@ -1112,6 +1175,44 @@ impl InputState {
         self.core.selected_range =
             (self.core.selected_range.end..self.core.selected_range.end).into();
         self.disabled = was_disabled;
+    }
+
+    /// 程序化应用一组编辑，整组作为一次撤销单元。
+    ///
+    /// 编辑范围使用 UTF-8 字节偏移，调用方应按从后到前的顺序提供或依赖本方法内部排序；
+    /// 无焦点（离屏）编辑器也可调用。
+    pub fn apply_edits(
+        &mut self,
+        edits: &[(Range<usize>, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only || edits.is_empty() {
+            return;
+        }
+        let was_disabled = self.disabled;
+        self.disabled = false;
+        self.core.history.start_grouping();
+        let mut sorted: Vec<(Range<usize>, String)> = edits.to_vec();
+        sorted.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        for (range, text) in sorted {
+            let end = range.end.min(self.core.text.len());
+            let start = range.start.min(end);
+            let utf16 = self.range_to_utf16(&(start..end));
+            self.replace_text_in_range_raw(Some(utf16), &text, window, cx);
+        }
+        self.core.history.end_grouping();
+        self.disabled = was_disabled;
+    }
+
+    /// 公开撤销入口：离屏编辑器无需焦点也能回退。
+    pub fn undo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.undo(&Undo, window, cx);
+    }
+
+    /// 公开重做入口：离屏编辑器无需焦点也能重做。
+    pub fn redo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.redo(&Redo, window, cx);
     }
 
     fn replace_text(
@@ -2044,8 +2145,16 @@ impl InputState {
             return;
         }
 
-        // 鼠标右键：将光标移动到该位置（先坍缩多光标；`editor` 门控）。
+        // 鼠标右键：记录命中行；gutter 内右键保留当前选区且不移动光标。
         if event.button == MouseButton::Right {
+            let line = self.core.text.offset_to_point(offset).row;
+            self.context_menu_line = Some(line as usize);
+            let in_gutter = self.is_gutter_click(event.position);
+            if in_gutter {
+                self.selecting = false;
+                cx.notify();
+                return;
+            }
             #[cfg(feature = "editor")]
             self.clear_extra_cursors(cx);
             if !self.core.selected_range.contains(offset) {
@@ -2326,6 +2435,24 @@ impl InputState {
             .map(|highlighter| highlighter.language())
     }
 
+    /// 按字节范围读取高亮器的 style runs（只读）。
+    ///
+    /// 无高亮器时返回覆盖整个范围的默认样式，方便 minimap 等周边视图统一消费。
+    #[cfg(feature = "editor")]
+    pub fn syntax_styles(
+        &self,
+        range: Range<usize>,
+        cx: &App,
+    ) -> Vec<(Range<usize>, crate::HighlightStyle)> {
+        match self.highlighter.as_ref() {
+            Some(highlighter) => {
+                let resolver = ThemeHighlightResolver::from_app(cx);
+                highlighter.styles(&range, &resolver)
+            }
+            None => vec![(range, crate::HighlightStyle::default())],
+        }
+    }
+
     #[cfg(feature = "editor")]
     /// 刷新语法高亮装饰与折叠候选（有 highlighter 时；编辑后调用）。
     fn refresh_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2509,6 +2636,22 @@ impl InputState {
         self.core.selection_reversed = false;
         self.selected_word_range = None;
         self.select_to(end, cx);
+    }
+
+    /// 判断点击位置是否落在 gutter/行号区域内。
+    fn is_gutter_click(&self, position: Point<Pixels>) -> bool {
+        let (Some(bounds), Some(last_layout)) =
+            (self.last_bounds.as_ref(), self.last_layout.as_ref())
+        else {
+            return false;
+        };
+        if last_layout.line_number_width <= px(0.) {
+            return false;
+        }
+        position.x >= bounds.left()
+            && position.x < bounds.left() + last_layout.line_number_width
+            && position.y >= bounds.top()
+            && position.y <= bounds.bottom()
     }
 
     pub(crate) fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {

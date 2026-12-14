@@ -92,6 +92,20 @@ pub(crate) trait LinuxClient {
         sources_rx
     }
 
+    fn is_wayland(&self) -> bool {
+        false
+    }
+
+    fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        false
+    }
+
+    fn set_keyboard_shortcuts_inhibited(&self, _inhibited: bool) -> bool {
+        false
+    }
+
+    fn set_next_activation_token(&self, _token: String) {}
+
     fn open_window(
         &self,
         handle: AnyWindowHandle,
@@ -184,6 +198,9 @@ pub(crate) struct LinuxCommon {
     /// 当前托盘回调携带的激活令牌；Wayland 窗口取走后立即失效。
     #[cfg(any(feature = "wayland", feature = "x11"))]
     pub(crate) tray_activation_token: Option<String>,
+    /// 下一次窗口激活要消费的外部 activation token（一次性）。
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    pub(crate) pending_activation_token: Option<String>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<dyn PlatformTextSystem>,
@@ -266,6 +283,8 @@ impl LinuxCommon {
         let common = LinuxCommon {
             #[cfg(any(feature = "wayland", feature = "x11"))]
             tray_activation_token: None,
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            pending_activation_token: None,
             background_executor,
             foreground_executor: ForegroundExecutor::new(dispatcher),
             text_system,
@@ -1131,6 +1150,22 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
     /// 请求权限：Linux 没有系统授权弹窗，改为输出当前会话下可操作的引导
     fn request_permission(&self, kind: PermissionType) {
         LinuxPermissions::request_permission(kind);
+    }
+
+    fn is_wayland(&self) -> bool {
+        self.inner.is_wayland()
+    }
+
+    fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        self.inner.keyboard_shortcuts_inhibit_available()
+    }
+
+    fn set_keyboard_shortcuts_inhibited(&self, inhibited: bool) -> bool {
+        self.inner.set_keyboard_shortcuts_inhibited(inhibited)
+    }
+
+    fn set_next_activation_token(&self, token: String) {
+        self.inner.set_next_activation_token(token);
     }
 
     fn set_auto_launch(&self, app_id: &str, enabled: bool) -> Result<()> {

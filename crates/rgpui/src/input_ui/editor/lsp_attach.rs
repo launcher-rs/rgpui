@@ -42,10 +42,16 @@ const DIAGNOSTICS_DEBOUNCE: Duration = Duration::from_millis(500);
 /// 悬停请求防抖（鼠标划过连续触发时只算最后一次）。
 const HOVER_DEBOUNCE: Duration = Duration::from_millis(200);
 
+/// 宿主补全插入处理器：宿主可自行展开接受的补全项（文本 + 选区），作为一次撤销单元。
+pub type CompletionInsertHandler =
+    Rc<dyn Fn(&crate::lsp::Completion, &mut EditorState, &mut Window, &mut Context<EditorState>)>;
+
 /// LSP 接入状态（`EditorState` 内嵌小字段，不另起 Entity）。
 pub(super) struct LspAttach {
     /// 补全 provider（应用注入，传输自理）。
     completion_provider: Option<Rc<dyn CompletionProvider>>,
+    /// 宿主补全插入处理器；设置后 `accept_completion` 交给宿主展开。
+    completion_insert_handler: Option<CompletionInsertHandler>,
     /// 诊断 provider（应用注入，传输自理）。
     diagnostics_provider: Option<Rc<dyn DiagnosticsProvider>>,
     /// 悬停 provider（应用注入，传输自理）。
@@ -97,6 +103,7 @@ impl LspAttach {
     pub(super) fn new(popup: Entity<CompletionPopupState>) -> Self {
         Self {
             completion_provider: None,
+            completion_insert_handler: None,
             diagnostics_provider: None,
             hover_provider: None,
             formatting_provider: None,
@@ -221,6 +228,16 @@ impl EditorState {
         if self.lsp.completion_provider.is_none() {
             self.dismiss_completion(cx);
         }
+    }
+
+    /// 设置宿主补全插入处理器。设置后 `accept_completion` 交给宿主展开补全项。
+    pub fn set_completion_insert_handler(
+        &mut self,
+        handler: Option<CompletionInsertHandler>,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp.completion_insert_handler = handler;
+        cx.notify();
     }
 
     /// 设置输入时是否自动请求补全（默认关；开后文本变更触发，防抖沿用补全通道）。
@@ -927,7 +944,8 @@ impl EditorState {
 
     /// 确认补全（默认当前选中）。
     ///
-    /// `insertTextFormat == Snippet` 的条目走 `expand_snippet`（M3 联动），
+    /// 设置了宿主插入处理器时交给宿主展开（宿主负责把编辑组织成一次撤销单元）；
+    /// 否则 `insertTextFormat == Snippet` 的条目走 `expand_snippet`（M3 联动），
     /// 其余把光标处单词整体替换为插入文本（`pr` 确认 `print` 得 `print` 而非 `prprint`）。
     pub fn accept_completion(
         &mut self,
@@ -941,6 +959,11 @@ impl EditorState {
         };
         // 确认写入会触发 `Change`，先标记抑制一次，免得弹窗刚收起又被自动补全唤起。
         self.lsp.auto_suppress_once = true;
+        if let Some(handler) = self.lsp.completion_insert_handler.clone() {
+            handler(&item, self, window, cx);
+            self.dismiss_completion(cx);
+            return;
+        }
         if item.lsp_item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
             self.expand_snippet(item.insert_text.as_str(), window, cx);
             self.dismiss_completion(cx);
@@ -1077,7 +1100,7 @@ impl EditorState {
         }
     }
 
-    /// 请求悬停（防抖内置 200ms；无 provider 时直接返回）。
+    /// 请求悬停（默认防抖 200ms；provider 声明 `immediate()` 时跳过延时）。
     ///
     /// 浮层位置锚定不做（鼠标/光标像素坐标需布局命中测试，v1 边界）；
     /// 应用读 [`hover_state`](Self::hover_state) 自行渲染，见 `editor` 演示页。
@@ -1086,9 +1109,12 @@ impl EditorState {
             return;
         };
         let epoch = self.lsp.next_epoch();
+        let immediate = provider.immediate();
         let text = self.input.read_with(cx, |state, _| state.text().clone());
         self.lsp._lsp_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(HOVER_DEBOUNCE).await;
+            if !immediate {
+                cx.background_executor().timer(HOVER_DEBOUNCE).await;
+            }
             let task = this
                 .update_in(cx, |this, window, cx| {
                     if this.lsp.epoch != epoch {
@@ -1106,6 +1132,8 @@ impl EditorState {
                 }
                 match response {
                     Ok(response) => {
+                        let immediate = response.as_ref().is_some_and(|r| r.immediate);
+                        this.lsp.hover.immediate = immediate;
                         this.lsp.hover.response = response;
                         this.lsp.hover.offset = Some(offset);
                         this.lsp.hover.visible = this.lsp.hover.response.is_some();
@@ -1444,6 +1472,9 @@ mod tests {
             Task::ready(Ok(Some(crate::lsp::HoverResponse {
                 range: offset..offset,
                 contents: vec![crate::lsp::HoverContent::Text("fn main".to_string())],
+                summary: None,
+                link: None,
+                immediate: false,
             })))
         }
     }

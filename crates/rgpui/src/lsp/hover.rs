@@ -15,6 +15,11 @@ pub trait HoverProvider {
         window: &mut crate::Window,
         cx: &mut App,
     ) -> crate::Task<anyhow::Result<Option<HoverResponse>>>;
+
+    /// 是否允许立即显示（不等待鼠标延时）。默认 `false`。
+    fn immediate(&self) -> bool {
+        false
+    }
 }
 
 /// 悬停响应（简化版）。
@@ -24,6 +29,12 @@ pub struct HoverResponse {
     pub range: std::ops::Range<usize>,
     /// 格式化内容。
     pub contents: Vec<HoverContent>,
+    /// 立即显示的短提示（宿主可直接渲染）。
+    pub summary: Option<String>,
+    /// 关联链接（宿主可直接打开）。
+    pub link: Option<String>,
+    /// 是否允许立即显示（跳过鼠标延时）。
+    pub immediate: bool,
 }
 
 /// 悬停内容项。
@@ -84,7 +95,26 @@ impl HoverResponse {
             }
         };
 
-        Self { range, contents }
+        Self {
+            range,
+            contents,
+            summary: None,
+            link: None,
+            immediate: false,
+        }
+    }
+
+    /// 标记为可立即显示的短提示。
+    pub fn with_immediate(mut self, immediate: bool) -> Self {
+        self.immediate = immediate;
+        self
+    }
+
+    /// 设置短提示与链接。
+    pub fn with_summary_link(mut self, summary: impl Into<String>, link: Option<String>) -> Self {
+        self.summary = Some(summary.into());
+        self.link = link;
+        self
     }
 }
 
@@ -97,6 +127,8 @@ pub struct HoverState {
     pub offset: Option<usize>,
     /// 是否正在显示。
     pub visible: bool,
+    /// 当前响应是否声明为立即显示。
+    pub immediate: bool,
 }
 
 impl HoverState {
@@ -105,6 +137,7 @@ impl HoverState {
         self.response = None;
         self.offset = None;
         self.visible = false;
+        self.immediate = false;
     }
 }
 
