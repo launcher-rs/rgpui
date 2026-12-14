@@ -52,9 +52,6 @@ use rgpui::{
     SystemPowerEvent, Task, ThermalState, TrayIconEvent, TrayMenuItem, WindowAppearance,
     WindowButton, WindowButtonLayout, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
-// 只有 debug 构建里的热更新重绘任务会构造它。
-#[cfg(debug_assertions)]
-use rgpui::RequestFrameOptions;
 use semver::Version;
 use std::{
     cell::Cell,
@@ -1579,56 +1576,17 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
     }
 }
 
-/// 热更新补丁装载后，在主线程对所有 rgpui 窗口请求一次强制重绘。
-///
-/// 只在 `debug_assertions` 下编译：钩子本身也是 debug 限定的。
-///
-/// 为什么不用 `[view setNeedsDisplay:]`：macOS 的 `drawRect:` 走的是
-/// `display_layer`，那条路径传的是 `RequestFrameOptions::default()`
-/// （`force_render == false`）。而核心在 `force_render == false` 时只在
-/// `invalidator.is_dirty()` 成立才真正 `draw` —— 热补丁装载时通常没有新的
-/// 失效标记，走 `setNeedsDisplay:` 会「请求了帧、却没重绘」，正是补丁后
-/// 界面不动的症状。这里直接调 `request_frame_callback` 并显式给
-/// `force_render: true`，与 Windows 的 `WM_GPUI_FORCE_UPDATE_WINDOW` 同口径。
-///
-/// `platform` 只用来确认 `run()` 登记的实例仍然有效（非空）；窗口遍历走
-/// `NSApplication`，不碰平台内部状态，因此这里不需要 `&MacPlatform`。
+/// `dispatch_async_f` 的主线程回调：只校验 `run()` 登记的实例仍有效，
+/// 真正的窗口遍历与帧回调放在 `window.rs`（那里能访问 `MacWindowState`
+/// 的私有字段 `request_frame_callback`，不必把字段暴露给 platform 层）。
 #[cfg(debug_assertions)]
 extern "C" fn force_redraw_all_windows(platform: *mut c_void) {
     if platform.is_null() {
         return;
     }
-
-    unsafe {
-        let app = NSApplication::sharedApplication(nil);
-        let windows: id = msg_send![app, orderedWindows];
-        let count: NSUInteger = msg_send![windows, count];
-
-        let mut refreshed = 0usize;
-        for i in 0..count {
-            let window: id = msg_send![windows, objectAtIndex: i];
-            if !crate::window::is_gpui_window(window) {
-                continue;
-            }
-            let window_state = crate::window::get_window_state(&*window);
-            let mut lock = window_state.lock();
-            let Some(mut callback) = lock.request_frame_callback.take() else {
-                continue;
-            };
-            drop(lock);
-
-            callback(RequestFrameOptions {
-                require_presentation: true,
-                force_render: true,
-            });
-
-            window_state.lock().request_frame_callback = Some(callback);
-            refreshed += 1;
-        }
-
-        // 与 Linux 端同一行锚点，便于跨平台比对热更新链路是否走通。
-        log::info!("热更新强制重绘：刷新 {refreshed} 个窗口");
-    }
+    let refreshed = unsafe { crate::window::force_redraw_all_windows() };
+    // 与 Linux 端同一行锚点，便于跨平台比对热更新链路是否走通。
+    log::info!("热更新强制重绘：刷新 {refreshed} 个窗口");
 }
 
 /// AppKit 的 `applicationShouldHandleReopen:hasVisibleWindows:` 返回 `BOOL`。
