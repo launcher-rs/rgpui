@@ -71,7 +71,7 @@
 | S1 | `SurfaceSource` 增 Linux dma-buf（modifier / 平面布局 / acquire fence）与 Windows D3D12 共享纹理变体；`PaintSurface` 改持 `SurfaceSource`、`Window::paint_surface` 三端可用（渲染器导入路径另计 S3） | `elements/surface/mod.rs`、`scene.rs`、`window.rs`、三端 renderer | P0 | ✅ |
 | S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` + `rgpui-windows` | P0 | 🚧（核心 + Windows 借出与生产者侧已落地，见下） |
 | S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | 🚧（Windows 跨设备导入 + 同设备快路径两端已接，见下） |
-| S4 | 帧生命周期契约：`SurfaceFramePool` 3 槽 ring + 一帧提前量 + 生成号防误放 + 250ms 超时兜底 + `stats().timed_out` 观测；未呈现帧同样走 `release` | `elements/surface/frame_pool.rs` | P0 | ✅ |
+| S4 | 帧生命周期契约：`SurfaceFramePool` 3 槽 ring + 一帧提前量 + 生成号防误放 + 250ms 超时兜底 + `stats().timed_out` 观测；未呈现帧同样走 `release` | `elements/surface/frame_pool.rs` | P0 | ✅（帧池契约 + present 延迟归还队列已落地，见下） |
 | S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `rgpui.rs` + 三端 | P1 | 🚧（身份 + 枚举 + Windows 谓词选卡已落地，见下；Linux/macOS 身份待接） |
 | S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 沿用上一帧）+ `StaticSurfaceProducer`；`Player` 播放器与 transport 仍未做 | `elements/surface/producer.rs` | P2 | ✅ |
 | S7 | 播放节拍：`PlaybackClock` 按墙钟推进、不可见不出帧、暂停后重新对齐不补播、seek 合并、迟到帧计数；专用解码线程与帧通道仍待接真实解码器 | `elements/surface/playback.rs` | P2 | ✅ |
@@ -82,6 +82,20 @@
 落地口径：只搬设计不搬代码；核心 crate 禁用 `unwrap` / `expect` / `panic!`，参考实现里这些用法要改写。
 
 进度：S1（句柄层 + 场景层）、S4（帧池）、S6（生产者 seam）、S7（节拍器）、S8（输入网关）已落地并通过单测。
+
+#### S4 present 延迟归还队列（2026-12-15，✅ 核心侧）
+此前 `SurfaceFramePool` 的 `release` 只在单测里被调用——真实链路里没有「帧已交给 GPU、可以安全归还」的信号，
+帧池实际处于孤立状态。本轮补上核心侧的归还时序（不碰三端 renderer，避免 GPU 提交完成回调的验证成本）：
+- `frame_pool.rs` 新增 `PresentReleaseQueue<T>`：两槽错开一帧——`submit` 放进 staged，
+  `finish_present` 归还上一批 in_flight、再把 staged 提升为在途。分离「交出」与「执行」，
+  队列不解释 `T`、不碰池，因此可脱离 GPU 单测。
+- `Window` 持有 `surface_release_queue`，新增 `release_surface_after_present(impl FnOnce() + 'static)`
+  供元素在 paint 阶段登记归还动作；`present()` 在 `platform_window.draw` 提交场景后 flush 到期动作。
+  归还总比提交晚一个呈现周期，生产者不会覆写 GPU 仍在采样的纹理。
+- 验证（纯逻辑单测）：提交当帧不归还、下一帧按 FIFO 归还、`clear` 不误归还、租约隔一帧回到池可再次
+  `acquire`。
+- 边界：这是**核心时序**，不依赖 GPU fence；窗口销毁时未执行的动作被丢弃，租约靠帧池 250ms
+  `sweep` 兜底。真实解码器/生产者在 paint 阶段调 `release_surface_after_present` 挂接即可，属调用方接入。
 
 #### S3 Windows 导入子集（2026-12-12，🚧；2026-12-13 补真机验证）
 

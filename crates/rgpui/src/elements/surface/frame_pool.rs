@@ -10,6 +10,7 @@
 //! - 没有新帧时继续显示 last-good，不要清屏。
 //!
 //! 本模块只管槽位与租约，不碰 GPU 句柄；具体帧数据由调用方按 `FrameLease` 的槽位存放。
+//! [`PresentReleaseQueue`] 负责把归还动作延后到「呈现完成、GPU 不再采样」的时点。
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -201,6 +202,70 @@ impl SurfaceFramePool {
     }
 }
 
+/// 呈现完成回调队列：把「帧已交给渲染器」到「可以安全归还」之间的延迟集中管理。
+///
+/// 渲染是流水线的：本帧 paint 提交的 surface，GPU 可能还在采样，立刻 release 会让生产者
+/// 覆写正在被读的纹理。队列用两槽错开一帧——提交时放进 `staged`，下一次 `finish_present`
+/// 把上一批 `in_flight` 归还、再把 `staged` 提升为在途。这样归还总比提交晚一个呈现周期，
+/// 且不需要 GPU 提交完成回调（那要改三端 renderer，验证成本高）。
+///
+/// 泛型 `T` 是归还动作本身：通常是持有 `Rc<RefCell<SurfaceFramePool>>` 与租约的闭包。
+/// 队列不解释 `T`，只保证「先进先出 + 延迟一帧」的时序，因此可脱离 GPU 单测。
+#[derive(Debug)]
+pub struct PresentReleaseQueue<T> {
+    /// 本帧 paint 阶段登记、尚未呈现的归还动作。
+    staged: Vec<T>,
+    /// 已呈现过一次、等待下次呈现后归还的动作。
+    in_flight: Vec<T>,
+}
+
+impl<T> Default for PresentReleaseQueue<T> {
+    fn default() -> Self {
+        Self {
+            staged: Vec::new(),
+            in_flight: Vec::new(),
+        }
+    }
+}
+
+impl<T> PresentReleaseQueue<T> {
+    /// 空队列。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// paint 阶段登记一个帧归还动作；它最早在**下一次** `finish_present` 才会被交出。
+    pub fn submit(&mut self, release: T) {
+        self.staged.push(release);
+    }
+
+    /// 一帧已经呈现完成后调用：归还上一批在途动作，并把本帧 staged 提升为在途。
+    ///
+    /// 返回值按提交顺序排列，调用方逐个执行（执行 `T` 才会真正把租约还给池子）。
+    /// 分离「交出」与「执行」是为了让调用方能在合适的借用上下文里消费，队列本身不碰池。
+    pub fn finish_present(&mut self) -> Vec<T> {
+        let due = std::mem::take(&mut self.in_flight);
+        self.in_flight = std::mem::take(&mut self.staged);
+        due
+    }
+
+    /// 丢弃所有未归还动作（窗口销毁时调用；租约会由帧池的超时 sweep 兜底回收）。
+    pub fn clear(&mut self) {
+        self.staged.clear();
+        self.in_flight.clear();
+    }
+
+    /// 尚未归还的动作总数（在途 + 本帧 staged）。
+    pub fn len(&self) -> usize {
+        self.staged.len() + self.in_flight.len()
+    }
+
+    /// 队列是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +336,59 @@ mod tests {
         // 超时后 acquire 自己先回收，不需要调用方手动 sweep。
         assert!(pool.acquire(at(100)).is_some());
         assert_eq!(pool.stats().timed_out, 1);
+    }
+
+    #[test]
+    fn release_queue_defers_by_one_present() {
+        let mut queue = PresentReleaseQueue::new();
+        queue.submit("f1");
+        // 提交当帧不能归还：GPU 可能还在采样。
+        assert!(queue.finish_present().is_empty());
+        assert_eq!(queue.len(), 1);
+
+        // 下一帧呈现后，f1 才交出。
+        assert_eq!(queue.finish_present(), vec!["f1"]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn release_queue_keeps_submission_order() {
+        let mut queue = PresentReleaseQueue::new();
+        queue.submit(1);
+        queue.submit(2);
+        queue.finish_present(); // 提升为在途
+        queue.submit(3);
+        // 前两帧按提交顺序归还，本帧的 3 留到下一轮。
+        assert_eq!(queue.finish_present(), vec![1, 2]);
+        assert_eq!(queue.finish_present(), vec![3]);
+    }
+
+    #[test]
+    fn release_queue_clear_drops_everything() {
+        let mut queue = PresentReleaseQueue::new();
+        queue.submit(1);
+        queue.finish_present();
+        queue.submit(2);
+        assert_eq!(queue.len(), 2);
+        queue.clear();
+        assert!(queue.is_empty());
+        assert!(queue.finish_present().is_empty());
+    }
+
+    /// 队列 + 帧池端到端：提交租约后隔一帧归还，槽位可再次 acquire。
+    #[test]
+    fn release_queue_returns_lease_to_pool_after_present() {
+        let mut pool = SurfaceFramePool::ring();
+        let mut queue = PresentReleaseQueue::<FrameLease>::new();
+        let lease = pool.acquire(at(0)).expect("空池应能取到槽位");
+        queue.submit(lease);
+        assert_eq!(pool.in_flight(), 1);
+
+        assert!(queue.finish_present().is_empty());
+        assert_eq!(pool.in_flight(), 1, "提交当帧仍在途");
+        for due in queue.finish_present() {
+            assert!(pool.release(due));
+        }
+        assert!(pool.is_idle(), "隔一帧归还后槽位应全部空闲");
     }
 }

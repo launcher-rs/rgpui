@@ -1254,6 +1254,9 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    /// 外部 surface 帧归还动作：`present` 提交场景后隔一帧归还，避免生产者
+    /// 覆写 GPU 仍在采样的纹理。每帧 flush 一次（见 `present`）。
+    surface_release_queue: crate::PresentReleaseQueue<Box<dyn FnOnce()>>,
     /// 当前场景里定时变换动画要求的呈现间隔；`Some` 时即使没有重绘也要
     /// 继续呈现（由 `advance_scene_animations` 推进动画）。
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -1662,6 +1665,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
+        let surface_release_queue = Default::default();
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
@@ -2299,6 +2303,7 @@ impl Window {
             window_layout: crate::fast::layout_key::WindowLayout::new(),
             retention_override: None,
             next_frame_callbacks,
+            surface_release_queue,
             next_hitbox_id: HitboxId(0),
             hitbox_id_occurrences: FxHashMap::default(),
             next_tooltip_id: TooltipId::default(),
@@ -3686,6 +3691,13 @@ impl Window {
     #[profiling::function]
     fn present(&mut self) {
         self.platform_window.draw(&self.rendered_frame.scene);
+        // 场景已经提交给 GPU：归还上一帧登记的外部 surface 租约。归还动作是闭包，
+        // 这里只执行排队到期的那一批；本帧刚 paint 的帧要等下次 present 才归还，
+        // 保证生产者不会覆写 GPU 仍在采样的纹理。
+        let due = self.surface_release_queue.finish_present();
+        for release in due {
+            release();
+        }
         #[cfg(feature = "input-latency-histogram")]
         self.input_latency_tracker.record_frame_presented();
         self.needs_present.set(false);
@@ -5444,6 +5456,20 @@ impl Window {
             content_mask,
             source: source.into(),
         });
+    }
+
+    /// 登记一个外部 surface 帧的归还动作。
+    ///
+    /// paint 阶段取到帧租约后调用；传入的闭包会在**下一次** `present` 提交场景后执行
+    /// （隔一帧，确保 GPU 不再采样该帧）。闭包应把租约还给帧池，例如
+    /// `move || pool.borrow_mut().release(lease)`。不使用 `SurfaceFramePool` 的调用方
+    /// 也可用它做任意「呈现后」清理。
+    ///
+    /// 只能作为元素绘制阶段的一部分调用。窗口销毁时未执行的动作会被丢弃，租约由
+    /// `SurfaceFramePool` 的超时 `sweep` 兜底回收，因此这里不要求闭包捕获窗口本身。
+    pub fn release_surface_after_present(&mut self, release: impl FnOnce() + 'static) {
+        self.invalidator.debug_assert_paint();
+        self.surface_release_queue.submit(Box::new(release));
     }
 
     /// 从精灵图集中移除图像。
