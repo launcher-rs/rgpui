@@ -114,10 +114,15 @@ jobs:
 
       # `cargo test -p rgpui-dom` 是 `cargo test --workspace` 的真子集，已删除。
 
+      - name: cargo test (Windows, gpu-tests)
+        if: runner.os == 'Windows'
+        # Windows runner 自带 WARP，依赖 GPU 的单测真跑（可观测跳过分支不会触发）。
+        # 示例 bin 的测试仍由本命令正常执行。
+        run: cargo test --workspace --features rgpui-windows/gpu-tests
+
       - name: cargo test
-        # 示例 bin 已在清单里对无真实测试的目标设 `test = false`，这里只为
-        # 5 个含 #[cfg(test)] 的 bin 生成测试程序，不再为 70+ 个空 harness
-        # 逐个编译链接。这 5 个 bin 的测试仍由本命令正常执行。
+        if: runner.os != 'Windows'
+        # 非 Windows 不编译 GPU 测试：无 GPU 环境不该得到「跳过却报 pass」的假绿。
         run: cargo test --workspace
 
   # Web/WASM 独立 job：rgpui-web 是 `#![cfg(target_family = "wasm")]`，

@@ -476,9 +476,12 @@ fn size(w: DevicePixels, h: DevicePixels) -> Size<DevicePixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gpu-tests")]
     use crate::gpu_test_support::{report_skip, skip_if_no_gpu, warp_device};
+    #[cfg(feature = "gpu-tests")]
     use std::time::Duration;
 
+    #[cfg(feature = "gpu-tests")]
     #[test]
     fn producer_emits_frames_on_beat_and_pauses() {
         if skip_if_no_gpu("producer_emits_frames_on_beat_and_pauses") {
@@ -519,6 +522,7 @@ mod tests {
         assert!(SharedTextureVideoProducer::new(16, 0, 30.0).is_err());
     }
 
+    #[cfg(feature = "gpu-tests")]
     #[test]
     fn three_slots_rotate_before_reusing() {
         if skip_if_no_gpu("three_slots_rotate_before_reusing") {
@@ -542,6 +546,7 @@ mod tests {
 
     /// 把一张纹理 Copy 到 staging 并读回指定像素（BGRA）。
     /// 刻意读非高亮区（x=8）：高亮竖条是纯白，读到白色无法区分「真像素」与「纯白填充」。
+    #[cfg(feature = "gpu-tests")]
     fn readback_pixel(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -595,6 +600,7 @@ mod tests {
     /// S3 跨设备链路的核心证据：生产者写入的像素能被**另一个** D3D11 设备
     /// 通过 legacy shared handle 打开并读回。同时做同设备读回对照，用于区分
     /// 「写入逻辑错」与「WARP 跨设备共享限制」——这是 A3 证据链要求的反证判据。
+    #[cfg(feature = "gpu-tests")]
     #[test]
     fn cross_device_readback_sees_producer_pixels() {
         use windows::Win32::Foundation::HANDLE;
@@ -658,6 +664,7 @@ mod tests {
 
     /// S2 生产者侧正向证据：借到窗口设备后真的在该设备上建纹理、写入真实像素，
     /// 并产出 local 标志帧。读回 x=8,y=2 的橙色可证伪「空壳纹理 / 全黑填充」。
+    #[cfg(feature = "gpu-tests")]
     #[test]
     fn borrowed_device_producer_emits_local_texture_with_real_pixels() {
         if skip_if_no_gpu("borrowed_device_producer_emits_local_texture_with_real_pixels") {
@@ -712,6 +719,7 @@ mod tests {
     }
 
     /// 换设备时槽位必须重建：旧设备的纹理标成新设备 local 是 unsafe 契约违约。
+    #[cfg(feature = "gpu-tests")]
     #[test]
     fn borrowed_device_producer_rebuilds_when_device_changes() {
         if skip_if_no_gpu("borrowed_device_producer_rebuilds_when_device_changes") {

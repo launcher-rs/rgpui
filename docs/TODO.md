@@ -77,7 +77,7 @@
 | S7 | 播放节拍：`PlaybackClock` 按墙钟推进、不可见不出帧、暂停后重新对齐不补播、seek 合并、迟到帧计数；专用解码线程与帧通道仍待接真实解码器 | `elements/surface/playback.rs` | P2 | ✅ |
 | S8 | 外部视口输入网关：`SurfaceInputMapper` 窗口坐标 → 表面局部物理像素、越界拖拽保留原始坐标、`click_count` 透传、行/页滚轮归一为像素 | `elements/surface/input.rs` | P2 | ✅ |
 | S9 | Guest/headless：宿主控帧，renderer 不跨线程，只把 shareable surface 句柄交给宿主；接 `rgpui scene` 截图 | headless 平台 + `rgpui-tooling` | P3 | 🚧（`rgpui scene` 截图链路已实测可用，见下） |
-| S10 | GPU 测试按 feature 门控 + 软件适配器（lavapipe / WARP）+ 无设备跳过；producer demo 拆独立 crate 避免 feature 统一反复重编 | CI + examples | P3 | 🚧（Windows 侧统一 WARP 辅助 + 可观测跳过已落地，见下） |
+| S10 | GPU 测试按 feature 门控 + 软件适配器（lavapipe / WARP）+ 无设备跳过；producer demo 拆独立 crate 避免 feature 统一反复重编 | CI + examples | P3 | 🚧（Windows 侧 WARP 辅助/可观测跳过已落地；gpu-tests feature 门控部分落地，见下） |
 
 落地口径：只搬设计不搬代码；核心 crate 禁用 `unwrap` / `expect` / `panic!`，参考实现里这些用法要改写。
 
@@ -237,8 +237,12 @@ Windows 侧三处依赖 WARP 的单测（`render_device` / `shared_texture_produ
   下可观测；`cross_device_readback` 第二设备的 `expect` 也改为可观测跳过。
 - 验证：43 个 Windows 单测全过（本机 WARP 可用，跳过分支未触发，测试真正执行）。
 
-仍未做：GPU 测试按 Cargo feature 门控（而非运行时跳过）、lavapipe 侧同类辅助、producer demo
-拆独立 crate 避免 feature 统一反复重编。故 S10 整体保持 🚧。
+2026-12-14（本地改动，部分）：开始做 Cargo feature 门控（Windows 侧）。
+- `rgpui-windows` 新增 `gpu-tests` feature（默认不启用）；`gpu_test_support` 仅在 `test + gpu-tests` 下编译。
+- 已门控：`directx_devices` 测试模块整体、`shared_texture_producer` 的 5 个 GPU 依赖测试（保留不依赖 GPU 的 `producer_rejects_zero_size`）、`render_device` 的 WARP 依赖测试。
+- CI：Windows job 改为 `cargo test --workspace --features rgpui-windows/gpu-tests`；非 Windows 仍普通 `cargo test --workspace`。
+- 本地验证：`cargo check -p rgpui-windows --lib --tests`（不带 feature）与 `--features gpu-tests` 均通过。
+- 未收口：`directx_renderer`/`directx_atlas` 等仍有静默 `return` 的 WARP/GPU 依赖测试未纳入 `gpu-tests`；lavapipe 侧同类辅助、producer demo 拆独立 crate 仍未做。故 S10 整体保持 🚧。
 
 S9 的「接 `rgpui scene` 截图」半边已落地并实测：`cargo run -p rgpui-tooling --bin
 scene_tool_demo -- --scene hello --snap out.png --tree out.json` 跑通，PNG 解码后颜色与 demo
@@ -719,3 +723,4 @@ cargo bench -p list_showcase --bench scene_build
 ```
 
 每次优化前后把 `results-*.json` 与帧耗时拆解写进 PR 描述，作为收益证据。
+

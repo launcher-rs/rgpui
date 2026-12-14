@@ -21,14 +21,19 @@ pub struct WindowsRenderDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gpu-tests")]
     use crate::gpu_test_support::warp_device_or_skip;
     use std::any::Any;
+    #[cfg(feature = "gpu-tests")]
     use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
+    #[cfg(feature = "gpu-tests")]
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    #[cfg(feature = "gpu-tests")]
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     /// core 只传 `&mut dyn Any`，平台句柄必须能被 downcast 回具体类型并真正可用。
     /// 强反证：在借出的设备上建纹理成功——若句柄里的 device 是空壳就过不了。
+    #[cfg(feature = "gpu-tests")]
     #[test]
     fn borrowed_handle_downcasts_and_device_is_usable() {
         let Some((device, context)) =

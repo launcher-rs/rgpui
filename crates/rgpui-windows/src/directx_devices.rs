@@ -367,7 +367,8 @@ fn get_device(
     }
 }
 
-#[cfg(test)]
+/// 本模块全部测试都依赖 DXGI 枚举或 WARP 建设备，统一收进 `gpu-tests` feature。
+#[cfg(all(test, feature = "gpu-tests"))]
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
