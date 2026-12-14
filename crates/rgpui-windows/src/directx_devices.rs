@@ -395,6 +395,26 @@ mod tests {
         );
     }
 
+    /// S5 降级路径：目标 LUID 不存在时，`get_adapter` 必须降级到默认遍历并
+    /// 成功建出设备（不能让应用启动失败）。给一个不可能匹配的 LUID 验证。
+    #[test]
+    fn unknown_target_luid_falls_back_to_default_adapter() {
+        let Ok(factory) = get_dxgi_factory(false) else {
+            crate::gpu_test_support::report_skip(
+                "unknown_target_luid_falls_back_to_default_adapter",
+                "DXGI factory 无法创建",
+            );
+            return;
+        };
+        // 全 1 的 LUID 不会对应任何真实适配器。
+        let impossible = GpuDeviceId::WindowsLuid {
+            low: u32::MAX,
+            high: i32::MAX,
+        };
+        let result = get_adapter(&factory, false, Some(impossible));
+        assert!(result.is_ok(), "目标卡不存在时应降级到默认适配器成功建设备");
+    }
+
     /// 软件适配器必须被标记出来：建窗前能力谓词靠它筛掉 WARP。
     /// WARP 在所有 Windows 上都存在，枚举里应至少有一条 software 标记。
     #[test]
