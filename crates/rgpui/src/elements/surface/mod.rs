@@ -25,6 +25,113 @@ use core_video::pixel_buffer::CVPixelBuffer;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
 
+/// 像素传输函数（采样值 → 光强的非线性变换）。
+///
+/// 默认 [`Self::Srgb`] 覆盖普通 UI 与 SDR 视频；HDR 流要由生产者显式声明
+/// [`Self::Pq`] / [`Self::Hlg`]，否则渲染器按 SDR 处理会明显偏暗。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TransferFunction {
+    /// sRGB / BT.1886，SDR 的默认口径。
+    #[default]
+    Srgb,
+    /// SMPTE ST 2084，HDR10 常用的感知量化曲线。
+    Pq,
+    /// ITU-R BT.2100 混合对数伽马，HLG HDR 广播常用。
+    Hlg,
+    /// 线性光，诊断与离屏合成使用。
+    Linear,
+}
+
+/// YUV → RGB 的矩阵系数（不含 range 缩放，那部分在 [`YuvRange`]）。
+///
+/// 默认 [`Self::Bt709`] 是 HD 及以上的通用口径；SD（≤576 行）要显式用
+/// [`Self::Bt601`]，BT.2020 的 UHD/HDR 流同理。选错矩阵是最常见的「颜色偏青/偏橙」。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum YuvMatrix {
+    /// BT.601（SDTV，480i/576i）。
+    Bt601,
+    /// BT.709（HDTV，默认）。
+    #[default]
+    Bt709,
+    /// BT.2020（UHD / HDR）。
+    Bt2020,
+}
+
+/// YUV 采样值的取值范围。
+///
+/// 视频解码器默认输出 limited（16–235），渲染器若按 full（0–255）解释会灰蒙蒙；
+/// 桌面采集/截图多为 full，需生产者显式声明。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum YuvRange {
+    /// 电视范围（limited / broadcast）：Y 16–235、UV 16–240。
+    #[default]
+    Limited,
+    /// 全范围（full / PC）：Y、UV 均 0–255。
+    Full,
+}
+
+/// 一帧的色彩语义：矩阵系数 + 取值范围 + 传输函数。
+///
+/// 随帧传递而非全局配置：一条流里切到 HDR 关键帧、或叠一帧 full-range 的截图时，
+/// 只有逐帧携带才能正确转换。默认口径（BT.709 / limited / sRGB）覆盖绝大多数 SDR 视频。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct YuvColorSpace {
+    /// YUV → RGB 的矩阵系数。
+    pub matrix: YuvMatrix,
+    /// YUV 采样值范围。
+    pub range: YuvRange,
+    /// RGB 之后的传输函数。
+    pub transfer: TransferFunction,
+}
+
+impl YuvColorSpace {
+    /// 常用组合的简写。
+    pub const fn new(matrix: YuvMatrix, range: YuvRange, transfer: TransferFunction) -> Self {
+        Self {
+            matrix,
+            range,
+            transfer,
+        }
+    }
+
+    /// BT.601 / limited / sRGB（SD 视频）。
+    pub const fn bt601() -> Self {
+        Self::new(YuvMatrix::Bt601, YuvRange::Limited, TransferFunction::Srgb)
+    }
+
+    /// BT.709 / limited / sRGB（HD 视频，等价于默认值）。
+    pub const fn bt709() -> Self {
+        Self::new(YuvMatrix::Bt709, YuvRange::Limited, TransferFunction::Srgb)
+    }
+
+    /// BT.2020 / limited / PQ（HDR10）。
+    pub const fn bt2020_pq() -> Self {
+        Self::new(YuvMatrix::Bt2020, YuvRange::Limited, TransferFunction::Pq)
+    }
+}
+
+/// 帧的像素格式类别。
+///
+/// 只描述「采样如何摆布」，不绑定具体平台枚举：Linux 侧对应 DRM fourcc + modifier，
+/// Windows 侧对应 DXGI_FORMAT。渲染器据此选采样/转换着色器；`Unknown`（缺省）表示
+/// 不透明句柄、由平台自身的格式字段决定（见各平台帧结构）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SurfaceFormatKind {
+    /// 未指定：退回平台帧自带的 fourcc / DXGI_FORMAT。
+    #[default]
+    Unknown,
+    /// 8 位 RGBA。
+    Rgba8,
+    /// 8 位 BGRA（Windows D3D 最常见）。
+    Bgra8,
+    /// 半平面 8 位 YUV 4:2:0：Y 平面 + 交织 UV 平面。
+    Nv12,
+    /// 半平面 10 位 YUV 4:2:0。
+    P010,
+    /// 平面 8 位 YUV 4:2:0：独立的 Y / U / V 平面。
+    I420,
+}
+
 /// dma-buf 单个平面的布局。
 ///
 /// 多平面格式（NV12 的 `Y`/`UV`、P010 等）每个平面各有一条 stride / offset，
@@ -57,6 +164,10 @@ pub struct DmaBufFrame {
     pub planes: Vec<DmaBufPlane>,
     /// 可选的 acquire fence fd（显式同步）。`None` 表示隐式同步。
     pub acquire_fence: Option<RawFd>,
+    /// 像素格式类别。缺省 `Unknown` 时渲染器按 `fourcc` 自行判断。
+    pub format_kind: SurfaceFormatKind,
+    /// 色彩语义。视频解码帧应显式声明，否则按 BT.709 / limited / sRGB 处理。
+    pub color_space: YuvColorSpace,
 }
 
 #[cfg(target_os = "linux")]
@@ -70,12 +181,26 @@ impl DmaBufFrame {
             modifier: 0,
             planes: vec![DmaBufPlane { offset: 0, stride }],
             acquire_fence: None,
+            format_kind: SurfaceFormatKind::Unknown,
+            color_space: YuvColorSpace::default(),
         }
     }
 
     /// 平面数量。
     pub fn plane_count(&self) -> usize {
         self.planes.len()
+    }
+
+    /// 声明像素格式类别（builder 风格，链在 `new` 之后）。
+    pub fn with_format_kind(mut self, kind: SurfaceFormatKind) -> Self {
+        self.format_kind = kind;
+        self
+    }
+
+    /// 声明色彩语义（builder 风格）。
+    pub fn with_color_space(mut self, space: YuvColorSpace) -> Self {
+        self.color_space = space;
+        self
     }
 }
 
@@ -98,6 +223,10 @@ pub struct SharedTextureFrame {
     /// true = 纹理已在渲染器设备上，`handle` 是 `ID3D11Texture2D` 的
     /// IUnknown 指针（走同设备快路径，省掉 `OpenSharedResource`）。
     pub local_texture: bool,
+    /// 像素格式类别。缺省 `Unknown` 时渲染器按 `format`（DXGI_FORMAT）自行判断。
+    pub format_kind: SurfaceFormatKind,
+    /// 色彩语义。视频解码帧应显式声明，否则按 BT.709 / limited / sRGB 处理。
+    pub color_space: YuvColorSpace,
 }
 
 #[cfg(target_os = "windows")]
@@ -110,6 +239,8 @@ impl SharedTextureFrame {
             format,
             fence_value: 0,
             local_texture: false,
+            format_kind: SurfaceFormatKind::Unknown,
+            color_space: YuvColorSpace::default(),
         }
     }
 
@@ -123,6 +254,8 @@ impl SharedTextureFrame {
             format,
             fence_value: 0,
             local_texture: true,
+            format_kind: SurfaceFormatKind::Unknown,
+            color_space: YuvColorSpace::default(),
         }
     }
 
@@ -134,6 +267,18 @@ impl SharedTextureFrame {
     /// 加上显式同步的 fence 值。
     pub fn with_fence(mut self, fence_value: u64) -> Self {
         self.fence_value = fence_value;
+        self
+    }
+
+    /// 声明像素格式类别（builder 风格）。
+    pub fn with_format_kind(mut self, kind: SurfaceFormatKind) -> Self {
+        self.format_kind = kind;
+        self
+    }
+
+    /// 声明色彩语义（builder 风格）。
+    pub fn with_color_space(mut self, space: YuvColorSpace) -> Self {
+        self.color_space = space;
         self
     }
 }
@@ -307,5 +452,62 @@ impl IntoElement for Surface {
 impl Styled for Surface {
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.style
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yuv_color_space_defaults_to_bt709_limited_srgb() {
+        let space = YuvColorSpace::default();
+        assert_eq!(space.matrix, YuvMatrix::Bt709);
+        assert_eq!(space.range, YuvRange::Limited);
+        assert_eq!(space.transfer, TransferFunction::Srgb);
+        assert_eq!(space, YuvColorSpace::bt709());
+    }
+
+    #[test]
+    fn yuv_color_space_common_combinations_are_distinct() {
+        // SD / HD / HDR 三种口径必须互不相等，否则声明就是空操作。
+        assert_ne!(YuvColorSpace::bt601(), YuvColorSpace::bt709());
+        assert_ne!(YuvColorSpace::bt709(), YuvColorSpace::bt2020_pq());
+        let hdr = YuvColorSpace::bt2020_pq();
+        assert_eq!(hdr.matrix, YuvMatrix::Bt2020);
+        assert_eq!(hdr.range, YuvRange::Limited);
+        assert_eq!(hdr.transfer, TransferFunction::Pq);
+    }
+
+    #[test]
+    fn format_kind_default_is_unknown() {
+        assert_eq!(SurfaceFormatKind::default(), SurfaceFormatKind::Unknown);
+    }
+
+    /// 各平台造一帧，验证新建的帧带默认色彩元数据、builder 能覆盖。
+    #[test]
+    fn platform_frames_default_and_override_color_metadata() {
+        #[cfg(target_os = "linux")]
+        {
+            let frame = DmaBufFrame::new(1, Size::new(DevicePixels(2), DevicePixels(2)), 0, 4);
+            assert_eq!(frame.format_kind, SurfaceFormatKind::Unknown);
+            assert_eq!(frame.color_space, YuvColorSpace::bt709());
+            let frame = frame
+                .with_format_kind(SurfaceFormatKind::Nv12)
+                .with_color_space(YuvColorSpace::bt601());
+            assert_eq!(frame.format_kind, SurfaceFormatKind::Nv12);
+            assert_eq!(frame.color_space, YuvColorSpace::bt601());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let frame = SharedTextureFrame::new(1, Size::new(DevicePixels(2), DevicePixels(2)), 0);
+            assert_eq!(frame.format_kind, SurfaceFormatKind::Unknown);
+            assert_eq!(frame.color_space, YuvColorSpace::bt709());
+            let frame = frame
+                .with_format_kind(SurfaceFormatKind::Bgra8)
+                .with_color_space(YuvColorSpace::bt2020_pq());
+            assert_eq!(frame.format_kind, SurfaceFormatKind::Bgra8);
+            assert_eq!(frame.color_space, YuvColorSpace::bt2020_pq());
+        }
     }
 }
