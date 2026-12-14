@@ -135,11 +135,20 @@ impl WindowsPlatform {
     /// # 返回
     /// 返回初始化成功的 `WindowsPlatform` 实例，或初始化失败的错误
     pub fn new(headless: bool) -> Result<Self> {
+        Self::new_with_selection(headless, &GpuSelection::Default)
+    }
+
+    /// 创建平台实例，并按建窗前选卡策略初始化 DirectX 设备（见 TODO S5）。
+    ///
+    /// `selection` 只用 `GpuDeviceInfo` 的廉价字段筛出目标身份，重的能力查询
+    /// 后置到选定 adapter 上；筛不中则降级默认设备。
+    pub fn new_with_selection(headless: bool, selection: &GpuSelection) -> Result<Self> {
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
         let (directx_devices, text_system, direct_write_text_system) = if !headless {
-            let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+            let devices = DirectXDevices::new_with_selection(selection)
+                .context("Creating DirectX devices")?;
             let dw_text_system = Arc::new(
                 DirectWriteTextSystem::new(&devices)
                     .context("Error creating DirectWriteTextSystem")?,

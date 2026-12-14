@@ -1030,6 +1030,69 @@ pub struct GpuDeviceInfo {
     pub is_software_emulated: bool,
 }
 
+/// 建平台前选择物理 GPU 的策略（见 TODO S5「建窗前能力谓词选卡」）。
+///
+/// 设备在建平台时就确定（早于任何 `open_window`），所以策略在
+/// `rgpui_platform::application_with_gpu_selection` 里注入。筛选只用
+/// [`GpuDeviceInfo`] 里的廉价字段（身份 + 软件标记），重的能力查询（建设备、
+/// feature level）后置到选定候选上执行。
+///
+/// 谓词筛不出候选时一律降级到平台默认设备，不会让应用启动失败。
+#[derive(Clone, Default)]
+pub enum GpuSelection {
+    /// 不干预：直接走平台默认设备（等价于旧的 `application()`）。
+    #[default]
+    Default,
+    /// 优先第一个硬件（非软件模拟）适配器。
+    PreferHardware,
+    /// 优先第一个软件模拟适配器（WARP / llvmpipe，调试与一致性测试用）。
+    PreferSoftware,
+    /// 按稳定身份精确选卡；候选里没有该身份时降级默认。
+    ById(GpuDeviceId),
+    /// 自定义谓词：取第一个返回 `true` 的候选；都不满足则降级默认。
+    Predicate(std::sync::Arc<dyn Fn(&GpuDeviceInfo) -> bool + Send + Sync>),
+}
+
+impl std::fmt::Debug for GpuSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default => f.write_str("Default"),
+            Self::PreferHardware => f.write_str("PreferHardware"),
+            Self::PreferSoftware => f.write_str("PreferSoftware"),
+            Self::ById(id) => f.debug_tuple("ById").field(id).finish(),
+            Self::Predicate(_) => f.write_str("Predicate(..)"),
+        }
+    }
+}
+
+impl GpuSelection {
+    /// 在候选列表上应用策略，返回选中的稳定身份。
+    ///
+    /// 返回 `None` 表示「无匹配候选，走平台默认设备」。身份为 `Unknown` 的
+    /// 条目会被跳过——它们无法用于跨适配器精确匹配。
+    pub fn select(&self, candidates: &[GpuDeviceInfo]) -> Option<GpuDeviceId> {
+        match self {
+            Self::Default => None,
+            Self::PreferHardware => candidates
+                .iter()
+                .find(|info| !info.is_software_emulated && info.id.is_known())
+                .map(|info| info.id),
+            Self::PreferSoftware => candidates
+                .iter()
+                .find(|info| info.is_software_emulated && info.id.is_known())
+                .map(|info| info.id),
+            Self::ById(target) => candidates
+                .iter()
+                .find(|info| info.id == *target && info.id.is_known())
+                .map(|info| info.id),
+            Self::Predicate(predicate) => candidates
+                .iter()
+                .find(|info| info.id.is_known() && predicate(info))
+                .map(|info| info.id),
+        }
+    }
+}
+
 /// GPU 规格信息 - 描述 rgpui 运行所在的 GPU 硬件信息。
 ///
 /// 包含 GPU 是否为软件模拟、设备名称、驱动程序名称和详细信息。

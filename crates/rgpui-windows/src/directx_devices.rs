@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use itertools::Itertools;
 use rgpui::util::ResultExt;
-use rgpui::{GpuDeviceId, GpuDeviceInfo};
+use rgpui::{GpuDeviceId, GpuDeviceInfo, GpuSelection};
 use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
@@ -59,16 +59,26 @@ pub(crate) struct DirectXDevices {
 }
 
 impl DirectXDevices {
-    /// 创建新的 DirectX 设备实例
+    /// 创建新的 DirectX 设备实例，使用平台默认适配器。
     ///
-    /// # 返回
-    /// 返回初始化成功的 DirectXDevices 实例，或错误
+    /// 供测试与设备丢失恢复使用；建平台时的选卡走 [`Self::new_with_selection`]。
     pub(crate) fn new() -> Result<Self> {
+        Self::new_with_selection(&GpuSelection::Default)
+    }
+
+    /// 按建窗前选卡策略创建 DirectX 设备实例（见 TODO S5）。
+    ///
+    /// 谓词只用廉价字段（身份 + 软件标记）筛出目标；重的能力查询（建设备、
+    /// feature level）由 `get_adapter` 后置到选中的候选上执行。筛不出候选时
+    /// 走平台默认设备，应用照常启动。
+    pub(crate) fn new_with_selection(selection: &GpuSelection) -> Result<Self> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
+        let target = selection.select(&enumerate_gpus());
         let (adapter, device, device_context, feature_level) =
-            get_adapter(&dxgi_factory, debug_layer_available).context("Getting DXGI adapter")?;
+            get_adapter(&dxgi_factory, debug_layer_available, target)
+                .context("Getting DXGI adapter")?;
         match feature_level {
             D3D_FEATURE_LEVEL_11_1 => {
                 log::info!("创建了 Direct3D 11.1 特性级别的设备。")
@@ -180,11 +190,14 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
 
 /// 枚举并获取合适的 DXGI 适配器
 ///
-/// 遍历所有适配器，找到支持 Direct3D 11 的设备并创建它
+/// 遍历所有适配器，找到支持 Direct3D 11 的设备并创建它。
 ///
 /// # 参数
 /// * `dxgi_factory` - DXGI 工厂实例
 /// * `debug_layer_available` - 调试层是否可用
+/// * `target` - 建窗前谓词选出的目标身份；只在该身份对应的 adapter 上建设备，
+///   选不中或建设备失败时降级为「遍历默认」。这是 S5「能力查询后置」的落点：
+///   谓词阶段只读 LUID / 软件标记，到这里才做建设备与 feature level 查询。
 ///
 /// # 返回
 /// 返回元组：(适配器, 设备, 设备上下文, 特性级别)
@@ -192,36 +205,90 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
 fn get_adapter(
     dxgi_factory: &IDXGIFactory6,
     debug_layer_available: bool,
+    target: Option<GpuDeviceId>,
 ) -> Result<(
     IDXGIAdapter1,
     ID3D11Device,
     ID3D11DeviceContext,
     D3D_FEATURE_LEVEL,
 )> {
+    // 目标身份只在 Windows LUID 上可精确匹配；其他平台身份（或 None）走默认。
+    let target_luid = match target {
+        Some(GpuDeviceId::WindowsLuid { low, high }) => Some((low, high)),
+        _ => None,
+    };
+
+    if let Some((want_low, want_high)) = target_luid {
+        for adapter_index in 0.. {
+            let Ok(adapter) = (unsafe { dxgi_factory.EnumAdapters(adapter_index) }) else {
+                break;
+            };
+            let Ok(adapter) = adapter.cast::<IDXGIAdapter1>() else {
+                continue;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            // 身份匹配只看 LUID，不看名字（同名 OEM 卡 / 改名都会让名字失准）。
+            if desc.AdapterLuid.LowPart != want_low || desc.AdapterLuid.HighPart != want_high {
+                continue;
+            }
+            if let Some(result) = try_create_device(&adapter, debug_layer_available) {
+                log::info!(
+                    "按 GpuDeviceId 选卡成功：LUID=({}, {})",
+                    want_low,
+                    want_high
+                );
+                return Ok(result);
+            }
+            // 目标卡存在但建设备失败——不在此处返回错误，落到下方默认遍历降级。
+            log::warn!(
+                "目标 GPU LUID=({}, {}) 建设备失败，降级到默认适配器",
+                want_low,
+                want_high
+            );
+            break;
+        }
+    }
+
+    // 默认遍历：取第一个能建 D3D11 设备的适配器（原有行为）。
     for adapter_index in 0.. {
         let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
-        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+        if let Some(desc) = (unsafe { adapter.GetDesc1() }).ok() {
             let gpu_name = String::from_utf16_lossy(&desc.Description)
                 .trim_matches(char::from(0))
                 .to_string();
             log::info!("Using GPU: {}", gpu_name);
         }
-        // 检查适配器是否支持 Direct3D 11，如果支持则创建设备
-        let mut context: Option<ID3D11DeviceContext> = None;
-        let mut feature_level = D3D_FEATURE_LEVEL::default();
-        if let Some(device) = get_device(
-            &adapter,
-            Some(&mut context),
-            Some(&mut feature_level),
-            debug_layer_available,
-        )
-        .log_err()
-        {
-            return Ok((adapter, device, context.unwrap(), feature_level));
+        if let Some(result) = try_create_device(&adapter, debug_layer_available) {
+            return Ok(result);
         }
     }
 
     unreachable!()
+}
+
+/// 在单个适配器上尝试建设备；失败返回 None（该适配器不支持 D3D11）。
+#[inline]
+fn try_create_device(
+    adapter: &IDXGIAdapter1,
+    debug_layer_available: bool,
+) -> Option<(
+    IDXGIAdapter1,
+    ID3D11Device,
+    ID3D11DeviceContext,
+    D3D_FEATURE_LEVEL,
+)> {
+    let mut context: Option<ID3D11DeviceContext> = None;
+    let mut feature_level = D3D_FEATURE_LEVEL::default();
+    let device = get_device(
+        adapter,
+        Some(&mut context),
+        Some(&mut feature_level),
+        debug_layer_available,
+    )
+    .log_err()?;
+    Some((adapter.clone(), device, context.unwrap(), feature_level))
 }
 
 /// 在指定适配器上创建 D3D11 设备

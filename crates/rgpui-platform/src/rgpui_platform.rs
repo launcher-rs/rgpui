@@ -29,9 +29,22 @@ pub fn application() -> rgpui::Application {
     rgpui::Application::with_platform(current_platform(false))
 }
 
+/// 返回一个 GUI 应用程序实例，并按 [`rgpui::GpuSelection`] 在建平台前选卡。
+///
+/// 策略只在支持精确设备身份的平台（当前为 Windows）生效；其余平台忽略策略、
+/// 走默认设备。设备在建平台时就确定，所以策略必须在这里注入，晚于此时无效。
+pub fn application_with_gpu_selection(selection: rgpui::GpuSelection) -> rgpui::Application {
+    rgpui::Application::with_platform(current_platform_with_gpu_selection(false, selection))
+}
+
 /// 返回一个无头（headless）模式的应用程序实例。
 pub fn headless() -> rgpui::Application {
     rgpui::Application::with_platform(current_platform(true))
+}
+
+/// 无头模式版本的选择性入口（无头平台通常不建渲染设备，策略一般无效果）。
+pub fn headless_with_gpu_selection(selection: rgpui::GpuSelection) -> rgpui::Application {
+    rgpui::Application::with_platform(current_platform_with_gpu_selection(true, selection))
 }
 
 /// 与 `application` 不同，此函数返回一个单线程的 Web 应用程序。
@@ -57,32 +70,47 @@ pub fn web_init() {
 // 所以以 panic 作为契约（携带底层错误的 Debug 输出），就近放行。
 #[allow(clippy::expect_used)]
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
+    current_platform_with_gpu_selection(headless, rgpui::GpuSelection::Default)
+}
+
+/// 与 [`current_platform`] 相同，但按 `selection` 在建平台前选物理 GPU。
+///
+/// 只有 Windows 平台消费该策略（它用 DXGI LUID 精确选卡）；其他平台的设备
+/// 身份为 `Unknown`，一律忽略策略走默认降级。
+#[allow(clippy::expect_used)]
+pub fn current_platform_with_gpu_selection(
+    headless: bool,
+    selection: rgpui::GpuSelection,
+) -> Rc<dyn Platform> {
     #[cfg(target_os = "macos")]
     {
+        let _ = &selection; // macOS 暂无稳定设备身份，策略在此无效果。
         Rc::new(rgpui_macos::MacPlatform::new(headless))
     }
 
     #[cfg(target_os = "windows")]
     {
         Rc::new(
-            rgpui_windows::WindowsPlatform::new(headless)
+            rgpui_windows::WindowsPlatform::new_with_selection(headless, &selection)
                 .expect("failed to initialize Windows platform"),
         )
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
+        let _ = &selection; // Linux render node 身份尚未接入，策略无效果。
         rgpui_linux::current_platform(headless)
     }
 
     #[cfg(target_family = "wasm")]
     {
-        let _ = headless;
+        let _ = (headless, &selection);
         Rc::new(rgpui_web::WebPlatform::new(true))
     }
 
     #[cfg(target_os = "android")]
     {
+        let _ = &selection;
         rgpui_android::current_platform(headless)
     }
 }

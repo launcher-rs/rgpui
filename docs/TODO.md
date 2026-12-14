@@ -72,7 +72,7 @@
 | S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` + `rgpui-windows` | P0 | 🚧（核心 + Windows 借出与生产者侧已落地，见下） |
 | S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | 🚧（Windows 跨设备导入 + 同设备快路径两端已接，见下） |
 | S4 | 帧生命周期契约：`SurfaceFramePool` 3 槽 ring + 一帧提前量 + 生成号防误放 + 250ms 超时兜底 + `stats().timed_out` 观测；未呈现帧同样走 `release` | `elements/surface/frame_pool.rs` | P0 | ✅ |
-| S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `platform.rs` + 三端 | P1 | 🚧（稳定身份 + 枚举已落地，见下） |
+| S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `rgpui.rs` + 三端 | P1 | 🚧（身份 + 枚举 + Windows 谓词选卡已落地，见下；Linux/macOS 身份待接） |
 | S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 沿用上一帧）+ `StaticSurfaceProducer`；`Player` 播放器与 transport 仍未做 | `elements/surface/producer.rs` | P2 | ✅ |
 | S7 | 播放节拍：`PlaybackClock` 按墙钟推进、不可见不出帧、暂停后重新对齐不补播、seek 合并、迟到帧计数；专用解码线程与帧通道仍待接真实解码器 | `elements/surface/playback.rs` | P2 | ✅ |
 | S8 | 外部视口输入网关：`SurfaceInputMapper` 窗口坐标 → 表面局部物理像素、越界拖拽保留原始坐标、`click_count` 透传、行/页滚轮归一为像素 | `elements/surface/input.rs` | P2 | ✅ |
@@ -201,8 +201,28 @@ Windows：`enumerate_gpus()` 用 `DXGI_ADAPTER_DESC1::AdapterLuid` 取身份、`
 建 D3D11 设备，反查 `IDXGIDevice::GetAdapter` 身份与选中卡一致、两卡身份不同——证明
 「按 `GpuDeviceId` 选卡」的底层机制在真机成立（此前只验枚举稳定性，未验按身份建设备）。
 
-仍未接：真正的「建窗前能力谓词选卡」——应用给出谓词、框架按 `GpuDeviceId` 选卡建窗、能力查询后置——
-需要多 GPU 真机验证；Linux render node / macOS registry ID / wgpu 跨后端身份也未接（保持 `Unknown`）。
+2026-12-14：建窗前谓词选卡已落地（API + Windows 实现）。
+
+- 核心 `rgpui.rs` 新增 `GpuSelection`：`Default` / `PreferHardware` /
+  `PreferSoftware` / `ById(GpuDeviceId)` / `Predicate(Arc<dyn Fn(&GpuDeviceInfo)->bool>)`，
+  `select(&[GpuDeviceInfo]) -> Option<GpuDeviceId>` 是纯逻辑、只用廉价字段筛，
+  筛不中返回 `None` 走默认设备（不阻断应用启动）。
+- 入口：`rgpui_platform::application_with_gpu_selection(sel)` /
+  `headless_with_gpu_selection(sel)`；非 Windows 平台忽略策略走默认降级。
+- Windows：`WindowsPlatform::new_with_selection` → `DirectXDevices::new_with_selection`
+  → `get_adapter(factory, debug, target)`。目标身份从 `enumerate_gpus()` 筛出，
+  按 `LUID (low, high)` 匹配 adapter，匹配上才建设备（能力查询后置），
+  建设备失败或筛不中则降级默认遍历。设备在建平台时确定（早于任何 `open_window`），
+  所以策略必须在 `application` 构造时注入；测试与设备丢失恢复仍走
+  `DirectXDevices::new()`（默认设备）。
+- 验证：7 个纯逻辑单测（集成测试 `tests/gpu_selection.rs`）覆盖默认/硬件/软件/
+  精确 id/自定义谓词/Unknown 跳过/Debug；`cargo clippy --workspace --all-targets -D warnings` 全绿。
+  按 LUID 在指定 adapter 建设备的底层机制由 `hardware_gpu_selection_matches_enumerated_luid`
+  真机覆盖（见上），本次谓词选卡与之同一条 `get_adapter` 路径。
+
+仍未接：Linux render node / macOS registry ID / wgpu 跨后端身份（保持 `Unknown`，
+这三个平台的 `application_with_gpu_selection` 传策略也无效果）；多 GPU 真机上按
+`PreferHardware` / `ById` 端到端建窗尚未实测（底层按 LUID 建设备已真机验证）。
 故 S5 整体保持 🚧。
 
 #### S10 GPU 测试的 WARP 辅助与可观测跳过（2026-12-13，🚧）
