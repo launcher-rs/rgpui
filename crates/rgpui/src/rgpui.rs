@@ -1018,9 +1018,49 @@ impl GpuDeviceId {
     }
 }
 
+/// GPU 厂商，按 PCI / DXGI vendor id 判定（跨平台通用）。
+///
+/// 音视频选卡常用它做廉价筛选：硬解能力通常与厂商/代际相关，谓词可以先按
+/// 厂商缩小候选，再把真正的解码能力查询（能否解 H264 等）放到选定设备之后。
+#[derive(
+    Default, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum GpuVendor {
+    /// 未知厂商（vendor id 为 0 或未接入）。
+    #[default]
+    Unknown,
+    /// NVIDIA（PCI vendor id `0x10DE`）。
+    Nvidia,
+    /// AMD / ATI（PCI vendor id `0x1002`）。
+    Amd,
+    /// Intel（PCI vendor id `0x8086`）。
+    Intel,
+    /// Apple（PCI vendor id `0x106B`）。
+    Apple,
+    /// Qualcomm / Adreno（PCI vendor id `0x5143`）。
+    Qualcomm,
+    /// 其他已知 id 的厂商（保留原始数值供谓词判断）。
+    Other(u32),
+}
+
+impl GpuVendor {
+    /// 由 PCI / DXGI vendor id 映射。`0` 视为未知，其余未识别的放进 [`Self::Other`]。
+    pub const fn from_vendor_id(id: u32) -> Self {
+        match id {
+            0 => Self::Unknown,
+            0x10DE => Self::Nvidia,
+            0x1002 => Self::Amd,
+            0x8086 => Self::Intel,
+            0x106B => Self::Apple,
+            0x5143 => Self::Qualcomm,
+            other => Self::Other(other),
+        }
+    }
+}
+
 /// 一块可用物理 GPU 的摘要，供建窗前的能力谓词筛选（见 TODO S5）。
 ///
-/// 只带身份与「是否软件模拟」，刻意不带名字 / 显存等易变或需额外查询的信息：
+/// 只带身份、厂商与「是否软件模拟」，刻意不带名字 / 显存等易变或需额外查询的信息：
 /// 谓词应在**建窗前**用最廉价的字段筛掉候选，重的能力查询放到选定设备之后。
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GpuDeviceInfo {
@@ -1028,6 +1068,18 @@ pub struct GpuDeviceInfo {
     pub id: GpuDeviceId,
     /// 是否为软件模拟适配器（如 WARP / llvmpipe）。
     pub is_software_emulated: bool,
+    /// PCI / DXGI vendor id（`0` 表示未知）。
+    ///
+    /// 新增字段带 `serde(default)`：旧的序列化数据反序列化时补 0，不破坏兼容。
+    #[serde(default)]
+    pub vendor_id: u32,
+}
+
+impl GpuDeviceInfo {
+    /// 厂商分类（由 [`Self::vendor_id`] 映射）。
+    pub fn vendor(&self) -> GpuVendor {
+        GpuVendor::from_vendor_id(self.vendor_id)
+    }
 }
 
 /// 建平台前选择物理 GPU 的策略（见 TODO S5「建窗前能力谓词选卡」）。

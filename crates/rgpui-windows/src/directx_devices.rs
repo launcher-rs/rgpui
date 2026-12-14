@@ -118,7 +118,7 @@ impl DirectXDevices {
 /// 身份取 `DXGI_ADAPTER_DESC1::AdapterLuid`——系统级稳定标识，不依赖设备名字；
 /// 软件标记取 `DXGI_ADAPTER_FLAG_SOFTWARE`。工厂都建不起来时返回空列表，
 /// 让调用方按「无候选」走默认设备，而不是把环境问题变成错误。
-pub(crate) fn enumerate_gpus() -> Vec<GpuDeviceInfo> {
+pub fn enumerate_gpus() -> Vec<GpuDeviceInfo> {
     let Ok(factory) = get_dxgi_factory(check_debug_layer_available()) else {
         return Vec::new();
     };
@@ -151,6 +151,7 @@ pub(crate) fn enumerate_gpus() -> Vec<GpuDeviceInfo> {
             is_software_emulated: (desc.Flags
                 & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)
                 != 0,
+            vendor_id: desc.VendorId,
         });
         index += 1;
     }

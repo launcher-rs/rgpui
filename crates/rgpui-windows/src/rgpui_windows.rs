@@ -76,4 +76,7 @@ pub use shared_texture_producer::SharedTextureVideoProducer;
 /// 借用 paint 期窗口设备的生产者：用同设备 local 纹理走 C18 快路径（见 TODO S2）。
 pub use shared_texture_producer::BorrowedTextureVideoProducer;
 
+/// 枚举本机 DXGI 适配器摘要，供外部解码 crate 在建窗前按身份/厂商选卡（见 TODO S5）。
+pub use directx_devices::enumerate_gpus;
+
 pub(crate) use windows::Win32::Foundation::HWND;
