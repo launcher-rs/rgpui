@@ -367,6 +367,8 @@ pub struct InputState {
     /// 用于记录拖拽移动时保持的单词选择范围。
     pub(crate) selected_word_range: Option<Selection>,
     pub(crate) last_layout: Option<LastLayout>,
+    /// 长行等宽网格索引缓存（按行文本容量设上限，跨帧/编辑复用）。
+    pub(crate) long_line_cache: std::cell::RefCell<super::super::long_line::LongLineCache>,
     pub(super) last_cursor: Option<usize>,
     /// 输入容器边界。
     pub(crate) input_bounds: Bounds<Pixels>,
@@ -589,6 +591,7 @@ impl InputState {
             number_max: None,
             mode: InputMode::default(),
             last_layout: None,
+            long_line_cache: std::cell::RefCell::new(Default::default()),
             last_bounds: None,
             last_selected_range: None,
             last_cursor: None,

@@ -22,8 +22,60 @@ use crate::{DomNode, DomNodeKind, DomPosition, DomStyle};
 use super::super::{
     LastLayout, MASK_CHAR, RopeExt as _, RowTopY, TextDecoration, WhitespaceIndicators,
     display_map::LineLayout,
+    long_line::{self, LongLineIndex, MIN_LONG_LINE_BYTES},
 };
 use super::{InputState, mode::InputMode};
+
+/// 长行横向窗口布局上下文（仅多行、无软换行、左对齐、非掩码/非占位时提供）。
+#[derive(Clone, Copy)]
+struct LongLineContext {
+    /// 单列宽度（等宽网格 cell）。
+    cell_width: Pixels,
+    /// 字体 id（校验行内字形 advance 用）。
+    font_id: crate::text_system::FontId,
+    /// 字号。
+    font_size: Pixels,
+    /// 当前横向滚动偏移（内容坐标，向右滚为负）。
+    scroll_x: Pixels,
+    /// 编辑区可用宽度（不含行号区）。
+    viewport_width: Pixels,
+}
+
+/// 获取/构建某行的长行索引（缓存按行文本容量设上限，跨帧与编辑复用）。
+fn long_line_index_for(
+    state: &InputState,
+    window: &Window,
+    row: usize,
+    line_start: usize,
+    line_text: &str,
+    ctx: &LongLineContext,
+) -> Option<Rc<LongLineIndex>> {
+    let font_id = ctx.font_id;
+    let font_size = ctx.font_size;
+    let cell_width = ctx.cell_width;
+    let mut cache = state.long_line_cache.borrow_mut();
+    cache.get_or_build(row, line_start, line_text, cell_width, || {
+        let text_system = window.text_system();
+        long_line::build_long_line_index(line_text, cell_width, |ch| {
+            text_system
+                .advance(font_id, font_size, ch)
+                .ok()
+                .map(|size| size.width)
+        })
+    })
+}
+
+/// 探测当前字体是否提供等宽网格；比例字体返回 `None`（长行全部回退完整塑形）。
+fn detect_long_line_cell(window: &Window, font: &Font, font_size: Pixels) -> Option<Pixels> {
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(font);
+    long_line::detect_monospace_cell(|ch| {
+        text_system
+            .advance(font_id, font_size, ch)
+            .ok()
+            .map(|size| size.width)
+    })
+}
 
 const BOTTOM_MARGIN_ROWS: usize = 3;
 pub(super) const RIGHT_MARGIN: Pixels = px(10.);
@@ -1075,6 +1127,7 @@ impl TextElement {
         runs: &[TextRun],
         bg_segments: &[(Range<usize>, Hsla)],
         whitespace_indicators: Option<WhitespaceIndicators>,
+        long_line_ctx: Option<&LongLineContext>,
         window: &mut Window,
     ) -> Vec<LineLayout> {
         let is_single_line = state.mode.is_single_line();
@@ -1133,6 +1186,47 @@ impl TextElement {
             // （折叠会隐藏中间行，累计值会小于真实偏移，导致 runs 切错位置，
             // 多字节字符时在 DirectWrite 按字节切片直接 panic）。
             let line_byte_offset = last_layout.visible_line_byte_offsets[vi];
+
+            // 长行快路径：无软换行、足够长、等宽网格校验通过的整行只塑形可见横向窗口。
+            if let Some(ctx) = long_line_ctx
+                && line_item.wrapped_lines.len() == 1
+                && line_item.wrapped_lines[0] == (0..line_text.len())
+                && line_text.len() >= MIN_LONG_LINE_BYTES
+                && let Some(index) = long_line_index_for(
+                    state,
+                    window,
+                    buffer_line,
+                    line_byte_offset,
+                    &line_text,
+                    ctx,
+                )
+            {
+                let cols =
+                    long_line::visible_col_range(&index, ctx.scroll_x, ctx.viewport_width, 2);
+                let range = index.byte_for_col(cols.start)..index.byte_for_col(cols.end);
+                let line_runs = runs_for_range(runs, line_byte_offset, &range);
+                let line_runs = if bg_segments.is_empty() {
+                    line_runs
+                } else {
+                    split_runs_by_bg_segments(
+                        line_byte_offset + range.start,
+                        &line_runs,
+                        bg_segments,
+                    )
+                };
+                let sub_line: SharedString = line_text[range].to_string().into();
+                let shaped_line = window
+                    .text_system()
+                    .shape_line(sub_line, font_size, &line_runs, None);
+                lines.push(LineLayout::long_line(
+                    index,
+                    cols.start,
+                    shaped_line,
+                    whitespace_indicators.clone(),
+                ));
+                continue;
+            }
+
             for range in &line_item.wrapped_lines {
                 let line_runs = runs_for_range(runs, line_byte_offset, &range);
                 let line_runs = if bg_segments.is_empty() {
@@ -1609,6 +1703,31 @@ impl Element for TextElement {
         let state = self.state.read(cx);
         let line_height = effective_line_height(state, window);
 
+        // 长行横向窗口上下文：仅多行 + 无软换行 + 左对齐 + 非掩码/占位。
+        let initial_scroll_x = state
+            .deferred_scroll_offset
+            .map(|offset| offset.x)
+            .unwrap_or_else(|| state.scroll_handle.offset().x);
+        let long_line_base = if multi_line
+            && !state.soft_wrap
+            && !state.masked
+            && !is_empty
+            && matches!(state.text_align, TextAlign::Left | TextAlign::Start)
+        {
+            detect_long_line_cell(window, &text_style.font(), text_size).map(|cell_width| {
+                let text_system = window.text_system();
+                LongLineContext {
+                    cell_width,
+                    font_id: text_system.resolve_font(&text_style.font()),
+                    font_size: text_size,
+                    scroll_x: initial_scroll_x,
+                    viewport_width: (bounds.size.width - line_number_width).max(px(0.)),
+                }
+            })
+        } else {
+            None
+        };
+
         let (visible_range, visible_buffer_lines, visible_top) =
             self.calculate_visible_range(&state, line_height, bounds.size.height);
         let visible_start_offset = state.core.text.line_start_offset(visible_range.start);
@@ -1775,7 +1894,8 @@ impl Element for TextElement {
             text_size,
             &runs,
             &bg_segments,
-            whitespace_indicators,
+            whitespace_indicators.clone(),
+            long_line_base.as_ref(),
             window,
         );
 
@@ -1786,23 +1906,38 @@ impl Element for TextElement {
             let longest_row = state.display_map.longest_row();
             let longest_line: SharedString =
                 state.core.text.slice_line(longest_row).to_string().into();
-            longest_line_width = window
-                .text_system()
-                .shape_line(
-                    longest_line.clone(),
-                    text_size,
-                    &[TextRun {
-                        font_size: None,
-                        len: longest_line.len(),
-                        font: style.font(),
-                        color: crate::black(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    wrap_width,
-                )
-                .width;
+            // 长行：横向滚动宽度改由 cell 索引测量，不再整行 shape。
+            let mut measured_by_index = false;
+            if let Some(ctx) = long_line_base.as_ref()
+                && longest_line.len() >= MIN_LONG_LINE_BYTES
+            {
+                let line_start = state.core.text.line_start_offset(longest_row);
+                if let Some(index) =
+                    long_line_index_for(&state, window, longest_row, line_start, &longest_line, ctx)
+                {
+                    longest_line_width = index.total_width();
+                    measured_by_index = true;
+                }
+            }
+            if !measured_by_index {
+                longest_line_width = window
+                    .text_system()
+                    .shape_line(
+                        longest_line.clone(),
+                        text_size,
+                        &[TextRun {
+                            font_size: None,
+                            len: longest_line.len(),
+                            font: style.font(),
+                            color: crate::black(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        wrap_width,
+                    )
+                    .width;
+            }
         }
         last_layout.lines = Rc::new(lines);
 
@@ -1842,6 +1977,31 @@ impl Element for TextElement {
         let (cursor_bounds, cursor_scroll_offset, current_row, extra_cursor_bounds) =
             self.layout_cursor(&last_layout, &mut bounds, scroll_size, window, cx);
         last_layout.cursor_bounds = cursor_bounds;
+
+        // 光标横向滚动越出已塑形窗口：同一帧内按新滚动偏移重算窗口并重新塑形
+        //（长行光标定位走 cell 索引，不受窗口影响，因此光标边界无需重算）。
+        if let Some(base) = long_line_base
+            && cursor_scroll_offset.x != base.scroll_x
+            && last_layout.lines.iter().any(|line| line.is_long_line())
+        {
+            let ctx = LongLineContext {
+                scroll_x: cursor_scroll_offset.x,
+                ..base
+            };
+            let state = self.state.read(cx);
+            let relaid = Self::layout_lines(
+                &state,
+                &display_text,
+                &last_layout,
+                text_size,
+                &runs,
+                &bg_segments,
+                whitespace_indicators,
+                Some(&ctx),
+                window,
+            );
+            last_layout.lines = Rc::new(relaid);
+        }
 
         let selection_paths = self.layout_selections(&last_layout, &mut bounds, window, cx);
 
@@ -2889,5 +3049,147 @@ mod tests {
             cursor_surrounding_padding(false, Some(3), visible_lines, line_height),
             3.0 * line_height,
         );
+    }
+
+    /// 长行快路径测试宿主：渲染真实 `Input` 元素触发布局。
+    struct LongLineProbe {
+        state: Entity<InputState>,
+    }
+
+    impl crate::Render for LongLineProbe {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{IntoElement as _, ParentElement as _, RenderOnce as _, Styled as _};
+            crate::div()
+                .font_family("Consolas")
+                .w(px(300.))
+                .h(px(120.))
+                .child(
+                    crate::input_ui::Input::new(&self.state)
+                        .render(window, cx)
+                        .into_element(),
+                )
+        }
+    }
+
+    /// 建一个渲染长行的测试窗口并完成首次绘制，返回状态与可视测试上下文。
+    fn long_line_window(
+        cx: &mut crate::TestAppContext,
+        text: String,
+        soft_wrap: bool,
+    ) -> (Entity<InputState>, &mut crate::VisualTestContext) {
+        use crate::AppContext as _;
+        cx.update(crate::input_ui::init);
+        cx.update(crate::theme::init);
+        let (probe, cx) = cx.add_window_view(move |window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = InputState::new(window, cx)
+                    .multi_line(true)
+                    .soft_wrap(soft_wrap);
+                state.set_value(&text, window, cx);
+                state
+            });
+            LongLineProbe { state }
+        });
+        let state = probe.read_with(cx, |probe, _| probe.state.clone());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (state, cx)
+    }
+
+    /// 长行只塑形可见横向窗口，逻辑长度/滚动宽度仍按整行 cell 索引计算。
+    #[rgpui::test]
+    fn long_line_shapes_only_visible_window(cx: &mut crate::TestAppContext) {
+        let (state, cx) = long_line_window(cx, "a".repeat(4000), false);
+        let (is_long, wrapped_count, shaped_len, line_len, scroll_width) =
+            state.read_with(cx, |state, _| {
+                let layout = state.last_layout.as_ref().expect("应已完成布局");
+                let line = &layout.lines[0];
+                (
+                    line.is_long_line(),
+                    line.wrapped_lines.len(),
+                    line.wrapped_lines[0].len,
+                    line.len(),
+                    state.scroll_size.width,
+                )
+            });
+        assert!(is_long, "4000 列等宽 ASCII 长行应走横向窗口快路径");
+        assert_eq!(wrapped_count, 1);
+        assert!(
+            shaped_len > 0 && shaped_len < 200,
+            "只应塑形可见窗口（约视口 300px / cell 宽度），实际 {shaped_len} 字节"
+        );
+        assert_eq!(line_len, 4000, "行逻辑长度仍为整行字节数");
+        assert!(
+            scroll_width > px(30000.),
+            "滚动宽度应由 cell 索引测出整行宽度，而不是只算塑形窗口，实际 {scroll_width:?}"
+        );
+    }
+
+    /// 窗口外定位/命中测试走 cell 索引；光标滚动出窗口时同一帧重算窗口。
+    #[rgpui::test]
+    fn long_line_cursor_and_hit_test_use_cell_index(cx: &mut crate::TestAppContext) {
+        let (state, cx) = long_line_window(cx, "a".repeat(4000), false);
+        // 光标移到行尾：横向滚动应越出初始窗口，并在同一帧内重新塑形新窗口。
+        cx.update(|_, cx| {
+            state.update(cx, |state, cx| {
+                state.set_selected_range(3999..3999, cx);
+            });
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (start_col, cursor_x, closest, position_x, shaped_len) =
+            state.read_with(cx, |state, _| {
+                let layout = state.last_layout.as_ref().expect("应已完成布局");
+                let line = &layout.lines[0];
+                let cell = line.wrapped_lines[0].width / line.wrapped_lines[0].len as f32;
+                (
+                    line.long_line_start_col().expect("仍是长行窗口"),
+                    layout.cursor_bounds.map(|bounds| bounds.origin.x),
+                    line.closest_index_for_x(px(cell.0 * 10.0), layout),
+                    line.position_for_index(3999, layout, false)
+                        .map(|pos| pos.x),
+                    line.wrapped_lines[0].len,
+                )
+            });
+        assert!(
+            start_col > 0,
+            "光标滚到行尾后窗口应平移到行尾附近，实际 start_col={start_col}"
+        );
+        assert!(shaped_len < 200, "重算后仍只塑形可见窗口");
+        assert!(cursor_x.is_some(), "行尾光标应有边界");
+        assert_eq!(closest, 10, "窗口外命中测试按 cell 宽度换算列号");
+        let position_x = position_x.expect("长行任意偏移都应能定位");
+        assert!(
+            position_x > px(30000.),
+            "行尾定位走 cell 索引，不依赖已塑形窗口，实际 {position_x:?}"
+        );
+    }
+
+    /// 回退条件：短行、tab、宽字符、软换行都不走长行快路径。
+    #[rgpui::test]
+    fn long_line_falls_back_for_short_tab_wide_and_wrap(cx: &mut crate::TestAppContext) {
+        let cases: Vec<(&str, String, bool)> = vec![
+            ("短行", "abc".to_string(), false),
+            ("tab", format!("a\t{}", "b".repeat(1000)), false),
+            ("宽字符", "中".repeat(1000), false),
+            ("软换行", "a".repeat(2000), true),
+        ];
+        for (name, text, soft_wrap) in cases {
+            let (state, cx) = long_line_window(cx, text, soft_wrap);
+            let is_long = state.read_with(cx, |state, _| {
+                state
+                    .last_layout
+                    .as_ref()
+                    .map(|layout| layout.lines.iter().any(|line| line.is_long_line()))
+                    .unwrap_or(false)
+            });
+            assert!(!is_long, "{name} 应回退完整塑形");
+        }
     }
 }

@@ -156,6 +156,14 @@ editor.update(cx, |state, cx| state.set_position_encoding(encoding, cx));
   `CodeLensOverlay::new(&Entity<EditorState>)`（`:199`）+ `on_lens(...)`（`:207`）。
   类型 `CodeLens/CodeLensOverlay/CodeLensProvider/ResolvedCodeLens`（`mod.rs:36`）。
 
+## 长行性能
+
+`input_ui/long_line.rs`：无软换行、左对齐、等宽网格校验通过的足够长行（`MIN_LONG_LINE_BYTES = 512`）
+只塑形可见横向窗口，窗口外部分按 cell 宽度换算。`LongLineIndex` 提供列 ↔ 字节 ↔ x 索引；
+`LongLineCache` 挂在 `InputState` 上，按行文本容量（4MiB）淘汰最久未用条目、内容指纹校验跨帧/编辑复用。
+tab、控制字符、宽字符、组合字符、RTL/双向控制、比例字体（`detect_monospace_cell` 探针不等宽）、
+软换行、短行一律回退完整塑形。光标/命中测试/滚动宽度都走索引，光标滚出窗口时 `prepaint` 同帧重算窗口。
+
 ## 粘性顶栏与固定行
 
 `editor/sticky_scroll.rs`（`impl EditorState`）：`sticky_stack(cx)`（`:114`）、
