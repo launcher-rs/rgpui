@@ -1916,7 +1916,7 @@ fn create_render_target_and_its_view(
 }
 
 /// 创建离屏渲染目标（与交换链同格式，默认用途，可作渲染目标）。
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, feature = "gpu-tests")))]
 #[inline]
 fn create_offscreen_render_target(
     device: &ID3D11Device,
@@ -1948,7 +1948,7 @@ fn create_offscreen_render_target(
 /// 默认用途的纹理不能直接 `Map`：先 `CopyResource` 到
 /// `D3D11_USAGE_STAGING` + `CPU_ACCESS_READ` 的副本，再按行（行跨度是 `RowPitch`，
 /// 通常大于 `width * 4`）拷进紧密排布的像素缓冲。
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, feature = "gpu-tests")))]
 fn read_render_target(
     device: &ID3D11Device,
     device_context: &ID3D11DeviceContext,
@@ -2636,7 +2636,42 @@ mod dxgi {
     }
 }
 
+/// `SharedTextureFrame` 的标志语义是纯核心逻辑、不依赖 GPU，
+/// 单独成模块以免随 `gpu-tests` feature 一起被门控掉（见 TODO S10）。
 #[cfg(test)]
+mod shared_texture_frame_flag_tests {
+    /// 标志是显式选择的：默认构造保持 legacy 共享句柄语义，只有 new_local_texture 置位。
+    /// 纯 core 逻辑、不需要 GPU，反证「改动破坏 legacy 默认路径」。
+    #[test]
+    fn shared_texture_frame_local_flag_is_explicit() {
+        use rgpui::{DevicePixels, SharedTextureFrame, size};
+        let sz = size(DevicePixels(4), DevicePixels(4));
+
+        let legacy = SharedTextureFrame::new(123, sz, 42);
+        assert!(
+            !legacy.is_local_texture(),
+            "new() 必须保持 legacy 共享句柄语义"
+        );
+        assert!(!legacy.local_texture);
+        assert_eq!(legacy.handle, 123);
+        assert_eq!(legacy.size, sz);
+        assert_eq!(legacy.format, 42);
+        assert_eq!(legacy.fence_value, 0);
+
+        let local = SharedTextureFrame::new_local_texture(456, sz, 42);
+        assert!(local.is_local_texture(), "new_local_texture() 必须置位");
+        assert!(local.local_texture);
+        assert_eq!(local.handle, 456);
+        assert_eq!(local.size, sz);
+        assert_eq!(local.format, 42);
+
+        let fenced = local.with_fence(7);
+        assert!(fenced.is_local_texture(), "with_fence 应保留 local 标志");
+        assert_eq!(fenced.fence_value, 7);
+    }
+}
+
+#[cfg(all(test, feature = "gpu-tests"))]
 mod readback_tests {
     use super::{
         BatchRenderer, DirectXGlobalElements, DirectXRenderPipelines, GlobalParams,
@@ -2644,38 +2679,15 @@ mod readback_tests {
         set_rasterizer_state, set_viewport, update_buffer, upload_scene_buffers_into,
     };
     use crate::fast::partial::Drawer as _;
+    use crate::gpu_test_support::warp_device_or_skip;
     use anyhow::Result;
     use rgpui::{PaintedPath, Quad, Scene, Underline};
     use std::slice;
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CLEAR_DEPTH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
-        ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+        D3D11_CLEAR_DEPTH, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+        ID3D11RenderTargetView,
     };
     use windows::core::Interface as _;
-
-    /// 用 WARP 软件设备跑测试：CI 的 Windows runner 没有独立显卡也能工作，
-    /// 连 WARP 都建不起来（极少数环境）就跳过，不把环境问题变成回归噪声。
-    fn create_warp_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-        let mut device: Option<ID3D11Device> = None;
-        let mut device_context: Option<ID3D11DeviceContext> = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut device_context),
-            )
-        }
-        .ok()?;
-        Some((device?, device_context?))
-    }
 
     /// 离屏目标读回：通道顺序（BGRA -> RGBA）与尺寸都要对。
     ///
@@ -2683,7 +2695,9 @@ mod readback_tests {
     /// 用纯红做断言可以顺便验出「忘了交换 R / B」的错误 —— 绿色是对称的，测不出来。
     #[test]
     fn offscreen_target_reads_back_bgra_as_rgba() {
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("offscreen_target_reads_back_bgra_as_rgba")
+        else {
             return;
         };
 
@@ -2719,7 +2733,9 @@ mod readback_tests {
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
         use windows::Win32::Graphics::Direct3D11::D3D11_CLEAR_DEPTH;
 
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("opaque_channel_occludes_and_blended_channel_culls_opaque_rects")
+        else {
             return;
         };
 
@@ -2849,7 +2865,9 @@ mod readback_tests {
         };
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("path_tile_pipeline_fills_triangle_with_winding")
+        else {
             return;
         };
 
@@ -3114,7 +3132,8 @@ mod readback_tests {
     fn opaque_quad_occludes_earlier_underline() {
         use rgpui::{Bounds, ContentMask, ScaledPixels, hsla, point, size, solid_background};
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) = warp_device_or_skip("opaque_quad_occludes_earlier_underline")
+        else {
             return;
         };
         let mut drawer = SceneDrawer::new(&device, &context, (16.0, 16.0));
@@ -3159,7 +3178,9 @@ mod readback_tests {
             Bounds, ContentMask, Corners, ScaledPixels, Shadow, hsla, point, size, solid_background,
         };
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) =
+            warp_device_or_skip("shadow_halo_overlaps_earlier_opaque_quad_in_paint_order")
+        else {
             return;
         };
         let mut drawer = SceneDrawer::new(&device, &context, (80.0, 64.0));
@@ -3218,7 +3239,9 @@ mod readback_tests {
             Bounds, ContentMask, Corners, ScaledPixels, Shadow, hsla, point, size, solid_background,
         };
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) =
+            warp_device_or_skip("drop_shadow_does_not_darken_its_shape_interior")
+        else {
             return;
         };
         let mut drawer = SceneDrawer::new(&device, &context, (80.0, 64.0));
@@ -3273,7 +3296,9 @@ mod readback_tests {
     fn multiple_drop_shadows_share_element_clip() {
         use rgpui::{Bounds, ContentMask, Corners, ScaledPixels, Shadow, hsla, point, size};
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) =
+            warp_device_or_skip("multiple_drop_shadows_share_element_clip")
+        else {
             return;
         };
         let mut drawer = SceneDrawer::new(&device, &context, (80.0, 64.0));
@@ -3394,7 +3419,9 @@ mod readback_tests {
     fn partial_redraw_reproduces_full_frame_pixels() {
         use crate::fast::partial::Partial;
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) =
+            warp_device_or_skip("partial_redraw_reproduces_full_frame_pixels")
+        else {
             return;
         };
         let context1 = context
@@ -3496,7 +3523,9 @@ mod readback_tests {
         };
         use windows::Win32::Graphics::Dxgi::IDXGIResource;
 
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("shared_texture_surface_imports_and_draws")
+        else {
             return;
         };
 
@@ -3857,7 +3886,9 @@ mod readback_tests {
             DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
         };
 
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("bi_planar_yuv_surface_converts_to_rgb")
+        else {
             return;
         };
         let y_texture =
@@ -3913,7 +3944,9 @@ mod readback_tests {
             SurfaceSource, point, size,
         };
 
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("same_device_texture_fastpath_draws_red")
+        else {
             return;
         };
         let texture = create_red_texture(&device, &device_context, false);
@@ -3950,7 +3983,9 @@ mod readback_tests {
             SurfaceSource, point, size,
         };
 
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("borrowed_device_producer_frame_draws_through_local_fastpath")
+        else {
             return;
         };
         let mut producer =
@@ -3986,35 +4021,5 @@ mod readback_tests {
             image.pixels().any(|pixel| pixel.0 != [0, 0, 0, 255]),
             "local 帧应被采样出真实彩条，而不是清屏黑"
         );
-    }
-
-    /// 标志是显式选择的：默认构造保持 legacy 共享句柄语义，只有 new_local_texture 置位。
-    /// 纯 core 逻辑、不需要 GPU，反证「改动破坏 legacy 默认路径」。
-    #[test]
-    fn shared_texture_frame_local_flag_is_explicit() {
-        use rgpui::{DevicePixels, SharedTextureFrame, size};
-        let sz = size(DevicePixels(4), DevicePixels(4));
-
-        let legacy = SharedTextureFrame::new(123, sz, 42);
-        assert!(
-            !legacy.is_local_texture(),
-            "new() 必须保持 legacy 共享句柄语义"
-        );
-        assert!(!legacy.local_texture);
-        assert_eq!(legacy.handle, 123);
-        assert_eq!(legacy.size, sz);
-        assert_eq!(legacy.format, 42);
-        assert_eq!(legacy.fence_value, 0);
-
-        let local = SharedTextureFrame::new_local_texture(456, sz, 42);
-        assert!(local.is_local_texture(), "new_local_texture() 必须置位");
-        assert!(local.local_texture);
-        assert_eq!(local.handle, 456);
-        assert_eq!(local.size, sz);
-        assert_eq!(local.format, 42);
-
-        let fenced = local.with_fence(7);
-        assert!(fenced.is_local_texture(), "with_fence 应保留 local 标志");
-        assert_eq!(fenced.fence_value, 7);
     }
 }

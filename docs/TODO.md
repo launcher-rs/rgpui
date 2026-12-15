@@ -344,6 +344,19 @@ Windows 侧三处依赖 WARP 的单测（`render_device` / `shared_texture_produ
 - 本地验证：`cargo check -p rgpui-windows --lib --tests`（不带 feature）与 `--features gpu-tests` 均通过。
 - 未收口：`directx_renderer`/`directx_atlas` 等仍有静默 `return` 的 WARP/GPU 依赖测试未纳入 `gpu-tests`；lavapipe 侧同类辅助、producer demo 拆独立 crate 仍未做。故 S10 整体保持 🚧。
 
+2026-12-15：Windows 侧剩余的静默 `return` WARP 测试已全部收口进 `gpu-tests`：
+- `directx_renderer::readback_tests` 整模块改为 `#[cfg(all(test, feature = "gpu-tests"))]`，
+  删掉本地 `create_warp_device` 副本，12 条 GPU 测试统一走 `gpu_test_support::warp_device_or_skip("<测试名>")`；
+  唯一不依赖 GPU 的 `shared_texture_frame_local_flag_is_explicit` 拆到独立 `#[cfg(test)]` 模块，默认配置下仍会跑。
+- `directx_atlas::tests`、`fast::partial::tests::canvas_control_flow_whole_change_and_no_change` 同样门控并接
+  `warp_device_or_skip`；随之只在 GPU 测试里用到的辅助（`create_offscreen_render_target` / `read_render_target` /
+  `Partial::forced_on` / `CountingDrawer`）按 `feature = "gpu-tests"` 收窄 cfg，避免默认配置出现 dead_code 警告。
+- 验证：`cargo clippy -p rgpui-windows --all-targets -- -D warnings` 在带与不带 `gpu-tests` 两种配置下均通过；
+  默认配置 27 条测试通过（含纯逻辑的 local 标志测试）；`--features gpu-tests` 串行 52/52 通过（跳过环境相关的
+  `test_clipboard`），`--nocapture` 确认 12 条 readback、atlas 与 partial 的 WARP 测试真实执行，仅两条需要双硬件 GPU 的
+  真机测试按预期打印 `[gpu-test] SKIP`。
+- 仍未做：Linux lavapipe 侧同类辅助、producer demo 拆独立 crate。故 S10 整体保持 🚧。
+
 S9 的「接 `rgpui scene` 截图」半边已落地并实测：`cargo run -p rgpui-tooling --bin
 scene_tool_demo -- --scene hello --snap out.png --tree out.json` 跑通，PNG 解码后颜色与 demo
 定义精确吻合（背景 `#f7f7f7`、标题 `#222`、正文 `#555`、按钮描边 `#e5e5e5`），证明
