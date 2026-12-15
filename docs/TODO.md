@@ -177,8 +177,11 @@ legacy DXGI shared handle 不可用（与 S3 双卡边界实测一致）。
 - `yuv_frame()` 显式声明 `SurfaceFormatKind::Nv12` + `YuvColorSpace::bt709()`。这一步不能省：
   双平面构造器虽默认 Nv12，但播放器若不声明，渲染器曾退回单平面 RGBA 路径导致整块空白。
 - 实测：`ruzora_player` 窗口稳定存活，4 秒内心跳约 30 次、上传约 27 帧；截图确认 sample.mp4
-  的蝴蝶/绿色背景正常显示，无红蓝互换或明显偏色。非 Yuv420p 的 CPU BGRA 降级路径仍走旧
-  WARP + 共享句柄，跨适配器能力边界不变，待后续按需迁移。
+  的蝴蝶/绿色背景正常显示，无红蓝互换或明显偏色。
+- 非 Yuv420p 降级路径随后也迁到同一方案：`Uploader` 在借到的窗口设备上建 BGRA 纹理，
+  产出 `new_local_texture()` 帧并声明 `Bgra8`；WARP 读回测试
+  `bgra_fallback_uploads_to_borrowed_device_texture` 从产出帧的 local 指针读回 2x2
+  红/绿/蓝/白像素，证明降级路径不再依赖跨适配器共享句柄。
 
 #### S3 Windows 导入子集（2026-12-12，🚧；2026-12-13 补真机验证）
 
