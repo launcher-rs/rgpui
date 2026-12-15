@@ -105,6 +105,9 @@ struct DirectXRenderPipelines {
     /// 外部共享纹理表面：复用多色精灵的采样着色器（`t_sprite` + `s_sprite`），
     /// 但用独立实例缓冲，避免与场景里的图集精灵混在同一批。
     surface_sprites: PipelineState<PolychromeSprite>,
+    /// 双平面 YUV surface：Y/UV 两平面采样 + 逐帧矩阵转 RGB。
+    /// 实例结构与多色精灵一致（bounds/corner SDF 复用），仅 fragment 不同。
+    surface_yuv: PipelineState<PolychromeSprite>,
     /// anti-overdraw 不透明通道：着色器 + 无混合 + 写深度态。
     /// 实例数据直接读 `quad_pipeline` 的全量缓冲视图，不另设缓冲。
     opaque_quads: OpaqueQuadPipeline,
@@ -166,6 +169,8 @@ struct OpaqueQuadPipeline {
 
 struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
+    /// YUV surface 的逐帧转换矩阵（b1）。单份复用：draw_surfaces 逐帧上传后绘制。
+    yuv_to_rgb_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
 }
 
@@ -543,69 +548,55 @@ impl BatchRenderer<'_> {
     /// （播放结束、设备丢失、生产者销毁），此时不能 panic 也不能让整帧渲染失败。
     /// `fence_value > 0` 的显式跨 API fence 同步尚未接入（需 D3D12 fence 对象，
     /// 见 TODO S5），当前只支持隐式同步；带 fence 的帧同样跳过并留一条 debug 日志。
-    fn import_surface(
-        &self,
-        surface: &PaintSurface,
-    ) -> Option<(PolychromeSprite, ID3D11ShaderResourceView)> {
-        // Windows 上 SurfaceSource 只有 SharedTexture 一个变体，解构必然成功。
-        let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source;
-        if frame.fence_value != 0 {
-            log::debug!(
-                "skip surface with explicit fence {} (cross-API fence sync not wired yet)",
-                frame.fence_value
-            );
+    /// 把一个纹理句柄导入成可建 SRV 的 `ID3D11Texture2D`。
+    ///
+    /// - `local`：纹理已由生产者在渲染器同一设备上创建，handle 是 IUnknown 指针，
+    ///   借用后立即 clone 成强引用，省掉跨设备 `OpenSharedResource`。
+    /// - 非 local：legacy DXGI 共享句柄，走 `OpenSharedResource`。
+    ///
+    /// 借用是 unsafe：指针必须指向有效且 vtable 匹配的纹理；生产者违约时安全降级。
+    fn import_texture(&self, handle: isize, local: bool) -> Option<ID3D11Texture2D> {
+        if handle == 0 {
             return None;
         }
-        if frame.handle == 0 {
-            return None;
-        }
-
-        // 两条路径拿到同一份「可建 SRV 的 ID3D11Texture2D」：
-        // - local_texture=true：纹理已由生产者在渲染器的同一设备上创建，handle 是
-        //   IUnknown 指针。借用后立即 clone 成强引用（避免生产者释放后悬垂），省掉
-        //   OpenSharedResource 的跨设备往返（TODO S3② / S2 同设备快路径）。
-        // - local_texture=false：legacy DXGI 共享句柄，走 OpenSharedResource 导入。
-        // 借用是 unsafe：指针必须指向有效且 vtable 匹配的 ID3D11Texture2D；生产者
-        // 违约（跨设备指针 / 已释放）时若 clone 拿到非法 COM 引用后续建 SRV 会失败，
-        // 届时安全降级为跳过该帧，不 panic、不影响整帧。
-        let texture: ID3D11Texture2D = if frame.is_local_texture() {
-            let raw = frame.handle as *mut core::ffi::c_void;
+        if local {
+            let raw = handle as *mut core::ffi::c_void;
             let borrowed = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) };
             let Some(borrowed) = borrowed else {
                 log::debug!("skip surface: null local texture pointer");
                 return None;
             };
-            borrowed.clone()
+            Some(borrowed.clone())
         } else {
             let mut imported: Option<ID3D11Texture2D> = None;
-            if unsafe {
-                self.device.OpenSharedResource(
-                    HANDLE(frame.handle as *mut core::ffi::c_void),
-                    &mut imported,
-                )
-            }
-            .is_err()
-            {
-                return None;
-            }
-            let Some(imported) = imported else {
-                return None;
+            let result = unsafe {
+                self.device
+                    .OpenSharedResource(HANDLE(handle as *mut core::ffi::c_void), &mut imported)
             };
+            if let Err(error) = result {
+                log::debug!("skip surface: OpenSharedResource failed: {error:?}");
+                return None;
+            }
             imported
-        };
-        let mut srv = None;
-        if unsafe {
-            self.device
-                .CreateShaderResourceView(&texture, None, Some(&mut srv))
         }
-        .is_err()
-        {
+    }
+
+    /// 从纹理建一个全幅 tile 的 SRV（单平面路径）。
+    fn make_srv(&self, texture: &ID3D11Texture2D) -> Option<ID3D11ShaderResourceView> {
+        let mut srv = None;
+        if let Err(error) = unsafe {
+            self.device
+                .CreateShaderResourceView(texture, None, Some(&mut srv))
+        } {
+            log::debug!("skip surface: CreateShaderResourceView failed: {error:?}");
             return None;
         }
-        let srv = srv?;
+        srv
+    }
 
-        let size = frame.size;
-        let sprite = PolychromeSprite {
+    /// 构造把整张纹理当一块 tile 的精灵实例（bounds/corner SDF 走默认）。
+    fn surface_sprite(&self, surface: &PaintSurface, size: Size<DevicePixels>) -> PolychromeSprite {
+        PolychromeSprite {
             order: surface.order,
             pad: 0,
             grayscale: false,
@@ -613,7 +604,6 @@ impl BatchRenderer<'_> {
             bounds: surface.bounds,
             content_mask: surface.content_mask,
             corner_radii: Corners::default(),
-            // 整张纹理当成一块 tile；to_tile_position 会用纹理实际尺寸归一化。
             tile: AtlasTile {
                 texture_id: AtlasTextureId {
                     index: 0,
@@ -627,8 +617,25 @@ impl BatchRenderer<'_> {
                 },
             },
             transformation: TransformationMatrix::unit(),
-        };
-        Some((sprite, srv))
+        }
+    }
+
+    fn import_surface(
+        &self,
+        surface: &PaintSurface,
+    ) -> Option<(PolychromeSprite, ID3D11ShaderResourceView)> {
+        // Windows 上 SurfaceSource 只有 SharedTexture 一个变体，解构必然成功。
+        let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source;
+        if frame.fence_value != 0 {
+            log::debug!(
+                "skip surface with explicit fence {} (cross-API fence sync not wired yet)",
+                frame.fence_value
+            );
+            return None;
+        }
+        let texture = self.import_texture(frame.handle, frame.is_local_texture())?;
+        let srv = self.make_srv(&texture)?;
+        Some((self.surface_sprite(surface, frame.size), srv))
     }
 
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
@@ -636,13 +643,68 @@ impl BatchRenderer<'_> {
             return Ok(());
         }
 
-        // Windows 上 SurfaceSource 只有 SharedTexture 一个变体（见 surface/mod.rs），
-        // 句柄是生产者导出的 legacy DXGI 共享句柄（IDXGIResource::GetSharedHandle）。
-        // 复用多色精灵的采样着色器：把整张导入纹理当成一块 tile，UV 覆盖 0..1。
-        // 每个 surface 有不同的纹理句柄，SRV 一次只能绑一张，故逐个绘制（surface 数量很少）。
-        // 逐帧重新 OpenSharedResource 拿到同一底层资源的新 COM 引用，帧末自动释放，
-        // 不跨帧缓存——句柄的所有权与生命周期始终在生产者手里（见 SharedTextureFrame）。
+        // 每个 surface 有自己的纹理句柄，SRV/矩阵一次只能绑一份，故逐个绘制
+        // （surface 数量很少）。逐帧重新导入拿到 COM 强引用，帧末释放，不跨帧缓存——
+        // 句柄所有权与生命周期始终在生产者手里（见 SharedTextureFrame）。
         for surface in surfaces {
+            // Windows 上 SurfaceSource 只有 SharedTexture 一个变体，直接解构。
+            let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source;
+            if frame.fence_value != 0 {
+                log::debug!(
+                    "skip surface with explicit fence {} (cross-API fence sync not wired yet)",
+                    frame.fence_value
+                );
+                continue;
+            }
+
+            // 双平面 YUV：Y(t0) + UV(t2) 两平面，逐帧矩阵经 b1 上传。
+            if frame.is_bi_planar()
+                && matches!(
+                    frame.format_kind,
+                    SurfaceFormatKind::Nv12 | SurfaceFormatKind::P010
+                )
+            {
+                // local=true 走同设备指针；false 走 OpenSharedResource（跨设备解码器）。
+                let local = frame.is_local_texture();
+                let Some(y_texture) = self.import_texture(frame.handle, local) else {
+                    continue;
+                };
+                let Some(uv_texture) = self.import_texture(frame.uv_handle, local) else {
+                    continue;
+                };
+                let (Some(srv_y), Some(srv_uv)) =
+                    (self.make_srv(&y_texture), self.make_srv(&uv_texture))
+                else {
+                    continue;
+                };
+                let sprite = self.surface_sprite(surface, frame.size);
+                let params: YuvToRgbParams = frame.color_space.to_rgb().into();
+                update_buffer(
+                    self.context,
+                    self.globals.yuv_to_rgb_buffer.as_ref().unwrap(),
+                    slice::from_ref(&params),
+                )?;
+                self.pipelines.surface_yuv.update_buffer(
+                    self.device,
+                    self.context,
+                    slice::from_ref(&sprite),
+                )?;
+                self.pipelines.surface_yuv.draw_range_with_yuv(
+                    self.device,
+                    self.context,
+                    slice::from_ref(&Some(srv_y)),
+                    slice::from_ref(&Some(srv_uv)),
+                    slice::from_ref(&self.globals.yuv_to_rgb_buffer),
+                    slice::from_ref(&self.viewport),
+                    slice::from_ref(&self.globals.global_params_buffer),
+                    slice::from_ref(&self.globals.sampler),
+                    0,
+                    1,
+                )?;
+                continue;
+            }
+
+            // 单平面 RGBA：复用多色精灵采样着色器，整张纹理当一块 tile，UV 覆盖 0..1。
             let Some((sprite, srv)) = self.import_surface(surface) else {
                 continue;
             };
@@ -1338,6 +1400,14 @@ impl DirectXRenderPipelines {
             ShaderModule::PolychromeSprite,
             16,
             create_blend_state(device)?,
+            non_quad_depth_state.clone(),
+        )?;
+        let surface_yuv = PipelineState::new(
+            device,
+            "surface_yuv_pipeline",
+            ShaderModule::SurfaceYuv,
+            16,
+            create_blend_state(device)?,
             non_quad_depth_state,
         )?;
 
@@ -1352,6 +1422,7 @@ impl DirectXRenderPipelines {
             subpixel_sprites,
             poly_sprites,
             surface_sprites,
+            surface_yuv,
             opaque_quads,
         })
     }
@@ -1395,6 +1466,19 @@ impl DirectXGlobalElements {
             buffer
         };
 
+        let yuv_to_rgb_buffer = unsafe {
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<YuvToRgbParams>() as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let mut buffer = None;
+            device.CreateBuffer(&desc, None, Some(&mut buffer))?;
+            buffer
+        };
+
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -1415,6 +1499,7 @@ impl DirectXGlobalElements {
 
         Ok(Self {
             global_params_buffer,
+            yuv_to_rgb_buffer,
             sampler,
         })
     }
@@ -1431,6 +1516,30 @@ struct GlobalParams {
     /// 不透明通道反向索引用的全局 quad 数。
     quad_count: u32,
     _pad: [u32; 2],
+}
+
+/// YUV → RGB 转换系数（HLSL `YuvToRgbParams` cbuffer 的逐字节镜像）。
+///
+/// 每行一个 float4：xyz 是该行的 3 个矩阵系数，w 是该通道 bias。
+/// 由核心 [`rgpui::YuvToRgb`] 推导，逐帧上传（b1）。
+#[derive(Debug, Default, Clone, Copy)]
+#[repr(C)]
+struct YuvToRgbParams {
+    row0: [f32; 4],
+    row1: [f32; 4],
+    row2: [f32; 4],
+}
+
+impl From<rgpui::YuvToRgb> for YuvToRgbParams {
+    fn from(value: rgpui::YuvToRgb) -> Self {
+        let m = value.matrix;
+        let b = value.bias;
+        Self {
+            row0: [m[0], m[1], m[2], b[0]],
+            row1: [m[3], m[4], m[5], b[1]],
+            row2: [m[6], m[7], m[8], b[2]],
+        }
+    }
 }
 
 struct PipelineState<T> {
@@ -1556,6 +1665,45 @@ impl<T> PipelineState<T> {
             device_context.PSSetSamplers(0, Some(sampler));
             device_context.VSSetShaderResources(0, Some(texture));
             device_context.PSSetShaderResources(0, Some(texture));
+            device_context.DrawInstanced(4, instance_count, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// 绘制双平面 YUV surface：在 `set_pipeline_state` 之后绑定 Y(t0)/UV(t2)
+    /// 两平面与转换矩阵(b1)，实例缓冲仍在 t1（由 `set_pipeline_state` 绑定）。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_range_with_yuv(
+        &self,
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        y_texture: &[Option<ID3D11ShaderResourceView>],
+        uv_texture: &[Option<ID3D11ShaderResourceView>],
+        yuv_params: &[Option<ID3D11Buffer>],
+        viewport: &[D3D11_VIEWPORT],
+        global_params: &[Option<ID3D11Buffer>],
+        sampler: &[Option<ID3D11SamplerState>],
+        first_instance: u32,
+        instance_count: u32,
+    ) -> Result<()> {
+        let view = create_buffer_view_range(device, &self.buffer, first_instance, instance_count)?;
+        set_pipeline_state(
+            device_context,
+            slice::from_ref(&view),
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            viewport,
+            &self.vertex,
+            &self.fragment,
+            global_params,
+            &self.blend_state,
+            &self.depth_state,
+        );
+        unsafe {
+            device_context.PSSetSamplers(0, Some(sampler));
+            // t0 = Y，t2 = UV；t1 已被 set_pipeline_state 绑为实例缓冲。
+            device_context.PSSetShaderResources(0, Some(y_texture));
+            device_context.PSSetShaderResources(2, Some(uv_texture));
+            device_context.PSSetConstantBuffers(1, Some(yuv_params));
             device_context.DrawInstanced(4, instance_count, 0, 0);
         }
         Ok(())
@@ -2120,6 +2268,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        SurfaceYuv,
         EmojiRasterization,
     }
 
@@ -2193,6 +2342,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSprite => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                },
+                ShaderModule::SurfaceYuv => match target {
+                    ShaderTarget::Vertex => SURFACE_YUV_VERTEX_BYTES,
+                    ShaderTarget::Fragment => SURFACE_YUV_FRAGMENT_BYTES,
                 },
                 ShaderModule::EmojiRasterization => match target {
                     ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
@@ -2285,6 +2438,7 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
+                ShaderModule::SurfaceYuv => "surface_yuv",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",
             }
         }
@@ -3562,6 +3716,72 @@ mod readback_tests {
         texture
     }
 
+    /// 建一张 4x4 单/双通道纹理，每个像素填 `bytes`（长度须等于通道数）。
+    fn create_filled_texture(
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        bytes: &[u8],
+    ) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING,
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: super::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+            .expect("YUV 平面纹理应能创建");
+        let texture = texture.expect("纹理不能为空");
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("staging 应能创建");
+        let staging = staging.expect("staging 不能为空");
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            device_context
+                .Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .expect("staging 应能 Map");
+        }
+        for row in 0..4usize {
+            let dest = unsafe { (mapped.pData as *mut u8).add(row * mapped.RowPitch as usize) };
+            for col in 0..4usize {
+                for (ch, byte) in bytes.iter().enumerate() {
+                    unsafe { *dest.add(col * bytes.len() + ch) = *byte };
+                }
+            }
+        }
+        unsafe {
+            device_context.Unmap(&staging, 0);
+            device_context.CopySubresourceRegion(&texture, 0, 0, 0, 0, &staging, 0, None);
+            device_context.Flush();
+        }
+        texture
+    }
+
     /// 把 surface 走真实 BatchRenderer 画到 4x4 离屏目标并读回像素。
     fn draw_surface_to_image(
         device: &ID3D11Device,
@@ -3619,6 +3839,68 @@ mod readback_tests {
             .draw_surfaces(slice::from_ref(surface))
             .expect("surface 绘制应成功");
         read_render_target(device, device_context, &target, 4, 4).expect("离屏目标应能读回像素")
+    }
+
+    /// 双平面 YUV surface 的端到端转色（WARP）：Y=128、UV=(128,128) 中性灰，
+    /// full-range BT.601，读回应为中性灰（三通道相等且接近 0.5）。
+    ///
+    /// 强反证：若渲染器仍走单平面 RGBA 精灵采样，t0 会把 R8 当 BGRA 读、UV 不参与，
+    /// 读回不会是中性灰；若矩阵没上传（b1 全 0）则输出全黑。两种都能让本测试失败。
+    #[test]
+    fn bi_planar_yuv_surface_converts_to_rgb() {
+        use rgpui::{
+            Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, SharedTextureFrame,
+            SurfaceFormatKind, SurfaceSource, TransferFunction, YuvColorSpace, YuvMatrix, YuvRange,
+            point, size,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+        };
+
+        let Some((device, device_context)) = create_warp_device() else {
+            return;
+        };
+        let y_texture =
+            create_filled_texture(&device, &device_context, DXGI_FORMAT_R8_UNORM, &[128]);
+        let uv_texture = create_filled_texture(
+            &device,
+            &device_context,
+            DXGI_FORMAT_R8G8_UNORM,
+            &[128, 128],
+        );
+        let frame = SharedTextureFrame::new_bi_planar(
+            y_texture.as_raw() as isize,
+            uv_texture.as_raw() as isize,
+            size(DevicePixels(4), DevicePixels(4)),
+            DXGI_FORMAT_R8_UNORM.0 as u32,
+            DXGI_FORMAT_R8G8_UNORM.0 as u32,
+        )
+        .with_color_space(YuvColorSpace::new(
+            YuvMatrix::Bt601,
+            YuvRange::Full,
+            TransferFunction::Srgb,
+        ));
+        assert_eq!(frame.format_kind, SurfaceFormatKind::Nv12);
+
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(4.0), ScaledPixels(4.0)),
+        };
+        let surface = PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            source: SurfaceSource::SharedTexture(frame),
+        };
+        let image = draw_surface_to_image(&device, &device_context, &surface);
+        let pixel = image.get_pixel(1, 1).0;
+        // 中性灰：三通道接近且约 128（0.5 * 255），容差覆盖采样/量化误差。
+        assert!(
+            (pixel[0] as i32 - 128).abs() <= 24
+                && (pixel[1] as i32 - 128).abs() <= 24
+                && (pixel[2] as i32 - 128).abs() <= 24,
+            "Y=128/UV 中性应转出中性灰，实际 {pixel:?}"
+        );
     }
 
     /// S3② 同设备快路径：纹理**不带 MISC_SHARED**，标为 local 后必须能直接采样。

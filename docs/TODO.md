@@ -137,9 +137,48 @@
 - 踩坑：G 行的 Cb 系数取 Kb、Cr 系数取 Kr（与 R/B 行交叉），初版写反导致 U/V 互换；
   BT.709 测试因期望值跟着错误实现一起写而「假通过」，是独立的 BT.601 标准值把它抓了出来。
   已修正，并以负向验证坐实（改回错误系数，两个矩阵测试都精准挂在 `matrix[4]`）。
-- 边界：渲染器仍未消费——三端需把 `matrix`/`bias` 上传为着色器 uniform 替换硬编码系数，
-  那要改 DirectX/Metal/wgpu present 路径且本机无法全验证，未在本轮做。播放器的对接点在
-  独立仓库 `D:\code\rgpui-video`（其 README 亦列此接缝为未完成）。
+- 边界：此时渲染器仍未消费；Windows 全链路在下一笔接上（见下）。
+
+#### 视频接缝：Windows GPU 转色全链路（2026-12-15）
+
+让色彩语义真正闭环：`to_rgb()` 的系数在 Windows 渲染器里被消费，播放器不再 CPU 转色。
+
+- 主仓 `SharedTextureFrame`（windows cfg）加 `uv_handle` / `uv_format` + `new_bi_planar()`
+  双平面帧表示；`is_bi_planar()` 判断。字段/方法/测试全在 windows cfg 内，macOS CI 零影响。
+- `rgpui-windows`：新增 `surface_yuv` 着色器（Y `t0` + UV `t2` 两平面采样，b1 上传逐帧
+  `YuvToRgbParams{row0,row1,row2}`，`rgb[c]=dot(row_c,yuv)+bias[c]`），`build.rs` modules 加
+  `surface_yuv`（debug 运行时 fxc 编译 + release 预编译字节双路径均验证通过）；
+  `draw_surfaces` 按 `format_kind` 分流 NV12/P010 → YUV 管线、其余 → 原 RGBA 精灵路径。
+- 端到端读回测试 `bi_planar_yuv_surface_converts_to_rgb`（WARP）：Y=128/UV 中性转出中性灰；
+  负向验证——禁用 YUV 分流后读回 `[128,0,0]`（R8 被当 BGRA），证明测试真在检查转色链路。
+- 播放器库 `rgpui-video`：`YuvUploader` 把 ruzora 的 Yuv420p 紧凑三平面直接上传成
+  Y(R8)/UV(R8G8) 双纹理（同设备指针快路径），UV 由 `interleave_uv()` 交错；非 Yuv420p
+  退回 CPU 转 BGRA 降级。ruzora 解码器实测输出恒为 Yuv420p，故主路径走 GPU 转色。
+- 验证：rgpui-windows 41 测试、rgpui-video 15 测试、surface 33 测试全过；fmt/clippy -D warnings/
+  agent-audit 0/0；release 模式编译通过（预编译字节常量正确）。
+- 边界：macOS/Linux 本机无法编译验证（缺 Apple SDK / C 交叉工具链），但改动全在 windows cfg，
+  macOS CI 静态分析零影响；macOS shader 仍硬编码 BT.601 full、不消费 `color_space()`，属后续项。
+
+##### 真实播放闭环：paint 期借渲染设备（2026-12-15）
+
+WARP 端到端读回通过不等于 GUI 真能播。启动 `ruzora_player` 真实播放时先遇到 `0xC000041D`
+崩溃：播放器用自建 WARP 设备建纹理，却把 `new_bi_planar()` 的 local IUnknown 指针交给另一台
+D3D11 设备，跨设备借指针非法访问。改成共享句柄后窗口不崩，但画面空白——渲染器日志显示
+`OpenSharedResource` 返回 `0x80070057`（E_INVALIDARG）：自建 WARP 与窗口硬件适配器之间
+legacy DXGI shared handle 不可用（与 S3 双卡边界实测一致）。
+
+最终方案走 S2 同设备快路径：
+
+- `Player` 加 `surface_with_device(&mut dyn Any)`，默认退回 `surface()`；
+  `video()` 的元素在 **paint 期**用 `Window::with_render_device` 借到窗口设备后调用它。
+  注意 `with_render_device` 有 `debug_assert_paint()`，不能在 render 阶段调用，否则直接断言失败。
+- `RuzoraPlayer` 覆写该入口：downcast 到 `WindowsRenderDevice`，在该设备上建 Y(R8)/UV(R8G8)
+  三槽纹理，产出 `new_bi_planar()`（local=true）帧；`device_ptr` 变化时整批重建。
+- `yuv_frame()` 显式声明 `SurfaceFormatKind::Nv12` + `YuvColorSpace::bt709()`。这一步不能省：
+  双平面构造器虽默认 Nv12，但播放器若不声明，渲染器曾退回单平面 RGBA 路径导致整块空白。
+- 实测：`ruzora_player` 窗口稳定存活，4 秒内心跳约 30 次、上传约 27 帧；截图确认 sample.mp4
+  的蝴蝶/绿色背景正常显示，无红蓝互换或明显偏色。非 Yuv420p 的 CPU BGRA 降级路径仍走旧
+  WARP + 共享句柄，跨适配器能力边界不变，待后续按需迁移。
 
 #### S3 Windows 导入子集（2026-12-12，🚧；2026-12-13 补真机验证）
 

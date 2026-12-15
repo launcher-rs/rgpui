@@ -13,6 +13,18 @@ cbuffer GlobalParams: register(b0) {
 Texture2D<float4> t_sprite: register(t0);
 SamplerState s_sprite: register(s0);
 
+// 双平面 YUV surface：t0 是亮度平面（单通道采样取 .r），t2 是交错色度平面（.rg）。
+// t1 由实例 StructuredBuffer poly_sprites 占用，故色度用 t2。
+Texture2D<float2> t_yuv_uv: register(t2);
+
+// YUV → RGB 的线性系数，逐帧由 CPU 从 YuvColorSpace::to_rgb() 推导后上传。
+// 行主序 3x3 + 三通道 bias；第 4 分量占位（HLSL cbuffer 的 16 字节对齐）。
+cbuffer YuvToRgbParams: register(b1) {
+    float4 yuv_row0;   // xyz = matrix[0..2], w = bias[0]
+    float4 yuv_row1;   // xyz = matrix[3..5], w = bias[1]
+    float4 yuv_row2;   // xyz = matrix[6..8], w = bias[2]
+};
+
 struct SubpixelSpriteFragmentOutput {
     float4 foreground : SV_Target0;
     float4 alpha : SV_Target1;
@@ -1569,4 +1581,28 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     }
     color.a *= sprite.opacity * saturate(0.5 - distance);
     return color;
+}
+
+// 双平面 YUV surface：顶点变换与多色精灵完全一致（同一 PolychromeSprite 实例结构），
+// 仅 fragment 改为采样 Y/UV 两平面并用 b1 的逐帧矩阵转 RGB。
+PolychromeSpriteVertexOutput surface_yuv_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
+    return polychrome_sprite_vertex(vertex_id, sprite_id);
+}
+
+float4 surface_yuv_fragment(PolychromeSpriteFragmentInput input): SV_Target {
+    PolychromeSprite sprite = poly_sprites[input.sprite_id];
+    // t0 = Y（R8_UNORM），t2 = UV 交错（R8G8_UNORM）；两者同一 sampler、同一 UV。
+    float y = t_sprite.Sample(s_sprite, input.tile_position).r;
+    float2 uv = t_yuv_uv.Sample(s_sprite, input.tile_position).rg;
+    float3 ycbcr = float3(y, uv.x, uv.y);
+
+    // rgb[c] = dot(matrix row c, ycbcr) + bias[c]；矩阵已含 limited/full 缩放与电平平移。
+    float3 rgb = float3(
+        dot(yuv_row0.xyz, ycbcr) + yuv_row0.w,
+        dot(yuv_row1.xyz, ycbcr) + yuv_row1.w,
+        dot(yuv_row2.xyz, ycbcr) + yuv_row2.w
+    );
+
+    float distance = quad_sdf(input.local_position, sprite.bounds, sprite.corner_radii);
+    return float4(saturate(rgb), sprite.opacity * saturate(0.5 - distance));
 }

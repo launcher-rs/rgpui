@@ -144,6 +144,13 @@ pub struct SharedTextureFrame {
     pub format_kind: SurfaceFormatKind,
     /// 色彩语义。视频解码帧应显式声明，否则按 BT.709 / limited / sRGB 处理。
     pub color_space: YuvColorSpace,
+    /// 双平面 YUV 帧的色度平面句柄（NV12 的交错 UV：`R8G8_UNORM`）。
+    ///
+    /// `0` 表示单平面（普通 RGBA 纹理）；非 0 时 `handle` 是亮度平面（`R8_UNORM`），
+    /// 本字段是色度平面，两者尺寸由 `size` 与 4:2:0 约定推导。所有权仍在生产者。
+    pub uv_handle: isize,
+    /// 色度平面的 DXGI_FORMAT 数值（`uv_handle != 0` 时有效）。
+    pub uv_format: u32,
 }
 
 #[cfg(target_os = "windows")]
@@ -158,6 +165,8 @@ impl SharedTextureFrame {
             local_texture: false,
             format_kind: SurfaceFormatKind::Unknown,
             color_space: YuvColorSpace::default(),
+            uv_handle: 0,
+            uv_format: 0,
         }
     }
 
@@ -173,7 +182,62 @@ impl SharedTextureFrame {
             local_texture: true,
             format_kind: SurfaceFormatKind::Unknown,
             color_space: YuvColorSpace::default(),
+            uv_handle: 0,
+            uv_format: 0,
         }
+    }
+
+    /// 构造一帧同设备的双平面 YUV 纹理（NV12 口径：Y + 交错 UV）。
+    ///
+    /// 两个 handle 都是 `ID3D11Texture2D` 的 IUnknown 指针，**必须在渲染器同一设备上创建**，
+    /// 生产者持有 COM 引用保证渲染期有效。跨设备生产者请改用 [`Self::new_bi_planar_shared`]。
+    pub fn new_bi_planar(
+        y_ptr: isize,
+        uv_ptr: isize,
+        size: Size<DevicePixels>,
+        y_format: u32,
+        uv_format: u32,
+    ) -> Self {
+        Self::new_bi_planar_inner(y_ptr, uv_ptr, size, y_format, uv_format, true)
+    }
+
+    /// 构造一帧跨设备的双平面 YUV 纹理：两个 handle 都是 legacy DXGI 共享句柄，
+    /// 渲染器用 `OpenSharedResource` 导入。独立解码器（不在渲染器设备上建纹理）用这个，
+    /// 否则跨设备拿同设备指针会非法访问崩溃。
+    pub fn new_bi_planar_shared(
+        y_handle: isize,
+        uv_handle: isize,
+        size: Size<DevicePixels>,
+        y_format: u32,
+        uv_format: u32,
+    ) -> Self {
+        Self::new_bi_planar_inner(y_handle, uv_handle, size, y_format, uv_format, false)
+    }
+
+    fn new_bi_planar_inner(
+        y_handle: isize,
+        uv_handle: isize,
+        size: Size<DevicePixels>,
+        y_format: u32,
+        uv_format: u32,
+        local_texture: bool,
+    ) -> Self {
+        Self {
+            handle: y_handle,
+            uv_handle,
+            uv_format,
+            size,
+            format: y_format,
+            fence_value: 0,
+            local_texture,
+            format_kind: SurfaceFormatKind::Nv12,
+            color_space: YuvColorSpace::default(),
+        }
+    }
+
+    /// 这帧是否是双平面 YUV（有独立色度平面）。
+    pub fn is_bi_planar(&self) -> bool {
+        self.uv_handle != 0
     }
 
     /// 这帧是否走同设备快路径（`handle` 为 IUnknown 指针而非共享句柄）。
@@ -474,6 +538,30 @@ mod tests {
             assert_eq!(frame.format_kind, SurfaceFormatKind::Bgra8);
             assert_eq!(frame.color_space, YuvColorSpace::bt2020_pq());
         }
+    }
+
+    /// 双平面帧：Y/UV 句柄与格式就位、format_kind 自动声明 NV12。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn bi_planar_frame_carries_both_planes() {
+        let frame = SharedTextureFrame::new_bi_planar(
+            11,
+            22,
+            Size::new(DevicePixels(4), DevicePixels(4)),
+            0x61, // DXGI_FORMAT_R8_UNORM
+            0x49, // DXGI_FORMAT_R8G8_UNORM
+        );
+        assert!(frame.is_bi_planar());
+        assert!(frame.is_local_texture());
+        assert_eq!(frame.handle, 11);
+        assert_eq!(frame.uv_handle, 22);
+        assert_eq!(frame.uv_format, 0x49);
+        assert_eq!(frame.format_kind, SurfaceFormatKind::Nv12);
+
+        // 单平面帧不带色度句柄。
+        let rgb = SharedTextureFrame::new(1, Size::new(DevicePixels(2), DevicePixels(2)), 0x57);
+        assert!(!rgb.is_bi_planar());
+        assert_eq!(rgb.uv_handle, 0);
     }
 
     /// 帧包进 `SurfaceSource` 后，色彩元数据必须能从统一入口读回——

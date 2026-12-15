@@ -259,7 +259,13 @@ cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
 帧归还用 `Surface::with_release(impl FnOnce() + 'static)`（`elements/surface/mod.rs`）：paint 提交本帧后
 隔一呈现周期执行闭包，配对 `SurfaceFramePool` 的租约 release；一个元素只登记一次。
 播放节拍见 `PlaybackClock`，帧池/时序见 `SurfaceFramePool` / `PresentReleaseQueue`，
-取帧见 `SurfaceProducer`。三端渲染器尚未上传 matrix/bias（仍用硬编码系数）。
+取帧见 `SurfaceProducer`。需要在窗口 GPU 设备上建纹理的生产者，必须覆写
+`SurfaceProducer::next_frame_with_device`，并在元素 **paint 期**经 `Window::with_render_device`
+借设备取帧（render 期调用会触发 `debug_assert_paint`）。Windows 渲染器已消费 `to_rgb()`：
+双平面 NV12/P010 帧（`SharedTextureFrame::new_bi_planar`）走 `surface_yuv` 管线、逐帧上传
+matrix/bias 转色；跨适配器时用 `new_bi_planar_shared()` + `OpenSharedResource`，但 legacy
+DXGI 共享句柄跨不同物理适配器会返回 `E_INVALIDARG (0x80070057)`，同设备优先 local 指针。
+macOS shader 仍硬编码 BT.601 full、Linux wgpu 导入待接（TODO S3）。
 
 ## 文本元素
 
