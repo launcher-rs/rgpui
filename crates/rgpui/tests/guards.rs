@@ -506,7 +506,7 @@ fn agented_subsystems(text: &str) -> Result<Vec<String>, String> {
 
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("### 组件库索引") {
+        if trimmed.starts_with('#') && trimmed.contains("组件库索引") {
             in_section = true;
             continue;
         }
