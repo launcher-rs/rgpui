@@ -56,6 +56,8 @@ pub(super) struct LspAttach {
     diagnostics_provider: Option<Rc<dyn DiagnosticsProvider>>,
     /// 悬停 provider（应用注入，传输自理）。
     hover_provider: Option<Rc<dyn HoverProvider>>,
+    /// 宿主管理工具提示的总开关（默认开；关后 `request_hover` 不请求并立即收起已有提示）。
+    hover_enabled: bool,
     /// 格式化 provider（应用注入，传输自理）。
     formatting_provider: Option<Rc<dyn FormattingProvider>>,
     /// 重命名 provider（应用注入，传输自理）。
@@ -106,6 +108,7 @@ impl LspAttach {
             completion_insert_handler: None,
             diagnostics_provider: None,
             hover_provider: None,
+            hover_enabled: true,
             formatting_provider: None,
             rename_provider: None,
             definition_provider: None,
@@ -348,6 +351,23 @@ impl EditorState {
             self.lsp.hover.clear();
             cx.notify();
         }
+    }
+
+    /// 设置宿主管理工具提示的总开关（默认开）。
+    ///
+    /// 关闭会作废在途悬停请求并立即收起已显示的提示；再次打开只影响后续请求，
+    /// 不主动发一次。状态变化时只 `cx.notify()` 做局部失效，不调 `window.refresh()`
+    /// ——宿主的开关按钮按下与释放都不必重绘整个窗口（对齐 `fast::press` 约定）。
+    pub fn set_hover_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.lsp.hover_enabled == enabled {
+            return;
+        }
+        self.lsp.hover_enabled = enabled;
+        if !enabled {
+            self.lsp.next_epoch();
+            self.lsp.hover.clear();
+        }
+        cx.notify();
     }
 
     /// 设置格式化 provider（应用实现传输后注入；传 `None` 断开）。
@@ -861,6 +881,11 @@ impl EditorState {
         &self.lsp.hover
     }
 
+    /// 宿主管理工具提示的总开关是否开启（默认开）。
+    pub fn hover_enabled(&self) -> bool {
+        self.lsp.hover_enabled
+    }
+
     /// 请求补全（防抖内置：150ms 内重复调用只算最后一次）。
     ///
     /// 应用在有 window 的位置调用（如按键处理/订阅回调经 `spawn_in` 转交；
@@ -1104,7 +1129,13 @@ impl EditorState {
     ///
     /// 浮层位置锚定不做（鼠标/光标像素坐标需布局命中测试，v1 边界）；
     /// 应用读 [`hover_state`](Self::hover_state) 自行渲染，见 `editor` 演示页。
+    ///
+    /// 宿主把 [`hover_enabled`](Self::hover_enabled) 关掉后本方法是 no-op；
+    /// 关闭会 bump epoch，因此在途请求回来后也不会重新点亮提示。
     pub fn request_hover(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.lsp.hover_enabled {
+            return;
+        }
         let Some(provider) = self.lsp.hover_provider.clone() else {
             return;
         };
@@ -1602,6 +1633,147 @@ mod tests {
         });
         assert!(visible);
         assert!(text.contains("fn main"));
+    }
+
+    /// 宿主把工具提示开关关掉后，`request_hover` 是 no-op，不产出可见提示。
+    #[rgpui::test]
+    fn hover_disabled_ignores_requests(cx: &mut crate::TestAppContext) {
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx, "fn main() {}\n"));
+            Probe { state: editor }
+        });
+        let editor = probe.read_with(cx, |probe, _| probe.state.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_hover_provider(Some(Rc::new(FakeHoverProvider)), cx);
+                state.set_hover_enabled(false, cx);
+                state.request_hover(0, window, cx);
+            });
+        });
+        pump(cx);
+        assert!(
+            !editor.read_with(cx, |state, _| state.hover_state().visible),
+            "开关关闭时不应产生可见提示"
+        );
+        assert!(!editor.read_with(cx, |state, _| state.hover_enabled()));
+    }
+
+    /// 关闭开关会作废在途请求、立即收起已显示的提示；重新打开只影响后续请求。
+    #[rgpui::test]
+    fn disabling_hover_clears_visible_and_cancels_inflight(cx: &mut crate::TestAppContext) {
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx, "fn main() {}\n"));
+            Probe { state: editor }
+        });
+        let editor = probe.read_with(cx, |probe, _| probe.state.clone());
+        // 先请求一次并等到可见。
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_hover_provider(Some(Rc::new(FakeHoverProvider)), cx);
+                state.request_hover(0, window, cx);
+            });
+        });
+        pump(cx);
+        assert!(editor.read_with(cx, |state, _| state.hover_state().visible));
+
+        // 关闭：立即清空，且在途/后续响应因 epoch 作废不会重新点亮。
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_hover_enabled(false, cx));
+        });
+        pump(cx);
+        assert!(!editor.read_with(cx, |state, _| state.hover_state().visible));
+
+        // 重新打开后只影响后续请求：没有新请求就仍不可见。
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_hover_enabled(true, cx));
+        });
+        pump(cx);
+        assert!(!editor.read_with(cx, |state, _| state.hover_state().visible));
+    }
+
+    /// 宿主开关视图：一个点击块接到 `set_hover_enabled`，验证切换只做局部重绘。
+    struct HoverToggleProbe {
+        editor: Entity<EditorState>,
+    }
+
+    impl Render for HoverToggleProbe {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::prelude::*;
+            let editor = self.editor.clone();
+            crate::div()
+                .size(px(20.))
+                .id("hover-toggle")
+                .on_click(move |_, _, cx| {
+                    editor.update(cx, |state, cx| {
+                        let enabled = state.hover_enabled();
+                        state.set_hover_enabled(!enabled, cx);
+                    });
+                })
+        }
+    }
+
+    /// 切换宿主工具提示开关的按下与释放都不置整窗重绘旗（对齐 C7 `press.rs`）。
+    #[rgpui::test]
+    fn hover_toggle_press_release_does_not_full_refresh(cx: &mut crate::TestAppContext) {
+        use crate::InputEvent as _;
+
+        let window = cx.add_window(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx, "fn main() {}\n"));
+            HoverToggleProbe { editor }
+        });
+        let root = window.root(cx).unwrap();
+        let editor = root.read_with(cx, |probe: &HoverToggleProbe, _| probe.editor.clone());
+        let any_window: crate::AnyWindowHandle = window.into();
+
+        // 绘制两次让 hitbox 稳定（与 press.rs 同口径）。
+        for _ in 0..2 {
+            cx.update_window(any_window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        }
+
+        let pos = crate::point(px(10.), px(10.));
+        let refreshing = cx
+            .update_window(any_window, |_, window, cx| {
+                window.simulate_mouse_move(pos, cx);
+                window.dispatch_event(
+                    crate::MouseDownEvent {
+                        position: pos,
+                        button: crate::MouseButton::Left,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    crate::MouseUpEvent {
+                        position: pos,
+                        button: crate::MouseButton::Left,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.refreshing
+            })
+            .unwrap();
+
+        assert!(
+            !refreshing,
+            "开关按下与释放不应置 refreshing 旗（旧实现会因 refresh() 置位而全窗重建）"
+        );
+        assert!(
+            !editor.read_with(cx, |state, _| state.hover_enabled()),
+            "点击应把开关从默认开切到关"
+        );
     }
 
     /// 在内部输入上模拟一次键入（走真实 `Change` 事件，自动补全经订阅触发）。

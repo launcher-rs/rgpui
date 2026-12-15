@@ -117,6 +117,12 @@ Editor::new(&editor)
 | `diagnostics() -> &[DiagnosticEntry]` | `:838` |
 | `request_diagnostics(window, cx)` | `:995` |
 | `request_hover(offset, window, cx)` / `dismiss_hover(cx)` / `hover_state()` | | `HoverProvider::immediate()` 可跳过延时；`HoverResponse.summary/link/immediate` 供宿主立即渲染 |
+| `set_hover_enabled(bool, cx)` / `hover_enabled()` | | 宿主工具提示总开关（默认开）；关后 `request_hover` 为 no-op 且立即收起已有提示，切换只做局部失效不整窗重绘 |
+
+悬停工具提示由宿主渲染：注入 `HoverProvider` 后在合适时机调 `request_hover`，
+每帧从 `hover_state()` 读状态画浮层。宿主可用 `set_hover_enabled(false, cx)` 一键关闭
+（如接到设置面板的 `Switch`）——关闭只 `cx.notify()` 做局部失效，按下与释放开关都不会
+触发整窗重绘；在途请求会被作废，不会在关闭后重新点亮。
 
 **位置编码必须照抄服务器的协商结果。** LSP 的 `Position.character` 单位由服务器
 `initialize` 结果里的 `capabilities.position_encoding` 决定（缺省 **UTF-16 码元**），

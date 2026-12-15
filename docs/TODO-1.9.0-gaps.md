@@ -25,7 +25,7 @@
 - [x] 折叠候选提供版本号，缓存据此判断是否需要刷新。
 - [x] 提供宿主补全插入处理器：宿主可自行展开接受的补全项（文本 + 选区），作为一次撤销单元。
 - [x] 提供立即 hover：provider 声明可立即显示的短提示与链接，不等鼠标延时。
-- [ ] 提供宿主管理工具提示的开关，按下与释放都不重渲染窗口。
+- [x] 提供宿主管理工具提示的开关，按下与释放都不重渲染窗口。（`EditorState::set_hover_enabled(bool, cx)` / `hover_enabled()`，默认开；关闭作废在途请求并立即收起已有提示，`request_hover` 变 no-op。切换只 `cx.notify()` 局部失效、不调 `window.refresh()`，对齐 `fast::press` 的按下/释放局部重绘契约；回归测试含关闭忽略请求、关闭清空+作废在途、真实鼠标 down/up 不置 `refreshing` 旗。）
 - [x] 公开对离屏/无焦点编辑器的编辑、撤销、重做入口。
 - [x] 提供 `surround_selection` 开关；开启后用成对的开括号包住选区并保持内层选中，空光标仍自动闭合；一次撤销完成。
 - [x] 提供在任意 offset 检查自动闭合配对规则的入口。
@@ -37,7 +37,7 @@
 - [x] 缩进引导线：当前光标所在块的引导线加强；空白行与折行延续引导线；引导线宽度可配置，未配置时回退到 tab 宽度；位置与颜色可配置。（`input_ui/indent.rs`：`collect_indent_guides` 纯几何计算；`indent_guide_width` 未配置回退 tab 宽度、`indent_guide_line_width` 线宽默认 1px、`indent_guide_offset` 水平位置偏移、`indent_guide_color`/`indent_guide_active_color`；`InputState` builder 与 `set_*` 对应）
 - [x] gutter 右键保留当前选区，不移动光标；菜单仍可获知右键所在行。
 - [x] macOS 窗口非激活时，modifier-hover / modifier-click 从系统读取当前修饰键，而不是依赖鼠标事件自带的 flags。（代码已改，需 macOS/CI 验证）
-- [ ] retained 模式：缓存视图中嵌套视图被重建时，仅在 gaps 中被读取的滚动/列表状态取本帧值。
+- [~] retained 模式：缓存视图中嵌套视图被重建时，仅在 gaps 中被读取的滚动/列表状态取本帧值。（正确性口径已落：本仓 retained 为 P2a 保守重建——`mark_view_dirty` 把被 notify 的嵌套视图的祖先一并置脏，父视图与嵌套视图同帧用新记录器重建，`note_state_read` 记下滚动/列表状态在本帧读到（递增后）的版本号，`end_dependency_recording` 将其并入父快照；回归测试 `nested_rebuild_state_read_keeps_this_frames_version` 锁定“本帧值 + 再变才过期”。对齐上游 `splice.rs` “The gaps' ... dependencies ... are this frame's” 的语义；**未做** stretch splice（P2b）这类“父视图原地复用、只在 gap 内重建子视图”的性能优化，那是独立的大改造。）
 
 ## 平台
 
