@@ -48,7 +48,7 @@ pub use lsp_attach::CompletionInsertHandler;
 pub use search::{FnSearchMatcher, SearchMatch, SearchMatcher};
 pub use state::ChromeGeometry;
 pub use state::EditorState;
-pub use sticky_scroll::StickyPosition;
+pub use sticky_scroll::{StickyLineProvider, StickyPosition};
 pub use vim::{VimKey, VimMode};
 
 // /// `input/` 动作与选择类型在 `editor/` 内的短路径（`pub(super)`，不进公开 API）。

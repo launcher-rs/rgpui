@@ -51,6 +51,9 @@ pub struct EditorState {
     pub(super) sticky_scroll: bool,
     /// 面包屑位置（默认顶部顶栏，见 `sticky_scroll.rs`）。
     pub(super) sticky_position: super::sticky_scroll::StickyPosition,
+    /// 固定行提供者（见 `sticky_scroll.rs`；`None` 时顶栏回退到光标大纲面包屑）。
+    pub(super) sticky_line_provider:
+        Option<std::rc::Rc<dyn super::sticky_scroll::StickyLineProvider>>,
     /// 当前语言（`set_language` 维护；未设置/已降级为 `None`）。
     language: Option<SharedString>,
     /// 编辑器字号覆盖（`None` 使用窗口默认；`Editor::font_size` 透传）。
@@ -92,6 +95,7 @@ impl EditorState {
             extensions: ExtensionsState::new(),
             sticky_scroll: true,
             sticky_position: super::sticky_scroll::StickyPosition::Top,
+            sticky_line_provider: None,
             language: None,
             font_size: None,
         };

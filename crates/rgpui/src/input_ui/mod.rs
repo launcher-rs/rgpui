@@ -45,8 +45,8 @@ pub use display_map::{BufferPoint, DisplayMap, DisplayPoint, FoldRange, Wrapping
 pub use editor::{
     ChromeGeometry, CodeActionProvider, CodeLens, CodeLensOverlay, CodeLensProvider, EditEvent,
     EditHandler, Editor, EditorExtension, EditorExtensionFactory, EditorState, InlayHint,
-    InlayProvider, ResolvedCodeLens, StickyPosition, VimKey, VimMode, editor_extension,
-    register_editor_extension,
+    InlayProvider, ResolvedCodeLens, StickyLineProvider, StickyPosition, VimKey, VimMode,
+    editor_extension, register_editor_extension,
 };
 pub use history::*;
 pub use indent::TabSize;

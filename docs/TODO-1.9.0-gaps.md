@@ -26,7 +26,7 @@
 
 ## 编辑器：交互细节
 
-- [ ] 固定行 sticky scroll：provider 从视口顶部选择固定行，编辑器带高亮样式绘制它们，点击固定行移动光标。
+- [x] 固定行 sticky scroll：provider 从视口顶部选择固定行，编辑器带高亮样式绘制它们，点击固定行移动光标。（`StickyLineProvider` + `set_sticky_line_provider` / `sticky_lines` / `goto_sticky_line`；`Editor` 在编辑区顶部按语法高亮逐行绘制浮层，点击跳行首）
 - [x] 提供 `sticky_line_at`：宿主可判断某个位置落在哪条固定行上。
 - [~] 缩进引导线：当前光标所在块的引导线加强；空白行与折行延续引导线；引导线宽度可配置，未配置时回退到 tab 宽度；位置与颜色可配置。（已做：折行/空白行延续、当前块加强、宽度/颜色/active 颜色可配置；“位置可配置”与“宽度默认回退 tab 宽度”语义仍需收口）
 - [x] gutter 右键保留当前选区，不移动光标；菜单仍可获知右键所在行。

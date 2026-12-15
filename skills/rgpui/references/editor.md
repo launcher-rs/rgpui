@@ -156,13 +156,20 @@ editor.update(cx, |state, cx| state.set_position_encoding(encoding, cx));
   `CodeLensOverlay::new(&Entity<EditorState>)`（`:199`）+ `on_lens(...)`（`:207`）。
   类型 `CodeLens/CodeLensOverlay/CodeLensProvider/ResolvedCodeLens`（`mod.rs:36`）。
 
-## 粘性顶栏
+## 粘性顶栏与固定行
 
-`editor/sticky_scroll.rs`（`impl EditorState`）：`sticky_stack(cx)`（`:28`）、
+`editor/sticky_scroll.rs`（`impl EditorState`）：`sticky_stack(cx)`（`:114`）、
 `sticky_stack_for_offset(offset)` / `sticky_line_at(offset) -> Option<usize>`、
-`set_sticky_scroll(bool, cx)`（`:47`）、`sticky_scroll_enabled()`（`:53`）、
-`set_sticky_position(StickyPosition, cx)`（`:59`）、`sticky_position()`（`:65`）。
-`StickyPosition`（`mod.rs:45`）。
+`set_sticky_scroll(bool, cx)`（`:145`）、`sticky_scroll_enabled()`（`:151`）、
+`set_sticky_position(StickyPosition, cx)`（`:157`）、`sticky_position()`（`:163`）。
+`StickyPosition`（`mod.rs:51`）。
+
+- **固定行 sticky scroll**：`StickyLineProvider` trait（`:34`，`fn sticky_lines(&self, text, top_row) -> Vec<usize>`，
+  也支持 `Fn(&Rope, usize) -> Vec<usize>` 闭包），经 `set_sticky_line_provider(Option<Rc<dyn ...>>, cx)`（`:168`）
+  注入；`sticky_lines(cx)`（`:178`）按当前视口顶部行取结果并过滤越界行（开关关闭或无提供者返回空）；
+  `goto_sticky_line(row, cx)`（`:198`）把光标移到该行行首并滚动可见。
+  `Editor` 在编辑区顶部用绝对定位浮层逐行绘制这些固定行（按 `syntax_styles` 着色，空行也占位），
+  点击浮层行即跳转；有固定行时顶栏不再显示光标大纲面包屑，无固定行回退原面包屑。
 
 ## 多语言高亮
 
