@@ -5,11 +5,13 @@
 //! 帧什么时候可以复用由 [`SurfaceFramePool`] 的租约管理，生产者只需实现
 //! [`SurfaceProducer`]，因此「只有帧、没有播放控制」的 3D 视口 / 截图也能复用同一套元素。
 
+mod color;
 mod frame_pool;
 mod input;
 mod playback;
 mod producer;
 
+pub use color::*;
 pub use frame_pool::*;
 pub use input::*;
 pub use playback::*;
@@ -24,91 +26,6 @@ use crate::{
 use core_video::pixel_buffer::CVPixelBuffer;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
-
-/// 像素传输函数（采样值 → 光强的非线性变换）。
-///
-/// 默认 [`Self::Srgb`] 覆盖普通 UI 与 SDR 视频；HDR 流要由生产者显式声明
-/// [`Self::Pq`] / [`Self::Hlg`]，否则渲染器按 SDR 处理会明显偏暗。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TransferFunction {
-    /// sRGB / BT.1886，SDR 的默认口径。
-    #[default]
-    Srgb,
-    /// SMPTE ST 2084，HDR10 常用的感知量化曲线。
-    Pq,
-    /// ITU-R BT.2100 混合对数伽马，HLG HDR 广播常用。
-    Hlg,
-    /// 线性光，诊断与离屏合成使用。
-    Linear,
-}
-
-/// YUV → RGB 的矩阵系数（不含 range 缩放，那部分在 [`YuvRange`]）。
-///
-/// 默认 [`Self::Bt709`] 是 HD 及以上的通用口径；SD（≤576 行）要显式用
-/// [`Self::Bt601`]，BT.2020 的 UHD/HDR 流同理。选错矩阵是最常见的「颜色偏青/偏橙」。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum YuvMatrix {
-    /// BT.601（SDTV，480i/576i）。
-    Bt601,
-    /// BT.709（HDTV，默认）。
-    #[default]
-    Bt709,
-    /// BT.2020（UHD / HDR）。
-    Bt2020,
-}
-
-/// YUV 采样值的取值范围。
-///
-/// 视频解码器默认输出 limited（16–235），渲染器若按 full（0–255）解释会灰蒙蒙；
-/// 桌面采集/截图多为 full，需生产者显式声明。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum YuvRange {
-    /// 电视范围（limited / broadcast）：Y 16–235、UV 16–240。
-    #[default]
-    Limited,
-    /// 全范围（full / PC）：Y、UV 均 0–255。
-    Full,
-}
-
-/// 一帧的色彩语义：矩阵系数 + 取值范围 + 传输函数。
-///
-/// 随帧传递而非全局配置：一条流里切到 HDR 关键帧、或叠一帧 full-range 的截图时，
-/// 只有逐帧携带才能正确转换。默认口径（BT.709 / limited / sRGB）覆盖绝大多数 SDR 视频。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct YuvColorSpace {
-    /// YUV → RGB 的矩阵系数。
-    pub matrix: YuvMatrix,
-    /// YUV 采样值范围。
-    pub range: YuvRange,
-    /// RGB 之后的传输函数。
-    pub transfer: TransferFunction,
-}
-
-impl YuvColorSpace {
-    /// 常用组合的简写。
-    pub const fn new(matrix: YuvMatrix, range: YuvRange, transfer: TransferFunction) -> Self {
-        Self {
-            matrix,
-            range,
-            transfer,
-        }
-    }
-
-    /// BT.601 / limited / sRGB（SD 视频）。
-    pub const fn bt601() -> Self {
-        Self::new(YuvMatrix::Bt601, YuvRange::Limited, TransferFunction::Srgb)
-    }
-
-    /// BT.709 / limited / sRGB（HD 视频，等价于默认值）。
-    pub const fn bt709() -> Self {
-        Self::new(YuvMatrix::Bt709, YuvRange::Limited, TransferFunction::Srgb)
-    }
-
-    /// BT.2020 / limited / PQ（HDR10）。
-    pub const fn bt2020_pq() -> Self {
-        Self::new(YuvMatrix::Bt2020, YuvRange::Limited, TransferFunction::Pq)
-    }
-}
 
 /// 帧的像素格式类别。
 ///
@@ -334,6 +251,43 @@ impl SurfaceSource {
             _ => false,
         }
     }
+
+    /// 帧的像素格式类别。
+    ///
+    /// 外部消费者（解码器接入层、渲染器）拿到 [`SurfaceSource`] 后可直接问格式，
+    /// 不必自己 `match` 平台变体。Linux / Windows 帧返回逐帧声明的值；macOS 的
+    /// `CVPixelBuffer` 自带像素格式类型，这里返回 [`SurfaceFormatKind::Unknown`]
+    /// 表示由平台自身决定。
+    pub fn format_kind(&self) -> SurfaceFormatKind {
+        match self {
+            #[cfg(target_os = "macos")]
+            SurfaceSource::CoreVideo(_) => SurfaceFormatKind::Unknown,
+            #[cfg(target_os = "linux")]
+            SurfaceSource::DmaBuf(frame) => frame.format_kind,
+            #[cfg(target_os = "windows")]
+            SurfaceSource::SharedTexture(frame) => frame.format_kind,
+            #[allow(unreachable_patterns)] // 平台变体数量随 cfg 变化，兜底分支只在部分目标不可达
+            _ => SurfaceFormatKind::Unknown,
+        }
+    }
+
+    /// 帧的色彩语义（矩阵系数 + 取值范围 + 传输函数）。
+    ///
+    /// 与 [`Self::format_kind`] 同口径：Linux / Windows 帧返回逐帧声明值，
+    /// macOS 返回默认 [`YuvColorSpace`]（BT.709 / limited / sRGB）。渲染器据此选
+    /// YUV → RGB 转换矩阵，选错会出现「颜色偏青/偏橙」或全画面发灰。
+    pub fn color_space(&self) -> YuvColorSpace {
+        match self {
+            #[cfg(target_os = "macos")]
+            SurfaceSource::CoreVideo(_) => YuvColorSpace::default(),
+            #[cfg(target_os = "linux")]
+            SurfaceSource::DmaBuf(frame) => frame.color_space,
+            #[cfg(target_os = "windows")]
+            SurfaceSource::SharedTexture(frame) => frame.color_space,
+            #[allow(unreachable_patterns)] // 平台变体数量随 cfg 变化，兜底分支只在部分目标不可达
+            _ => YuvColorSpace::default(),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -362,6 +316,8 @@ pub struct Surface {
     source: SurfaceSource,
     object_fit: ObjectFit,
     style: StyleRefinement,
+    /// 帧归还动作：paint 提交本帧后登记，隔一个呈现周期执行（见 [`Self::with_release`]）。
+    release: Option<Box<dyn FnOnce() + 'static>>,
 }
 
 /// 创建一个新的 surface 元素。
@@ -370,6 +326,7 @@ pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
         source: source.into(),
         object_fit: ObjectFit::Contain,
         style: Default::default(),
+        release: None,
     }
 }
 
@@ -380,7 +337,30 @@ impl Surface {
         self
     }
 
+    /// 登记这一帧的归还动作，把 [`SurfaceFramePool`] 的租约接进呈现时序。
+    ///
+    /// 闭包在本帧 paint 时交给 [`crate::Window::release_surface_after_present`]，
+    /// 隔一个呈现周期执行——保证 GPU 不再采样该帧后，生产者才复用/关闭它。
+    /// 典型写法（池用 `Rc<RefCell<_>>` 共享，闭包捕获自己的 clone）：
+    ///
+    /// ```ignore
+    /// let lease = pool.borrow_mut().acquire(now)?;
+    /// let frame = /* 用 lease.slot() 对应的 buffer 填一帧 */;
+    /// surface(frame).with_release(move || { pool.borrow_mut().release(lease); })
+    /// ```
+    ///
+    /// 一个元素实例只登记一次：归还动作在首次 paint 时即被取走，后续同元素的 paint
+    /// （场景重放）不会重复登记。元素若从未进入 paint（无物理尺寸 / 未布局），闭包随元素
+    /// 丢弃，租约由帧池的超时 `sweep` 兜底回收，不会永久泄漏。
+    pub fn with_release(mut self, release: impl FnOnce() + 'static) -> Self {
+        self.release = Some(Box::new(release));
+        self
+    }
+
     /// 由生产者直接构造：`None` 表示这一帧没有新画面，调用方沿用上一次的元素。
+    ///
+    /// 需要接帧归还时用 [`Self::with_release`] 显式挂接——生产者的单方法 seam
+    /// 不带归还信号，避免把生命周期职责偷偷塞进 trait。
     pub fn from_producer(producer: &mut impl SurfaceProducer) -> Option<Self> {
         producer.next_frame().map(surface)
     }
@@ -435,6 +415,11 @@ impl Element for Surface {
         let Some(physical) = self.source.physical_size() else {
             return;
         };
+        // 归还动作随本帧提交登记：队列隔一个呈现周期才执行，此刻 GPU 尚未采样完，
+        // 顺序正好。`take()` 保证同一元素重放时不重复登记；FnOnce 只能执行一次。
+        if let Some(release) = self.release.take() {
+            window.release_surface_after_present(release);
+        }
         // `ObjectFit` 要的是帧的物理尺寸：视频帧按物理像素采样，缩放交给渲染器。
         let new_bounds = self.object_fit.get_bounds(bounds, physical);
         window.paint_surface(new_bounds, self.source.clone());
@@ -458,26 +443,6 @@ impl Styled for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn yuv_color_space_defaults_to_bt709_limited_srgb() {
-        let space = YuvColorSpace::default();
-        assert_eq!(space.matrix, YuvMatrix::Bt709);
-        assert_eq!(space.range, YuvRange::Limited);
-        assert_eq!(space.transfer, TransferFunction::Srgb);
-        assert_eq!(space, YuvColorSpace::bt709());
-    }
-
-    #[test]
-    fn yuv_color_space_common_combinations_are_distinct() {
-        // SD / HD / HDR 三种口径必须互不相等，否则声明就是空操作。
-        assert_ne!(YuvColorSpace::bt601(), YuvColorSpace::bt709());
-        assert_ne!(YuvColorSpace::bt709(), YuvColorSpace::bt2020_pq());
-        let hdr = YuvColorSpace::bt2020_pq();
-        assert_eq!(hdr.matrix, YuvMatrix::Bt2020);
-        assert_eq!(hdr.range, YuvRange::Limited);
-        assert_eq!(hdr.transfer, TransferFunction::Pq);
-    }
 
     #[test]
     fn format_kind_default_is_unknown() {
@@ -509,5 +474,92 @@ mod tests {
             assert_eq!(frame.format_kind, SurfaceFormatKind::Bgra8);
             assert_eq!(frame.color_space, YuvColorSpace::bt2020_pq());
         }
+    }
+
+    /// 帧包进 `SurfaceSource` 后，色彩元数据必须能从统一入口读回——
+    /// 这是外部 crate 不必 `match` 平台变体的前提。
+    /// macOS 的 `CVPixelBuffer` 无法在无 CoreVideo 环境里构造，故只测有声明字段的两端。
+    #[test]
+    fn surface_source_exposes_frame_color_metadata() {
+        #[cfg(target_os = "linux")]
+        {
+            let size = Size::new(DevicePixels(2), DevicePixels(2));
+            // 未声明：读到默认口径。
+            let source = SurfaceSource::DmaBuf(DmaBufFrame::new(1, size, 0x3231_564e, 4));
+            assert_eq!(source.format_kind(), SurfaceFormatKind::Unknown);
+            assert_eq!(source.color_space(), YuvColorSpace::bt709());
+            // 声明后：逐帧值原样透出。
+            let source = SurfaceSource::DmaBuf(
+                DmaBufFrame::new(1, size, 0x3231_564e, 4)
+                    .with_format_kind(SurfaceFormatKind::Nv12)
+                    .with_color_space(YuvColorSpace::bt601()),
+            );
+            assert_eq!(source.format_kind(), SurfaceFormatKind::Nv12);
+            assert_eq!(source.color_space(), YuvColorSpace::bt601());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let size = Size::new(DevicePixels(2), DevicePixels(2));
+            let source = SurfaceSource::SharedTexture(SharedTextureFrame::new(1, size, 0));
+            assert_eq!(source.format_kind(), SurfaceFormatKind::Unknown);
+            assert_eq!(source.color_space(), YuvColorSpace::bt709());
+            let source = SurfaceSource::SharedTexture(
+                SharedTextureFrame::new(1, size, 0)
+                    .with_format_kind(SurfaceFormatKind::Bgra8)
+                    .with_color_space(YuvColorSpace::bt2020_pq()),
+            );
+            assert_eq!(source.format_kind(), SurfaceFormatKind::Bgra8);
+            assert_eq!(source.color_space(), YuvColorSpace::bt2020_pq());
+        }
+    }
+
+    /// 各平台造一帧供 release builder 测试；不支持的平台跳过。
+    fn sample_source() -> Option<SurfaceSource> {
+        #[cfg(target_os = "windows")]
+        {
+            Some(SurfaceSource::SharedTexture(SharedTextureFrame::new(
+                1,
+                Size::new(DevicePixels(2), DevicePixels(2)),
+                0,
+            )))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Some(SurfaceSource::DmaBuf(DmaBufFrame::new(
+                1,
+                Size::new(DevicePixels(2), DevicePixels(2)),
+                0x3231_564e,
+                4,
+            )))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            None
+        }
+    }
+
+    /// `with_release` 把归还动作存进元素；`take` 只能取一次，
+    /// 保证场景重放同一元素时不会重复归还租约（FnOnce 语义）。
+    #[test]
+    fn surface_release_is_registered_once() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let Some(source) = sample_source() else {
+            return;
+        };
+        let fired = Rc::new(Cell::new(0));
+        let fired_clone = Rc::clone(&fired);
+        let mut element =
+            surface(source).with_release(move || fired_clone.set(fired_clone.get() + 1));
+
+        // 首次 take 拿到闭包并执行——模拟 paint 登记后 present 到期执行。
+        let release = element.release.take().expect("builder 应存入归还动作");
+        release();
+        assert_eq!(fired.get(), 1);
+
+        // 同元素重放：release 已被取走，不能再登记第二次。
+        assert!(element.release.take().is_none());
+        assert_eq!(fired.get(), 1, "归还动作不能被重复执行");
     }
 }

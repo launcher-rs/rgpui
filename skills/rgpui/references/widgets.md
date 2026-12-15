@@ -247,7 +247,19 @@ cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
 `at(elapsed)` 返回该时刻变换。
 
 **Canvas**：`canvas<T>(prepaint, paint)`（`canvas.rs:12`），`Canvas::with_dom`（`:43`，需 `dom-backend`）。
-**Surface**：`surface(impl Into<SurfaceSource>)`（`surface.rs:33`）+ `object_fit`（`:43`，平台专属）。
+**Surface**：`surface(impl Into<SurfaceSource>)`（`elements/surface/mod.rs`）+ `object_fit`，平台专属。
+`SurfaceSource` 是平台枚举（Windows `SharedTextureFrame` / Linux `DmaBufFrame` / macOS
+`CVPixelBuffer`），统一读取入口：`format_kind() -> SurfaceFormatKind`（像素格式类别）、
+`color_space() -> YuvColorSpace`（矩阵 + range + transfer）；帧侧用
+`with_format_kind()` / `with_color_space()` builder 声明，默认 BT.709-limited-sRGB。
+外部生产者无须 `match` 平台变体即可读取逐帧色彩语义。
+`YuvColorSpace::to_rgb() -> YuvToRgb`（`elements/surface/color.rs`）把色彩语义推成渲染器可直接用的
+线性系数：`YuvToRgb { matrix: [f32; 9], bias: [f32; 3] }`，输入归一化 `[Y,U,V]`，
+输出 `rgb[c] = Σ matrix[c*3+k]*yuv[k] + bias[c]`；transfer（PQ/HLG）不在线性矩阵内，另行处理。
+帧归还用 `Surface::with_release(impl FnOnce() + 'static)`（`elements/surface/mod.rs`）：paint 提交本帧后
+隔一呈现周期执行闭包，配对 `SurfaceFramePool` 的租约 release；一个元素只登记一次。
+播放节拍见 `PlaybackClock`，帧池/时序见 `SurfaceFramePool` / `PresentReleaseQueue`，
+取帧见 `SurfaceProducer`。三端渲染器尚未上传 matrix/bias（仍用硬编码系数）。
 
 ## 文本元素
 

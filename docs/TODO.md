@@ -97,6 +97,50 @@
 - 边界：这是**核心时序**，不依赖 GPU fence；窗口销毁时未执行的动作被丢弃，租约靠帧池 250ms
   `sweep` 兜底。真实解码器/生产者在 paint 阶段调 `release_surface_after_present` 挂接即可，属调用方接入。
 
+#### 视频接缝：SurfaceSource 帧元数据读取入口（2026-12-15）
+
+`e1c8e67a` 给 `DmaBufFrame` / `SharedTextureFrame` 加了 `format_kind` / `color_space` 字段，
+但外部 crate 与渲染器拿到的是平台枚举 `SurfaceSource`，不 `match` 到具体变体就读不到这份
+逐帧色彩语义——字段只写不读。本轮补统一入口（纯核心、零平台渲染器改动）：
+- `SurfaceSource::format_kind()` / `SurfaceSource::color_space()`：Linux / Windows 帧返回
+  逐帧声明值，macOS `CVPixelBuffer` 自带像素格式、走默认口径（`Unknown` / BT.709-limited-sRGB）。
+- match 穷举三端变体并带 unreachable 兜底（变体数随 cfg 变化），与既有 `physical_size()` /
+  `is_renderable()` 同模式。
+- 单测 `surface_source_exposes_frame_color_metadata`：默认口径 + builder 覆盖后逐帧值原样透出。
+  负向验证：把 Windows 分支改成返回 `Unknown` 后测试如期失败（`right: Bgra8`），还原后通过。
+- 这是后续三端渲染器消费色彩语义（YUV → RGB 矩阵选择）的前提；渲染器侧实际转色仍未接。
+
+#### 视频接缝：Surface 元素帧归还接入点 with_release（2026-12-15）
+
+`c7b30249` 的 `Window::release_surface_after_present` 至今零调用方——外部 crate 接帧池
+归还只能自己写自定义元素在 paint 期登记。本轮把它做成标准 `Surface` 元素的一等入口：
+- `Surface::with_release(impl FnOnce() + 'static)`：把租约归还闭包存进元素；`paint` 在
+  提交本帧前 `take()` 一次登记到 window（隔一呈现周期执行，GPU 不再采样后才归还）。
+- `take()` 保证同一元素重放不重复登记，FnOnce 只执行一次；元素从未 paint 时闭包随元素
+  丢弃，租约靠帧池 250ms `sweep` 兜底，不泄漏。`from_producer` 保持单方法 seam、不隐式
+  接管归还（归还职责显式化）。
+- 单测 `surface_release_is_registered_once`：builder 存入 + take 一次性语义；
+  负向验证：builder 不存闭包后测试如期失败（`builder 应存入归还动作`），还原后通过。
+- 边界：仍是调用方接入——真实生产者在 `next_frame` 取租约后需自行配对 `with_release`；
+  showcase 的两个 Windows 生产者走固定槽轮转、未用帧池，故 demo 不接（见 S3 注释）。
+
+#### 视频接缝：色彩语义 → YUV→RGB 转换系数（2026-12-15）
+
+`YuvColorSpace` 的 matrix/range/transfer 三个枚举此前只被读取、从未转成渲染器能用的数值。
+本轮把这段最易错的推导集中到核心 `elements/surface/color.rs`（原类型从 `mod.rs` 迁入，
+`pub use color::*` 保持公开 API 不变）：
+
+- `YuvColorSpace::to_rgb() -> YuvToRgb`：`YuvToRgb { matrix: [f32; 9], bias: [f32; 3] }`，
+  输入归一化 `[0,1]` 的 `[Y,U,V]`，输出 `rgb[c] = Σ matrix[c*3+k]*yuv[k] + bias[c]`。
+  BT.601/709/2020 各用自己 Kr/Kb；limited（Y 16–235、UV 16–240）/full 各用自己的
+  缩放与黑电平；transfer（PQ/HLG）不混进线性矩阵，由调用方另做 OETF。
+- 踩坑：G 行的 Cb 系数取 Kb、Cr 系数取 Kr（与 R/B 行交叉），初版写反导致 U/V 互换；
+  BT.709 测试因期望值跟着错误实现一起写而「假通过」，是独立的 BT.601 标准值把它抓了出来。
+  已修正，并以负向验证坐实（改回错误系数，两个矩阵测试都精准挂在 `matrix[4]`）。
+- 边界：渲染器仍未消费——三端需把 `matrix`/`bias` 上传为着色器 uniform 替换硬编码系数，
+  那要改 DirectX/Metal/wgpu present 路径且本机无法全验证，未在本轮做。播放器的对接点在
+  独立仓库 `D:\code\rgpui-video`（其 README 亦列此接缝为未完成）。
+
 #### S3 Windows 导入子集（2026-12-12，🚧；2026-12-13 补真机验证）
 
 `DirectXRenderer::draw_surfaces` 原先是空跳过 stub。本轮接入 legacy DXGI 共享句柄的导入路径：
