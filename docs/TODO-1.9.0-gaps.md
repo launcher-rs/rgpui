@@ -34,7 +34,7 @@
 
 - [x] 固定行 sticky scroll：provider 从视口顶部选择固定行，编辑器带高亮样式绘制它们，点击固定行移动光标。（`StickyLineProvider` + `set_sticky_line_provider` / `sticky_lines` / `goto_sticky_line`；`Editor` 在编辑区顶部按语法高亮逐行绘制浮层，点击跳行首）
 - [x] 提供 `sticky_line_at`：宿主可判断某个位置落在哪条固定行上。
-- [~] 缩进引导线：当前光标所在块的引导线加强；空白行与折行延续引导线；引导线宽度可配置，未配置时回退到 tab 宽度；位置与颜色可配置。（已做：折行/空白行延续、当前块加强、宽度/颜色/active 颜色可配置；“位置可配置”与“宽度默认回退 tab 宽度”语义仍需收口）
+- [x] 缩进引导线：当前光标所在块的引导线加强；空白行与折行延续引导线；引导线宽度可配置，未配置时回退到 tab 宽度；位置与颜色可配置。（`input_ui/indent.rs`：`collect_indent_guides` 纯几何计算；`indent_guide_width` 未配置回退 tab 宽度、`indent_guide_line_width` 线宽默认 1px、`indent_guide_offset` 水平位置偏移、`indent_guide_color`/`indent_guide_active_color`；`InputState` builder 与 `set_*` 对应）
 - [x] gutter 右键保留当前选区，不移动光标；菜单仍可获知右键所在行。
 - [x] macOS 窗口非激活时，modifier-hover / modifier-click 从系统读取当前修饰键，而不是依赖鼠标事件自带的 flags。（代码已改，需 macOS/CI 验证）
 - [ ] retained 模式：缓存视图中嵌套视图被重建时，仅在 gaps 中被读取的滚动/列表状态取本帧值。

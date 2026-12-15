@@ -209,6 +209,12 @@ tab、控制字符、宽字符、组合字符、RTL/双向控制、比例字体�
   默认 Normal）；`VimKey`（`mod.rs:46`）；`EditorState::set_vim_enabled` 等。
 - **标尺 + 括号彩虹**：标尺在 `input_ui/indent.rs`；括号彩虹在 `editor/bracket_match.rs`；
   `EditorState::set_rulers`/`set_ruler_color`/`set_bracket_rainbow_enabled`。
+- **缩进引导线**（`input_ui/indent.rs`，`InputState`）：`indent_guides(bool)`/`set_indent_guides(bool, window, cx)`
+  开关（多行生效）；`indent_guide_width(Option<Pixels>)`/`set_indent_guide_width` 每个缩进级别宽度
+  （`None` 回退到 tab 宽度）；`indent_guide_line_width`/`set_indent_guide_line_width` 线宽（`None` 默认 1px）；
+  `indent_guide_offset`/`set_indent_guide_offset` 水平位置偏移；`set_indent_guide_color`/
+  `set_indent_guide_active_color` 普通/当前块颜色。空白行与折行延续、当前块加强由
+  `collect_indent_guides` 计算。
 
 ## 扩展与 on_edit
 

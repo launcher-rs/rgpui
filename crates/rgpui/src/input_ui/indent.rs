@@ -74,6 +74,116 @@ impl InputMode {
     }
 }
 
+/// 参与缩进引导线计算的可见行输入。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IndentGuideLine {
+    /// 该行在 buffer 中的行号（用于判断是否光标所在行）。
+    pub(super) buffer_line: usize,
+    /// 该行实际缩进字符数（空白行传 0，由延续逻辑沿用上一行）。
+    pub(super) indent_count: usize,
+    /// 该行是否为空行（长度为 0）。
+    pub(super) blank: bool,
+    /// 该行折行后的行数（至少 1），决定引导线纵向高度。
+    pub(super) wrapped_rows: usize,
+}
+
+/// 缩进引导线的全局参数（同一帧内所有可见行共用）。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IndentGuideParams {
+    /// 每个缩进级别对应的字符列数（tab 宽度，必须大于 0）。
+    pub(super) tab_size: usize,
+    /// 单行行高。
+    pub(super) line_height: Pixels,
+    /// 首条可见行顶部的 y 坐标（局部坐标）。
+    pub(super) top: Pixels,
+    /// 每个缩进级别的像素宽度（未配置时由调用方回退到 tab 宽度）。
+    pub(super) step_width: Pixels,
+    /// 引导线基准 x（行号宽度 + 位置偏移）。
+    pub(super) base_x: Pixels,
+    /// 光标所在 buffer 行。
+    pub(super) cursor_line: usize,
+    /// 光标所在行的缩进字符数。
+    pub(super) cursor_indent: usize,
+}
+
+/// 一条缩进引导线段（局部坐标，尚未平移 `bounds.origin`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct IndentGuideSegment {
+    /// 竖线 x 坐标。
+    pub(super) x: Pixels,
+    /// 竖线顶端 y 坐标。
+    pub(super) top: Pixels,
+    /// 竖线底端 y 坐标。
+    pub(super) bottom: Pixels,
+    /// 是否属于当前光标所在块（加强绘制）。
+    pub(super) active: bool,
+}
+
+/// 解析缩进引导线每个级别的宽度：显式配置优先，未配置时回退到 tab 宽度。
+pub(super) fn resolve_indent_guide_step(configured: Option<Pixels>, tab_width: Pixels) -> Pixels {
+    configured.unwrap_or(tab_width)
+}
+
+/// 计算缩进引导线几何：当前块加强、空白行延续、折行贯穿、可配置列宽与位置偏移。
+///
+/// 纯几何计算，不接触 `InputState` 与 `Window`，便于单测覆盖回退与偏移语义。
+pub(super) fn collect_indent_guides(
+    lines: &[IndentGuideLine],
+    params: &IndentGuideParams,
+) -> Vec<IndentGuideSegment> {
+    let tab_size = params.tab_size;
+    let active_level = if tab_size > 0 && params.cursor_indent >= tab_size {
+        ((params.cursor_indent / tab_size) - 1) * tab_size
+    } else {
+        usize::MAX
+    };
+
+    let mut segments = Vec::new();
+    let mut offset_y = params.top;
+    let mut last_indents: Vec<Pixels> = Vec::new();
+
+    for line in lines {
+        let mut current_indents = Vec::new();
+        let row_h = params.line_height * line.wrapped_rows.max(1) as f32;
+        let line_indent_count = if line.blank {
+            // 空白行延续引导线：沿用上一行缩进。
+            last_indents.len() * tab_size
+        } else {
+            line.indent_count
+        };
+        if line_indent_count > 0 && tab_size > 0 {
+            for offset in (0..line_indent_count).step_by(tab_size) {
+                let x = params.base_x + params.step_width * offset as f32 / tab_size as f32;
+                let is_active = active_level != usize::MAX
+                    && offset == active_level
+                    && (line.buffer_line == params.cursor_line || line_indent_count > active_level);
+                segments.push(IndentGuideSegment {
+                    x,
+                    top: offset_y,
+                    bottom: offset_y + row_h,
+                    active: is_active,
+                });
+                current_indents.push(x);
+            }
+        } else if !last_indents.is_empty() {
+            for x in &last_indents {
+                segments.push(IndentGuideSegment {
+                    x: *x,
+                    top: offset_y,
+                    bottom: offset_y + row_h,
+                    active: false,
+                });
+            }
+            current_indents = last_indents.clone();
+        }
+
+        offset_y += row_h;
+        last_indents = current_indents;
+    }
+
+    segments
+}
+
 impl TextElement {
     /// 测量给定列数在像素中的缩进宽度。
     fn measure_indent_width(&self, style: &TextStyle, column: usize, window: &Window) -> Pixels {
@@ -109,69 +219,62 @@ impl TextElement {
             return None;
         }
 
-        let indent_width =
-            self.measure_indent_width(text_style, state.mode.tab_size().tab_size, window);
-
         let tab_size = state.mode.tab_size();
-        let line_height = last_layout.line_height;
-        let stroke_width = state.indent_guide_width.unwrap_or(px(1.));
+        let tab_width = self.measure_indent_width(text_style, tab_size.tab_size, window);
+        // 引导线列宽：显式配置优先，未配置时回退到 tab 宽度。
+        let step_width = resolve_indent_guide_step(state.indent_guide_width, tab_width);
+        let base_x = last_layout.line_number_width + state.indent_guide_offset.unwrap_or(px(0.));
+        let stroke_width = state.indent_guide_line_width.unwrap_or(px(1.));
         let mut builder = PathBuilder::stroke(stroke_width);
         let mut active_builder = PathBuilder::stroke(stroke_width);
-        let mut has_active = false;
-        let mut offset_y = last_layout.visible_top;
-        let mut last_indents = vec![];
 
         let cursor_offset = state.cursor().min(state.core.text.len());
         let cursor_line = state.core.text.offset_to_point(cursor_offset).row;
         let cursor_indent = tab_size.indent_count(&state.core.text.slice_line(cursor_line));
-        let active_level = if tab_size.tab_size > 0 && cursor_indent >= tab_size.tab_size {
-            ((cursor_indent / tab_size.tab_size) - 1) * tab_size.tab_size
-        } else {
-            usize::MAX
-        };
 
-        for (&buffer_line, line_layout) in last_layout
+        let lines: Vec<IndentGuideLine> = last_layout
             .visible_buffer_lines
             .iter()
             .zip(last_layout.lines.iter())
-        {
-            let line = state.core.text.slice_line(buffer_line);
-            let mut current_indents = vec![];
-            let row_h = line_height * line_layout.wrapped_lines.len().max(1) as f32;
-            let line_indent_count = if line.len() > 0 {
-                tab_size.indent_count(&line)
-            } else {
-                // 空白行延续引导线：沿用上一行缩进。
-                last_indents.len() * tab_size.tab_size
-            };
-            if line_indent_count > 0 && tab_size.tab_size > 0 {
-                for offset in (0..line_indent_count).step_by(tab_size.tab_size) {
-                    let x = indent_width * offset as f32 / tab_size.tab_size as f32;
-                    let pos = point(x + last_layout.line_number_width, offset_y);
-                    let is_active = active_level != usize::MAX
-                        && offset == active_level
-                        && (buffer_line == cursor_line || line_indent_count > active_level);
-                    if is_active {
-                        has_active = true;
-                        active_builder.move_to(pos);
-                        active_builder.line_to(point(pos.x, pos.y + row_h));
+            .map(|(&buffer_line, line_layout)| {
+                let line = state.core.text.slice_line(buffer_line);
+                IndentGuideLine {
+                    buffer_line,
+                    indent_count: if line.len() > 0 {
+                        tab_size.indent_count(&line)
                     } else {
-                        builder.move_to(pos);
-                        builder.line_to(point(pos.x, pos.y + row_h));
-                    }
-                    current_indents.push(pos.x);
+                        0
+                    },
+                    blank: line.len() == 0,
+                    wrapped_rows: line_layout.wrapped_lines.len().max(1),
                 }
-            } else if !last_indents.is_empty() {
-                for x in &last_indents {
-                    let pos = point(*x, offset_y);
-                    builder.move_to(pos);
-                    builder.line_to(point(pos.x, pos.y + row_h));
-                }
-                current_indents = last_indents.clone();
-            }
+            })
+            .collect();
 
-            offset_y += row_h;
-            last_indents = current_indents;
+        let segments = collect_indent_guides(
+            &lines,
+            &IndentGuideParams {
+                tab_size: tab_size.tab_size,
+                line_height: last_layout.line_height,
+                top: last_layout.visible_top,
+                step_width,
+                base_x,
+                cursor_line,
+                cursor_indent,
+            },
+        );
+        let mut has_active = false;
+        for segment in segments {
+            let top = point(segment.x, segment.top);
+            let bottom = point(segment.x, segment.bottom);
+            if segment.active {
+                has_active = true;
+                active_builder.move_to(top);
+                active_builder.line_to(bottom);
+            } else {
+                builder.move_to(top);
+                builder.line_to(bottom);
+            }
         }
 
         builder.translate(bounds.origin);
@@ -283,9 +386,39 @@ impl InputState {
         cx.notify();
     }
 
-    /// 设置缩进引导线宽度（`None` 默认 1px）。
+    /// 设置缩进引导线每个级别的宽度（builder 版，`None` 回退到 tab 宽度）。
+    pub fn indent_guide_width(mut self, width: Option<Pixels>) -> Self {
+        self.indent_guide_width = width;
+        self
+    }
+
+    /// 设置缩进引导线每个级别的宽度（`None` 回退到 tab 宽度）。
     pub fn set_indent_guide_width(&mut self, width: Option<Pixels>, cx: &mut Context<Self>) {
         self.indent_guide_width = width;
+        cx.notify();
+    }
+
+    /// 设置缩进引导线线宽（builder 版，`None` 默认 1px）。
+    pub fn indent_guide_line_width(mut self, width: Option<Pixels>) -> Self {
+        self.indent_guide_line_width = width;
+        self
+    }
+
+    /// 设置缩进引导线线宽（`None` 默认 1px）。
+    pub fn set_indent_guide_line_width(&mut self, width: Option<Pixels>, cx: &mut Context<Self>) {
+        self.indent_guide_line_width = width;
+        cx.notify();
+    }
+
+    /// 设置缩进引导线位置偏移（builder 版，`None` 为 0）。
+    pub fn indent_guide_offset(mut self, offset: Option<Pixels>) -> Self {
+        self.indent_guide_offset = offset;
+        self
+    }
+
+    /// 设置缩进引导线位置偏移（相对默认位置的水平偏移，`None` 为 0）。
+    pub fn set_indent_guide_offset(&mut self, offset: Option<Pixels>, cx: &mut Context<Self>) {
+        self.indent_guide_offset = offset;
         cx.notify();
     }
 
@@ -505,7 +638,131 @@ impl InputState {
 mod tests {
     use ropey::RopeSlice;
 
-    use super::TabSize;
+    use super::{
+        IndentGuideLine, IndentGuideParams, IndentGuideSegment, TabSize, collect_indent_guides,
+        resolve_indent_guide_step,
+    };
+    use crate::px;
+
+    /// 构造一份测试用的引导线参数（tab 4、行高 10、无偏移）。
+    fn params(step_width: crate::Pixels, base_x: crate::Pixels) -> IndentGuideParams {
+        IndentGuideParams {
+            tab_size: 4,
+            line_height: px(10.),
+            top: px(0.),
+            step_width,
+            base_x,
+            cursor_line: 0,
+            cursor_indent: 0,
+        }
+    }
+
+    /// 构造一条测试用的可见行输入。
+    fn line(
+        buffer_line: usize,
+        indent_count: usize,
+        blank: bool,
+        wrapped_rows: usize,
+    ) -> IndentGuideLine {
+        IndentGuideLine {
+            buffer_line,
+            indent_count,
+            blank,
+            wrapped_rows,
+        }
+    }
+
+    #[test]
+    fn indent_guide_step_falls_back_to_tab_width() {
+        // 未配置时回退到 tab 宽度；显式配置优先。
+        assert_eq!(resolve_indent_guide_step(None, px(30.)), px(30.));
+        assert_eq!(resolve_indent_guide_step(Some(px(48.)), px(30.)), px(48.));
+    }
+
+    #[test]
+    fn indent_guides_fall_back_to_tab_width_and_continue_on_blank_lines() {
+        let segments = collect_indent_guides(
+            &[line(0, 8, false, 1), line(1, 0, true, 2)],
+            &params(px(30.), px(12.)),
+        );
+        assert_eq!(
+            segments,
+            vec![
+                IndentGuideSegment {
+                    x: px(12.),
+                    top: px(0.),
+                    bottom: px(10.),
+                    active: false,
+                },
+                IndentGuideSegment {
+                    x: px(42.),
+                    top: px(0.),
+                    bottom: px(10.),
+                    active: false,
+                },
+                // 空白行沿用上一行的缩进列，高度按折行数拉伸。
+                IndentGuideSegment {
+                    x: px(12.),
+                    top: px(10.),
+                    bottom: px(30.),
+                    active: false,
+                },
+                IndentGuideSegment {
+                    x: px(42.),
+                    top: px(10.),
+                    bottom: px(30.),
+                    active: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn indent_guides_apply_configured_step_width_and_offset() {
+        // 列宽 50px、基准 x 含 20px 偏移：两级缩进落在 20 与 70。
+        let segments = collect_indent_guides(&[line(0, 8, false, 1)], &params(px(50.), px(20.)));
+        let xs: Vec<_> = segments.iter().map(|segment| segment.x).collect();
+        assert_eq!(xs, vec![px(20.), px(70.)]);
+    }
+
+    #[test]
+    fn indent_guides_mark_active_cursor_block() {
+        // 光标行缩进 8（2 级），加强第 2 级（offset=4）；缩进 12 的行同样命中第 2 级。
+        let mut guide_params = params(px(30.), px(0.));
+        guide_params.cursor_line = 0;
+        guide_params.cursor_indent = 8;
+        let segments = collect_indent_guides(
+            &[
+                line(0, 8, false, 1),
+                line(1, 12, false, 1),
+                line(2, 4, false, 1),
+            ],
+            &guide_params,
+        );
+        let active: Vec<_> = segments
+            .iter()
+            .filter(|segment| segment.active)
+            .map(|segment| segment.x)
+            .collect();
+        assert_eq!(active, vec![px(30.), px(30.)]);
+        // 第 3 行只有第 1 级（offset=0），不命中 active_level=4。
+        assert!(!segments.iter().skip(4).any(|segment| segment.active));
+    }
+
+    #[test]
+    fn indent_guides_continue_on_unindented_lines() {
+        // 非空白但无缩进的行沿用上一行引导线，且不参与当前块加强。
+        let mut guide_params = params(px(30.), px(0.));
+        guide_params.cursor_line = 0;
+        guide_params.cursor_indent = 4;
+        let segments =
+            collect_indent_guides(&[line(0, 4, false, 1), line(1, 0, false, 1)], &guide_params);
+        assert_eq!(segments.len(), 2);
+        assert!(segments[0].active);
+        assert_eq!(segments[1].x, segments[0].x);
+        assert!(!segments[1].active);
+        assert_eq!(segments[1].top, px(10.));
+    }
 
     #[test]
     fn test_tab_size() {

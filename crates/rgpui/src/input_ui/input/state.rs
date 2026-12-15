@@ -459,8 +459,12 @@ pub struct InputState {
     pub(crate) indent_guide_color: Option<crate::Hsla>,
     /// 当前缩进块引导线颜色（`None` 使用更强的主题边框色）。
     pub(crate) indent_guide_active_color: Option<crate::Hsla>,
-    /// 缩进引导线宽度（`None` 默认 1px）。
+    /// 缩进引导线每个级别的宽度（`None` 回退到 tab 宽度）。
     pub(crate) indent_guide_width: Option<crate::Pixels>,
+    /// 缩进引导线线宽（`None` 默认 1px）。
+    pub(crate) indent_guide_line_width: Option<crate::Pixels>,
+    /// 缩进引导线位置偏移（相对默认位置的水平偏移，`None` 为 0）。
+    pub(crate) indent_guide_offset: Option<crate::Pixels>,
     /// 只读模式：保持正常样式，允许移动/选择/复制，拦截一切用户编辑。
     pub(crate) read_only: bool,
     /// 编辑器内联输入框的整套度量快照（见 `EditorMetrics`）。用于去重：
@@ -630,6 +634,8 @@ impl InputState {
             indent_guide_color: None,
             indent_guide_active_color: None,
             indent_guide_width: None,
+            indent_guide_line_width: None,
+            indent_guide_offset: None,
             read_only: false,
             editor_metrics: None,
             font_size_override: None,
