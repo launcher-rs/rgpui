@@ -28,12 +28,7 @@ jobs:
           # 脚本是针对 24.04 的 /etc/apt/apt-mirrors.txt 写的。
           # webkit2gtk-4.1-dev 等依赖在 24.04 上有稳定包。
           - ubuntu-24.04
-          # 固定 Intel 池：macos-latest 已滚到 macos-26（arm64），2026 年底
-          # arm64 公共 runner 长期容量不足，job 常在 15 分钟后以
-          # "not acquired by Runner" 被取消、一步都没跑，CI 因此长期红。
-          # macos-15-intel 走独立 Intel 池，规避拥堵；本项目 macOS 代码为
-          # 跨架构 Rust，无 arm-only 依赖。池恢复稳定后可改回。
-          - macos-15-intel
+          - macos-latest
 
     runs-on: ${{ matrix.os }}
 
