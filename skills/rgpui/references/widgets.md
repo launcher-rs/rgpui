@@ -265,6 +265,10 @@ cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
 双平面 NV12/P010 帧（`SharedTextureFrame::new_bi_planar`）走 `surface_yuv` 管线、逐帧上传
 matrix/bias 转色；跨适配器时用 `new_bi_planar_shared()` + `OpenSharedResource`，但 legacy
 DXGI 共享句柄跨不同物理适配器会返回 `E_INVALIDARG (0x80070057)`，同设备优先 local 指针。
+跨 API 显式同步用 `SharedTextureFrame::with_fence_handle(handle, value)`（`elements/surface/
+mod.rs`）：D3D12 生产者对共享 fence `Signal(value)`、导出 NT 句柄，Windows 渲染器在采样前经
+`ID3D11Device5::OpenSharedFence` + `ID3D11DeviceContext4::Wait` 等待；句柄无效/设备不支持
+D3D11.3 时安全跳过该帧。`with_fence(value)` 只设值不设句柄，无法等待时会跳过（兼容旧调用）。
 macOS shader 仍硬编码 BT.601 full、Linux wgpu 导入待接（TODO S3）。
 
 ## 文本元素

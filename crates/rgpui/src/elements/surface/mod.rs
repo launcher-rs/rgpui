@@ -135,7 +135,14 @@ pub struct SharedTextureFrame {
     /// DXGI 格式（`DXGI_FORMAT` 的数值）。
     pub format: u32,
     /// 显式同步的 fence 值：渲染前等待 `fence >= fence_value` 再采样。
+    /// `0` 表示无显式 fence（生产者用隐式同步，如写入后 `Flush`）。
     pub fence_value: u64,
+    /// 显式同步的 fence 共享句柄（Windows：D3D12 `ID3D12Fence` 的 `GetSharedHandle`）。
+    ///
+    /// 渲染器用 `ID3D11Device5::OpenSharedFence` 打开后在采样前 `Wait(handle >= fence_value)`。
+    /// 所有权在生产者，帧只借用；`0` 表示无句柄，此时即便 `fence_value > 0` 也无法等待，
+    /// 渲染器会安全跳过该帧。与 `fence_value` 必须同时设置（见 [`Self::with_fence_handle`]）。
+    pub fence_handle: isize,
     /// `handle` 的解释方式：false = legacy DXGI 共享句柄（跨设备导入）；
     /// true = 纹理已在渲染器设备上，`handle` 是 `ID3D11Texture2D` 的
     /// IUnknown 指针（走同设备快路径，省掉 `OpenSharedResource`）。
@@ -162,6 +169,7 @@ impl SharedTextureFrame {
             size,
             format,
             fence_value: 0,
+            fence_handle: 0,
             local_texture: false,
             format_kind: SurfaceFormatKind::Unknown,
             color_space: YuvColorSpace::default(),
@@ -179,6 +187,7 @@ impl SharedTextureFrame {
             size,
             format,
             fence_value: 0,
+            fence_handle: 0,
             local_texture: true,
             format_kind: SurfaceFormatKind::Unknown,
             color_space: YuvColorSpace::default(),
@@ -229,6 +238,7 @@ impl SharedTextureFrame {
             size,
             format: y_format,
             fence_value: 0,
+            fence_handle: 0,
             local_texture,
             format_kind: SurfaceFormatKind::Nv12,
             color_space: YuvColorSpace::default(),
@@ -245,8 +255,23 @@ impl SharedTextureFrame {
         self.local_texture
     }
 
-    /// 加上显式同步的 fence 值。
+    /// 加上显式同步的 fence 值（仅值，不设句柄）。
+    ///
+    /// 跨 API 等待还需要 [`Self::with_fence_handle`] 提供共享句柄；只设值时渲染器
+    /// 无法打开 fence，会安全跳过该帧并留 debug 日志。保留此方法是为了兼容只记录
+    /// fence 值、由调用方另走隐式同步的场景。
     pub fn with_fence(mut self, fence_value: u64) -> Self {
+        self.fence_value = fence_value;
+        self
+    }
+
+    /// 加上显式同步的 fence 共享句柄与目标值，两者配套。
+    ///
+    /// `fence_handle` 是 D3D12 `ID3D12Fence` 的 `GetSharedHandle` 返回值（NT HANDLE），
+    /// 生产者在写入纹理完成后 `Signal(fence_value)`；渲染器在采样前等待
+    /// `fence >= fence_value`。句柄所有权仍在生产者，帧只借用。
+    pub fn with_fence_handle(mut self, fence_handle: isize, fence_value: u64) -> Self {
+        self.fence_handle = fence_handle;
         self.fence_value = fence_value;
         self
     }

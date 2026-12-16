@@ -453,6 +453,8 @@ features = [
     "Win32_Globalization",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    # D3D12 fence 跨 API 同步：测试侧建共享 fence、渲染侧 D3D11 等待（见 TODO S3①）。
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_DirectWrite",

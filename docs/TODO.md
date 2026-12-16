@@ -227,7 +227,30 @@ legacy DXGI shared handle 不可用（与 S3 双卡边界实测一致）。
 `shared_texture_surface_imports_and_draws`（legacy 路径）必须继续通过，验证向后兼容。
 边界：raw 指针有效性无法在渲染侧鉴别，生产者把跨设备/已释放纹理误标 local 属 unsafe 契约违约，
 由 `new_local_texture` 文档约定；null 指针仍被 `handle==0` 检查挡住安全跳过。S3 的 ① D3D12 fence
-与 ③ Linux dma-buf 仍是代码缺口，S3 整体保持 🚧。
+与 ③ Linux dma-buf 曾是代码缺口；① 已于 2026-12-16 落地（见下），③ 仍未接，S3 整体保持 🚧。
+
+###### S3① D3D12 fence 跨 API 同步（2026-12-16，✅ Windows）
+
+此前 `fence_value > 0` 的帧一律跳过（`import_surface` / `draw_surfaces` 两处），显式同步形同虚设。
+本轮把它接成真实等待：
+
+- 核心 `SharedTextureFrame` 加 `fence_handle: isize`（D3D12 `ID3D12Fence` 的 `GetSharedHandle` NT
+  句柄，所有权在生产者、帧只借用）+ `with_fence_handle(handle, value)` builder（值与句柄配套）；
+  `with_fence(value)` 保留兼容（只设值、无句柄时渲染器安全跳过）。`skills/rgpui/references/widgets.md`
+  同步补 API 说明。
+- `Cargo.toml` 的 windows 依赖加 `Win32_Graphics_Direct3D12` feature（同 crate 的 feature，无新依赖、
+  lock 不变）。渲染器 `BatchRenderer::wait_for_fence`：`fence_value==0` 直接通过；有值无句柄 / 设备
+  不支持 D3D11.3 / `OpenSharedFence` 失败 / `Wait` 失败都安全降级跳过该帧。可单测的自由函数
+  `wait_on_shared_fence(device, context, handle, value)` 承载机械路径。
+- **关键约束（真机诊断实测）**：shared fence 的 NT 句柄要求两端在**同一 adapter**——D3D12 硬件
+  adapter + D3D11 WARP 时 `OpenSharedFence` 返回 `E_INVALIDARG 0x80070057`。测试枚举 software
+  adapter，D3D11（`D3D_DRIVER_TYPE_UNKNOWN` + 显式 adapter）与 D3D12 都用同一 adapter 建设备。
+- 真机测试 `d3d12_shared_fence_is_waited_by_d3d11`（gpu-tests）：D3D12 `CreateFence(SHARED)` →
+  `Signal(7)` → `CreateSharedHandle` → D3D11 `Wait(7)` 立即通过；负向：无效句柄返回 false。
+  负向验证——临时把 `wait_on_shared_fence` 改成无条件 `return true`，测试在"无效句柄应安全跳过"
+  精确失败，还原通过。
+- 边界：本仓无真实 D3D12 生产者（视频线走同设备 D3D11、`fence_value=0`），这是为外部 D3D12
+  解码器预留的接缝；macOS/Linux 无对应实现（TODO S3）。CI 由 Windows job 的 `gpu-tests` 覆盖。
 
 ##### 真实生产者落地（2026-12-12，`rgpui-windows`）
 

@@ -256,6 +256,46 @@ fn upload_scene_buffers_into(
     Ok(())
 }
 
+/// 在 D3D11 设备上打开 D3D12 共享 fence 并等待到 `value`。
+///
+/// 生产者在另一 API（通常是 D3D12 视频解码）写入纹理后对共享 fence `Signal(value)`，
+/// D3D11 用 `ID3D11Device5::OpenSharedFence` 打开同一 NT 句柄，`ID3D11DeviceContext4::Wait`
+/// 等待到值后再采样，避免读到写入中的纹理。任何一步失败都返回 `false`（安全降级），
+/// 句柄由生产者持有、可能在等待前已失效，不能 panic 也不能让整帧渲染失败。
+/// 抽成自由函数是为了脱离 `BatchRenderer` 的其余依赖做真机单测。
+fn wait_on_shared_fence(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    fence_handle: isize,
+    value: u64,
+) -> bool {
+    // D3D11.3（Windows 10+）才支持跨 API 共享 fence；老设备降级跳过。
+    let Ok(device5) = device.cast::<ID3D11Device5>() else {
+        log::debug!("skip surface: device does not support ID3D11Device5");
+        return false;
+    };
+    let mut fence: Option<ID3D11Fence> = None;
+    if let Err(error) = unsafe {
+        device5.OpenSharedFence(HANDLE(fence_handle as *mut core::ffi::c_void), &mut fence)
+    } {
+        log::debug!("skip surface: OpenSharedFence failed: {error:?}");
+        return false;
+    }
+    let Some(fence) = fence else {
+        log::debug!("skip surface: OpenSharedFence returned null");
+        return false;
+    };
+    let Ok(context4) = context.cast::<ID3D11DeviceContext4>() else {
+        log::debug!("skip surface: device context does not support ID3D11DeviceContext4");
+        return false;
+    };
+    if let Err(error) = unsafe { context4.Wait(&fence, value) } {
+        log::debug!("skip surface: fence wait failed: {error:?}");
+        return false;
+    }
+    true
+}
+
 /// 批绘制的依赖打包：渲染器与 D4c 像素对拍测试共用同一份绘制代码，
 /// 避免测试侧复制实现造成漂移。
 struct BatchRenderer<'a> {
@@ -542,12 +582,36 @@ impl BatchRenderer<'_> {
         )
     }
 
+    /// 在采样外部帧前等待显式跨 API fence。
+    ///
+    /// 生产者在另一 API（通常是 D3D12 视频解码）写入纹理后对共享 fence `Signal(value)`，
+    /// 本渲染器是 D3D11，用 `ID3D11Device5::OpenSharedFence` 打开同一句柄、
+    /// `ID3D11DeviceContext4::Wait(fence, value)` 等待到值后再采样，避免读到写入中的纹理。
+    /// 任何一步失败都返回 `false`（安全跳过该帧）：句柄由生产者持有，可能在等待前已失效，
+    /// 不能 panic 也不能让整帧渲染失败。`fence_value == 0` 表示生产者用隐式同步，直接通过。
+    fn wait_for_fence(&self, frame: &rgpui::SharedTextureFrame) -> bool {
+        if frame.fence_value == 0 {
+            return true;
+        }
+        if frame.fence_handle == 0 {
+            log::debug!(
+                "skip surface: fence value {} has no shared handle",
+                frame.fence_value
+            );
+            return false;
+        }
+        wait_on_shared_fence(
+            self.device,
+            self.context,
+            frame.fence_handle,
+            frame.fence_value,
+        )
+    }
+
     /// 导入一帧外部共享纹理，返回绑定了整幅纹理的精灵实例与 SRV。
     ///
     /// 失败时返回 `None` 并跳过这一帧：外部句柄由生产者持有，可能在渲染前已失效
     /// （播放结束、设备丢失、生产者销毁），此时不能 panic 也不能让整帧渲染失败。
-    /// `fence_value > 0` 的显式跨 API fence 同步尚未接入（需 D3D12 fence 对象，
-    /// 见 TODO S5），当前只支持隐式同步；带 fence 的帧同样跳过并留一条 debug 日志。
     /// 把一个纹理句柄导入成可建 SRV 的 `ID3D11Texture2D`。
     ///
     /// - `local`：纹理已由生产者在渲染器同一设备上创建，handle 是 IUnknown 指针，
@@ -626,11 +690,7 @@ impl BatchRenderer<'_> {
     ) -> Option<(PolychromeSprite, ID3D11ShaderResourceView)> {
         // Windows 上 SurfaceSource 只有 SharedTexture 一个变体，解构必然成功。
         let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source;
-        if frame.fence_value != 0 {
-            log::debug!(
-                "skip surface with explicit fence {} (cross-API fence sync not wired yet)",
-                frame.fence_value
-            );
+        if !self.wait_for_fence(frame) {
             return None;
         }
         let texture = self.import_texture(frame.handle, frame.is_local_texture())?;
@@ -649,11 +709,7 @@ impl BatchRenderer<'_> {
         for surface in surfaces {
             // Windows 上 SurfaceSource 只有 SharedTexture 一个变体，直接解构。
             let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source;
-            if frame.fence_value != 0 {
-                log::debug!(
-                    "skip surface with explicit fence {} (cross-API fence sync not wired yet)",
-                    frame.fence_value
-                );
+            if !self.wait_for_fence(frame) {
                 continue;
             }
 
@@ -2677,17 +2733,111 @@ mod readback_tests {
         BatchRenderer, DirectXGlobalElements, DirectXRenderPipelines, GlobalParams,
         create_depth_stencil_and_view, create_offscreen_render_target, read_render_target,
         set_rasterizer_state, set_viewport, update_buffer, upload_scene_buffers_into,
+        wait_on_shared_fence,
     };
     use crate::fast::partial::Drawer as _;
     use crate::gpu_test_support::warp_device_or_skip;
     use anyhow::Result;
     use rgpui::{PaintedPath, Quad, Scene, Underline};
     use std::slice;
+    use windows::Win32::Foundation::{GENERIC_ALL, HMODULE};
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CLEAR_DEPTH, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
-        ID3D11RenderTargetView,
+        D3D11_CLEAR_DEPTH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FENCE_FLAG_SHARED, D3D12CreateDevice, ID3D12Device, ID3D12Fence,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory6,
     };
     use windows::core::Interface as _;
+
+    /// 跨 API fence 等待：D3D12 生产者 signal 的共享 fence 能被 D3D11 渲染器等待。
+    ///
+    /// S3① 的真机机械验证。关键点：shared fence 的 NT 句柄**要求两端在同一 adapter**
+    /// （诊断实测：D3D12 硬件 adapter + D3D11 WARP 时 `OpenSharedFence` 返回 E_INVALIDARG
+    /// 0x80070057）。所以这里枚举 software adapter，D3D11 与 D3D12 都用同一个 adapter 建设备。
+    /// 生产者在 D3D12 上建共享 fence → Signal(7) → 导出 NT 句柄，D3D11 侧
+    /// `OpenSharedFence` + `Wait(7)` 立即通过（fence 已完成）。
+    /// 负向：无效句柄返回 false（安全降级，不 panic）；值 0 由上层短路，这里不测。
+    #[test]
+    fn d3d12_shared_fence_is_waited_by_d3d11() {
+        const TEST: &str = "d3d12_shared_fence_is_waited_by_d3d11";
+
+        // 1) 找一个 software adapter（Microsoft Basic Render Driver）。
+        let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory1() }.unwrap_or_else(|e| {
+            crate::gpu_test_support::report_skip(TEST, &format!("CreateDXGIFactory1 失败: {e:?}"));
+            panic!("DXGI factory 应能创建");
+        });
+        let adapter = (0..8)
+            .filter_map(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+            .find(|a| {
+                unsafe { a.GetDesc1() }
+                    .map(|d| d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0)
+                    .unwrap_or(false)
+            });
+        let Some(adapter): Option<IDXGIAdapter1> = adapter else {
+            crate::gpu_test_support::report_skip(TEST, "找不到 software adapter");
+            return;
+        };
+
+        // 2) 同一 adapter 上建 D3D11（D3D_DRIVER_TYPE_UNKNOWN + 显式 adapter）与 D3D12 设备。
+        let mut d3d11: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let created = unsafe {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut d3d11),
+                None,
+                Some(&mut context),
+            )
+        };
+        let (Ok(()), Some(device), Some(context)) = (created, d3d11, context) else {
+            crate::gpu_test_support::report_skip(TEST, "software adapter 上建 D3D11 设备失败");
+            return;
+        };
+        let mut d3d12: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d3d12) }.is_err() {
+            crate::gpu_test_support::report_skip(TEST, "software adapter 上建 D3D12 设备失败");
+            return;
+        }
+        let Some(d3d12) = d3d12 else {
+            crate::gpu_test_support::report_skip(TEST, "D3D12CreateDevice 返回空设备");
+            return;
+        };
+
+        // 3) D3D12 建共享 fence → Signal(7) → 导出 NT 句柄。
+        let fence: ID3D12Fence = unsafe {
+            d3d12
+                .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
+                .expect("共享 fence 应能创建")
+        };
+        unsafe { fence.Signal(7) }.expect("fence signal 应成功");
+        let handle = unsafe {
+            d3d12
+                .CreateSharedHandle(&fence, None, GENERIC_ALL.0, None)
+                .expect("共享句柄应能导出")
+        };
+
+        // 4) D3D11 侧等待已完成的值：应立即通过（不阻塞）。
+        assert!(
+            wait_on_shared_fence(&device, &context, handle.0 as isize, 7),
+            "同 adapter 上 D3D11 应能打开并等待 D3D12 signal 过的共享 fence"
+        );
+
+        // 5) 负向：无效句柄安全降级为 false，而不是 panic。
+        assert!(
+            !wait_on_shared_fence(&device, &context, 0, 7),
+            "无效 fence 句柄应安全跳过"
+        );
+    }
 
     /// 离屏目标读回：通道顺序（BGRA -> RGBA）与尺寸都要对。
     ///
