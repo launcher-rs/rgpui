@@ -160,3 +160,34 @@ unsafe fn import_vulkan_hal(
 
     Ok(hal_texture)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_format_accepts_single_plane_rgba_bgra() {
+        assert_eq!(
+            map_format(SurfaceFormatKind::Rgba8).ok(),
+            Some(wgpu::TextureFormat::Rgba8Unorm)
+        );
+        assert_eq!(
+            map_format(SurfaceFormatKind::Bgra8).ok(),
+            Some(wgpu::TextureFormat::Bgra8Unorm)
+        );
+    }
+
+    #[test]
+    fn map_format_rejects_yuv_and_unknown() {
+        assert!(map_format(SurfaceFormatKind::Nv12).is_err());
+        assert!(map_format(SurfaceFormatKind::P010).is_err());
+        assert!(map_format(SurfaceFormatKind::I420).is_err());
+        assert!(map_format(SurfaceFormatKind::Unknown).is_err());
+    }
+
+    #[test]
+    fn dup_fd_rejects_invalid_fd() {
+        let err = dup_fd(9999);
+        assert!(err.is_err());
+    }
+}
