@@ -901,6 +901,23 @@ mod tests {
         }
     }
 
+    /// Linux DRM 节点身份解析：零 vendor/device 不误匹配；本机有 card 节点时可解析到稳定身份。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_drm_node_id_zero_is_unknown_and_real_card_resolves() {
+        assert!(super::linux_drm_node_id(0, 0).is_none());
+        // 本机 Hyper-V 虚拟 GPU（1414:0006）只有 /dev/dri/card1，无 renderD*。
+        // 若环境不同则只要求函数不 panic 且返回值形状合法。
+        let got = super::linux_drm_node_id(0x1414, 0x0006);
+        if std::path::Path::new("/dev/dri/card1").exists() {
+            assert_eq!(got, Some((226, 1)));
+        } else {
+            if let Some((major, _minor)) = got {
+                assert!(major > 0);
+            }
+        }
+    }
+
     /// 离屏渲染器烟测：能建出则画一帧并回读；建不出（无 Vulkan/GL/lavapipe 回读）则可观测跳过。
     #[cfg(feature = "test-support")]
     #[test]
