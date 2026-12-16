@@ -496,6 +496,31 @@ impl WaylandClientState {
         self.cursor_hidden_window = Some(focused_window);
     }
 
+    /// 若开启了快捷键抑制、当前没有 inhibitor 且存在键盘聚焦窗口，则为该窗口的 surface
+    /// 申请 inhibitor。focus-enter 路径直接持有事件 surface，另走自己的申请逻辑；本方法
+    /// 服务于「运行中打开开关」这一路径——此时 focus-enter 早已发生，不会再有事件上来，
+    /// 必须主动按当前聚焦窗口补申请，否则抑制永远不生效。
+    fn acquire_shortcuts_inhibitor_for_focused_window(&mut self) {
+        let state = ShortcutInhibitState {
+            inhibited: self.keyboard_shortcuts_inhibited,
+            no_inhibitor: self.keyboard_shortcuts_inhibitor.is_none(),
+            manager_available: self.globals.keyboard_shortcuts_inhibit_manager.is_some(),
+        };
+        if !state.should_acquire() {
+            return;
+        }
+        let Some(window) = self.keyboard_focused_window.clone() else {
+            return;
+        };
+        let Some(manager) = self.globals.keyboard_shortcuts_inhibit_manager.clone() else {
+            return;
+        };
+        let surface = window.surface();
+        let inhibitor =
+            manager.inhibit_shortcuts(&surface, &self.globals.seat, &self.globals.qh, ());
+        self.keyboard_shortcuts_inhibitor = Some(inhibitor);
+    }
+
     fn restore_cursor_after_hide(&mut self) {
         if self.cursor_hidden_window.take().is_none() {
             return;
@@ -556,6 +581,28 @@ impl Drop for WaylandClient {
 }
 
 const WL_DATA_DEVICE_MANAGER_VERSION: u32 = 3;
+
+/// 是否应为当前聚焦 surface 申请快捷键抑制器。纯判定，便于脱离 compositor 单测。
+///
+/// 只有三个条件同时成立才申请：
+/// - `inhibited`：用户开启了抑制开关；
+/// - `no_inhibitor`：当前还没有生效的 inhibitor（避免重复申请、泄漏对象）；
+/// - `manager_available`：合成器提供了 `zwp_keyboard_shortcuts_inhibit_manager_v1`。
+///
+/// 用具名字段结构而非三个裸 `bool`：调用处一眼可读，符合「布尔参数具名化」约束。
+/// 注意「是否有聚焦窗口」不在此结构内：那是 `acquire_shortcuts_inhibitor_for_focused_window`
+/// 拿到 surface 后的前置条件；focus-enter 路径天然持有 surface，不受此限制。
+struct ShortcutInhibitState {
+    inhibited: bool,
+    no_inhibitor: bool,
+    manager_available: bool,
+}
+
+impl ShortcutInhibitState {
+    fn should_acquire(&self) -> bool {
+        self.inhibited && self.no_inhibitor && self.manager_available
+    }
+}
 
 /// 合成器报出的版本低于我们依赖的最低版本时，跳过该 global 而不是 panic：
 /// 老合成器（以及某些远程/嵌入式会话）仍可提供基本窗口能力，不该让整个应用崩掉。
@@ -888,6 +935,10 @@ impl LinuxClient for WaylandClient {
             if let Some(inhibitor) = state.keyboard_shortcuts_inhibitor.take() {
                 inhibitor.destroy();
             }
+        } else {
+            // 开关打开时 surface 可能早已聚焦（focus-enter 已发生），此时不会再有 enter
+            // 事件触发申请，必须按当前聚焦窗口立即补一个 inhibitor。
+            state.acquire_shortcuts_inhibitor_for_focused_window();
         }
         state.globals.keyboard_shortcuts_inhibit_manager.is_some() || !inhibited
     }
@@ -2858,5 +2909,41 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod shortcut_inhibit_tests {
+    use super::ShortcutInhibitState;
+
+    /// 三个条件缺一不可：只有开关开、尚无 inhibitor、manager 可用时才申请。
+    #[test]
+    fn shortcut_inhibitor_is_acquired_only_when_all_conditions_hold() {
+        let acquire = |state: ShortcutInhibitState| state.should_acquire();
+        assert!(acquire(ShortcutInhibitState {
+            inhibited: true,
+            no_inhibitor: true,
+            manager_available: true,
+        }));
+        assert!(!acquire(ShortcutInhibitState {
+            inhibited: false,
+            no_inhibitor: true,
+            manager_available: true,
+        }));
+        assert!(!acquire(ShortcutInhibitState {
+            inhibited: true,
+            no_inhibitor: false,
+            manager_available: true,
+        }));
+        assert!(!acquire(ShortcutInhibitState {
+            inhibited: true,
+            no_inhibitor: true,
+            manager_available: false,
+        }));
+        assert!(!acquire(ShortcutInhibitState {
+            inhibited: false,
+            no_inhibitor: false,
+            manager_available: false,
+        }));
     }
 }
