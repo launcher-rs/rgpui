@@ -161,6 +161,8 @@ pub struct WgpuRenderer {
     /// 是否启用增量呈现。由环境变量 `RGPUI_INCREMENTAL_PRESENT=1` 控制，默认关闭：
     /// 生产提交路径默认保持原样，只有显式开启才走累积纹理 + blit。
     incremental_present: bool,
+    /// 已跳过的 Linux dmabuf surface 批次数（可观测降级计数，S3③）。
+    skipped_dmabuf_surface_batches: u64,
 }
 
 impl WgpuRenderer {
@@ -550,6 +552,7 @@ impl WgpuRenderer {
             needs_redraw: false,
             depth_texture: None,
             accumulation: None,
+            skipped_dmabuf_surface_batches: 0,
             incremental_present: std::env::var_os("RGPUI_INCREMENTAL_PRESENT")
                 .is_some_and(|value| value == "1"),
         })
@@ -1034,6 +1037,11 @@ impl WgpuRenderer {
 
     pub fn max_texture_size(&self) -> u32 {
         self.max_texture_size
+    }
+
+    /// 已跳过的 Linux dmabuf surface 批次数（可观测降级计数，S3③）。
+    pub fn skipped_dmabuf_surface_batches(&self) -> u64 {
+        self.skipped_dmabuf_surface_batches
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
@@ -1541,13 +1549,15 @@ impl WgpuRenderer {
                                         scene.surfaces[range.clone()].iter().any(|s| {
                                             matches!(s.source, rgpui::SurfaceSource::DmaBuf(_))
                                         });
-                                    if has_dmabuf
-                                        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                                    {
-                                        log::warn!(
-                                            "wgpu 渲染器尚未接通 Linux dma-buf 导入；已跳过 {} 个 surface（可观测降级，不 panic）",
-                                            range.len()
-                                        );
+                                    if has_dmabuf {
+                                        self.skipped_dmabuf_surface_batches += 1;
+                                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                                        {
+                                            log::warn!(
+                                                "wgpu 渲染器尚未接通 Linux dma-buf 导入；已跳过 {} 个 surface（可观测降级，不 panic）",
+                                                range.len()
+                                            );
+                                        }
                                     }
                                 }
                                 #[cfg(not(target_os = "linux"))]
