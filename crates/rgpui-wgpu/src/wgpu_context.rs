@@ -359,7 +359,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             device_lost,
-            device_id,
+            device_id: rgpui::GpuDeviceId::Unknown,
         })
     }
 
