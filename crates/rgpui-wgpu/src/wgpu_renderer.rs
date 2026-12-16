@@ -145,6 +145,7 @@ pub struct WgpuRenderer {
     is_bgr: bool,
     dual_source_blending: bool,
     adapter_info: wgpu::AdapterInfo,
+    device_id: rgpui::GpuDeviceId,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
@@ -194,6 +195,27 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        Self::new_with_gpu_selection(
+            gpu_context,
+            window,
+            config,
+            compositor_gpu,
+            &rgpui::GpuSelection::Default,
+        )
+    }
+
+    /// 与 [`Self::new`] 相同，但按建窗前选卡策略选择适配器（TODO S5）。
+    #[cfg(not(target_family = "wasm"))]
+    pub fn new_with_gpu_selection<W>(
+        gpu_context: GpuContext,
+        window: &W,
+        config: WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        gpu_selection: &rgpui::GpuSelection,
+    ) -> anyhow::Result<Self>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
@@ -228,7 +250,12 @@ impl WgpuRenderer {
                 context.check_compatible_with_surface(&surface)?;
                 context
             }
-            None => ctx_ref.insert(WgpuContext::new(instance, &surface, compositor_gpu)?),
+            None => ctx_ref.insert(WgpuContext::new_with_selection(
+                instance,
+                &surface,
+                compositor_gpu,
+                gpu_selection,
+            )?),
         };
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
@@ -512,6 +539,7 @@ impl WgpuRenderer {
             is_bgr: false,
             dual_source_blending,
             adapter_info,
+            device_id: context.device_id(),
             transparent_alpha_mode,
             opaque_alpha_mode,
             max_texture_size,
@@ -979,13 +1007,29 @@ impl WgpuRenderer {
 
     pub fn gpu_specs(&self) -> GpuSpecs {
         GpuSpecs {
-            // wgpu 跨后端的稳定设备身份（DXGI LUID / DRM render node）尚未接入 TODO S5。
-            device_id: Default::default(),
+            device_id: self.device_id,
             is_software_emulated: self.adapter_info.device_type == wgpu::DeviceType::Cpu,
             device_name: self.adapter_info.name.clone(),
             driver_name: self.adapter_info.driver.clone(),
             driver_info: self.adapter_info.driver_info.clone(),
         }
+    }
+
+    /// 借出窗口当前使用的 wgpu 设备与队列，供外部渲染器复用同一 GPU 设备建纹理。
+    ///
+    /// 设备/队列以 `Arc` 克隆导出；设备已丢失或尚未初始化时返回可恢复错误，不 panic。
+    pub fn borrowed_render_device(&self) -> anyhow::Result<crate::WgpuRenderDevice> {
+        if self.device_lost() {
+            anyhow::bail!("wgpu 渲染设备已丢失");
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("wgpu 渲染设备尚未初始化"))?;
+        Ok(crate::WgpuRenderDevice {
+            device: resources.device.clone(),
+            queue: resources.queue.clone(),
+        })
     }
 
     pub fn max_texture_size(&self) -> u32 {
@@ -1486,9 +1530,30 @@ impl WgpuRenderer {
                                     &mut instance_offset,
                                     &mut pass,
                                 ),
-                            PrimitiveBatch::Surfaces(_surfaces) => {
-                                // dma-buf / 共享纹理导入还没接（TODO S1 / S3）。
-                                // 跳过而不是报错：外部帧缺失只是没画面，不该拖垮整帧。
+                            PrimitiveBatch::Surfaces(range) => {
+                                // TODO S3③：Linux dma-buf 导入需要 wgpu Vulkan HAL 导入路径；
+                                // 当前后端未接通时可观测跳过，不 panic、不拖垮整帧。
+                                #[cfg(target_os = "linux")]
+                                {
+                                    static WARNED: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    let has_dmabuf =
+                                        scene.surfaces[range.clone()].iter().any(|s| {
+                                            matches!(s.source, rgpui::SurfaceSource::DmaBuf(_))
+                                        });
+                                    if has_dmabuf
+                                        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                                    {
+                                        log::warn!(
+                                            "wgpu 渲染器尚未接通 Linux dma-buf 导入；已跳过 {} 个 surface（可观测降级，不 panic）",
+                                            range.len()
+                                        );
+                                    }
+                                }
+                                #[cfg(not(target_os = "linux"))]
+                                {
+                                    let _ = range;
+                                }
                                 true
                             }
                         };

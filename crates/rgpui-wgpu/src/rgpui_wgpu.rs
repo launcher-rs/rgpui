@@ -1,5 +1,10 @@
 /// 文本系统实现，基于 cosmic-text 库
 mod cosmic_text_system;
+/// GPU 测试辅助（可观测跳过 / lavapipe）。
+#[cfg(all(not(target_family = "wasm"), feature = "test-support"))]
+pub mod gpu_test_support;
+/// paint 阶段借给外部渲染器的 wgpu 设备句柄。
+mod render_device;
 /// 共享 wgpu GPU 上下文（跨 crate 复用）
 #[cfg(not(target_family = "wasm"))]
 pub mod shared_context;
@@ -13,6 +18,7 @@ mod wgpu_headless;
 /// wgpu 渲染器实现
 mod wgpu_renderer;
 pub use cosmic_text_system::*;
+pub use render_device::WgpuRenderDevice;
 pub use wgpu;
 pub use wgpu_atlas::*;
 pub use wgpu_context::*;

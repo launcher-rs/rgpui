@@ -575,7 +575,13 @@ impl WaylandWindowState {
                 transparent: true,
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
             };
-            WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+            WgpuRenderer::new_with_gpu_selection(
+                gpu_context,
+                &raw_window,
+                config,
+                compositor_gpu,
+                &crate::linux::gpu_selection(),
+            )?
         };
 
         // Wayland 没有读取标题的请求，标题只能由客户端自己留着，get_title 才拿得到
@@ -2081,6 +2087,16 @@ impl PlatformWindow for WaylandWindow {
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         let state = self.borrow();
         state.renderer.sprite_atlas().clone()
+    }
+
+    fn with_render_device(
+        &self,
+        callback: &mut dyn FnMut(&mut dyn std::any::Any),
+    ) -> anyhow::Result<()> {
+        let state = self.borrow();
+        let mut handle = state.renderer.borrowed_render_device()?;
+        callback(&mut handle as &mut dyn std::any::Any);
+        Ok(())
     }
 
     /// 把当前帧的场景离屏渲染并回读像素（仅测试用途，不呈现）。

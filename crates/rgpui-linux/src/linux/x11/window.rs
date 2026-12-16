@@ -991,7 +991,13 @@ impl X11WindowState {
                     transparent: needs_alpha,
                     preferred_present_mode: None,
                 };
-                WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+                WgpuRenderer::new_with_gpu_selection(
+                    gpu_context,
+                    &raw_window,
+                    config,
+                    compositor_gpu,
+                    &crate::linux::gpu_selection(),
+                )?
             };
 
             renderer.set_subpixel_layout(is_bgr);
@@ -2394,6 +2400,16 @@ impl PlatformWindow for X11Window {
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         let inner = self.0.state.borrow();
         inner.renderer.sprite_atlas().clone()
+    }
+
+    fn with_render_device(
+        &self,
+        callback: &mut dyn FnMut(&mut dyn std::any::Any),
+    ) -> anyhow::Result<()> {
+        let inner = self.0.state.borrow();
+        let mut handle = inner.renderer.borrowed_render_device()?;
+        callback(&mut handle as &mut dyn std::any::Any);
+        Ok(())
     }
 
     /// 把当前帧的场景离屏渲染并回读像素（仅测试用途，不呈现）。

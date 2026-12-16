@@ -234,11 +234,24 @@ pub(crate) struct LinuxCommon {
     /// 主循环收到后对所有窗口调用平台窗口的 `request_frame(force_render: true)`。
     /// 发送端由 `set_redraw_hook` 的闭包持有，不需要放进本结构。
     force_redraw_source: Option<calloop::channel::Channel<()>>,
+    /// 建窗前的选卡策略（TODO S5）。窗口创建时把它传给 wgpu 适配器选择。
+    pub(crate) gpu_selection: rgpui::GpuSelection,
 }
 
 impl LinuxCommon {
     pub fn new(
         signal: LoopSignal,
+    ) -> (
+        Self,
+        PriorityQueueCalloopReceiver<RunnableVariant>,
+        calloop::channel::Channel<SystemPowerEvent>,
+    ) {
+        Self::new_with_gpu_selection(signal, rgpui::GpuSelection::Default)
+    }
+
+    pub fn new_with_gpu_selection(
+        signal: LoopSignal,
+        gpu_selection: rgpui::GpuSelection,
     ) -> (
         Self,
         PriorityQueueCalloopReceiver<RunnableVariant>,
@@ -306,6 +319,7 @@ impl LinuxCommon {
             #[cfg(any(feature = "wayland", feature = "x11"))]
             tray_event_source: Some(tray_event_source),
             force_redraw_source: Some(force_redraw_source),
+            gpu_selection,
         };
 
         (common, main_receiver, power_receiver)
@@ -653,6 +667,10 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.inner.displays()
+    }
+
+    fn available_gpus(&self) -> Vec<rgpui::GpuDeviceInfo> {
+        rgpui_wgpu::enumerate_gpus()
     }
 
     #[cfg(feature = "screen-capture")]

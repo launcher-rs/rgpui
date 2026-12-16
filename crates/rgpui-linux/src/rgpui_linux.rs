@@ -9,6 +9,8 @@ mod linux;
 
 /// 返回当前操作系统的默认平台实现。
 pub use linux::current_platform;
+/// 返回当前操作系统的默认平台实现，并按建窗前选卡策略选择 GPU（TODO S5）。
+pub use linux::current_platform_with_gpu_selection;
 
 /// 返回一个 Linux 离屏渲染器，供视觉测试与 `#[rgpui::bench]` 出图。
 ///

@@ -113,8 +113,7 @@ pub fn current_platform_with_gpu_selection(
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
-        let _ = &selection; // Linux render node 身份尚未接入，策略无效果。
-        rgpui_linux::current_platform(headless)
+        rgpui_linux::current_platform_with_gpu_selection(headless, selection)
     }
 
     #[cfg(target_family = "wasm")]

@@ -197,3 +197,11 @@ Wayland 抑制改动，而是同批拉入的 `03eb79e2 feat(x11): 落地外部 a
   未被及时修正。**版本分支虽不强制 CI 绿，仍应尽快修复红灯，不要把失败留到下游。**
 
 此修复与 Wayland 抑制能力互相独立：没有它，Linux 上连本文档的单测都跑不起来。
+
+## 7. Linux 优先缺口补口（2026-12-16，代码落地/本地验证）
+
+- S2：Linux X11/Wayland 窗口实现 `PlatformWindow::with_render_device`，借出 wgpu `Arc<Device/Queue>`（`rgpui-wgpu::WgpuRenderDevice`）；忙/未初始化时返回可恢复错误，不 panic。`cargo check -p rgpui-linux --offline` 通过。
+- S5：Linux `available_gpus()` 走 wgpu 适配器枚举；按 `/sys/class/drm`+`/dev/dri` 推导 DRM render-node/card 设备身份（无则 `Unknown` 降级）；`GpuSelection` 透传到 wgpu 选卡并在 `gpu_specs()` 上报真实 `device_id`。`cargo test -p rgpui-wgpu --features test-support --offline --lib` 通过（含枚举不 panic / 离屏 smoke 或可观测跳过）。
+- S3③：wgpu 渲染器对 Linux `SurfaceSource::DmaBuf` 批次做可观测降级跳过（首次 warn，不 panic）；真实 Vulkan HAL dma-buf 导入仍未接。
+- S10：新增 wgpu GPU-test 可观测跳过 helper（`[gpu-test] SKIP ...`）与 smoke/枚举测试。
+- 未实测：真实外部渲染器接入、真实 dmabuf 生产者、Wayland/X11 端到端选卡/借出场景；本机无 `/dev/dri/renderD*`（仅 card1）且无 vulkaninfo。
