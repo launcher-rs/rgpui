@@ -2280,73 +2280,68 @@ impl WgpuRenderer {
         true
     }
 
-    /// 绘制外部 surface（S2/S3）。同设备 wgpu 纹理直接采样；Linux dma-buf 暂可观测跳过。
+    /// 绘制外部 surface（S2/S3）。
+    ///
+    /// - Linux `WgpuTexture`：同设备纹理直接采样（S2 快路径）。
+    /// - Linux `DmaBuf`：通过 Vulkan HAL 导入为纹理后采样（S3 零拷贝）；不支持的
+    ///   格式/后端/修饰符可观测降级跳过，不 panic。
     fn draw_surfaces(
         &mut self,
         surfaces: &[rgpui::PaintSurface],
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
-        // Linux dma-buf 导入尚未接通（S3③）：可观测跳过，不 panic、不拖垮整帧。
-        #[cfg(target_os = "linux")]
-        {
-            let has_dmabuf = surfaces
-                .iter()
-                .any(|s| matches!(s.source, rgpui::SurfaceSource::DmaBuf(_)));
-            if has_dmabuf {
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                let count = surfaces
-                    .iter()
-                    .filter(|s| matches!(s.source, rgpui::SurfaceSource::DmaBuf(_)))
-                    .count() as u64;
-                self.skipped_dmabuf_surface_batches += 1;
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    log::warn!(
-                        "wgpu 渲染器尚未接通 Linux dma-buf 导入；已跳过 {} 个 dma-buf surface（可观测降级，不 panic）",
-                        count
-                    );
-                }
-            }
-        }
-
         for surface in surfaces {
-            if let rgpui::SurfaceSource::WgpuTexture(frame) = &surface.source {
-                let Some(texture) = frame
-                    .texture
-                    .clone()
-                    .downcast::<wgpu::Texture>()
-                    .ok()
-                    .map(|arc| (*arc).clone())
-                else {
-                    // 类型不匹配（不是 wgpu::Texture）——跳过该帧，不 panic。
-                    log::warn!("WgpuTexture 帧句柄类型不是 wgpu::Texture，已跳过");
-                    continue;
-                };
-
-                let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("external_surface_view"),
-                    ..Default::default()
-                });
-                let instance = GpuSurfaceRgba {
-                    order: 0,
-                    pad: 0,
-                    bounds: surface.bounds,
-                    content_mask: surface.content_mask.bounds,
-                };
-                let data = unsafe { Self::instance_bytes(std::slice::from_ref(&instance)) };
-                let ok = self.draw_instances_with_texture(
-                    data,
-                    1,
-                    &view,
-                    &self.resources().pipelines.surfaces,
-                    instance_offset,
-                    pass,
-                );
-                if !ok {
-                    return false;
+            #[cfg(target_os = "linux")]
+            {
+                match &surface.source {
+                    rgpui::SurfaceSource::WgpuTexture(frame) => {
+                        let Some(texture) = frame
+                            .texture
+                            .clone()
+                            .downcast::<wgpu::Texture>()
+                            .ok()
+                            .map(|arc| (*arc).clone())
+                        else {
+                            log::warn!("WgpuTexture 帧句柄类型不是 wgpu::Texture，已跳过");
+                            continue;
+                        };
+                        if !self.draw_surface_texture(&texture, surface, instance_offset, pass) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    rgpui::SurfaceSource::DmaBuf(frame) => {
+                        let imported = {
+                            let device = &self.resources().device;
+                            crate::dmabuf_import::import_dmabuf_texture(device, frame)
+                        };
+                        match imported {
+                            Ok(texture) => {
+                                if !self.draw_surface_texture(
+                                    &texture,
+                                    surface,
+                                    instance_offset,
+                                    pass,
+                                ) {
+                                    return false;
+                                }
+                            }
+                            Err(err) => {
+                                self.skipped_dmabuf_surface_batches += 1;
+                                static WARNED: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
+                                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                    log::warn!(
+                                        "Linux dma-buf 导入失败，已降级跳过（可观测，不 panic）: {err}"
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        continue;
+                    }
                 }
-                continue;
             }
 
             // 其他来源（当前后端未接通）安全跳过。
@@ -2354,6 +2349,36 @@ impl WgpuRenderer {
             let _ = surface;
         }
         true
+    }
+
+    /// 把一张已就绪的 RGBA 纹理按 surface bounds 画出来（Linux surface 快路径共用）。
+    #[cfg(target_os = "linux")]
+    fn draw_surface_texture(
+        &mut self,
+        texture: &wgpu::Texture,
+        surface: &rgpui::PaintSurface,
+        instance_offset: &mut u64,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> bool {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("external_surface_view"),
+            ..Default::default()
+        });
+        let instance = GpuSurfaceRgba {
+            order: 0,
+            pad: 0,
+            bounds: surface.bounds,
+            content_mask: surface.content_mask.bounds,
+        };
+        let data = unsafe { Self::instance_bytes(std::slice::from_ref(&instance)) };
+        self.draw_instances_with_texture(
+            data,
+            1,
+            &view,
+            &self.resources().pipelines.surfaces,
+            instance_offset,
+            pass,
+        )
     }
 
     unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {

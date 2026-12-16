@@ -1,5 +1,8 @@
 /// 文本系统实现，基于 cosmic-text 库
 mod cosmic_text_system;
+/// Linux dma-buf 导入（Vulkan HAL）。
+#[cfg(target_os = "linux")]
+pub mod dmabuf_import;
 /// GPU 测试辅助（可观测跳过 / lavapipe）。
 #[cfg(all(not(target_family = "wasm"), feature = "test-support"))]
 pub mod gpu_test_support;
