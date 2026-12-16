@@ -717,6 +717,17 @@ impl Platform for TuiPlatform {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn write_to_primary(&self, _item: ClipboardItem) {}
 
+    /// 从 macOS 查找粘贴板读取：终端没有系统查找粘贴板，恒返回 `None`。
+    /// 与 iOS / Android 的宿主机桩同一口径；TUI 的 OSC 52 只覆盖普通剪贴板。
+    #[cfg(target_os = "macos")]
+    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
+        None
+    }
+
+    /// 写入 macOS 查找粘贴板：终端没有系统查找粘贴板，空操作。
+    #[cfg(target_os = "macos")]
+    fn write_to_find_pasteboard(&self, _item: ClipboardItem) {}
+
     fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
         Task::ready(Ok(()))
     }
