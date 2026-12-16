@@ -487,29 +487,6 @@ impl WgpuContext {
             log::info!("ZED_DEVICE_ID filter: {:#06x}", device_id);
         }
 
-        // TODO S5：建窗前选卡策略。先按稳定身份精确匹配；身份未知（Linux 无 DRM 节点等）
-        // 时退回按软件/硬件标记或谓词匹配，避免 Unknown 把 PreferHardware/PreferSoftware 吞掉。
-        if !matches!(selection, rgpui::GpuSelection::Default) {
-            let mut scored: Vec<_> = adapters
-                .into_iter()
-                .map(|adapter| {
-                    let info = adapter.get_info();
-                    let gi = rgpui::GpuDeviceInfo {
-                        id: adapter_device_id(&info),
-                        is_software_emulated: info.device_type == wgpu::DeviceType::Cpu,
-                        vendor_id: info.vendor,
-                    };
-                    (adapter, gi)
-                })
-                .collect();
-            let infos: Vec<_> = scored.iter().map(|(_, gi)| *gi).collect();
-            if let Some(pos) = preferred_gpu_index(selection, &infos) {
-                let item = scored.remove(pos);
-                scored.insert(0, item);
-            }
-            adapters = scored.into_iter().map(|(a, _)| a).collect();
-        }
-
         // 将适配器按单一优先级排序。层级（从高到低）：
         //
         // 1. ZED_DEVICE_ID 匹配 — 用户显式覆盖
@@ -564,6 +541,41 @@ impl WgpuContext {
                 backend_priority,
             )
         });
+
+        // TODO S5：建窗前选卡策略。先按稳定身份精确匹配；身份未知（Linux 无 DRM 节点等）
+        // 时退回按软件/硬件标记或谓词匹配，避免 Unknown 把 PreferHardware/PreferSoftware 吞掉。
+        // 必须在默认排序之后应用，否则排序会把 Cpu/软件适配器压回末尾，导致 PreferSoftware 失效。
+        // 当 ZED_DEVICE_ID 已显式命中首位时，不覆盖该调试覆盖。
+        if !matches!(selection, rgpui::GpuSelection::Default) {
+            let zed_override_active = device_id_filter.is_some_and(|id| {
+                adapters
+                    .first()
+                    .is_some_and(|a| {
+                        let info = a.get_info();
+                        info.device != 0 && info.device == id
+                    })
+            });
+            if !zed_override_active {
+                let mut scored: Vec<_> = adapters
+                    .into_iter()
+                    .map(|adapter| {
+                        let info = adapter.get_info();
+                        let gi = rgpui::GpuDeviceInfo {
+                            id: adapter_device_id(&info),
+                            is_software_emulated: info.device_type == wgpu::DeviceType::Cpu,
+                            vendor_id: info.vendor,
+                        };
+                        (adapter, gi)
+                    })
+                    .collect();
+                let infos: Vec<_> = scored.iter().map(|(_, gi)| *gi).collect();
+                if let Some(pos) = preferred_gpu_index(selection, &infos) {
+                    let item = scored.remove(pos);
+                    scored.insert(0, item);
+                }
+                adapters = scored.into_iter().map(|(a, _)| a).collect();
+            }
+        }
 
         // 记录所有可用的适配器（按排序顺序）
         log::info!("Found {} GPU adapter(s):", adapters.len());
