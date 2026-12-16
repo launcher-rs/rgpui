@@ -26,6 +26,16 @@ struct GlobalParams {
 /// 深度缓冲 anti-overdraw 用的深度纹理格式（与深度态一致）。
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// 外部 surface（RGBA 同设备纹理）实例，与 `shaders.wgsl` 的 `SurfaceRgba` 对齐。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct GpuSurfaceRgba {
+    order: u32,
+    pad: u32,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: Bounds<ScaledPixels>,
+}
+
 struct DepthTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -100,6 +110,8 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
+    /// 同设备外部纹理（S2/S3 快路径，RGBA）。
+    surfaces: wgpu::RenderPipeline,
 }
 
 struct WgpuBindGroupLayouts {
@@ -906,6 +918,20 @@ impl WgpuRenderer {
             &layouts.globals,
             &layouts.instances_with_texture,
             wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            Some(non_quad_depth_stencil.clone()),
+            &shader_module,
+        );
+
+        // 同设备外部纹理（S2/S3 快路径）：RGBA 直通采样，复用 instances_with_texture 布局。
+        let surfaces = create_pipeline(
+            "surfaces_rgba",
+            "vs_surface_rgba",
+            "fs_surface_rgba",
+            &layouts.globals,
+            &layouts.instances_with_texture,
+            wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target)],
             1,
             Some(non_quad_depth_stencil),
@@ -921,6 +947,7 @@ impl WgpuRenderer {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         }
     }
 
@@ -1538,34 +1565,11 @@ impl WgpuRenderer {
                                     &mut instance_offset,
                                     &mut pass,
                                 ),
-                            PrimitiveBatch::Surfaces(range) => {
-                                // TODO S3③：Linux dma-buf 导入需要 wgpu Vulkan HAL 导入路径；
-                                // 当前后端未接通时可观测跳过，不 panic、不拖垮整帧。
-                                #[cfg(target_os = "linux")]
-                                {
-                                    static WARNED: std::sync::atomic::AtomicBool =
-                                        std::sync::atomic::AtomicBool::new(false);
-                                    let has_dmabuf =
-                                        scene.surfaces[range.clone()].iter().any(|s| {
-                                            matches!(s.source, rgpui::SurfaceSource::DmaBuf(_))
-                                        });
-                                    if has_dmabuf {
-                                        self.skipped_dmabuf_surface_batches += 1;
-                                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                                        {
-                                            log::warn!(
-                                                "wgpu 渲染器尚未接通 Linux dma-buf 导入；已跳过 {} 个 surface（可观测降级，不 panic）",
-                                                range.len()
-                                            );
-                                        }
-                                    }
-                                }
-                                #[cfg(not(target_os = "linux"))]
-                                {
-                                    let _ = range;
-                                }
-                                true
-                            }
+                            PrimitiveBatch::Surfaces(range) => self.draw_surfaces(
+                                &scene.surfaces[range],
+                                &mut instance_offset,
+                                &mut pass,
+                            ),
                         };
                         if !ok {
                             overflow = true;
@@ -2276,6 +2280,82 @@ impl WgpuRenderer {
         true
     }
 
+    /// 绘制外部 surface（S2/S3）。同设备 wgpu 纹理直接采样；Linux dma-buf 暂可观测跳过。
+    fn draw_surfaces(
+        &mut self,
+        surfaces: &[rgpui::PaintSurface],
+        instance_offset: &mut u64,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> bool {
+        // Linux dma-buf 导入尚未接通（S3③）：可观测跳过，不 panic、不拖垮整帧。
+        #[cfg(target_os = "linux")]
+        {
+            let has_dmabuf = surfaces
+                .iter()
+                .any(|s| matches!(s.source, rgpui::SurfaceSource::DmaBuf(_)));
+            if has_dmabuf {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                let count = surfaces
+                    .iter()
+                    .filter(|s| matches!(s.source, rgpui::SurfaceSource::DmaBuf(_)))
+                    .count() as u64;
+                self.skipped_dmabuf_surface_batches += 1;
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!(
+                        "wgpu 渲染器尚未接通 Linux dma-buf 导入；已跳过 {} 个 dma-buf surface（可观测降级，不 panic）",
+                        count
+                    );
+                }
+            }
+        }
+
+        for surface in surfaces {
+            if let rgpui::SurfaceSource::WgpuTexture(frame) = &surface.source {
+                let Some(texture) = frame
+                    .texture
+                    .clone()
+                    .downcast::<wgpu::Texture>()
+                    .ok()
+                    .map(|arc| (*arc).clone())
+                else {
+                    // 类型不匹配（不是 wgpu::Texture）——跳过该帧，不 panic。
+                    log::warn!("WgpuTexture 帧句柄类型不是 wgpu::Texture，已跳过");
+                    continue;
+                };
+
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("external_surface_view"),
+                    ..Default::default()
+                });
+                let instance = GpuSurfaceRgba {
+                    order: 0,
+                    pad: 0,
+                    bounds: surface.bounds,
+                    content_mask: surface.content_mask.bounds,
+                };
+                let data = unsafe { Self::instance_bytes(std::slice::from_ref(&instance)) };
+                let ok = self.draw_instances_with_texture(
+                    data,
+                    1,
+                    &view,
+                    &self.resources().pipelines.surfaces,
+                    instance_offset,
+                    pass,
+                );
+                if !ok {
+                    return false;
+                }
+                continue;
+            }
+
+            // 其他来源（当前后端未接通）安全跳过。
+            #[cfg(not(target_os = "linux"))]
+            let _ = surface;
+        }
+        true
+    }
+
     unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
         unsafe {
             std::slice::from_raw_parts(
@@ -2599,5 +2679,108 @@ impl RenderingParameters {
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
         }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use rgpui::{
+        Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, Scene, Size, SurfaceSource,
+        WgpuTextureFrame, point, size,
+    };
+
+    /// S2/S3（Linux wgpu 同设备快路径）：同设备 RGBA 纹理经 PaintSurface 采样后应原样出现在画面里。
+    ///
+    /// 若渲染器仍走旧的“Surfaces 全部跳过”分支，读回会是全透明/背景色而不是红色，本测试会失败。
+    #[test]
+    fn same_device_wgpu_texture_surface_renders_red_pixels() {
+        let mut renderer = match WgpuRenderer::new_headless(
+            size(DevicePixels(4), DevicePixels(4)),
+            true,
+        ) {
+            Ok(r) => r,
+            Err(error) => {
+                eprintln!(
+                    "[gpu-test] SKIP same_device_wgpu_texture_surface_renders_red_pixels: 无可用离屏 GPU 渲染器: {error:#}"
+                );
+                return;
+            }
+        };
+
+        let (device, queue) = {
+            let resources = renderer.resources();
+            (resources.device.clone(), resources.queue.clone())
+        };
+
+        // 2x2 纯红 RGBA8 纹理（同设备创建，模拟 S2 借设备生产者）。
+        let tex_size = wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_surface_rgba"),
+            size: tex_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let red = [255u8, 0, 0, 255];
+        let mut pixels = Vec::new();
+        for _ in 0..4 {
+            pixels.extend_from_slice(&red);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(2),
+            },
+            tex_size,
+        );
+
+        let frame = WgpuTextureFrame::new(
+            Arc::new(texture),
+            Size::new(DevicePixels(2), DevicePixels(2)),
+        );
+        let mut scene = Scene::default();
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: Size {
+                width: ScaledPixels(4.0),
+                height: ScaledPixels(4.0),
+            },
+        };
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            source: SurfaceSource::WgpuTexture(frame),
+        });
+
+        let (w, h, rgba) = renderer
+            .render_scene_to_pixels_at(&scene, size(DevicePixels(4), DevicePixels(4)))
+            .expect("render should succeed");
+        assert_eq!((w, h), (4, 4));
+        // 取中心像素；允许少量舍入余量。
+        let idx = ((2 * w + 2) * 4) as usize;
+        let p = &rgba[idx..idx + 4];
+        assert!(
+            p[0] > 200 && p[1] < 40 && p[2] < 40 && p[3] > 200,
+            "同设备 surface 应被采样为红色；若得到非红色说明 surface 仍被跳过或采样错误: {:?}",
+            p
+        );
     }
 }

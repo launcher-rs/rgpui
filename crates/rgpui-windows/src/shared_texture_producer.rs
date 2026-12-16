@@ -492,8 +492,9 @@ mod tests {
 
         // 首帧立即出。
         let first = producer.next_frame().expect("首帧应立即产出");
-        // Windows 上 SurfaceSource 只有 SharedTexture 一个变体，直接解构（let-else 不可达）。
-        let SurfaceSource::SharedTexture(frame) = first;
+        let SurfaceSource::SharedTexture(frame) = first else {
+            panic!("expected SharedTexture");
+        };
         assert_ne!(frame.handle, 0, "共享句柄应有效");
         assert_eq!(frame.size.width.0, 16);
         assert_eq!(frame.size.height.0, 16);
@@ -511,7 +512,9 @@ mod tests {
         // 恢复后重新对齐，立刻出一帧，且轮换到了另一张纹理。
         producer.set_paused(false);
         let second = producer.next_frame().expect("恢复后应立即产出");
-        let SurfaceSource::SharedTexture(frame2) = second;
+        let SurfaceSource::SharedTexture(frame2) = second else {
+            panic!("expected SharedTexture");
+        };
         assert_eq!(frame2.size, frame.size);
         assert_eq!(producer.stats().frames, 2);
     }

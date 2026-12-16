@@ -121,6 +121,74 @@ impl DmaBufFrame {
     }
 }
 
+/// 同设备 wgpu 纹理帧（rgpui-wgpu 渲染器的 S2/S3 快路径）。
+///
+/// `texture` 是 `wgpu::Texture` 的类型擦除句柄：生产者在 paint 期借到
+/// `rgpui_wgpu::WgpuRenderDevice`（`Window::with_render_device` downcast）后在同一设备上创建纹理，
+/// 再包装成 `Arc<dyn Any + Send + Sync>` 放进这里。渲染器 downcast 回 `wgpu::Texture` 并直接采样，
+/// 不走跨设备导入。句柄是 `Arc` 语义，克隆只增引用。
+///
+/// 为什么不用裸指针：`wgpu::Texture` 是安全的 Arc 包装，没有稳定的跨 crate 原始句柄 ABI；
+/// 用类型擦除既保持核心 crate 不依赖 wgpu，也保留引用计数安全性。
+#[derive(Clone)]
+pub struct WgpuTextureFrame {
+    /// 类型擦除的 `wgpu::Texture`（具体类型为 `wgpu::Texture`）。
+    pub texture: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    /// 画面尺寸（物理像素）。
+    pub size: Size<DevicePixels>,
+    /// 像素格式类别。默认 `Unknown` 按 RGBA8 直通处理。
+    pub format_kind: SurfaceFormatKind,
+    /// 色彩语义（YUV 帧需要；RGBA 帧按默认值即可）。
+    pub color_space: YuvColorSpace,
+}
+
+impl std::fmt::Debug for WgpuTextureFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgpuTextureFrame")
+            .field("size", &self.size)
+            .field("format_kind", &self.format_kind)
+            .field("color_space", &self.color_space)
+            .field("texture_ptr", &std::sync::Arc::as_ptr(&self.texture))
+            .finish()
+    }
+}
+
+impl PartialEq for WgpuTextureFrame {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.texture, &other.texture)
+            && self.size == other.size
+            && self.format_kind == other.format_kind
+            && self.color_space == other.color_space
+    }
+}
+
+impl WgpuTextureFrame {
+    /// 构造一帧同设备 wgpu 纹理。`texture` 必须是 `wgpu::Texture`。
+    pub fn new(
+        texture: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        size: Size<DevicePixels>,
+    ) -> Self {
+        Self {
+            texture,
+            size,
+            format_kind: SurfaceFormatKind::Unknown,
+            color_space: YuvColorSpace::default(),
+        }
+    }
+
+    /// 声明像素格式类别（builder 风格）。
+    pub fn with_format_kind(mut self, kind: SurfaceFormatKind) -> Self {
+        self.format_kind = kind;
+        self
+    }
+
+    /// 声明色彩语义（builder 风格）。
+    pub fn with_color_space(mut self, space: YuvColorSpace) -> Self {
+        self.color_space = space;
+        self
+    }
+}
+
 /// Windows D3D12 共享纹理帧描述。
 ///
 /// `handle` 是 `ID3D12Resource*` 或 DXGI shared handle，所有权在生产者：
@@ -301,6 +369,8 @@ pub enum SurfaceSource {
     /// Linux dma-buf（硬解、相机、录屏的零拷贝通道）。
     #[cfg(target_os = "linux")]
     DmaBuf(DmaBufFrame),
+    /// 同设备 wgpu 纹理（wgpu 后端的 S2/S3 快路径）。
+    WgpuTexture(WgpuTextureFrame),
     /// Windows D3D12 共享纹理。
     #[cfg(target_os = "windows")]
     SharedTexture(SharedTextureFrame),
@@ -317,6 +387,7 @@ impl SurfaceSource {
             )),
             #[cfg(target_os = "linux")]
             SurfaceSource::DmaBuf(frame) => Some(frame.size),
+            SurfaceSource::WgpuTexture(frame) => Some(frame.size),
             #[cfg(target_os = "windows")]
             SurfaceSource::SharedTexture(frame) => Some(frame.size),
             // 单变体平台（macOS）上这个兜底分支不可达，但三端要共用同一份 match。
@@ -327,13 +398,14 @@ impl SurfaceSource {
 
     /// 当前渲染后端是否已接入这条句柄路径。
     ///
-    /// macOS（CoreVideo）与 Windows（D3D11 `OpenSharedResource`）已接入；
+    /// macOS（CoreVideo）、Windows（D3D11 `OpenSharedResource`）与 wgpu 同设备纹理已接入；
     /// Linux 的 dma-buf 导入路径还在接（见 TODO S3）。调用方可以据此决定
     /// 「没有画面时退回占位图」还是「继续显示上一帧」。
     pub fn is_renderable(&self) -> bool {
         match self {
             #[cfg(target_os = "macos")]
             SurfaceSource::CoreVideo(_) => true,
+            SurfaceSource::WgpuTexture(_) => true,
             #[cfg(target_os = "windows")]
             SurfaceSource::SharedTexture(_) => true,
             #[allow(unreachable_patterns)] // 平台变体数量随 cfg 变化，兜底分支只在部分目标不可达
@@ -353,6 +425,7 @@ impl SurfaceSource {
             SurfaceSource::CoreVideo(_) => SurfaceFormatKind::Unknown,
             #[cfg(target_os = "linux")]
             SurfaceSource::DmaBuf(frame) => frame.format_kind,
+            SurfaceSource::WgpuTexture(frame) => frame.format_kind,
             #[cfg(target_os = "windows")]
             SurfaceSource::SharedTexture(frame) => frame.format_kind,
             #[allow(unreachable_patterns)] // 平台变体数量随 cfg 变化，兜底分支只在部分目标不可达
@@ -371,6 +444,7 @@ impl SurfaceSource {
             SurfaceSource::CoreVideo(_) => YuvColorSpace::default(),
             #[cfg(target_os = "linux")]
             SurfaceSource::DmaBuf(frame) => frame.color_space,
+            SurfaceSource::WgpuTexture(frame) => frame.color_space,
             #[cfg(target_os = "windows")]
             SurfaceSource::SharedTexture(frame) => frame.color_space,
             #[allow(unreachable_patterns)] // 平台变体数量随 cfg 变化，兜底分支只在部分目标不可达
@@ -390,6 +464,12 @@ impl From<CVPixelBuffer> for SurfaceSource {
 impl From<DmaBufFrame> for SurfaceSource {
     fn from(value: DmaBufFrame) -> Self {
         SurfaceSource::DmaBuf(value)
+    }
+}
+
+impl From<WgpuTextureFrame> for SurfaceSource {
+    fn from(value: WgpuTextureFrame) -> Self {
+        SurfaceSource::WgpuTexture(value)
     }
 }
 
@@ -551,6 +631,18 @@ mod tests {
                 .with_color_space(YuvColorSpace::bt601());
             assert_eq!(frame.format_kind, SurfaceFormatKind::Nv12);
             assert_eq!(frame.color_space, YuvColorSpace::bt601());
+
+            // 同设备 wgpu 纹理帧（类型擦除句柄，纯元数据）。
+            let dummy: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(());
+            let wgpu_frame =
+                WgpuTextureFrame::new(dummy, Size::new(DevicePixels(2), DevicePixels(2)));
+            assert_eq!(wgpu_frame.format_kind, SurfaceFormatKind::Unknown);
+            assert_eq!(wgpu_frame.color_space, YuvColorSpace::bt709());
+            let wgpu_frame = wgpu_frame
+                .with_format_kind(SurfaceFormatKind::Bgra8)
+                .with_color_space(YuvColorSpace::bt601());
+            assert_eq!(wgpu_frame.format_kind, SurfaceFormatKind::Bgra8);
+            assert_eq!(wgpu_frame.color_space, YuvColorSpace::bt601());
         }
         #[cfg(target_os = "windows")]
         {
@@ -609,6 +701,18 @@ mod tests {
             );
             assert_eq!(source.format_kind(), SurfaceFormatKind::Nv12);
             assert_eq!(source.color_space(), YuvColorSpace::bt601());
+
+            // 同设备 wgpu 纹理：可渲染、元数据透出。
+            let dummy: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(());
+            let source = SurfaceSource::WgpuTexture(
+                WgpuTextureFrame::new(dummy, size)
+                    .with_format_kind(SurfaceFormatKind::Bgra8)
+                    .with_color_space(YuvColorSpace::bt709()),
+            );
+            assert_eq!(source.physical_size(), Some(size));
+            assert!(source.is_renderable());
+            assert_eq!(source.format_kind(), SurfaceFormatKind::Bgra8);
+            assert_eq!(source.color_space(), YuvColorSpace::bt709());
         }
         #[cfg(target_os = "windows")]
         {

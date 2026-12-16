@@ -248,9 +248,9 @@ cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
 
 **Canvas**：`canvas<T>(prepaint, paint)`（`canvas.rs:12`），`Canvas::with_dom`（`:43`，需 `dom-backend`）。
 **Surface**：`surface(impl Into<SurfaceSource>)`（`elements/surface/mod.rs`）+ `object_fit`，平台专属。
-`SurfaceSource` 是平台枚举（Windows `SharedTextureFrame` / Linux `DmaBufFrame` / macOS
-`CVPixelBuffer`），统一读取入口：`format_kind() -> SurfaceFormatKind`（像素格式类别）、
-`color_space() -> YuvColorSpace`（矩阵 + range + transfer）；帧侧用
+`SurfaceSource` 是平台枚举（Windows `SharedTextureFrame` / Linux `DmaBufFrame` / Linux 同设备
+`WgpuTextureFrame` / macOS `CVPixelBuffer`），统一读取入口：`format_kind() -> SurfaceFormatKind`
+（像素格式类别）、`color_space() -> YuvColorSpace`（矩阵 + range + transfer）；帧侧用
 `with_format_kind()` / `with_color_space()` builder 声明，默认 BT.709-limited-sRGB。
 外部生产者无须 `match` 平台变体即可读取逐帧色彩语义。
 `YuvColorSpace::to_rgb() -> YuvToRgb`（`elements/surface/color.rs`）把色彩语义推成渲染器可直接用的
@@ -269,7 +269,10 @@ DXGI 共享句柄跨不同物理适配器会返回 `E_INVALIDARG (0x80070057)`�
 mod.rs`）：D3D12 生产者对共享 fence `Signal(value)`、导出 NT 句柄，Windows 渲染器在采样前经
 `ID3D11Device5::OpenSharedFence` + `ID3D11DeviceContext4::Wait` 等待；句柄无效/设备不支持
 D3D11.3 时安全跳过该帧。`with_fence(value)` 只设值不设句柄，无法等待时会跳过（兼容旧调用）。
-macOS shader 仍硬编码 BT.601 full、Linux wgpu 导入待接（TODO S3）。
+wgpu 渲染器已接通同设备 RGBA 快路径：`WgpuTextureFrame::new(Arc<dyn Any + Send + Sync>, size)`
+承载 `wgpu::Texture`（由 `rgpui_wgpu::WgpuRenderDevice` 借设备创建），渲染器 downcast 后直接采样；
+`rgpui_wgpu::wgpu_surface_frame(texture, size)` 提供便捷包装，Linux 侧 `BorrowedWgpuTextureProducer` 提供借设备出帧参考实现。
+Linux dma-buf（Vulkan HAL）导入与 macOS shader 的 BT.601 full 硬编码仍待接（TODO S3）。
 
 ## 文本元素
 

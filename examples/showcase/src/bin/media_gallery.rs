@@ -1,7 +1,7 @@
 //! 图片 / 窗口 / 列表 示例集合。
 //!
 //! 用法：cargo run -p showcase --bin media_gallery -- <demo>
-//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console / input_console / video_texture / video_texture_borrowed（Windows）
+//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console / input_console / video_texture（Windows） / video_texture_borrowed（Windows/Linux）
 //! 不带参数时默认运行 image_loading，传 --list 打印清单。
 
 #![cfg_attr(target_family = "wasm", no_main)]
@@ -4313,9 +4313,17 @@ mod video_texture {
     #[cfg(target_os = "windows")]
     use std::time::Duration;
 
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "linux")]
+    use rgpui::{
+        Button, ButtonVariants, Element, ElementId, Entity, GlobalElementId, InspectorElementId,
+        LayoutId, Style, StyleRefinement, Styled, SurfaceProducer, SurfaceSource,
+    };
+    #[cfg(target_os = "linux")]
+    use rgpui_wgpu::BorrowedWgpuTextureProducer;
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     const WIDTH: u32 = 320;
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     const HEIGHT: u32 = 240;
 
     struct VideoTexture {
@@ -4692,6 +4700,186 @@ mod video_texture {
         });
     }
 
+    /// Linux 借用窗口 wgpu 设备的视频源 demo（S2/S3 同设备快路径）。
+    #[cfg(target_os = "linux")]
+    struct BorrowedWgpuSurface {
+        entity: Entity<VideoTextureBorrowedLinux>,
+        style: StyleRefinement,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Element for BorrowedWgpuSurface {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, Self::RequestLayoutState) {
+            let mut style = Style::default();
+            style.refine(&self.style);
+            (window.request_layout(style, [], cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: rgpui::Bounds<rgpui::Pixels>,
+            _: &mut Self::RequestLayoutState,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Self::PrepaintState {
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            bounds: rgpui::Bounds<rgpui::Pixels>,
+            _: &mut Self::RequestLayoutState,
+            _: &mut Self::PrepaintState,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            let mut borrowed_frame = None;
+            let mut borrow_error = None;
+            if let Err(err) = window.with_render_device(&mut |device| {
+                borrowed_frame = self.entity.update(cx, |video, _| {
+                    video
+                        .producer
+                        .as_mut()
+                        .and_then(|producer| producer.next_frame_with_device(device))
+                });
+            }) {
+                borrow_error = Some(err.to_string());
+            }
+            let source = match borrowed_frame {
+                Some(frame) => {
+                    self.entity
+                        .update(cx, |video, _| video.last_frame = Some(frame.clone()));
+                    Some(frame)
+                }
+                // 没到节拍 / 设备忙：沿用 last-good，不清屏。
+                None => self.entity.read(cx).last_frame.clone(),
+            };
+            if let Some(source) = source {
+                window.paint_surface(bounds, source);
+            } else if let Some(err) = borrow_error {
+                log::debug!("paint 期借渲染设备失败，暂不绘制表面：{err}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl IntoElement for BorrowedWgpuSurface {
+        type Element = Self;
+        fn into_element(self) -> Self::Element {
+            self
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Styled for BorrowedWgpuSurface {
+        fn style(&mut self) -> &mut StyleRefinement {
+            &mut self.style
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct VideoTextureBorrowedLinux {
+        producer: Option<BorrowedWgpuTextureProducer>,
+        paused: bool,
+        last_frame: Option<SurfaceSource>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Render for VideoTextureBorrowedLinux {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.request_animation_frame();
+            let entity = cx.entity();
+            let mut content = div().flex().flex_col().size_full().gap_4().p_6().child(
+                div()
+                    .text_lg()
+                    .font_semibold()
+                    .child("同设备 wgpu 纹理视频源（S2 生产者侧 · Linux）"),
+            );
+            match &self.last_frame {
+                Some(_) => {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgpui::black())
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(
+                                BorrowedWgpuSurface {
+                                    entity,
+                                    style: StyleRefinement::default(),
+                                }
+                                .w(px(WIDTH as f32))
+                                .h(px(HEIGHT as f32)),
+                            ),
+                    );
+                }
+                None => {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgpui::red())
+                            .child("等待 paint 期借出窗口 wgpu 设备…"),
+                    );
+                }
+            }
+            let paused = self.paused;
+            content.child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        Button::new("toggle-borrowed-pause-linux")
+                            .label(if paused { "继续" } else { "暂停" })
+                            .when(paused, |b| b.primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paused = !this.paused;
+                                if let Some(producer) = &mut this.producer {
+                                    producer.set_paused(this.paused);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(0x999999))
+                            .child("滚动彩条由窗口借出的 wgpu 设备合成，同设备纹理直接采样"),
+                    ),
+            )
+        }
+    }
+
     /// 借用设备版本：`cargo run -p showcase --bin media_gallery -- video_texture_borrowed`
     pub fn run_borrowed_example() {
         env_logger::init();
@@ -4724,7 +4912,28 @@ mod video_texture {
                             }
                         })
                     }
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(target_os = "linux")]
+                    {
+                        cx.new(|_: &mut Context<VideoTextureBorrowedLinux>| {
+                            let producer = match BorrowedWgpuTextureProducer::new(
+                                WIDTH, HEIGHT, 30.0,
+                            ) {
+                                Ok(producer) => Some(producer),
+                                Err(err) => {
+                                    log::warn!(
+                                        "Linux 借用设备视频源初始化失败，降级为等待提示：{err:#}"
+                                    );
+                                    None
+                                }
+                            };
+                            VideoTextureBorrowedLinux {
+                                producer,
+                                paused: false,
+                                last_frame: None,
+                            }
+                        })
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                     {
                         cx.new(|_: &mut Context<VideoTexture>| VideoTexture::new())
                     }

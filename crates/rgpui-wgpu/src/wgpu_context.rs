@@ -548,12 +548,10 @@ impl WgpuContext {
         // 当 ZED_DEVICE_ID 已显式命中首位时，不覆盖该调试覆盖。
         if !matches!(selection, rgpui::GpuSelection::Default) {
             let zed_override_active = device_id_filter.is_some_and(|id| {
-                adapters
-                    .first()
-                    .is_some_and(|a| {
-                        let info = a.get_info();
-                        info.device != 0 && info.device == id
-                    })
+                adapters.first().is_some_and(|a| {
+                    let info = a.get_info();
+                    info.device != 0 && info.device == id
+                })
             });
             if !zed_override_active {
                 let mut scored: Vec<_> = adapters

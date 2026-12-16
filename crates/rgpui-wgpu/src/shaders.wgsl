@@ -1744,53 +1744,48 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     return blend_color(color, sprite.opacity * saturate(0.5 - distance));
 }
 
-// --- surfaces --- //
+// --- surfaces (RGBA, same-device wgpu texture) --- //
+//
+// S2/S3 同设备快路径：生产者在窗口借出的 wgpu 设备上创建纹理，渲染器直接采样。
+// 复用 instances_with_texture 布局（storage@0 + texture@1 + sampler@2），每个 surface
+// 一次 draw（外部纹理各自独立，无法像图集那样批处理）。
+// 旧的 YUV(NV12) dormant shader 因绑定布局冲突（uniform@0）被替换；
+// TODO(S3③): 接 Linux dma-buf / YUV 双平面时，用独立 bind group layout 重新引入。
 
-struct SurfaceParams {
+struct SurfaceRgba {
+    order: u32,
+    pad: u32,
     bounds: Bounds,
     content_mask: Bounds,
 }
 
-@group(1) @binding(0) var<uniform> surface_locals: SurfaceParams;
-@group(1) @binding(1) var t_y: texture_2d<f32>;
-@group(1) @binding(2) var t_cb_cr: texture_2d<f32>;
-@group(1) @binding(3) var s_surface: sampler;
+@group(1) @binding(0) var<storage, read> b_surfaces_rgba: array<SurfaceRgba>;
 
-const ycbcr_to_RGB = mat4x4<f32>(
-    vec4<f32>( 1.0000f,  1.0000f,  1.0000f, 0.0),
-    vec4<f32>( 0.0000f, -0.3441f,  1.7720f, 0.0),
-    vec4<f32>( 1.4020f, -0.7141f,  0.0000f, 0.0),
-    vec4<f32>(-0.7010f,  0.5291f, -0.8860f, 1.0),
-);
-
-struct SurfaceVarying {
+struct SurfaceRgbaVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) texture_position: vec2<f32>,
-    @location(3) clip_distances: vec4<f32>,
+    @location(1) clip_distances: vec4<f32>,
 }
 
 @vertex
-fn vs_surface(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
+fn vs_surface_rgba(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> SurfaceRgbaVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let surface = b_surfaces_rgba[instance_id];
 
-    var out = SurfaceVarying();
-    out.position = to_device_position(unit_vertex, surface_locals.bounds);
+    var out = SurfaceRgbaVarying();
+    out.position = to_device_position(unit_vertex, surface.bounds);
     out.texture_position = unit_vertex;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, surface_locals.bounds, surface_locals.content_mask);
+    out.clip_distances = distance_from_clip_rect(unit_vertex, surface.bounds, surface.content_mask);
     return out;
 }
 
 @fragment
-fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
+fn fs_surface_rgba(input: SurfaceRgbaVarying) -> @location(0) vec4<f32> {
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
 
-    let y_cb_cr = vec4<f32>(
-        textureSampleLevel(t_y, s_surface, input.texture_position, 0.0).r,
-        textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0).rg,
-        1.0);
-
-    return ycbcr_to_RGB * y_cb_cr;
+    let color = textureSample(t_sprite, s_sprite, input.texture_position);
+    return blend_color(color, 1.0);
 }

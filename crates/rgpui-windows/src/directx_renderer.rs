@@ -688,8 +688,10 @@ impl BatchRenderer<'_> {
         &self,
         surface: &PaintSurface,
     ) -> Option<(PolychromeSprite, ID3D11ShaderResourceView)> {
-        // Windows 上 SurfaceSource 只有 SharedTexture 一个变体，解构必然成功。
-        let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source;
+        // 非 SharedTexture（如 wgpu 同设备纹理）不走 D3D11 导入路径。
+        let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source else {
+            return None;
+        };
         if !self.wait_for_fence(frame) {
             return None;
         }
@@ -707,8 +709,10 @@ impl BatchRenderer<'_> {
         // （surface 数量很少）。逐帧重新导入拿到 COM 强引用，帧末释放，不跨帧缓存——
         // 句柄所有权与生命周期始终在生产者手里（见 SharedTextureFrame）。
         for surface in surfaces {
-            // Windows 上 SurfaceSource 只有 SharedTexture 一个变体，直接解构。
-            let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source;
+            // 非 SharedTexture（如 wgpu 同设备纹理）不走 D3D11 导入路径。
+            let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source else {
+                continue;
+            };
             if !self.wait_for_fence(frame) {
                 continue;
             }
