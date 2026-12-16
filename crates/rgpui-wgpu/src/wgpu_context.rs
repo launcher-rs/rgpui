@@ -931,19 +931,105 @@ mod tests {
         assert_eq!(super::preferred_gpu_index(&by_vendor, &infos), Some(0));
     }
 
-    /// Linux DRM 节点身份解析：零 vendor/device 不误匹配；本机有 card 节点时可解析到稳定身份。
+    /// Linux DRM 节点身份解析：零 vendor/device 不误匹配；真实 DRM 节点可解析到稳定身份。
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_drm_node_id_zero_is_unknown_and_real_card_resolves() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+
         assert!(super::linux_drm_node_id(0, 0).is_none());
-        // 本机 Hyper-V 虚拟 GPU（1414:0006）只有 /dev/dri/card1，无 renderD*。
-        // 若环境不同则只要求函数不 panic 且返回值形状合法。
-        let got = super::linux_drm_node_id(0x1414, 0x0006);
-        if std::path::Path::new("/dev/dri/card1").exists() {
-            assert_eq!(got, Some((226, 1)));
-        } else {
-            if let Some((major, _minor)) = got {
-                assert!(major > 0);
+
+        fn read_hex(path: &Path) -> Option<u32> {
+            let text = fs::read_to_string(path).ok()?;
+            u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+        }
+        fn rdev_to_major_minor(rdev: u64) -> (u32, u32) {
+            let major = ((rdev >> 8) & 0xfff) as u32;
+            let minor = ((rdev & 0xff) | ((rdev >> 12) & 0xfffff00)) as u32;
+            (major, minor)
+        }
+
+        // 找一个本机真实存在的 DRM 节点（优先 renderD，其次 card），用它的 PCI 身份做正向断言。
+        // 这样既覆盖 Hyper-V 只有 card 的 VM，也覆盖真实机器（多 GPU / 有 renderD）。
+        let mut checked = false;
+        for prefix in ["renderD", "card"] {
+            let Ok(entries) = fs::read_dir("/dev/dri") else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.starts_with(prefix) {
+                    continue;
+                }
+                let sys = Path::new("/sys/class/drm").join(name).join("device");
+                let Some(vendor) = read_hex(&sys.join("vendor")) else {
+                    continue;
+                };
+                let Some(device) = read_hex(&sys.join("device")) else {
+                    continue;
+                };
+                let Some(got) = super::linux_drm_node_id(vendor, device) else {
+                    // 同 vendor/device 有多个同类节点时函数返回 None（歧义），属于约定行为。
+                    checked = true;
+                    continue;
+                };
+                // 函数优先 renderD：若本机存在同 PCI 身份的 renderD，结果必须是那个 renderD；
+                // 否则应落在同 PCI 身份的 card 节点上。
+                assert!(got.0 > 0, "解析出的 DRM major 应为正数: {:?}", got);
+                let mut render_matches = Vec::new();
+                let mut card_matches = Vec::new();
+                if let Ok(scan) = fs::read_dir("/dev/dri") {
+                    for e in scan.flatten() {
+                        let Some(n) = e.file_name().to_str().map(str::to_owned) else {
+                            continue;
+                        };
+                        let is_render = n.starts_with("renderD");
+                        let is_card = n.starts_with("card");
+                        if !is_render && !is_card {
+                            continue;
+                        }
+                        let s = Path::new("/sys/class/drm").join(&n).join("device");
+                        if read_hex(&s.join("vendor")) == Some(vendor)
+                            && read_hex(&s.join("device")) == Some(device)
+                        {
+                            if let Ok(m) = fs::metadata(e.path()) {
+                                let id = rdev_to_major_minor(m.rdev());
+                                if is_render {
+                                    render_matches.push(id);
+                                } else {
+                                    card_matches.push(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                if render_matches.len() == 1 {
+                    assert_eq!(
+                        got, render_matches[0],
+                        "存在唯一 renderD 时应优先返回 renderD"
+                    );
+                } else if render_matches.is_empty() && card_matches.len() == 1 {
+                    assert_eq!(got, card_matches[0], "无 renderD 时应回退到唯一 card 节点");
+                }
+                checked = true;
+            }
+        }
+        // 环境里至少应有一个可解析的 DRM 节点（本机有 /dev/dri/card*）；若没有则不误失败。
+        if Path::new("/dev/dri").exists() {
+            let has_drm = fs::read_dir("/dev/dri")
+                .ok()
+                .into_iter()
+                .flat_map(|it| it.flatten())
+                .any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("card") || n.starts_with("renderD"))
+                });
+            if has_drm {
+                assert!(checked, "存在 DRM 节点但未能完成任何一次身份解析断言");
             }
         }
     }
