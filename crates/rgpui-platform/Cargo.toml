@@ -31,9 +31,12 @@ screen-capture = ["rgpui/screen-capture", "rgpui-macos/screen-capture", "rgpui-w
 runtime_shaders = ["rgpui-macos/runtime_shaders"]
 wayland = ["rgpui-linux/wayland"]
 x11 = ["rgpui-linux/x11"]
+# 终端（TUI）后端：跨 OS 但仅在显式开启时编入，避免默认构建拉起终端依赖。
+tui = ["dep:rgpui-tui"]
 
 [dependencies]
 rgpui.workspace = true
+rgpui-tui = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rgpui-macos.workspace = true
@@ -61,3 +64,8 @@ console_error_panic_hook.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 rgpui-android.workspace = true
+
+[[example]]
+name = "platform_switch"
+path = "examples/platform_switch.rs"
+required-features = ["tui"]
