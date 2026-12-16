@@ -128,6 +128,27 @@ pub fn enumerate_gpus_with_instance(instance: &wgpu::Instance) -> Vec<rgpui::Gpu
         .collect()
 }
 
+/// 计算选卡策略命中的适配器索引（纯逻辑，便于测试）。
+#[cfg(not(target_family = "wasm"))]
+fn preferred_gpu_index(
+    selection: &rgpui::GpuSelection,
+    infos: &[rgpui::GpuDeviceInfo],
+) -> Option<usize> {
+    if matches!(selection, rgpui::GpuSelection::Default) {
+        return None;
+    }
+    if let Some(picked) = selection.select(infos) {
+        if let Some(pos) = infos.iter().position(|gi| gi.id == picked) {
+            return Some(pos);
+        }
+    }
+    match selection {
+        rgpui::GpuSelection::PreferHardware => infos.iter().position(|gi| !gi.is_software_emulated),
+        rgpui::GpuSelection::PreferSoftware => infos.iter().position(|gi| gi.is_software_emulated),
+        rgpui::GpuSelection::Predicate(p) => infos.iter().position(|gi| p(gi)),
+        _ => None,
+    }
+}
 /// 实例标志：允许软件驱动，同时绕开 Android 模拟器 Vulkan 驱动的调试命名崩溃。
 #[cfg(not(target_family = "wasm"))]
 fn instance_flags() -> wgpu::InstanceFlags {
@@ -482,30 +503,9 @@ impl WgpuContext {
                 })
                 .collect();
             let infos: Vec<_> = scored.iter().map(|(_, gi)| *gi).collect();
-            let picked = selection.select(&infos);
-            let mut moved = false;
-            if let Some(picked) = picked {
-                if let Some(pos) = scored.iter().position(|(_, gi)| gi.id == picked) {
-                    let item = scored.remove(pos);
-                    scored.insert(0, item);
-                    moved = true;
-                }
-            }
-            if !moved {
-                let pos = match selection {
-                    rgpui::GpuSelection::PreferHardware => {
-                        scored.iter().position(|(_, gi)| !gi.is_software_emulated)
-                    }
-                    rgpui::GpuSelection::PreferSoftware => {
-                        scored.iter().position(|(_, gi)| gi.is_software_emulated)
-                    }
-                    rgpui::GpuSelection::Predicate(p) => scored.iter().position(|(_, gi)| p(gi)),
-                    _ => None,
-                };
-                if let Some(pos) = pos {
-                    let item = scored.remove(pos);
-                    scored.insert(0, item);
-                }
+            if let Some(pos) = preferred_gpu_index(selection, &infos) {
+                let item = scored.remove(pos);
+                scored.insert(0, item);
             }
             adapters = scored.into_iter().map(|(a, _)| a).collect();
         }
@@ -899,6 +899,36 @@ mod tests {
             // 软件适配器标记与身份可同时存在；Unknown 身份也合法（降级路径）。
             let _ = (gpu.is_software_emulated, gpu.id.is_known(), gpu.vendor_id);
         }
+    }
+
+    /// 选卡策略：Unknown 身份时 PreferHardware/PreferSoftware 仍能命中软件/硬件标记。
+    #[test]
+    fn preferred_gpu_index_falls_back_when_identity_unknown() {
+        let infos = [
+            rgpui::GpuDeviceInfo {
+                id: rgpui::GpuDeviceId::Unknown,
+                is_software_emulated: true,
+                vendor_id: 0x1,
+            },
+            rgpui::GpuDeviceInfo {
+                id: rgpui::GpuDeviceId::Unknown,
+                is_software_emulated: false,
+                vendor_id: 0x2,
+            },
+        ];
+        assert_eq!(
+            super::preferred_gpu_index(&rgpui::GpuSelection::PreferHardware, &infos),
+            Some(1)
+        );
+        assert_eq!(
+            super::preferred_gpu_index(&rgpui::GpuSelection::PreferSoftware, &infos),
+            Some(0)
+        );
+        let by_vendor =
+            rgpui::GpuSelection::Predicate(std::sync::Arc::new(|info: &rgpui::GpuDeviceInfo| {
+                info.vendor_id == 0x1
+            }));
+        assert_eq!(super::preferred_gpu_index(&by_vendor, &infos), Some(0));
     }
 
     /// Linux DRM 节点身份解析：零 vendor/device 不误匹配；本机有 card 节点时可解析到稳定身份。
