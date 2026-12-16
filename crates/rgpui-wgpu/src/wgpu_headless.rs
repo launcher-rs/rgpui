@@ -52,6 +52,11 @@ impl WgpuHeadlessRenderer {
         }
         self.renderer.render_scene_to_pixels_at(scene, size)
     }
+
+    /// 已跳过的 Linux dmabuf surface 批次数（可观测降级计数，S3③）。
+    pub fn skipped_dmabuf_surface_batches(&self) -> u64 {
+        self.renderer.skipped_dmabuf_surface_batches()
+    }
 }
 
 impl PlatformHeadlessRenderer for WgpuHeadlessRenderer {

@@ -930,6 +930,7 @@ mod tests {
         ) else {
             return;
         };
+        assert_eq!(renderer.skipped_dmabuf_surface_batches(), 0);
         let scene = rgpui::Scene::default();
         let size = rgpui::Size {
             width: rgpui::DevicePixels(16),
@@ -940,5 +941,6 @@ mod tests {
             .expect("离屏渲染回读失败");
         assert_eq!((w, h), (16, 16));
         assert_eq!(pixels.len(), 16 * 16 * 4);
+        assert_eq!(renderer.skipped_dmabuf_surface_batches(), 0);
     }
 }
