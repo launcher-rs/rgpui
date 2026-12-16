@@ -1756,6 +1756,9 @@ impl<T> PipelineState<T> {
         );
         unsafe {
             device_context.PSSetSamplers(0, Some(sampler));
+            // to_tile_position 在顶点着色器里用 t_sprite.GetDimensions 归一化坐标，
+            // 因此 VS 的 t0 也必须绑到 Y 纹理，否则取到未绑定尺寸会让画面平铺。
+            device_context.VSSetShaderResources(0, Some(y_texture));
             // t0 = Y，t2 = UV；t1 已被 set_pipeline_state 绑为实例缓冲。
             device_context.PSSetShaderResources(0, Some(y_texture));
             device_context.PSSetShaderResources(2, Some(uv_texture));
