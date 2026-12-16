@@ -1958,7 +1958,22 @@ impl PlatformWindow for X11Window {
         )
         .log_err();
 
-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+        // 一次性消费宿主/外部传来的 activation token：按 XDG activation 的 X11
+        // 互操作约定，startup ID 里的 `_TIME[timestamp]` 要作为 `_NET_ACTIVE_WINDOW`
+        // 的事件时间戳，窗管据此放行原本会被焦点窃取防护拦下的激活。没有 token
+        // 或 token 不带该后缀时回退到 CURRENT_TIME（原有行为）。
+        let timestamp = {
+            let state = self.0.state.borrow();
+            state
+                .client
+                .get_client()
+                .and_then(|client| {
+                    let mut client = client.0.borrow_mut();
+                    super::consume_activation_token(&mut client.common)
+                })
+                .unwrap_or(xproto::Time::CURRENT_TIME)
+        };
+        let data = [1, timestamp.into(), 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
             self.0.x_window,
