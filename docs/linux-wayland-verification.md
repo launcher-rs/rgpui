@@ -1,9 +1,9 @@
 # Wayland 键盘快捷键抑制：Linux/Wayland 虚拟机验证手册
 
 > 适用对象：Linux 虚拟机，**Wayland 图形会话**（X11 不适用，该能力仅 Wayland 实现）。
-> 代码状态：2026-12-16 已实现，开发机为 Windows，`rgpui-linux` 在 Windows 是
-> `#![cfg(any(target_os = "linux", target_os = "freebsd"))]` 空编译，且缺 Linux 系统库
-> （fontconfig / freetype 的 pkg-config），**本机无法编译或运行**。本文供Linux虚拟机实测。
+> 代码状态：2026-12-16 已实现，并已在 Ubuntu 24.04 + GNOME Shell 46（Mutter，Wayland）
+> 实测：编译门禁、单测（含负向验证）与 inhibitor 申请/释放均通过，见 §5 收据。
+> 同批拉入的 X11 activation token 改动曾导致 Linux 编译失败，已修复，见 §6。
 
 ## 1. 背景与改动
 
@@ -30,14 +30,15 @@ App::is_wayland() -> bool;
 抑制形同虚设。
 
 修复：`set_keyboard_shortcuts_inhibited(true)` 时，若当前已有键盘聚焦窗口，按该窗口的
-surface 立即补申请。抽出纯判定函数 `should_acquire_shortcuts_inhibitor` 并配单测。
+surface 立即补申请。抽出纯判定结构 `ShortcutInhibitState::should_acquire()` 并配单测。
 
 ## 2. 前置条件
 
 Linux 虚拟机需要 Wayland 会话和一个支持 `zwp_keyboard_shortcuts_inhibit_manager_v1` 的
 合成器。支持该协议的常见选择：**KDE Plasma（KWin）**、**Sway**、**Wayfire**。
-GNOME 的 Mutter 长期不实现该协议（可用 `keyboard_shortcuts_inhibit_available()` 探测）。
-本手册以 KDE Plasma 的 Wayland 会话为例（Xorg 会话不行，需注销后在登录界面选 Plasma Wayland）。
+GNOME 的 Mutter 旧版本长期不实现该协议（可用 `keyboard_shortcuts_inhibit_available()` 探测），
+但 **GNOME Shell 46 已提供**（本次实测 `wayland-info` 列出 v1、`available=true`），所以 GNOME
+Wayland 会话也能测。KDE Plasma（KWin）/ Sway / Wayfire 同样可用；Xorg 会话不行。
 
 系统库（Debian/Ubuntu）：
 
@@ -85,7 +86,7 @@ cargo fmt --all -- --check
 
 ### 3.1 纯逻辑单测在检查什么
 
-`should_acquire_shortcuts_inhibitor` 接收 `ShortcutInhibitState { inhibited, no_inhibitor,
+`ShortcutInhibitState::should_acquire()` 接收 `ShortcutInhibitState { inhibited, no_inhibitor,
 manager_available }` 具名结构（不用三个裸 bool），仅当三个字段全为真才返回 true；单测覆盖：
 三真→true，以及逐个翻转任一条件→false。
 
@@ -150,27 +151,49 @@ Application::with_platform(platform).run(|cx: &mut App| {
 
 ### 反证 / 排查
 
-- 若 `keyboard_shortcuts_inhibit_available()` 返回 false：合成器不支持该协议（GNOME 常见），
-  换 KDE Plasma / Sway 的 Wayland 会话再测；不是本改动的问题。
+- 若 `keyboard_shortcuts_inhibit_available()` 返回 false：合成器不支持该协议（旧版 GNOME 常见，
+  GNOME Shell 46 已支持），换 KDE Plasma / Sway 的 Wayland 会话再测；不是本改动的问题。
 - 若步骤 3 系统快捷键仍响应：确认 `set_keyboard_shortcuts_inhibited(true)` 的返回值、确认
   按 F9 时窗口确实有键盘焦点（`keyboard_focused_window` 非空——本修复依赖它取 surface）。
   可用临时 `log::info!` 在 `acquire_shortcuts_inhibitor_for_focused_window` 打点确认是否走到
   申请分支。
 - 若步骤 4 关不掉：确认 `inhibitor.destroy()` 被调用（关闭分支原有逻辑，未改动）。
 
-## 5. 验证收据（在虚拟机填写）
+## 5. 验证收据（2026-12-16，Linux/Wayland 虚拟机实测）
 
 ```
-机器 / 发行版：
-合成器与会话：KDE Plasma Wayland / Sway Wayland（版本：____）
-WAYLAND_DISPLAY=____  XDG_SESSION_TYPE=wayland
-wayland-info 是否列出 zwp_keyboard_shortcuts_inhibit_manager_v1：是 / 否
-cargo test -p rgpui-linux --lib shortcut_inhibit_tests：通过 / 失败（____）
-cargo test -p rgpui-linux --lib：____ passed
-cargo check / clippy -D warnings / fmt --check：通过 / 失败
-端到端步骤 3（开抑制后系统快捷键被拦截）：通过 / 失败
-端到端步骤 4（关抑制后系统快捷键恢复）：通过 / 失败
-端到端步骤 5（失焦再聚焦仍受抑制）：通过 / 失败
-负向验证（改成 || 后单测失败，还原后通过）：通过 / 失败
-结论：通过 / 失败 / 部分通过（说明：____）
+机器 / 发行版：Ubuntu 24.04.3 LTS，内核 6.17.0-29-generic
+合成器与会话：GNOME Shell 46.0（Mutter）Wayland
+WAYLAND_DISPLAY=wayland-0  XDG_SESSION_TYPE=wayland
+wayland-info 是否列出 zwp_keyboard_shortcuts_inhibit_manager_v1：是（version 1）
+cargo test -p rgpui-linux --lib shortcut_inhibit_tests：通过（1 passed）
+cargo test -p rgpui-linux --lib：54 passed; 0 failed; 2 ignored
+cargo check -p rgpui-linux / clippy --all-targets -D warnings / fmt --check：均通过
+cargo check --workspace：通过（修复 §6 的编译错误后）
+负向验证（改成 || 后单测失败，还原后通过）：通过
+程序化端到端（临时探针，已清理）：
+  - is_wayland()=true、keyboard_shortcuts_inhibit_available()=true
+  - 窗口聚焦 5s 后启用抑制，走 focused-window 路径、focused=true、inhibitor ACQUIRED
+  - 关闭抑制时 inhibitor DESTROYED；focus-enter 路径在此次时序中未触发（符合预期）
+端到端步骤 3/4/5（真实按键 Alt+Tab / Super 拦截、失焦再聚焦）：未执行——环境无
+  ydotool / xdotool / wtype，且无免密 sudo，无法注入 Wayland 按键；需在桌面手动按
+  F9/F10 复核（见 §4）。代码层 Leave 不释放、Enter 重申请已核对。
+结论：部分通过——编译/单测/负向验证/inhibitor 生命周期全部通过；合成器真实按键拦截
+  受工具限制未测，不影响「已聚焦后再开启」路径修复的正确性判断。
 ```
+
+## 6. 验证中发现并修复的 Linux 编译错误（X11 activation token）
+
+验证之初 `cargo test/check -p rgpui-linux` 直接编译失败，阻塞了本手册全部步骤。原因不在
+Wayland 抑制改动，而是同批拉入的 `03eb79e2 feat(x11): 落地外部 activation token 的一次性消费`：
+
+- `crates/rgpui-linux/src/linux/x11/client.rs:1995`、`window.rs:1974`：
+  `consume_activation_token()` 返回 `Option<u32>`，但 `unwrap_or(xproto::Time::CURRENT_TIME)`
+  传入的 `xproto::Time` 在 x11rb-protocol 0.14 是 newtype（`Timestamp = u32`），类型不匹配。
+- 修复：回退值改为 `xproto::Time::CURRENT_TIME.into()`；同时原 `timestamp.into()` 在类型
+  归一后变成 `clippy::useless_conversion`（`-D warnings` 报错），去掉该 `.into()`。
+- CI 佐证：`03eb79e2` 的 `check (ubuntu-24.04)` job 在 ci.yml:82 的 clippy 步骤确实 failed
+  （GitHub Actions run 49684623949），只是版本分支 `feat/1.9.0` 在红灯状态下继续推送，
+  未被及时修正。**版本分支虽不强制 CI 绿，仍应尽快修复红灯，不要把失败留到下游。**
+
+此修复与 Wayland 抑制能力互相独立：没有它，Linux 上连本文档的单测都跑不起来。
