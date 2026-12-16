@@ -1992,7 +1992,8 @@ impl LinuxClient for X11Client {
         let timestamp = {
             drop(state);
             let mut client = self.0.borrow_mut();
-            consume_activation_token(&mut client.common).unwrap_or(xproto::Time::CURRENT_TIME)
+            consume_activation_token(&mut client.common)
+                .unwrap_or(xproto::Time::CURRENT_TIME.into())
         };
         let state = self.0.borrow();
 
@@ -2005,7 +2006,7 @@ impl LinuxClient for X11Client {
         .log_err();
 
         let root = state.xcb_connection.setup().roots[state.x_root_index].root;
-        let data = [1, timestamp.into(), 0, 0, 0];
+        let data = [1, timestamp, 0, 0, 0];
         let message =
             xproto::ClientMessageEvent::new(32, x_window, state.atoms._NET_ACTIVE_WINDOW, data);
         check_reply(

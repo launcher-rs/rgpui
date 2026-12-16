@@ -1971,9 +1971,9 @@ impl PlatformWindow for X11Window {
                     let mut client = client.0.borrow_mut();
                     super::consume_activation_token(&mut client.common)
                 })
-                .unwrap_or(xproto::Time::CURRENT_TIME)
+                .unwrap_or(xproto::Time::CURRENT_TIME.into())
         };
-        let data = [1, timestamp.into(), 0, 0, 0];
+        let data = [1, timestamp, 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
             self.0.x_window,
