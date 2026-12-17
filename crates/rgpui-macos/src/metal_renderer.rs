@@ -1399,8 +1399,11 @@ impl MetalRenderer {
         );
 
         for surface in surfaces {
-            // macOS 上 SurfaceSource 只有 CoreVideo 一个变体，直接解构。
-            let rgpui::SurfaceSource::CoreVideo(image_buffer) = &surface.source;
+            // 只处理 macOS 原生 CoreVideo 帧；wgpu 同设备纹理等其它来源走各自
+            // 后端，Metal 路径无条件跳过，避免不可反驳绑定随枚举扩张而编译失败。
+            let rgpui::SurfaceSource::CoreVideo(image_buffer) = &surface.source else {
+                continue;
+            };
             let texture_size = size(
                 DevicePixels::from(image_buffer.get_width() as i32),
                 DevicePixels::from(image_buffer.get_height() as i32),
