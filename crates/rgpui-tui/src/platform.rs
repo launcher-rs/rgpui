@@ -363,18 +363,22 @@ impl TerminalInput {
     fn enable() -> Self {
         let alternate = use_alternate_screen(std::env::var("RGPUI_TUI_ALTERNATE").ok().as_deref());
         let _ = crossterm::terminal::enable_raw_mode();
-        let mut stdout = std::io::stdout();
-        let _ = write_input_enable_commands(&mut stdout, alternate);
-        let _ = std::io::Write::flush(&mut stdout);
+        crate::terminal::with_stdout_lock(|| {
+            let mut stdout = std::io::stdout();
+            let _ = write_input_enable_commands(&mut stdout, alternate);
+            let _ = std::io::Write::flush(&mut stdout);
+        });
         Self { alternate }
     }
 }
 
 impl Drop for TerminalInput {
     fn drop(&mut self) {
-        let mut stdout = std::io::stdout();
-        let _ = write_input_disable_commands(&mut stdout, self.alternate);
-        let _ = std::io::Write::flush(&mut stdout);
+        crate::terminal::with_stdout_lock(|| {
+            let mut stdout = std::io::stdout();
+            let _ = write_input_disable_commands(&mut stdout, self.alternate);
+            let _ = std::io::Write::flush(&mut stdout);
+        });
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }
@@ -387,6 +391,8 @@ fn install_panic_hook() {
     INSTALLED.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // 刻意不取 stdout 锁：panic 可能正发生在渲染线程持有锁的输出段中，
+            // 同步等锁会死锁。异常恢复序列宁可与帧数据交错，也不能卡死进程。
             let mut stdout = std::io::stdout();
             let _ = write_input_disable_commands(&mut stdout, true);
             let _ = std::io::Write::flush(&mut stdout);
@@ -675,7 +681,9 @@ impl Platform for TuiPlatform {
     fn set_cursor_style(&self, style: CursorStyle) {
         // 终端没有系统鼠标指针，但 rgpui 会通过这个函数表达「当前在文本输入区」。
         // 映射成 DECSCUSR 文本光标形状：渲染线程平时 Hide，形状在 Show 时生效。
-        let _ = crossterm::execute!(std::io::stdout(), cursor_style_sequence(style));
+        crate::terminal::with_stdout_lock(|| {
+            let _ = crossterm::execute!(std::io::stdout(), cursor_style_sequence(style));
+        });
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
@@ -704,9 +712,11 @@ impl Platform for TuiPlatform {
             _ => None,
         }) {
             let sequence = osc52_sequence(text);
-            let mut stdout = std::io::stdout();
-            let _ = std::io::Write::write_all(&mut stdout, sequence.as_bytes());
-            let _ = std::io::Write::flush(&mut stdout);
+            crate::terminal::with_stdout_lock(|| {
+                let mut stdout = std::io::stdout();
+                let _ = std::io::Write::write_all(&mut stdout, sequence.as_bytes());
+                let _ = std::io::Write::flush(&mut stdout);
+            });
         }
         *self.clipboard.borrow_mut() = Some(item);
     }

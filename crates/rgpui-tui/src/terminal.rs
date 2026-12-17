@@ -26,6 +26,25 @@ use std::{
     sync::mpsc,
 };
 
+/// 全局 stdout 独占锁。
+///
+/// `io::stdout()` 的内部锁只保证单次 `write` 原子；`execute!` + `write_all` + `flush`
+/// 这样的多步序列之间，渲染线程的帧数据与主线程的 OSC 标题 / OSC 52 剪贴板 /
+/// DECSCUSR 光标序列可能互相插入，被终端当成控制指令解析而花屏。所有 stdout
+/// 输出段都必须先持有本锁，整段序列写完才释放。
+static STDOUT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// 获取 stdout 独占锁；guard 存活期间本线程对 stdout 的写入不会被其它输出线程插入。
+pub(crate) fn stdout_guard() -> parking_lot::MutexGuard<'static, ()> {
+    STDOUT_LOCK.lock()
+}
+
+/// `stdout_guard` 的闭包便利封装，用于 loop 之外的一次性短序列。
+pub(crate) fn with_stdout_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = stdout_guard();
+    f()
+}
+
 /// 终端输出模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderMode {
@@ -606,7 +625,9 @@ impl KgpRenderer {
 /// Kitty 图形协议模式：把每帧 RGBA 作为图像推到终端。
 fn kitty_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, Hide);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Hide);
+    });
     let mut renderer = KgpRenderer::new(0, 10, 20);
     // Pixel 模式的 cell 尺寸由 metrics 探测，从首帧反推更准确。
     let mut cell = None;
@@ -629,11 +650,14 @@ fn kitty_loop(rx: mpsc::Receiver<FrameMsg>) {
             renderer.cell_w = cw.max(1);
             renderer.cell_h = ch.max(1);
         }
+        let _guard = stdout_guard();
         renderer.render(&mut stdout, rgba, width, height, cols, rows);
     }
 
-    let _ = execute!(stdout, Show);
-    renderer.cleanup(&mut stdout);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Show);
+        renderer.cleanup(&mut stdout);
+    });
 }
 
 /// iTerm2 OSC 1337 模式：RGBA → PNG → base64 → 内联图像。
@@ -642,7 +666,9 @@ fn kitty_loop(rx: mpsc::Receiver<FrameMsg>) {
 /// 静态帧零输出，变化帧整屏重画。细节见 `build_iterm2_sequence`。
 fn iterm2_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, Hide);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Hide);
+    });
     let debug = std::env::var_os("RGPUI_TUI_DEBUG").is_some();
     let mut prev: Vec<u8> = Vec::new();
     let mut prev_size: Option<(u16, u16)> = None;
@@ -678,6 +704,7 @@ fn iterm2_loop(rx: mpsc::Receiver<FrameMsg>) {
             }
         };
         let seq = build_iterm2_sequence(&png, cols, rows);
+        let _guard = stdout_guard();
 
         if prev_size != Some((cols, rows)) {
             let _ = execute!(stdout, MoveTo(0, 0), Clear(ClearType::FromCursorDown));
@@ -704,7 +731,9 @@ fn iterm2_loop(rx: mpsc::Receiver<FrameMsg>) {
         prev_size = Some((cols, rows));
     }
 
-    let _ = execute!(stdout, Show);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Show);
+    });
 }
 
 /// RGBA 帧编码为 PNG。iTerm2 内联图像接受 PNG，避免把原始 RGBA 塞进 OSC。
@@ -751,7 +780,9 @@ fn build_iterm2_sequence(png: &[u8], cols: u16, rows: u16) -> Vec<u8> {
 /// 这里与 iTerm2 路径一样只做帧级去重：静止帧零输出，变化帧移动光标后重画。
 fn sixel_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, Hide);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Hide);
+    });
     let debug = std::env::var_os("RGPUI_TUI_DEBUG").is_some();
     let mut prev: Vec<u8> = Vec::new();
     let mut prev_size: Option<(u16, u16)> = None;
@@ -785,6 +816,7 @@ fn sixel_loop(rx: mpsc::Receiver<FrameMsg>) {
                 continue;
             }
         };
+        let _guard = stdout_guard();
 
         if prev_size != Some((cols, rows)) {
             let _ = execute!(stdout, MoveTo(0, 0), Clear(ClearType::FromCursorDown));
@@ -810,7 +842,9 @@ fn sixel_loop(rx: mpsc::Receiver<FrameMsg>) {
         prev_size = Some((cols, rows));
     }
 
-    let _ = execute!(stdout, Show);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Show);
+    });
 }
 
 #[derive(Default)]
@@ -975,7 +1009,9 @@ fn render_char_frame<W: Write>(
 /// 只重写脏格，未变化的字符保持原样。这是「图形保真 + 文本可选中」的叠加形态。
 fn hybrid_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, Hide);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Hide);
+    });
     let mut text_state = CharFrameState::default();
     let mut renderer = KgpRenderer::new(-1, 10, 20);
 
@@ -1001,18 +1037,23 @@ fn hybrid_loop(rx: mpsc::Receiver<FrameMsg>) {
         // 帧 diff 在这里完成：静态帧不产生任何 KGP 输出，局部变化只传脏矩形。
         renderer.cell_w = width.max(1) / cols.max(1);
         renderer.cell_h = height.max(1) / rows.max(1);
+        let _guard = stdout_guard();
         renderer.render(&mut stdout, rgba, width, height, cols as u16, rows as u16);
         let _ = render_char_frame(&mut stdout, &mut text_state, &cells, cols, rows, true);
     }
 
-    let _ = execute!(stdout, Show);
-    renderer.cleanup(&mut stdout);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Show);
+        renderer.cleanup(&mut stdout);
+    });
 }
 
 /// ANSI 半块字符降级模式：每字符格取上下两个采样点。
 fn ansi_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, Hide);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Hide);
+    });
     let mut prev: Vec<u8> = Vec::new();
     let mut prev_size: Option<(u16, u16)> = None;
     for msg in rx {
@@ -1040,6 +1081,7 @@ fn ansi_loop(rx: mpsc::Receiver<FrameMsg>) {
         if cell_w == 0 || cell_h == 0 {
             continue;
         }
+        let _guard = stdout_guard();
         let _ = execute!(stdout, MoveTo(0, 0), Clear(ClearType::FromCursorDown));
         let mut prev_bg: Option<Color> = None;
         let mut prev_fg: Option<Color> = None;
@@ -1071,7 +1113,9 @@ fn ansi_loop(rx: mpsc::Receiver<FrameMsg>) {
         prev = rgba;
         prev_size = Some((cols, rows));
     }
-    let _ = execute!(stdout, Show);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Show);
+    });
 }
 
 /// 帧级去重：只有内容与字符格尺寸都没变才跳过。
@@ -1094,13 +1138,16 @@ fn frame_unchanged(
 /// 而不是把像素采样成 ▀。背景色用格子的 rgb（由 Quad 提供）。
 fn text_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, Hide);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Hide);
+    });
     let mut state = CharFrameState::default();
 
     for msg in rx {
         let FrameMsg::Chars { cells, cols, rows } = msg else {
             continue;
         };
+        let _guard = stdout_guard();
         let _ = render_char_frame(
             &mut stdout,
             &mut state,
@@ -1110,7 +1157,9 @@ fn text_loop(rx: mpsc::Receiver<FrameMsg>) {
             false,
         );
     }
-    let _ = execute!(stdout, Show);
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Show);
+    });
 }
 
 /// 从帧缓冲矩形里挑一个代表色：离区域平均色最远的像素。
@@ -1184,6 +1233,26 @@ fn to_color(rgb: [u8; 3]) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// stdout 输出段必须互斥：持锁期间同线程不可重入，其它线程也拿不到锁。
+    /// 全程在测试线程持有锁，不依赖全局锁的空闲状态，避免与其它测试并行干扰。
+    #[test]
+    fn stdout_output_section_is_exclusive() {
+        with_stdout_lock(|| {
+            assert!(
+                STDOUT_LOCK.try_lock().is_none(),
+                "输出段内同一线程不应再次获取 stdout 锁"
+            );
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                tx.send(STDOUT_LOCK.try_lock().is_some())
+                    .expect("应回传其它线程的加锁结果");
+            });
+            let other_acquired = rx.recv().expect("应等到其它线程尝试加锁");
+            worker.join().expect("探测线程应正常退出");
+            assert!(!other_acquired, "输出段内其它线程不应获取 stdout 锁");
+        });
+    }
 
     #[test]
     fn underline_cells_emit_sgr_attribute() {

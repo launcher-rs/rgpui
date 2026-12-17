@@ -340,9 +340,11 @@ impl PlatformWindow for TuiWindow {
         self.0.borrow_mut().title = title.to_owned();
         // OSC 0 同时设置窗口标题与图标标题。控制字符必须剔除，否则会破坏
         // BEL 结尾的序列并可能向终端注入任意控制指令。
-        let mut stdout = std::io::stdout();
-        let _ = std::io::Write::write_all(&mut stdout, osc_title_sequence(title).as_bytes());
-        let _ = std::io::Write::flush(&mut stdout);
+        crate::terminal::with_stdout_lock(|| {
+            let mut stdout = std::io::stdout();
+            let _ = std::io::Write::write_all(&mut stdout, osc_title_sequence(title).as_bytes());
+            let _ = std::io::Write::flush(&mut stdout);
+        });
     }
 
     fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}

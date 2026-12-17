@@ -114,6 +114,29 @@
   保留当前 cell）。负向验证：删掉 `apply_terminal_resize` 里的 cell_size 赋值后，
   回归测试精确失败（`left: (10, 20)` / `right: (8, 16)`），恢复后通过。
 
+- [x] **17. `dispatch_after` 每定时器一线程、退出无法取消**（2026-12-17）
+  现状：平台 `dispatch_after` 为每个定时器 spawn 一个 `tui-timer` 线程 `sleep(duration)`，
+  线程数随定时器数线性膨胀；平台退出时无力唤醒睡眠线程，只能等其自然到点后 send 失败、
+  `mem::forget` runnable，无法即时取消 pending 任务。
+  方案：改为单个 timer worker + `BinaryHeap`（按 due/seq 最小堆）+ `Condvar`；到点才把
+  runnable 送回前台队列；`TuiDispatcher::drop` 与显式 `shutdown()` 唤醒 worker，清理并
+  forget 所有未触发任务；shutdown 后新建的定时器就地 forget。参照上游 `ThreadedDispatcher`。
+  验收：4 条单测（到期顺序、shutdown 即时唤醒且不触发 pending、shutdown 后不入队、drop 退出）。
+  负向验证：反转堆比较后顺序测试精确失败（`[1,3,2]` vs `[2,3,1]`），恢复后通过。
+
+- [x] **18. 渲染线程与主线程多写 stdout 无统一锁**（2026-12-17）
+  现状：`io::stdout()` 的内部锁只保证单次 `write` 原子；渲染线程一帧里
+  `execute!` + `write_all` + `flush` 是多步序列，主线程并发写 OSC 标题、OSC 52
+  剪贴板、DECSCUSR 光标形状与输入开启/恢复序列，两者可能互相插入，被终端当作
+  控制指令解析造成花屏。
+  方案：`terminal.rs` 新增进程级 `STDOUT_LOCK` 与 `stdout_guard()` /
+  `with_stdout_lock()`；六个渲染循环的 Hide/Show/cleanup 与每帧输出段各自持锁，
+  主线程四个写点经同一把锁；panic hook 刻意不取锁，避免 panic 发生在持锁输出段时
+  同步等锁死锁。
+  验收：1 条单测（持锁期间同线程不可重入、其它线程也拿不到锁，全程持锁不依赖
+  全局锁空闲状态）。负向验证：去掉 `with_stdout_lock` 的 guard 后测试精确失败
+  （`输出段内同一线程不应再次获取 stdout 锁`），恢复后通过。
+
 ## 完成情况与降级说明
 
 15 项均已完成并勾选。其中以下项按「终端能力边界」做了明确降级，而非假装支持：
