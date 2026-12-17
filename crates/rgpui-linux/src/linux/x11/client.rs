@@ -573,7 +573,8 @@ impl X11Client {
             None
         };
 
-        // 安全性：如果 xcb::Connection 始终返回有效的 fd，则这是安全的
+        // SAFETY: `xcb_connection` 是 `Rc` 持有的有效连接，`FdWrapper` 约定传入连接持有
+        // 有效 fd，且 `Rc` 保证连接比 wrapper 存活更久。
         let fd = unsafe { FdWrapper::new(Rc::clone(&xcb_connection)) };
 
         handle

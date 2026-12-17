@@ -17,6 +17,14 @@
 //! - `inputSchema`：动作的 JSON Schema（[`App::action_schemas`]），无参数动作为
 //!   `{"type":"object"}`。
 //!
+//! ## 暴露策略
+//!
+//! 命令默认 [`RemoteExposure::Hidden`](crate::RemoteExposure::Hidden)，不进入
+//! `tools/list` 且 `tools/call` 按未知工具拒绝。需要被 AI 客户端调用的命令必须
+//! 在描述符上显式声明：`RemoteExposure::Allowed` 直接放行，
+//! `RemoteExposure::Confirm` 要求 `tools/call` 的 `params` 带 `"confirm": true`，
+//! 否则不派发并返回 `isError`。
+//!
 //! ## 用法
 //!
 //! ```text
@@ -37,6 +45,7 @@ use std::io::Write;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::RemoteExposure;
 use crate::commands::CommandRegistry;
 use crate::control_channel::{RpcDispatcher, RpcError, RpcHandle, error_response};
 
@@ -109,6 +118,8 @@ fn tools_list(cx: &App) -> Value {
 
     let tools = registry
         .iter()
+        // 只有显式声明为远程可见的命令才进入工具列表；默认 Hidden。
+        .filter(|descriptor| descriptor.remote_exposure() != RemoteExposure::Hidden)
         .map(|descriptor| {
             let id = descriptor.id().as_ref();
             let name = names.get(id).cloned().unwrap_or_else(|| tool_name(id));
@@ -116,6 +127,13 @@ fn tools_list(cx: &App) -> Value {
                 .description()
                 .map(|text| text.to_string())
                 .unwrap_or_else(|| descriptor.label().to_string());
+            // 需确认的命令在描述里告知客户端调用方式。
+            let description = match descriptor.remote_exposure() {
+                RemoteExposure::Confirm => format!(
+                    "{description}（需显式确认：tools/call 的 params 中传 \"confirm\": true）"
+                ),
+                _ => description,
+            };
             let input_schema = schemas
                 .get(id)
                 .cloned()
@@ -132,6 +150,9 @@ fn tools_list(cx: &App) -> Value {
 }
 
 /// `tools/call`：按工具名找回命令 id 并派发；执行失败以 `isError` 回报。
+///
+/// 暴露策略：`Hidden` 命令不出现在工具表里、按未知工具拒绝；`Confirm` 命令
+/// 要求 `params.confirm == true`，否则不派发并返回 `isError`。
 fn tools_call(cx: &mut App, params: &Value) -> Result<Value, RpcError> {
     let name = params
         .get("name")
@@ -139,6 +160,22 @@ fn tools_call(cx: &mut App, params: &Value) -> Result<Value, RpcError> {
         .ok_or_else(|| RpcError::invalid_params("缺少字符串参数 `name`"))?;
     let id = command_id_for_tool(name)
         .ok_or_else(|| RpcError::invalid_params(format!("未知工具：{name}")))?;
+
+    if CommandRegistry::global()
+        .get(&id)
+        .is_some_and(|descriptor| descriptor.remote_exposure() == RemoteExposure::Confirm)
+        && params.get("confirm") != Some(&Value::Bool(true))
+    {
+        return Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": format!(
+                    "命令 {id} 需要显式确认：请在 tools/call 的 params 中传 \"confirm\": true 后重试"
+                ),
+            }],
+            "isError": true,
+        }));
+    }
 
     let arguments = match params.get("arguments") {
         None | Some(Value::Null) => None,
@@ -176,12 +213,19 @@ pub fn tool_name(id: &str) -> String {
 }
 
 /// MCP 工具名 → 命令 id（按注册表顺序、与 `tools/list` 相同的消歧规则找匹配项）。
+///
+/// `Hidden` 命令不参与映射，调用方会按未知工具处理，避免泄露隐藏命令的存在。
 fn command_id_for_tool(name: &str) -> Option<String> {
     let registry = CommandRegistry::global();
-    unique_tool_names(registry.iter().map(|descriptor| descriptor.id().as_ref()))
-        .into_iter()
-        .find(|(tool_name, _)| tool_name == name)
-        .map(|(_, id)| id.to_string())
+    unique_tool_names(
+        registry
+            .iter()
+            .filter(|descriptor| descriptor.remote_exposure() != RemoteExposure::Hidden)
+            .map(|descriptor| descriptor.id().as_ref()),
+    )
+    .into_iter()
+    .find(|(tool_name, _)| tool_name == name)
+    .map(|(_, id)| id.to_string())
 }
 
 /// 命令 id 列表 → `(工具名, 命令 id)`；转义后撞名时追加 `_2`、`_3`…
@@ -280,9 +324,27 @@ mod tests {
         CommandDescriptor::new("rgpui_mcp_test::Save", "保存")
             .with_category("文档")
             .with_description("保存当前文档")
+            .with_remote_exposure(RemoteExposure::Allowed)
+    }
+
+    /// 演示命令：默认暴露级别（Hidden），不应进入工具列表。
+    fn mcp_hidden_command() -> CommandDescriptor {
+        CommandDescriptor::new("rgpui_mcp_test::Secret", "隐藏")
+            .with_category("文档")
+            .with_description("不应暴露给 MCP")
+    }
+
+    /// 演示命令：需显式确认。
+    fn mcp_confirm_command() -> CommandDescriptor {
+        CommandDescriptor::new("rgpui_mcp_test::Delete", "删除")
+            .with_category("文档")
+            .with_description("删除当前文档")
+            .with_remote_exposure(RemoteExposure::Confirm)
     }
 
     register_command!(mcp_demo_command);
+    register_command!(mcp_hidden_command);
+    register_command!(mcp_confirm_command);
 
     #[test]
     fn initialize_echoes_supported_version() {
@@ -372,6 +434,64 @@ mod tests {
             result["content"][0]["text"]
                 .as_str()
                 .is_some_and(|text| text.contains("rgpui_mcp_test::Save"))
+        );
+    }
+
+    #[rgpui::test]
+    fn hidden_commands_are_not_listed_or_callable(cx: &mut TestAppContext) {
+        let listed = cx.update(|cx| tools_list(cx));
+        let names = listed["tools"]
+            .as_array()
+            .expect("tools 是数组")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(!names.contains(&"rgpui_mcp_test__Secret"), "{names:?}");
+
+        let result = cx.update(|cx| tools_call(cx, &json!({ "name": "rgpui_mcp_test__Secret" })));
+        assert!(result.is_err_and(|error| error.code == -32602));
+    }
+
+    #[rgpui::test]
+    fn confirm_commands_require_explicit_confirmation(cx: &mut TestAppContext) {
+        let listed = cx.update(|cx| tools_list(cx));
+        let delete = listed["tools"]
+            .as_array()
+            .expect("tools 是数组")
+            .iter()
+            .find(|tool| tool["name"] == "rgpui_mcp_test__Delete")
+            .expect("需确认命令也进入工具列表");
+        assert!(
+            delete["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("confirm"))
+        );
+
+        // 未确认：不派发，返回 isError 与确认提示。
+        let refused = cx
+            .update(|cx| tools_call(cx, &json!({ "name": "rgpui_mcp_test__Delete" })))
+            .expect("需确认仍属于已知工具");
+        assert_eq!(refused["isError"], true);
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("显式确认"))
+        );
+
+        // 确认后放行到实际派发（演示命令没有对应动作，因此报执行失败）。
+        let confirmed = cx
+            .update(|cx| {
+                tools_call(
+                    cx,
+                    &json!({ "name": "rgpui_mcp_test__Delete", "confirm": true }),
+                )
+            })
+            .expect("确认后进入派发");
+        assert_eq!(confirmed["isError"], true);
+        assert!(
+            confirmed["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("执行 rgpui_mcp_test::Delete 失败"))
         );
     }
 

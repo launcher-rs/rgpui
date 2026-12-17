@@ -949,12 +949,11 @@ impl VisualTestContext {
     /// 此方法内部会保留 VisualTestContext 直到测试结束。
     pub fn into_mut(self) -> &'static mut Self {
         let ptr = Box::into_raw(Box::new(self));
-        // safety: on_quit will be called after the test has finished.
-        // the executor will ensure that all tasks related to the test have stopped.
-        // so there is no way for cx to be accessed after on_quit is called.
-        // todo: This is unsound under stacked borrows (also tree borrows probably?)
-        // the mutable reference invalidates `ptr` which is later used in the closure
+        // SAFETY: 指针来自 `Box::into_raw`，在 `on_quit` 回调前保持有效，测试结束后执行器
+        // 等待相关任务停止再调用 `on_quit`，此后不再访问 `cx`（Stacked/Tree Borrows 下的已知妥协）。
         let cx = unsafe { &mut *ptr };
+        // SAFETY: 闭包由 `on_quit` 在测试结束时调用一次，此时 `cx` 引用不再使用，
+        // `Box::from_raw` 收回 `Box::into_raw` 交出的所有权并释放。
         cx.on_quit(move || unsafe {
             drop(Box::from_raw(ptr));
         });

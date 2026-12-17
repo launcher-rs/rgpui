@@ -294,6 +294,8 @@ mod imp {
                     && let Some(table) = msg.jump_table
                     && msg.for_pid == Some(pid)
                 {
+                    // SAFETY: 补丁由 devserver 按本进程 ASLR 基址链接并校验 pid；
+                    // 沿用 rune 的语法守卫边界（只放行函数体改动，见模块文档）。
                     match unsafe { subsecond::apply_patch(table) } {
                         Ok(()) => {
                             eprintln!("[rgpui-hot] 热补丁已装载");

@@ -3482,8 +3482,8 @@ mod app_suite {
                         )
                 }))
                 .child(div().text_xs().text_color(rgb(0x64748b)).child(
-                    "未在本文档区演示：公式栏 / 电子表格网格 → showcase --bin spreadsheet；\
-                         控制通道 / MCP → showcase --bin automation。",
+                    "未在本文档区演示：公式栏 / 电子表格网格 → showcase --bin suite_gallery -- sheet_grid；\
+                         控制通道 / MCP → showcase --bin suite_gallery -- automation。",
                 ))
                 .into_any_element()
         }
@@ -4455,7 +4455,7 @@ mod automation {
     //! 保证 stdout 只有 JSON-RPC）：
     //!
     //! ```text
-    //! cargo run -p showcase --bin automation -- --mcp
+    //! cargo run -p showcase --bin suite_gallery -- automation --mcp
     //! -> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
     //! <- {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18",...}}
     //! -> {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"automation_demo__Increment","arguments":{}}}
@@ -4468,8 +4468,9 @@ mod automation {
     use rgpui::control_channel::{ControlChannel, ControlChannelOptions};
     use rgpui::mcp::McpServer;
     use rgpui::{
-        App, Bounds, CommandDescriptor, Context, FocusHandle, Render, Window, WindowBounds,
-        WindowOptions, actions, div, h_flex, prelude::*, px, register_command, size, v_flex,
+        App, Bounds, CommandDescriptor, Context, FocusHandle, RemoteExposure, Render, Window,
+        WindowBounds, WindowOptions, actions, div, h_flex, prelude::*, px, register_command, size,
+        v_flex,
     };
     use rgpui_platform::application;
 
@@ -4480,18 +4481,21 @@ mod automation {
             .with_category("演示")
             .with_description("把计数器加一")
             .with_keystroke("ctrl-i")
+            .with_remote_exposure(RemoteExposure::Allowed)
     }
 
     fn cmd_decrement() -> CommandDescriptor {
         CommandDescriptor::new("automation_demo::Decrement", "减少")
             .with_category("演示")
             .with_description("把计数器减一")
+            .with_remote_exposure(RemoteExposure::Allowed)
     }
 
     fn cmd_reset() -> CommandDescriptor {
         CommandDescriptor::new("automation_demo::Reset", "归零")
             .with_category("演示")
             .with_description("把计数器清零")
+            .with_remote_exposure(RemoteExposure::Allowed)
     }
 
     register_command!(cmd_increment);

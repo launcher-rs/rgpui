@@ -213,10 +213,14 @@ pub fn poll_read_buf(
     let n = {
         let dst = buf.chunk_mut();
 
+        // SAFETY: `chunk_mut` 返回的是可写未初始化字节区，长度与对齐在 `u8` 与
+        // `MaybeUninit<u8>` 之间一致，转换后只通过 `ReadBuf` 写入、不读取旧值。
         let dst = unsafe { &mut *(dst as *mut _ as *mut [std::mem::MaybeUninit<u8>]) };
         let mut buf = tokio::io::ReadBuf::uninit(dst);
         let ptr = buf.filled().as_ptr();
         let unfilled_portion = buf.initialize_unfilled();
+        // SAFETY: `io` 本身已经是 `Pin<Box<dyn AsyncRead>>`，其指向的读取器不会被移动；
+        // 这里只是为重借用创建 `Pin`，借用期间不移动 `io`。
         let io_pin = unsafe { Pin::new_unchecked(io) };
         std::task::ready!(io_pin.poll_read(cx, unfilled_portion)?);
 
@@ -224,6 +228,8 @@ pub fn poll_read_buf(
         buf.filled().len()
     };
 
+    // SAFETY: 上面 `initialize_unfilled` 暴露的未初始化区域被 `poll_read` 初始化了 `n`
+    // 字节，且断言了 `filled` 起点指针未变；`n` 不超过该区域长度，可安全推进长度。
     unsafe {
         buf.advance_mut(n);
     }

@@ -12,7 +12,7 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
         .long_about(
             "一站式工具：\n  \
               · 公共命令：doctor（全平台环境检查）/ new / config\n  \
-              · 平台命令：android / ios / windows / linux / macos（doctor / build / run 等）\n  \
+              · 平台命令：android / ios / windows / linux / macos / tui（doctor / build / run 等）\n  \
               · 热更新：dev serve / patch / symbols ...\n  \
               · 无头自检：scene（转发到应用的场景工具，出 PNG / 元素树 / 时间线）",
         )
@@ -100,7 +100,7 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
 
 /// build / run 共用的参数（release / target / bin / no-strip）。
 fn build_command(name: &'static str, platform: &str) -> Command {
-    Command::new(name)
+    let mut cmd = Command::new(name)
         .about(format!("{name}（{platform} 平台）"))
         .arg(
             Arg::new("release")
@@ -119,21 +119,100 @@ fn build_command(name: &'static str, platform: &str) -> Command {
                 .long("bin")
                 .value_name("BIN")
                 .help("指定 bin"),
-        )
-        .arg(
+        );
+
+    // TUI 不是交叉编译目标，build/run 直接转发给 cargo，因此支持 --package / --example；
+    // run 还支持把 TUI 环境变量做成命令行开关，避免用户手写一长串前缀。
+    if platform == "tui" {
+        cmd = cmd
+            .arg(
+                Arg::new("package")
+                    .long("package")
+                    .value_name("PKG")
+                    .help("指定 cargo 包（工作区多包，如 rgpui-tui）"),
+            )
+            .arg(
+                Arg::new("example")
+                    .long("example")
+                    .value_name("NAME")
+                    .help("指定 cargo 示例名（如 showcase / hello）"),
+            );
+        if name == "run" {
+            cmd = cmd
+                .arg(
+                    Arg::new("mode")
+                        .long("mode")
+                        .value_name("MODE")
+                        .help("强制输出模式：kitty / hybrid / iterm2 / sixel / text / ansi"),
+                )
+                .arg(
+                    Arg::new("cell")
+                        .long("cell")
+                        .value_name("WxH")
+                        .help("字符格物理像素，如 10x20（对应 RGPUI_TUI_CELL）"),
+                )
+                .arg(
+                    Arg::new("alternate")
+                        .long("alternate")
+                        .help("进入备用屏（保留主屏回滚请勿开启）")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("font")
+                        .long("font")
+                        .value_name("PATH")
+                        .help("指定 TTF 字体（对应 RGPUI_TUI_FONT）"),
+                )
+                .arg(
+                    Arg::new("auto-quit-ms")
+                        .long("auto-quit-ms")
+                        .value_name("MS")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("指定毫秒后自动退出（验收用，对应 RGPUI_TUI_AUTO_QUIT_MS）"),
+                );
+        }
+    } else {
+        cmd = cmd.arg(
             Arg::new("no-strip")
                 .long("no-strip")
                 .help("跳过 strip（Android）")
                 .action(ArgAction::SetTrue),
-        )
+        );
+    }
+
+    cmd
 }
 
 fn opts_from(matches: &ArgMatches) -> BuildOpts {
+    let opt_str = |id: &str| matches.try_get_one::<String>(id).ok().flatten().cloned();
     BuildOpts {
         release: matches.get_flag("release"),
-        target: matches.get_one::<String>("target").cloned(),
-        bin: matches.get_one::<String>("bin").cloned(),
-        no_strip: matches.get_flag("no-strip"),
+        target: opt_str("target"),
+        bin: opt_str("bin"),
+        package: opt_str("package"),
+        example: opt_str("example"),
+        no_strip: matches
+            .try_get_one::<bool>("no-strip")
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or(false),
+        tui: crate::platform::TuiOpts {
+            mode: opt_str("mode"),
+            cell: opt_str("cell"),
+            alternate: matches
+                .try_get_one::<bool>("alternate")
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or(false),
+            font: opt_str("font"),
+            auto_quit_ms: matches
+                .try_get_one::<u64>("auto-quit-ms")
+                .ok()
+                .flatten()
+                .copied(),
+        },
     }
 }
 

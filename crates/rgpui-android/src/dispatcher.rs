@@ -127,6 +127,7 @@ impl AndroidDispatcher {
         #[cfg(target_os = "android")]
         {
             // 同一 looper 指针即同一线程；空 looper 回退线程标识比较。
+            // SAFETY: `android_looper_for_thread` 只查询当前线程 looper，可能返回空指针（已判空）。
             let current = unsafe { android_looper_for_thread() };
             if current.is_null() || self.looper.is_null() {
                 return thread::current().id() == self.main_thread_id;
@@ -265,6 +266,7 @@ impl PlatformDispatcher for AndroidDispatcher {
 /// 当前线程 looper（`ALooper_forThread`，空表无）。
 #[cfg(target_os = "android")]
 unsafe fn android_looper_for_thread() -> *mut std::ffi::c_void {
+    // SAFETY: `ALooper_forThread` 无参数，返回当前线程 looper 或空指针，无前置条件。
     unsafe { ndk_sys::ALooper_forThread() as *mut std::ffi::c_void }
 }
 
@@ -282,10 +284,11 @@ mod looper_glue {
         _events: i32,
         data: *mut std::ffi::c_void,
     ) -> i32 {
-        // data 为 Arc<Mutex<VecDeque>> 裸指针，用后不释放归属（注册期有效）。
+        // SAFETY: data 为 Arc<Mutex<VecDeque>> 裸指针，注册期间有效，用后不释放归属。
         let queue = unsafe { &*(data as *const parking_lot::Mutex<VecDeque<BoxedTask>>) };
         let mut discard = [0u8; 64];
         loop {
+            // SAFETY: `fd` 是已注册的唤醒管读端，`discard` 是有效可写缓冲区；返回 <= 0 时退出循环。
             let read = unsafe {
                 libc::read(
                     fd,
@@ -310,6 +313,7 @@ mod looper_glue {
     impl AndroidDispatcher {
         /// 向主线程 looper 注册唤醒管（构造时调用一次）。
         pub(super) fn register_with_looper(&self) {
+            // SAFETY: 在 Android 主线程构造，`ALooper_forThread` 返回当前线程 looper（随后断言非空）。
             let looper = unsafe { super::android_looper_for_thread() };
             assert!(
                 !looper.is_null(),
@@ -319,19 +323,26 @@ mod looper_glue {
             // 分发器 Drop 时先注销再释放，保证注销永远落在活 looper 上
             // （返回键退出后同进程重进，旧线程已死，不持有会导致
             // `ALooper_removeFd` 碰已销毁 mutex 直接 SIGABRT）。
+            // SAFETY: `looper` 已断言非空且是当前线程的有效 looper；acquire 增加引用计数，
+            // 与 `Drop` 中的 `ALooper_release` 配对，保证注销时 looper 仍存活。
             unsafe {
                 ndk_sys::ALooper_acquire(looper as *mut ndk_sys::ALooper);
             };
             let mut fds = [0 as RawFd; 2];
+            // SAFETY: `fds` 是长度 2 的有效数组，`pipe` 成功时写入两个 fd。
             assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "唤醒管创建失败");
             for fd in fds {
+                // SAFETY: `fd` 是刚创建的唤醒管描述符，`F_GETFL` 只查询文件状态标志。
                 let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
                 if flags >= 0 {
+                    // SAFETY: `fd` 有效且 `flags` 来自上面的 `F_GETFL`，设置非阻塞标志。
                     unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
                 }
             }
             // 裸指针写回（Send/Sync 已在外层保证；仅构造线程触碰）。
             let this = self as *const Self as *mut Self;
+            // SAFETY: `this` 指向正被构造的 `self`（`&self` 的地址转为可变指针），
+            // 仅在构造线程、构造完成前写入，此时不存在其它线程访问。
             unsafe {
                 (*this).looper = looper;
                 (*this).wake_read_fd = fds[0];
@@ -339,6 +350,8 @@ mod looper_glue {
             }
             let queue_ptr = &self.main_queue as *const parking_lot::Mutex<VecDeque<BoxedTask>>
                 as *mut std::ffi::c_void;
+            // SAFETY: `looper` 已 acquire 且有效，`fds[0]` 是有效读端，`queue_ptr` 指向
+            // `self` 持有的 `main_queue`（`self` 由 `Arc` 持有到 `Drop` 注销，期间不会释放）。
             let added = unsafe {
                 ndk_sys::ALooper_addFd(
                     looper as *mut ndk_sys::ALooper,
@@ -358,6 +371,8 @@ mod looper_glue {
         pub(super) fn wake_looper(&self) {
             if self.wake_write_fd >= 0 {
                 let byte = [1u8; 1];
+                // SAFETY: `wake_write_fd` 已检查 >= 0，是构造时创建并保持打开的唤醒管写端；
+                // `byte` 是有效栈缓冲区，写入 1 字节。
                 unsafe {
                     libc::write(
                         self.wake_write_fd,
@@ -378,6 +393,8 @@ mod looper_glue {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::SeqCst);
             if !self.looper.is_null() {
+                // SAFETY: `looper` 在构造时 acquire、Drop 末尾才 release，此处仍有效；
+                // `wake_read_fd` 是注册时传入的 fd。
                 unsafe {
                     ndk_sys::ALooper_removeFd(
                         self.looper as *mut ndk_sys::ALooper,
@@ -387,11 +404,14 @@ mod looper_glue {
             }
             for fd in [self.wake_read_fd, self.wake_write_fd] {
                 if fd >= 0 {
+                    // SAFETY: `fd` 来自构造时创建的唤醒管且 >= 0，尚未关闭。
                     unsafe { libc::close(fd) };
                 }
             }
             // 与构造时的 acquire 配对：looper 至此才允许析构。
             if !self.looper.is_null() {
+                // SAFETY: 与构造时的 `ALooper_acquire` 配对，`looper` 此时仍有效；
+                // release 之后不再使用该指针。
                 unsafe {
                     ndk_sys::ALooper_release(self.looper as *mut ndk_sys::ALooper);
                 }

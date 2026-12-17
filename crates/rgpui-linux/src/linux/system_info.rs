@@ -237,11 +237,14 @@ fn parse_os_release(content: &str) -> HashMap<String, String> {
 
 /// 取 `uname(2)` 报告的内核版本号，失败时返回空串
 fn kernel_release() -> String {
+    // SAFETY: `libc::utsname` 是纯 C POD 结构体，全零位模式合法，随后由 `uname` 填充。
     let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `uts` 是有效可变引用，`uname` 成功时写入完整结构体，失败返回非 0。
     if unsafe { libc::uname(&mut uts) } != 0 {
         return String::new();
     }
 
+    // SAFETY: `uname` 成功后 `release` 字段是以 NUL 结尾的 C 字符串，且 `uts` 在调用期间存活。
     let release = unsafe { CStr::from_ptr(uts.release.as_ptr()) };
     release.to_string_lossy().into_owned()
 }

@@ -156,6 +156,8 @@ fn jstring_to_string(env: &mut jni::Env<'_>, raw: jni::sys::jstring) -> String {
     if raw.is_null() {
         return String::new();
     }
+    // SAFETY: `raw` 已判非空，是 JNI 调用方传入的 `jstring` 局部引用；
+    // `JObject::from_raw` 不接管所有权，借用期间 `env` 有效。
     let obj = unsafe { jni::objects::JObject::from_raw(env, raw as jni::sys::jobject) };
     super::bridge::get_string(env, &obj)
 }

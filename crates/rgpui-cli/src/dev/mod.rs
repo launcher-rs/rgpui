@@ -39,6 +39,16 @@ pub fn run(mut args: Vec<String>) -> Result<()> {
     if !args.is_empty() {
         args.remove(0);
     }
+    // 子命令后面跟 `--help` / `-h` 时打印总帮助，而不是被各子命令的参数解析当成未知参数报错。
+    // `--` 之后的参数是透传给 cargo 的，不在这里拦截。
+    if args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "-h" || a == "--help")
+    {
+        print_help();
+        return Ok(());
+    }
     match mode.as_str() {
         "build" => cmd_build(args),
         "symbols" => cmd_symbols(args),

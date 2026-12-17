@@ -58,6 +58,8 @@ pub extern "C" fn main() -> i32 {
 pub fn ensure_aslr_anchor() -> usize {
     use std::ffi::{CStr, c_char, c_void};
 
+    // SAFETY: 均为 libc FFI：传入的函数指针与 C 字符串有效，`Dl_info` 由 `dladdr` 填充后读取，
+    // `dlerror` 返回的指针在下一次调用前有效；不调用 `dlclose` 使句柄常驻进程。
     unsafe {
         // dladdr 的 info 结构是 libc::Dl_info；dli_fname 是指向 so 路径的 C 字符串。
         let mut info: libc::Dl_info = std::mem::zeroed();

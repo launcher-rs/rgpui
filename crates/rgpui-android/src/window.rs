@@ -439,6 +439,8 @@ mod native {
             use std::ptr::NonNull;
             let ptr = NonNull::new(self.raw).ok_or(HandleError::Unavailable)?;
             let handle = AndroidNdkWindowHandle::new(ptr);
+            // SAFETY: `self.raw` 是 `NativeWindow` 持有的有效 `ANativeWindow` 指针（已判空），
+            // 借用只在本次调用期间。
             Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(handle.into()) })
         }
     }
@@ -446,6 +448,7 @@ mod native {
     impl HasDisplayHandle for RawAndroidWindow {
         fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, HandleError> {
             use raw_window_handle::{AndroidDisplayHandle, RawDisplayHandle};
+            // SAFETY: Android 显示句柄不携带裸指针，借用仅在本次调用期间。
             Ok(unsafe {
                 raw_window_handle::DisplayHandle::borrow_raw(RawDisplayHandle::Android(
                     AndroidDisplayHandle::new(),
@@ -474,12 +477,16 @@ mod native {
     /// 绝不能静态链——否则 API 28 及以下设备 `dlopen` 即炸）。
     fn device_api_level() -> i32 {
         let name = c"android_get_device_api_level";
+        // SAFETY: `RTLD_DEFAULT` 与静态 NUL 结尾字符串 `name` 有效；`dlsym` 返回符号地址或空指针。
         let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
         if symbol.is_null() {
             return 26;
         }
         type GetLevel = unsafe extern "C" fn() -> std::os::raw::c_int;
+        // SAFETY: `symbol` 非空，是系统库导出的 `android_get_device_api_level` 函数地址，
+        // 签名 `unsafe extern "C" fn() -> c_int` 与符号 ABI 一致。
         let get_level: GetLevel = unsafe { std::mem::transmute(symbol) };
+        // SAFETY: 函数无参数，`get_level` 指向有效的系统 API 实现。
         unsafe { get_level() }
     }
 
@@ -489,12 +496,16 @@ mod native {
             return;
         }
         let name = c"ANativeWindow_setFrameRateWithChangeStrategy";
+        // SAFETY: `RTLD_DEFAULT` 与静态 NUL 结尾字符串 `name` 有效；`dlsym` 返回符号地址或空指针。
         let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
         if symbol.is_null() {
             return;
         }
         type SetRate = unsafe extern "C" fn(*mut ndk_sys::ANativeWindow, f32, i8, i8) -> i32;
+        // SAFETY: `symbol` 非空，是 `ANativeWindow_setFrameRateWithChangeStrategy` 的函数地址，
+        // 签名与 NDK 声明一致；`device_api_level() >= 30` 已保证该符号存在。
         let set_rate: SetRate = unsafe { std::mem::transmute(symbol) };
+        // SAFETY: `window.ptr()` 是有效 `ANativeWindow` 指针，其余参数为合法帧率与策略枚举值。
         let status = unsafe { set_rate(window.ptr().as_ptr(), 120.0, 0, 0) };
         if status == 0 {
             log::info!("已请 120Hz 刷新率");
@@ -1070,6 +1081,7 @@ impl HasWindowHandle for AndroidPlatformWindow {
 
 impl HasDisplayHandle for AndroidPlatformWindow {
     fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, HandleError> {
+        // SAFETY: Android 显示句柄不携带裸指针，借用仅在本次调用期间。
         Ok(unsafe {
             raw_window_handle::DisplayHandle::borrow_raw(
                 raw_window_handle::RawDisplayHandle::Android(

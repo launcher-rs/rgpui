@@ -45,6 +45,8 @@ pub fn import_dmabuf_texture(
     // 生产者仍持有原始 fd（DmaBufFrame 契约）。
     let owned = dup_fd(frame.fd)?;
 
+    // SAFETY: `owned` 是 `dup_fd` 复制出的独立 fd 所有权（hal 导入成功会接管、失败会关闭，
+    // 不影响生产者持有的原 fd）；格式、尺寸已校验非零并与 `plane` 描述一致。
     let hal_texture =
         unsafe { import_vulkan_hal(device, owned, frame, plane, format, width, height)? };
 
@@ -108,6 +110,7 @@ unsafe extern "C" {
 }
 
 unsafe fn libc_dup(fd: RawFd) -> RawFd {
+    // SAFETY: 调用方保证 `fd` 是有效且仍打开的 fd；`dup` 不消费原 fd，成功返回新 fd。
     unsafe { dup(fd) }
 }
 

@@ -256,9 +256,8 @@ impl WgpuRenderer {
             .map(|ctx| ctx.instance.clone())
             .unwrap_or_else(|| WgpuContext::instance(Box::new(window.clone())));
 
-        // Safety: The caller guarantees that the window handle is valid for the
-        // lifetime of this renderer. In practice, the RawWindow struct is created
-        // from the native window handles and the surface is dropped before the window.
+        // SAFETY: 调用方保证窗口句柄在本渲染器存活期间有效；实际使用中 `RawWindow`
+        // 由原生窗口句柄创建，且 surface 先于窗口释放。
         let surface = unsafe {
             instance
                 .create_surface_unsafe(target)
@@ -530,7 +529,9 @@ impl WgpuRenderer {
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let last_error_clone = Arc::clone(&last_error);
         device.on_uncaptured_error(Arc::new(move |error| {
-            let mut guard = last_error_clone.lock().unwrap();
+            let mut guard = last_error_clone
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             *guard = Some(error.to_string());
         }));
 
@@ -1087,7 +1088,11 @@ impl WgpuRenderer {
             return false;
         }
 
-        let last_error = self.last_error.lock().unwrap().take();
+        let last_error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         if let Some(error) = last_error {
             self.failed_frame_count += 1;
             log::error!(
@@ -1140,7 +1145,10 @@ impl WgpuRenderer {
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
-                *self.last_error.lock().unwrap() =
+                *self
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
                     Some("Surface texture validation error".to_string());
                 return false;
             }
@@ -1743,7 +1751,11 @@ impl WgpuRenderer {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     if std::time::Instant::now() >= deadline {
-                        let last_error = self.last_error.lock().unwrap().clone();
+                        let last_error = self
+                            .last_error
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .clone();
                         anyhow::bail!(
                             "等待回读超时（适配器 {:?} {:?}），GPU 错误: {last_error:?}",
                             self.adapter_info.name,
@@ -2050,6 +2062,7 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(quads) };
         self.draw_instances(
             data,
@@ -2069,6 +2082,7 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(quads) };
         self.draw_instances(
             data,
@@ -2114,6 +2128,7 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(shadows) };
         self.draw_instances(
             data,
@@ -2130,6 +2145,7 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(underlines) };
         self.draw_instances(
             data,
@@ -2151,6 +2167,7 @@ impl WgpuRenderer {
         let Some(tex_info) = self.atlas.get_texture_info(texture_id) else {
             return true;
         };
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(sprites) };
         self.draw_instances_with_texture(
             data,
@@ -2173,6 +2190,7 @@ impl WgpuRenderer {
         let Some(tex_info) = self.atlas.get_texture_info(texture_id) else {
             return true;
         };
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(sprites) };
         let resources = self.resources();
         let pipeline = resources
@@ -2201,6 +2219,7 @@ impl WgpuRenderer {
         let Some(tex_info) = self.atlas.get_texture_info(texture_id) else {
             return true;
         };
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(sprites) };
         self.draw_instances_with_texture(
             data,
@@ -2381,6 +2400,7 @@ impl WgpuRenderer {
             bounds: surface.bounds,
             content_mask: surface.content_mask.bounds,
         };
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(std::slice::from_ref(&instance)) };
         self.draw_instances_with_texture(
             data,
@@ -2392,7 +2412,13 @@ impl WgpuRenderer {
         )
     }
 
+    /// 将实例切片视为原始字节切片；调用方只把结果拷贝进 GPU 缓冲。
+    ///
+    /// # Safety
+    /// 调用方不得依赖返回字节中结构体填充字节的具体值。
     unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
+        // SAFETY: `instances` 是有效切片，`size_of_val` 给出的字节范围不超出其分配；
+        // 返回切片的生命周期与输入相同，且调用方只做内存拷贝。
         unsafe {
             std::slice::from_raw_parts(
                 instances.as_ptr() as *const u8,
@@ -2421,6 +2447,7 @@ impl WgpuRenderer {
         }
 
         let Some((paint_offset, paint_size)) = self
+            // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
             .write_to_instance_buffer(instance_offset, unsafe {
                 Self::instance_bytes(&paint_data)
             })
@@ -2428,6 +2455,7 @@ impl WgpuRenderer {
             return false;
         };
         let Some((curve_offset, curve_size)) = self
+            // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
             .write_to_instance_buffer(instance_offset, unsafe {
                 Self::instance_bytes(&curve_data)
             })
@@ -2435,6 +2463,7 @@ impl WgpuRenderer {
             return false;
         };
         let Some((tile_offset, tile_size)) = self
+            // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
             .write_to_instance_buffer(instance_offset, unsafe { Self::instance_bytes(&tile_data) })
         else {
             return false;
@@ -2670,6 +2699,8 @@ fn create_surface(
     instance: &wgpu::Instance,
     raw_window_handle: raw_window_handle::RawWindowHandle,
 ) -> anyhow::Result<wgpu::Surface<'static>> {
+    // SAFETY: `raw_window_handle` 由调用方传入并保证在 surface 生命周期内有效，
+    // 与 `create_surface_unsafe` 的前置条件一致。
     unsafe {
         instance
             .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {

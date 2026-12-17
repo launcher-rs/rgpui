@@ -3,7 +3,7 @@ use console::style;
 
 use crate::config::Config;
 
-/// `cargo rgpui run` — adb install + start + logcat
+/// `rgpui android run` — adb install + start + logcat
 pub fn run(release: bool, cfg: &Config) -> Result<()> {
     let package_name = crate::install::package_name(cfg, release)?;
     // 自定义 Activity（含 InputConnection；见 RgpuiInputActivity）。

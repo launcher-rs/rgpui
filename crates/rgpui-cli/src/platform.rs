@@ -50,8 +50,29 @@ pub struct BuildOpts {
     pub target: Option<String>,
     /// 指定 bin（桌面平台多 bin 时用）。
     pub bin: Option<String>,
+    /// 指定 cargo 包（工作区多包 / 运行 rgpui-tui 示例时用）。
+    pub package: Option<String>,
+    /// 指定 cargo 示例名（`cargo run --example`）。
+    pub example: Option<String>,
     /// 是否跳过 strip（仅 Android 有意义）。
     pub no_strip: bool,
+    /// TUI 专用运行选项（其它平台忽略）。
+    pub tui: TuiOpts,
+}
+
+/// TUI 平台运行选项（`rgpui tui run` / `rgpui tui example` 专用）。
+#[derive(Clone, Debug, Default)]
+pub struct TuiOpts {
+    /// 强制输出模式（对应 `RGPUI_TUI_MODE`）。
+    pub mode: Option<String>,
+    /// 字符格物理像素 `WxH`（对应 `RGPUI_TUI_CELL`）。
+    pub cell: Option<String>,
+    /// 进入备用屏（对应 `RGPUI_TUI_ALTERNATE=1`）。
+    pub alternate: bool,
+    /// 指定 TTF 字体（对应 `RGPUI_TUI_FONT`）。
+    pub font: Option<String>,
+    /// 指定毫秒后自动退出（对应 `RGPUI_TUI_AUTO_QUIT_MS`，验收用）。
+    pub auto_quit_ms: Option<u64>,
 }
 
 /// 平台能力：CLI 用它生成子命令并分发。

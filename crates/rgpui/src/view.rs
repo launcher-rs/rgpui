@@ -221,6 +221,8 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
             return None;
         }
         let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `VirtualQuery` 接受任意地址查询，不要求地址已映射；`info` 是有效栈变量，
+        // 缓冲区大小与 `MEMORY_BASIC_INFORMATION` 一致；失败时返回 0。
         let written = unsafe {
             VirtualQuery(
                 Some(addr as *const c_void),
@@ -231,17 +233,20 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
         (written != 0).then_some(info)
     }
 
+    // SAFETY: 仅在热重载已连接、跳转表已由 subsecond 安装后调用；返回值已判空。
     let Some(table) = (unsafe { subsecond::get_jump_table() }) else {
         return 0;
     };
 
     // 宿主镜像基址：`aslr_reference` 是本进程 `main` 的地址。
+    // SAFETY: `aslr_reference` 是本进程 `main` 的地址，作为查询地址合法（`query` 自身也做下限检查）。
     let host_base =
         unsafe { query(table.aslr_reference as usize) }.map(|info| info.AllocationBase as usize);
 
     // 补丁 dylib 基址：在 map 的「新地址」里投票，取不属于宿主镜像的那个分配基址。
     let mut votes: HashMap<usize, usize> = HashMap::new();
     for value in table.map.values() {
+        // SAFETY: 跳转表里的地址来自 devserver 校验过的补丁映射；`query` 对任意地址安全。
         let Some(info) = (unsafe { query(*value as usize) }) else {
             continue;
         };
@@ -256,6 +261,8 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
 
     // PE 解析：定位 `.text` 节。
     let mut text = (0usize, 0usize);
+    // SAFETY: `base` 来自 `VirtualQuery` 报告的已映射模块分配基址，按 PE 头布局读取
+    // DOS 头、NT 头与节表；读取范围都在该模块已提交的映像内（PE 解析前已确认是模块基址）。
     unsafe {
         let dos = base as *const u8;
         let pe_off = *(dos.add(0x3c) as *const u32) as usize;
@@ -278,6 +285,8 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
         eprintln!("[rgpui-hot] 未找到补丁 dylib 的 .text 节");
         return 0;
     }
+    // SAFETY: `text_start` / `text_size` 来自 PE 节表，指向已加载模块内 `.text` 节；
+    // `text_size >= 16` 已检查，该区间在调用期间保持映射且不再被改写（仅本函数原地打补丁）。
     let code = unsafe { std::slice::from_raw_parts(text_start as *const u8, text_size) };
 
     // 扫 `mov eax,<frame>`（b8 + imm32）+ `call rel32`，且 call 目标是
@@ -301,7 +310,8 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
                 code[index + 9],
             ]) as isize;
             let slot = index as isize + 10 + rel;
-            if slot > 0 && (slot as usize) + 12 <= code.len() {
+            // 改写需要 16 字节（6 字节跳转 + 2 字节填充 + 8 字节数据槽），必须完整落在节内。
+            if slot > 0 && (slot as usize) + 16 <= code.len() {
                 let slot = slot as usize;
                 if code[slot] == 0x48
                     && code[slot + 1] == 0xb8
@@ -330,6 +340,8 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
     }
 
     let mut old_protect = PAGE_PROTECTION_FLAGS(0);
+    // SAFETY: `text_start` / `text_size` 是已映射的 `.text` 节范围，`old_protect` 是有效栈变量；
+    // 调用期间映像保持加载，返回的旧保护属性用于结尾恢复。
     let writable = unsafe {
         VirtualProtect(
             text_start as *const c_void,
@@ -355,6 +367,8 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
         let mut bytes = [0u8; 16];
         bytes[..6].copy_from_slice(&[0xff, 0x25, 0x02, 0x00, 0x00, 0x00]);
         bytes[8..].copy_from_slice(&imm.to_le_bytes());
+        // SAFETY: 前面已把 `.text` 设为可读写执行；`slot + 16 <= code.len()` 已检查，
+        // 目标范围落在 `.text` 节内，`bytes` 与目标不重叠。
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
@@ -365,6 +379,8 @@ pub(crate) fn repair_stack_probe_thunks() -> usize {
         patched += 1;
     }
     let mut ignored = PAGE_PROTECTION_FLAGS(0);
+    // SAFETY: `text_start` / `text_size` 仍指向同一已映射节区，`old_protect` 来自前一次成功调用；
+    // 这里恢复原保护属性，返回值可忽略。
     let _ = unsafe {
         VirtualProtect(
             text_start as *const c_void,

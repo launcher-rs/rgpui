@@ -86,7 +86,7 @@ pub mod theme;
 /// 组件文本类型 - 轻量文本封装，供组件库使用
 pub mod component_text;
 /// 重导出命令注册表类型（核心 API）
-pub use commands::{CommandDescriptor, CommandRegistry};
+pub use commands::{CommandDescriptor, CommandRegistry, RemoteExposure};
 /// 重导出组件文本类型
 pub use component_text::{ComponentText, ComponentTextViewStyle};
 

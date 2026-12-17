@@ -137,6 +137,7 @@ impl HasWindowHandle for IosPlatformWindow {
 
 impl HasDisplayHandle for IosPlatformWindow {
     fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, HandleError> {
+        // SAFETY: UIKit 显示句柄不携带裸指针，借用仅在本次调用期间。
         Ok(unsafe {
             raw_window_handle::DisplayHandle::borrow_raw(RawDisplayHandle::UiKit(
                 raw_window_handle::UiKitDisplayHandle::new(),

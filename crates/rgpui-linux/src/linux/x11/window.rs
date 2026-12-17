@@ -507,6 +507,7 @@ impl rwh::HasWindowHandle for RawWindow {
         };
         let mut handle = rwh::XcbWindowHandle::new(non_zero);
         handle.visual_id = NonZeroU32::new(self.visual_id);
+        // SAFETY: `window_id` 来自 `RawWindow` 持有的 X11 窗口，借用只在本次调用期间。
         Ok(unsafe { rwh::WindowHandle::borrow_raw(handle.into()) })
     }
 }
@@ -517,6 +518,7 @@ impl rwh::HasDisplayHandle for RawWindow {
             return Err(rwh::HandleError::Unavailable);
         };
         let handle = rwh::XcbDisplayHandle::new(Some(non_zero), self.screen_id as i32);
+        // SAFETY: `connection` 指针来自 `RawWindow` 持有的有效 XCB 连接，借用只在本次调用期间。
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(handle.into()) })
     }
 }
@@ -527,6 +529,7 @@ impl rwh::HasWindowHandle for X11Window {
             return Err(rwh::HandleError::Unavailable);
         };
         let handle = rwh::XcbWindowHandle::new(non_zero);
+        // SAFETY: `x_window` 是 `X11Window` 持有的有效 X11 窗口 id，借用只在本次调用期间。
         Ok(unsafe { rwh::WindowHandle::borrow_raw(handle.into()) })
     }
 }
@@ -544,6 +547,7 @@ impl rwh::HasDisplayHandle for X11Window {
             u64::from(state.display.id()) as i32
         };
         let handle = rwh::XcbDisplayHandle::new(Some(non_zero), screen_id);
+        // SAFETY: `xcb` 由 `self.0` 以 `Rc` 持有，连接在 `&self` 借用期间有效。
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(handle.into()) })
     }
 }

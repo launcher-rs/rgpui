@@ -175,6 +175,20 @@ impl PlatformViewRegistry {
         })
     }
 
+    /// 取工厂表锁；持锁线程 panic 后沿用内部数据，避免连锁崩溃。
+    fn lock_factories(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, Box<dyn PlatformViewFactory>>> {
+        self.factories
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// 取视图排布表锁；持锁线程 panic 后沿用内部数据，避免连锁崩溃。
+    fn lock_views(&self) -> std::sync::MutexGuard<'_, HashMap<PlatformViewId, PlatformViewBounds>> {
+        self.views.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     /// 注册类型工厂（同名覆盖）。
     pub fn register(&self, view_type: &str, factory: Box<dyn PlatformViewFactory>) {
         log::info!("PlatformView 注册类型：{view_type}");
@@ -186,17 +200,17 @@ impl PlatformViewRegistry {
 
     /// 注销类型工厂。
     pub fn unregister(&self, view_type: &str) {
-        self.factories.lock().unwrap().remove(view_type);
+        self.lock_factories().remove(view_type);
     }
 
     /// 是否有该类型工厂。
     pub fn has_factory(&self, view_type: &str) -> bool {
-        self.factories.lock().unwrap().contains_key(view_type)
+        self.lock_factories().contains_key(view_type)
     }
 
     /// 列出已注册类型。
     pub fn registered_types(&self) -> Vec<String> {
-        self.factories.lock().unwrap().keys().cloned().collect()
+        self.lock_factories().keys().cloned().collect()
     }
 
     /// 建视图（失败回错误串；`NativeActivity` 下触摸先经 `hit_test` 分流）。
@@ -205,40 +219,38 @@ impl PlatformViewRegistry {
         view_type: &str,
         params: PlatformViewParams,
     ) -> Result<PlatformViewHandle, String> {
-        let factories = self.factories.lock().unwrap();
+        let factories = self.lock_factories();
         let factory = factories
             .get(view_type)
             .ok_or_else(|| format!("未注册视图类型：{view_type}"))?;
         let view = factory.create(&params)?;
         let id = view.id();
-        self.views.lock().unwrap().insert(id, params.bounds);
+        self.lock_views().insert(id, params.bounds);
         Ok(PlatformViewHandle::new(view))
     }
 
     /// 更新跟踪排布（位置尺寸变时调）。
     pub fn update_view_bounds(&self, id: PlatformViewId, bounds: PlatformViewBounds) {
-        if let Some(entry) = self.views.lock().unwrap().get_mut(&id) {
+        if let Some(entry) = self.lock_views().get_mut(&id) {
             *entry = bounds;
         }
     }
 
     /// 移出跟踪（销毁时调）。
     pub fn remove_view(&self, id: PlatformViewId) {
-        self.views.lock().unwrap().remove(&id);
+        self.lock_views().remove(&id);
     }
 
     /// 点是否落在任一存活视图内（逻辑像素，相对窗口原点）。
     pub fn hit_test(&self, x: f32, y: f32) -> bool {
-        self.views
-            .lock()
-            .unwrap()
+        self.lock_views()
             .values()
             .any(|bounds| bounds.contains(x, y))
     }
 
     /// 存活视图数（零即跳过命中测试）。
     pub fn active_view_count(&self) -> usize {
-        self.views.lock().unwrap().len()
+        self.lock_views().len()
     }
 }
 

@@ -6,6 +6,7 @@ mod android;
 mod ios;
 mod linux;
 mod macos;
+mod tui;
 mod windows;
 
 use crate::platform::Platform;
@@ -22,5 +23,6 @@ pub fn registry() -> Vec<Box<dyn Platform>> {
         Box::new(windows::Windows),
         Box::new(linux::Linux),
         Box::new(macos::Macos),
+        Box::new(tui::Tui),
     ]
 }

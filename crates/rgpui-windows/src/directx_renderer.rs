@@ -737,13 +737,13 @@ impl BatchRenderer<'_> {
                 else {
                     continue;
                 };
+                let Some(yuv_to_rgb_buffer) = self.globals.yuv_to_rgb_buffer.as_ref() else {
+                    log::warn!("skip YUV surface: yuv_to_rgb_buffer 未创建");
+                    continue;
+                };
                 let sprite = self.surface_sprite(surface, frame.size);
                 let params: YuvToRgbParams = frame.color_space.to_rgb().into();
-                update_buffer(
-                    self.context,
-                    self.globals.yuv_to_rgb_buffer.as_ref().unwrap(),
-                    slice::from_ref(&params),
-                )?;
+                update_buffer(self.context, yuv_to_rgb_buffer, slice::from_ref(&params))?;
                 self.pipelines.surface_yuv.update_buffer(
                     self.device,
                     self.context,
@@ -818,8 +818,12 @@ impl DirectXRenderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
-                .context("Creating DirectComposition")?;
+            let dxgi_device = devices
+                .dxgi_device
+                .as_ref()
+                .context("DirectComposition 需要 DXGI 设备")?;
+            let composition =
+                DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
             composition
                 .set_swap_chain(&resources.swap_chain)
                 .context("Setting swap chain for DirectComposition")?;
@@ -977,8 +981,11 @@ impl DirectXRenderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition =
-                DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
+            let dxgi_device = devices
+                .dxgi_device
+                .as_ref()
+                .context("DirectComposition 需要 DXGI 设备")?;
+            let composition = DirectComposition::new(dxgi_device, self.hwnd)?;
             composition.set_swap_chain(&resources.swap_chain)?;
             Some(composition)
         };
@@ -2314,12 +2321,35 @@ pub(crate) mod shader_resources {
 
     #[cfg(debug_assertions)]
     use windows::{
-        Win32::Graphics::Direct3D::{
-            Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompileFromFile},
-            ID3DBlob,
+        Win32::Graphics::{
+            Direct3D::{
+                Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION},
+                ID3DBlob,
+            },
+            Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
         },
-        core::{HSTRING, PCSTR},
+        core::Interface,
     };
+
+    // 直接绑定 `d3dcompiler_47.dll` 的 `D3DCompileFromFile`。
+    //
+    // windows-rs 的包装函数要求 `&ID3DInclude`，而标准 include handler 是哨兵地址 1，
+    // 无法构造合法引用；这里按原始 ABI 传指针，避免为哨兵值创建非法引用（UB）。
+    #[cfg(debug_assertions)]
+    #[link(name = "d3dcompiler_47", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn D3DCompileFromFile(
+            pszfilename: *const u16,
+            pdefines: *const core::ffi::c_void,
+            pinclude: *mut core::ffi::c_void,
+            pentrypoint: *const u8,
+            ptarget: *const u8,
+            flags1: u32,
+            flags2: u32,
+            ppcode: *mut *mut core::ffi::c_void,
+            pperrormsgs: *mut *mut core::ffi::c_void,
+        ) -> i32;
+    }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum ShaderModule {
@@ -2422,10 +2452,6 @@ pub(crate) mod shader_resources {
     #[cfg(debug_assertions)]
     pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
         unsafe {
-            use windows::Win32::Graphics::{
-                Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
-            };
-
             let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
                 "color_text_raster.hlsl"
             } else {
@@ -2445,44 +2471,45 @@ pub(crate) mod shader_resources {
                 ShaderTarget::Fragment => "ps_4_1\0",
             };
 
-            let mut compile_blob = None;
-            let mut error_blob = None;
+            let mut compile_blob: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut error_blob: *mut core::ffi::c_void = std::ptr::null_mut();
             let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join(&format!("src/{}", shader_name))
                 .canonicalize()?;
+            let wide_path: Vec<u16> = shader_path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
 
-            let entry_point = PCSTR::from_raw(entry.as_ptr());
-            let target_cstr = PCSTR::from_raw(target.as_ptr());
-
-            // D3D_COMPILE_STANDARD_FILE_INCLUDE 是 windows-rs 中的 usize 常量（哨兵值 (usize)-1），
-            // 需要 transmute 为 ID3DInclude 后取引用，作为 D3DCompileFromFile 的 include handler。
-            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
-                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
-            );
-
+            // 标准 include handler 是哨兵地址 1（`D3D_COMPILE_STANDARD_FILE_INCLUDE`）。
             let ret = D3DCompileFromFile(
-                &HSTRING::from(shader_path.to_str().unwrap()),
-                None,
-                include_handler,
-                entry_point,
-                target_cstr,
+                wide_path.as_ptr(),
+                std::ptr::null(),
+                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize as *mut core::ffi::c_void,
+                entry.as_ptr(),
+                target.as_ptr(),
                 D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION,
                 0,
                 &mut compile_blob,
-                Some(&mut error_blob),
+                &mut error_blob,
             );
-            if ret.is_err() {
-                let Some(error_blob) = error_blob else {
-                    return Err(anyhow::anyhow!("{ret:?}"));
-                };
-
-                let error_string =
+            if ret < 0 {
+                let message = if error_blob.is_null() {
+                    format!("D3DCompileFromFile failed: 0x{ret:08x}")
+                } else {
+                    let error_blob = ID3DBlob::from_raw(error_blob);
                     std::ffi::CStr::from_ptr(error_blob.GetBufferPointer() as *const i8)
-                        .to_string_lossy();
-                log::error!("Shader compile error: {}", error_string);
-                return Err(anyhow::anyhow!("Compile error: {}", error_string));
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                log::error!("Shader compile error: {message}");
+                return Err(anyhow::anyhow!("Compile error: {message}"));
             }
-            Ok(compile_blob.unwrap())
+            if compile_blob.is_null() {
+                anyhow::bail!("D3DCompileFromFile succeeded but returned a null blob");
+            }
+            Ok(ID3DBlob::from_raw(compile_blob))
         }
     }
 

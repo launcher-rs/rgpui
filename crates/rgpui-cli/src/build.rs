@@ -5,7 +5,7 @@ use std::process::Command;
 
 use crate::config::Config;
 
-/// `cargo rgpui build` — cargo ndk → llvm-strip → gradlew assembleDebug
+/// `rgpui android build` — cargo ndk → llvm-strip → gradlew assembleDebug
 pub fn run(release: bool, cfg: &Config) -> Result<()> {
     // 找到项目名（当前目录的 Cargo.toml 中的 name）
     let manifest = std::fs::read_to_string("Cargo.toml")

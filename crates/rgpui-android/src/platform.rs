@@ -656,6 +656,8 @@ impl Platform for AndroidPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         // trait 给的回调非 Send；Android 下恒主线程调，转 Send 安全（实践）。
+        // SAFETY: `on_finish_launching` 是 `'static` 的 `Box<dyn FnOnce()>`；Android 下该回调
+        // 只在主线程调用，这里按仓库约定擦除为 `Send`，实际不会跨线程移动（仅包装类型标记变化）。
         let send_callback: Box<dyn FnOnce() + Send> =
             unsafe { std::mem::transmute(on_finish_launching) };
         #[cfg(target_os = "android")]

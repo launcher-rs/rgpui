@@ -158,6 +158,8 @@ impl CpuClock {
             };
             use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
+            // SAFETY: `GetCurrentProcess` 返回当前进程伪句柄（无需关闭）；各结构体均为
+            // 栈上有效内存且 `cb` 已按结构体大小设置；Win32 调用失败通过 `.ok()?` 返回 None。
             unsafe {
                 let process = GetCurrentProcess();
                 let mut creation = FILETIME::default();

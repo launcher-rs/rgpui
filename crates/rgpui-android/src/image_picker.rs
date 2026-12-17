@@ -49,6 +49,8 @@ fn pick_images(options: ImagePickOptions) -> std::result::Result<Option<Vec<Pick
             if result.is_null() {
                 return Ok(None);
             }
+            // SAFETY: `result` 是刚由 Java 方法返回且已判非空的局部引用，类型与
+            // `JObjectArray<JObject>` 一致；`from_raw` 不接管所有权，使用期间 `env` 有效。
             let array = unsafe { JObjectArray::<JObject>::from_raw(env, result.as_raw()) };
             let len = array.len(env).map_err(|error| error.to_string())?;
             let mut out = Vec::with_capacity(len);

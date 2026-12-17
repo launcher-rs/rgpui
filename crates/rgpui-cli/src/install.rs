@@ -3,11 +3,11 @@ use console::style;
 
 use crate::config::Config;
 
-/// `cargo rgpui install` — adb install
+/// `rgpui android install` — adb install
 pub fn run(release: bool) -> Result<()> {
     let apk = apk_path(release);
     if !std::path::Path::new(&apk).exists() {
-        anyhow::bail!("APK 不存在: {}，请先运行 cargo rgpui build", apk);
+        anyhow::bail!("APK 不存在: {}，请先运行 rgpui android build", apk);
     }
 
     println!("{} 安装 APK 到设备...", style("📱").cyan());

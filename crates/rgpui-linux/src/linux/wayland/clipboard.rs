@@ -83,6 +83,8 @@ impl<T: ReceiveData> DataOffer<T> {
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
         let pipe = Pipe::new().unwrap();
+        // SAFETY: `pipe.write` 在本次调用期间仍打开且存活，借用不会越过调用；
+        // `receive_data` 只用该 fd 发送文件描述符，不接管所有权。
         self.inner.receive_data(mime_type.to_string(), unsafe {
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
         });
@@ -303,6 +305,8 @@ impl Clipboard {
                     calloop::Mode::Level,
                 ),
                 move |_, file, _| {
+                    // SAFETY: calloop 回调传入的 `&mut File` 在本次回调期间有效且独占，
+                    // `get_mut` 只在回调作用域内借用。
                     let file = unsafe { file.get_mut() };
                     loop {
                         match file.write(&bytes[written..]) {

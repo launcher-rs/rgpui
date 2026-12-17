@@ -237,7 +237,9 @@ mod tests {
         let extra = 32 * std::mem::size_of::<usize>();
         let mut buf = vec![0u8; std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + extra];
         // SAFETY: buf 已分配且长度按 JOBOBJECT_BASIC_PROCESS_ID_LIST + 额外槽位计算，
-        // QueryInformationJobObject 按该长度写入，不会越界。
+        // SAFETY: `buf` 按 `JOBOBJECT_BASIC_PROCESS_ID_LIST` 头部加 32 项预留，
+        // 长度参数与 `buf.len()` 一致，`QueryInformationJobObject` 按该长度写入不会越界；
+        // `job.as_handle()` 是有效的作业对象句柄。
         unsafe {
             QueryInformationJobObject(
                 Some(job.as_handle()),
@@ -248,11 +250,9 @@ mod tests {
             )
         }
         .context("QueryInformationJobObject 失败")?;
-        // SAFETY: 上一步成功返回，buf 头部已按 JOBOBJECT_BASIC_PROCESS_ID_LIST
-        // 布局填充。ProcessIdList 在 windows crate 里声明为 [usize; 1] 的柔性数组，
-        // 实际元素逐个紧跟其后，故从该字段偏移处按原始指针读取
-        // NumberOfProcessIdsInList 个 usize——不能直接切 ProcessIdList 字段
-        // （长度只有 1，多进程时会越界）。系统写入的项数不超过预留的 32 项。
+        // SAFETY: 上一步成功返回，buf 头部已按 JOBOBJECT_BASIC_PROCESS_ID_LIST 布局填充；
+        // ProcessIdList 声明为 [usize; 1] 的柔性数组，实际元素紧跟其后，从该字段偏移按原始指针
+        // 读取 NumberOfProcessIdsInList 个 usize 不越界（系统写入项数不超过预留的 32 项）。
         let count = unsafe {
             (*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()).NumberOfProcessIdsInList
                 as usize

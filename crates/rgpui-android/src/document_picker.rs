@@ -55,6 +55,8 @@ fn pick_files(multiple: bool) -> std::result::Result<Option<Vec<rgpui::PickedPat
         if result.is_null() {
             return Ok(None);
         }
+        // SAFETY: `result` 是刚由 Java 方法返回且已判非空的局部引用，类型与
+        // `JObjectArray<JObject>` 一致；`from_raw` 不接管所有权，使用期间 `env` 有效。
         let array = unsafe { JObjectArray::<JObject>::from_raw(env, result.as_raw()) };
         let len = array.len(env).map_err(|error| error.to_string())?;
         let mut paths = Vec::with_capacity(len);
@@ -93,6 +95,8 @@ fn pick_directory() -> std::result::Result<Option<Vec<rgpui::PickedPath>>, Strin
         if result.is_null() {
             return Ok(None);
         }
+        // SAFETY: `result` 是刚由 Java 方法返回且已判非空的局部引用，类型与
+        // `JObjectArray<JObject>` 一致；`from_raw` 不接管所有权，使用期间 `env` 有效。
         let array = unsafe { JObjectArray::<JObject>::from_raw(env, result.as_raw()) };
         let len = array.len(env).map_err(|error| error.to_string())?;
         let mut paths = Vec::with_capacity(len);
@@ -442,6 +446,8 @@ fn list_content_uri_children(uri: &str) -> std::result::Result<Vec<DirectoryEntr
         if result.is_null() {
             return Ok(Vec::new());
         }
+        // SAFETY: `result` 是刚由 Java 方法返回且已判非空的局部引用，类型与
+        // `JObjectArray<JObject>` 一致；`from_raw` 不接管所有权，使用期间 `env` 有效。
         let array = unsafe { JObjectArray::<JObject>::from_raw(env, result.as_raw()) };
         let len = array.len(env).map_err(|e| e.to_string())?;
         let mut entries = Vec::with_capacity(len);
@@ -513,6 +519,8 @@ fn read_content_uri(uri: &str) -> std::result::Result<Vec<u8>, String> {
         if result.is_null() {
             return Ok(Vec::new());
         }
+        // SAFETY: `result` 是 `readUriBytes` 返回且已判非空的 `byte[]` 局部引用；
+        // `from_raw` 不接管所有权，使用期间 `env` 有效。
         let array = unsafe { jni::objects::JByteArray::from_raw(env, result.as_raw()) };
         env.convert_byte_array(&array).map_err(|e| e.to_string())
     })
@@ -551,6 +559,8 @@ fn write_content_uri(uri: &str, contents: &[u8]) -> std::result::Result<(), Stri
         let bytes = env
             .byte_array_from_slice(contents)
             .map_err(|e| e.to_string())?;
+        // SAFETY: `bytes` 是刚创建的 `byte[]` 局部引用；`from_raw` 不接管所有权，
+        // 调用期间 `env` 有效。
         let bytes_obj = unsafe { jni::objects::JObject::from_raw(env, bytes.as_raw()) };
         env.call_static_method(
             &class,

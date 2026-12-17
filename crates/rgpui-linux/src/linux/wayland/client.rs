@@ -156,24 +156,32 @@ pub struct Globals {
 }
 
 impl Globals {
+    /// 绑定必需的 Wayland 全局协议；合成器缺少核心协议时返回错误而不是 panic。
     fn new(
         globals: GlobalList,
         executor: ForegroundExecutor,
         qh: QueueHandle<WaylandClientStatePtr>,
         seat: wl_seat::WlSeat,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let dialog_v = XdgWmDialogV1::interface().version;
-        Globals {
+        let compositor = globals
+            .bind(
+                &qh,
+                wl_surface::REQ_SET_BUFFER_SCALE_SINCE
+                    ..=wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE,
+                (),
+            )
+            .map_err(|_| anyhow::anyhow!("合成器没有提供兼容版本的 wl_compositor"))?;
+        let shm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|_| anyhow::anyhow!("合成器没有提供 wl_shm"))?;
+        let wm_base = globals
+            .bind(&qh, 1..=5, ())
+            .map_err(|_| anyhow::anyhow!("合成器没有提供 xdg_wm_base"))?;
+        Ok(Globals {
             activation: globals.bind(&qh, 1..=1, ()).ok(),
             keyboard_shortcuts_inhibit_manager: globals.bind(&qh, 1..=1, ()).ok(),
-            compositor: globals
-                .bind(
-                    &qh,
-                    wl_surface::REQ_SET_BUFFER_SCALE_SINCE
-                        ..=wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE,
-                    (),
-                )
-                .unwrap(),
+            compositor,
             cursor_shape_manager: globals.bind(&qh, 1..=1, ()).ok(),
             data_device_manager: globals
                 .bind(
@@ -183,9 +191,9 @@ impl Globals {
                 )
                 .ok(),
             primary_selection_manager: globals.bind(&qh, 1..=1, ()).ok(),
-            shm: globals.bind(&qh, 1..=1, ()).unwrap(),
+            shm,
             seat,
-            wm_base: globals.bind(&qh, 1..=5, ()).unwrap(),
+            wm_base,
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -197,7 +205,7 @@ impl Globals {
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
             qh,
-        }
+        })
     }
 }
 
@@ -754,7 +762,7 @@ impl WaylandClient {
             common.foreground_executor.clone(),
             qh.clone(),
             seat.clone(),
-        );
+        )?;
 
         let data_device = globals
             .data_device_manager
@@ -1794,6 +1802,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     return;
                 }
                 let xkb_context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+                // SAFETY: `fd` 是 wl_keyboard keymap 事件移交的独占 fd，`size` 是该 keymap
+                // 文本长度，`format` 已校验为 XkbV1；xkbcommon 读取并接管该 fd 的所有权。
                 let keymap = unsafe {
                     xkb::Keymap::new_from_fd(
                         &xkb_context,
@@ -2634,6 +2644,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     data_offer.set_actions(ACTIONS, ACTIONS);
 
                     let pipe = Pipe::new().unwrap();
+                    // SAFETY: `pipe.write` 在本次调用期间仍打开且存活，借用不会越过调用；
+                    // `receive` 只用该 fd 发送文件描述符，不接管所有权。
                     data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
                         BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
                     });

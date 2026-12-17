@@ -62,8 +62,8 @@ struct RawWindow {
     display: *mut c_void,
 }
 
-// 安全性：RawWindow 中的原始指针指向窗口生命周期内有效的 Wayland 表面/显示
-// 这些仅用于传递给 wgpu，后者需要 Send+Sync 来创建表面
+// SAFETY: RawWindow 中的原始指针指向窗口生命周期内有效的 Wayland 表面/显示，
+// 这些仅用于传递给 wgpu（后者需要 Send+Sync 来创建表面）。
 unsafe impl Send for RawWindow {}
 unsafe impl Sync for RawWindow {}
 
@@ -71,6 +71,7 @@ impl rwh::HasWindowHandle for RawWindow {
     fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
         let window = NonNull::new(self.window).unwrap();
         let handle = rwh::WaylandWindowHandle::new(window);
+        // SAFETY: 指针指向 RawWindow 持有的有效 Wayland 表面，借用只在本次调用期间。
         Ok(unsafe { rwh::WindowHandle::borrow_raw(handle.into()) })
     }
 }
@@ -78,6 +79,7 @@ impl rwh::HasDisplayHandle for RawWindow {
     fn display_handle(&self) -> Result<rwh::DisplayHandle<'_>, rwh::HandleError> {
         let display = NonNull::new(self.display).unwrap();
         let handle = rwh::WaylandDisplayHandle::new(display);
+        // SAFETY: 指针指向 RawWindow 持有的有效 Wayland 显示对象，借用只在本次调用期间。
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(handle.into()) })
     }
 }
@@ -1652,6 +1654,7 @@ impl rwh::HasWindowHandle for WaylandWindow {
         let c_ptr = NonNull::new(surface).ok_or(rwh::HandleError::Unavailable)?;
         let handle = rwh::WaylandWindowHandle::new(c_ptr);
         let raw_handle = rwh::RawWindowHandle::Wayland(handle);
+        // SAFETY: `c_ptr` 来自 `self` 持有的 Wayland surface，在 `&self` 借用期间有效。
         Ok(unsafe { rwh::WindowHandle::borrow_raw(raw_handle) })
     }
 }
@@ -1669,6 +1672,7 @@ impl rwh::HasDisplayHandle for WaylandWindow {
         let c_ptr = NonNull::new(display).ok_or(rwh::HandleError::Unavailable)?;
         let handle = rwh::WaylandDisplayHandle::new(c_ptr);
         let raw_handle = rwh::RawDisplayHandle::Wayland(handle);
+        // SAFETY: `display` 由升级成功的 backend 持有，在 `&self` 借用期间有效。
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(raw_handle) })
     }
 }

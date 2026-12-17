@@ -566,6 +566,7 @@ impl raw_window_handle::HasWindowHandle for WebWindow {
         let canvas_ref: &JsValue = self.inner.canvas.as_ref();
         let obj = std::ptr::NonNull::from(canvas_ref).cast::<std::ffi::c_void>();
         let handle = raw_window_handle::WebCanvasWindowHandle::new(obj);
+        // SAFETY: `obj` 指向 `self` 持有的 canvas JsValue，在 `&self` 借用期间有效。
         Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(handle.into()) })
     }
 }

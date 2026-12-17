@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 /// rgpui 依赖仓库地址默认值。
 pub const DEFAULT_GIT: &str = "https://github.com/launcher-rs/rgpui.git";
-/// rgpui 依赖分支默认值（1.4.0 开发期；发布后应改为 main）。
-pub const DEFAULT_BRANCH: &str = "feat/1.4.0";
+/// rgpui 依赖分支默认值（1.9.0 开发期；发布后应改为 main）。
+pub const DEFAULT_BRANCH: &str = "feat/1.9.0";
 /// 包名前缀默认值。
 pub const DEFAULT_PACKAGE_PREFIX: &str = "com.example.";
 
@@ -278,7 +278,7 @@ pub fn load(dir: &Path) -> Result<(Config, Vec<(&'static str, bool)>)> {
 /// 全 None 的 Config（后者会产出空表，对用户无参考价值）。
 pub fn default_config_toml() -> String {
     format!(
-        r##"# rgpui CLI 项目配置（`cargo rgpui config init` 生成）
+        r##"# rgpui CLI 项目配置（`rgpui config init` 生成）
 # 优先级：CLI 参数 > 本文件 > 全局 ~/.config/rgpui/config.toml > 内置默认
 
 [project]

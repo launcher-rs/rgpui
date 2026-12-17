@@ -543,6 +543,8 @@ impl Scheduler for TestScheduler {
             thread: self.thread.clone(),
             state: self.state.clone(),
         });
+        // SAFETY: 裸指针来自 `Box::into_raw`，`WAKER_VTABLE` 的 clone/wake/drop 实现
+        // 与 `TracingWaker` 布局匹配，所有权交给 `Waker`，`drop_raw` 会重建 `Box` 释放。
         let waker = unsafe { Waker::new(Box::into_raw(waker) as *const (), &WAKER_VTABLE) };
         let max_ticks = if timeout.is_some() {
             self.rng
@@ -814,6 +816,8 @@ impl TracingWaker {
 
     fn clone_raw(waker: *const ()) -> RawWaker {
         let waker = waker as *const TracingWaker;
+        // SAFETY: `waker` 由 `Waker::new` 传入，指向仍存活的 `TracingWaker`；
+        // 本函数只借用并克隆它，不接管所有权。
         let waker = unsafe { &*waker };
         RawWaker::new(
             Box::into_raw(Box::new(waker.clone())) as *const (),
@@ -822,17 +826,22 @@ impl TracingWaker {
     }
 
     fn wake_raw(waker: *const ()) {
+        // SAFETY: `wake_raw` 按 RawWaker 契约消费传入指针，对应 `Box::into_raw` 的所有权，
+        // 重建 `Box` 后在本函数末尾释放。
         let waker = unsafe { Box::from_raw(waker as *mut TracingWaker) };
         waker.wake();
     }
 
     fn wake_by_ref_raw(waker: *const ()) {
         let waker = waker as *const TracingWaker;
+        // SAFETY: 与 `clone_raw` 相同，指针指向存活的 `TracingWaker`，只借用不接管所有权。
         let waker = unsafe { &*waker };
         waker.wake_by_ref();
     }
 
     fn drop_raw(waker: *const ()) {
+        // SAFETY: `drop_raw` 按 RawWaker 契约接管传入指针的所有权，对应 `Box::into_raw`；
+        // 重建 `Box` 后在此析构释放。
         let waker = unsafe { Box::from_raw(waker as *mut TracingWaker) };
         drop(waker);
     }

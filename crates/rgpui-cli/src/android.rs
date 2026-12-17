@@ -11,7 +11,7 @@ use crate::new::{
     settings_gradle, template_android_dir, write_file,
 };
 
-/// `cargo rgpui android init` - 给已有项目补齐 Android 目标目录。
+/// `rgpui android init` - 给已有项目补齐 Android 目标目录。
 pub fn init(cfg: &Config, force: bool) -> Result<()> {
     let project_dir = PathBuf::from(".");
     let cargo_toml_path = project_dir.join("Cargo.toml");
@@ -94,12 +94,12 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
     println!("\n{} Android 目标已初始化\n", style("✅").green(),);
     println!("下一步：");
     println!("  1. 检查 Cargo.toml 是否包含 cdylib/staticlib/rlib 以及 android 依赖");
-    println!("  2. cargo rgpui build");
-    println!("  3. cargo rgpui run");
+    println!("  2. rgpui android build");
+    println!("  3. rgpui android run");
     Ok(())
 }
 
-/// `cargo rgpui android sync` - 同步框架胶水 Java 文件。
+/// `rgpui android sync` - 同步框架胶水 Java 文件。
 pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool) -> Result<()> {
     let project_dir = PathBuf::from(".");
     let cargo_toml_path = project_dir.join("Cargo.toml");
@@ -109,7 +109,7 @@ pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool) -> Result<
     let (_package_name, lib_name) = read_project_names(&cargo_toml_path)?;
     let android_dir = project_dir.join("android");
     if !android_dir.exists() {
-        anyhow::bail!("android/ 目录不存在，请先运行 cargo rgpui android init");
+        anyhow::bail!("android/ 目录不存在，请先运行 rgpui android init");
     }
 
     println!(
@@ -414,7 +414,7 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
             }
         } else {
             println!(
-                "  {} 可运行 cargo rgpui android sync --fix-manifest 自动补齐，或 android init --force 重新生成框架管理文件",
+                "  {} 可运行 rgpui android sync --fix-manifest 自动补齐，或 android init --force 重新生成框架管理文件",
                 style("i").cyan()
             );
         }
@@ -479,7 +479,7 @@ fn check_gradle(project_dir: &Path) {
             println!("  {} {w}", style("!").yellow());
         }
         println!(
-            "  {} 可参考 cargo rgpui 生成的模板或 docs/mobile/android-guide.md",
+            "  {} 可参考 rgpui new 生成的模板或 docs/mobile/android-guide.md",
             style("i").cyan()
         );
     }

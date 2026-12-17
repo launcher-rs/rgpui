@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 
-/// `cargo rgpui new <name>` — 创建新的 rgpui 移动端项目。
+/// `rgpui new <name>` — 创建新的 rgpui 移动端项目。
 pub fn run(name: &str, cfg: &Config) -> Result<()> {
     // 校验项目名
     if !is_valid_crate_name(name) {
@@ -147,8 +147,8 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
     );
     println!("下一步：");
     println!("  {} cd {}", style("1.").bold(), name);
-    println!("  {} cargo rgpui build", style("2.").bold());
-    println!("  {} cargo rgpui run", style("3.").bold());
+    println!("  {} rgpui android build", style("2.").bold());
+    println!("  {} rgpui android run", style("3.").bold());
 
     Ok(())
 }

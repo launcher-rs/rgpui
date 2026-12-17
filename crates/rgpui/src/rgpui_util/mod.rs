@@ -321,6 +321,8 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let level = self.1;
         let location = self.2;
+        // SAFETY: 外层 future 只包含这一个字段且不做任何移动，按结构固定投影约定
+        // 保持内部 future 固定；`get_unchecked_mut` 只用于取字段可变引用，不移动它。
         let inner = unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().0) };
         match inner.poll(cx) {
             Poll::Ready(output) => Poll::Ready(match output {
@@ -349,6 +351,8 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let level = self.1;
         let location = self.2;
+        // SAFETY: 与 `LogErrorFuture` 相同：外层只包裹一个 future 且不移动它，
+        // 字段投影保持固定语义。
         let inner = unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().0) };
         match inner.poll(cx) {
             Poll::Ready(output) => Poll::Ready(match output {
@@ -376,6 +380,8 @@ where
     // 契约：UnwrapFuture 的公开语义就是「Err 则 panic」（文档已声明）
     #[allow(clippy::unwrap_used, clippy::panic)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        // SAFETY: 与 `LogErrorFuture` 相同：外层只包裹一个 future 且不移动它，
+        // 字段投影保持固定语义。
         let inner = unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().0) };
         match inner.poll(cx) {
             Poll::Ready(result) => Poll::Ready(result.unwrap()),
