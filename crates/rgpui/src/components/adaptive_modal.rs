@@ -259,6 +259,7 @@ impl RenderOnce for AdaptiveModal {
         deferred(
             div()
                 .id(self.id)
+                .occlude()
                 .absolute()
                 .inset_0()
                 .flex()
