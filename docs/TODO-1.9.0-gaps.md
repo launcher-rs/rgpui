@@ -37,7 +37,7 @@
 - [x] 缩进引导线：当前光标所在块的引导线加强；空白行与折行延续引导线；引导线宽度可配置，未配置时回退到 tab 宽度；位置与颜色可配置。（`input_ui/indent.rs`：`collect_indent_guides` 纯几何计算；`indent_guide_width` 未配置回退 tab 宽度、`indent_guide_line_width` 线宽默认 1px、`indent_guide_offset` 水平位置偏移、`indent_guide_color`/`indent_guide_active_color`；`InputState` builder 与 `set_*` 对应）
 - [x] gutter 右键保留当前选区，不移动光标；菜单仍可获知右键所在行。
 - [x] macOS 窗口非激活时，modifier-hover / modifier-click 从系统读取当前修饰键，而不是依赖鼠标事件自带的 flags。（代码已改，需 macOS/CI 验证）
-- [~] retained 模式：缓存视图中嵌套视图被重建时，仅在 gaps 中被读取的滚动/列表状态取本帧值。（正确性口径已落：本仓 retained 为 P2a 保守重建——`mark_view_dirty` 把被 notify 的嵌套视图的祖先一并置脏，父视图与嵌套视图同帧用新记录器重建，`note_state_read` 记下滚动/列表状态在本帧读到（递增后）的版本号，`end_dependency_recording` 将其并入父快照；回归测试 `nested_rebuild_state_read_keeps_this_frames_version` 锁定“本帧值 + 再变才过期”。对齐上游 `splice.rs` “The gaps' ... dependencies ... are this frame's” 的语义；**未做** stretch splice（P2b）这类“父视图原地复用、只在 gap 内重建子视图”的性能优化，那是独立的大改造。）
+- [x] retained 模式：缓存视图中嵌套视图被重建时，仅在 gaps 中被读取的滚动/列表状态取本帧值。（正确性口径已落：本仓 retained 为 P2a 保守重建——`mark_view_dirty` 把被 notify 的嵌套视图的祖先一并置脏，父视图与嵌套视图同帧用新记录器重建，`note_state_read` 记下滚动/列表状态在本帧读到（递增后）的版本号，`end_dependency_recording` 将其并入父快照；回归测试 `nested_rebuild_state_read_keeps_this_frames_version` 锁定“本帧值 + 再变才过期”。对齐上游 `splice.rs` “The gaps' ... dependencies ... are this frame's” 的语义。P2b stretch splice（父视图原地复用、只在 gap 内重建子视图）已评估**判定不做**：headless 基准各档提升平坦在 61.5%–64.6%，主要收益来自 P3a 布局保留而非视图复用粒度，祖先链重建不是瓶颈；且 P3b（跳过 render）、P5（refresh 放开复用）两次同类优化均因副作用回退。除非有 profiling 证明该项成为热点，否则不启动这块独立大改造。）
 
 ## 平台
 

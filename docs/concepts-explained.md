@@ -280,13 +280,13 @@ if let Some(id) = target {
 
 ### 10. 现状与边界
 
-对应 `TODO.md` S5，整体状态 🚧：
+对应 `TODO.md` S5（已闭环，剩余缺口判定不做）：
 
 - ✅ 核心类型与策略枚举；
 - ✅ Windows：枚举 + 谓词筛选 + 按 LUID 建设备 + 设备丢失恢复复用策略；
+- ✅ Linux：DRM render node 身份 + 选卡策略透传；
 - ✅ 纯逻辑单测 + 真机底层机制验证；
-- ❌ Linux render node / macOS registry ID / wgpu 跨后端身份尚未接入；
-- ❌ 多 GPU 真机上 `PreferHardware` / `ById` 的端到端建窗尚未实测（底层按 LUID 建设备已真机验证）。
+- 判定不做（2026-12-17）：macOS registry ID / wgpu 跨后端身份，及多 GPU 真机上 `PreferHardware` / `ById` 端到端建窗（底层按 LUID 建设备已真机验证，需对应真机环境）。
 
 ---
 

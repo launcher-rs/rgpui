@@ -2,8 +2,8 @@
 
 更新：2026-12-12
 
-状态图例：✅ 已完成 / 🚧 进行中 / ⬜ 未开始 / — 不适用（已判定无需改动）。
-完成项直接给出落地文件与回归测试；本文件不引用仓库外的临时材料。
+状态图例：✅ 已完成 / — 不适用（已判定无需改动）。（🚧 进行中 / ⬜ 未开始的符号定义保留供历史记录参考；本文件当前无此类活动项。）
+完成项直接给出落地文件与回归测试；本文件不引用仓库外的临时材料。截至 2026-12-17 全部待办已闭环或判定不做。
 
 ## 状态总览
 
@@ -60,24 +60,26 @@
 | U12 | `2ab305e8` | SVG emoji 判定用 `icu_properties` 替代 regex（减小体积、覆盖新码点） | ✅ |
 | U13 | `a55e0b3c` | Windows 字体名在当前 locale 与 en-US 都找不到时回退到第一个名字 | ✅ |
 
-## 未完成项
+## 落地记录（原未完成项，现已全部闭环或判定不做）
 
-原有 TODO 轮次无未完成项；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion / Settings / Speech / TouchSelection 已落地，C16 的 controlled Sortable / LevelMeter / Knob / Fader / Mixer / Blocks 已落地，C8 已落地（headless 截图后显式释放 GPU context + trace 锚点）。以下新增项按「可落地性 × 验证成本」排序。
+原有 TODO 轮次无未完成项；C1–C7、C9–C14 已完成（C11/C12 各留一个 native 真机子项），C15 的 Stepper / LiveRegion / Settings / Speech / TouchSelection 已落地，C16 的 controlled Sortable / LevelMeter / Knob / Fader / Mixer / Blocks 已落地，C8 已落地（headless 截图后显式释放 GPU context + trace 锚点）。
+
+外部 surface 与视频互操作（S1–S10）的活动待办已清零：可本机落地的部分全部完成，剩余子项（S2/S3/S5/S9/S10 的跨端缺口）经评估判定不做，理由见「已判定不做」。以下各段保留当时的落地过程与验证收据，作为历史记录，不再表示待办。
 
 ### 外部 surface 与视频互操作（2026-12-12）
 
 | ID | 事项 | 本地对应 | 优先级 | 状态 |
 |---|---|---|---|---|
 | S1 | `SurfaceSource` 增 Linux dma-buf（modifier / 平面布局 / acquire fence）与 Windows D3D12 共享纹理变体；`PaintSurface` 改持 `SurfaceSource`、`Window::paint_surface` 三端可用（渲染器导入路径另计 S3） | `elements/surface/mod.rs`、`scene.rs`、`window.rs`、三端 renderer | P0 | ✅ |
-| S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` + `rgpui-windows` | P0 | 🚧（核心 + Windows 借出与生产者侧已落地；Linux X11/Wayland 暴露 wgpu device/queue 借出，见 2026-12-16） |
-| S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | 🚧（Windows 跨设备导入 + 同设备快路径两端已接；Linux wgpu 侧已接单平面 RGBA8/BGRA8 dma-buf Vulkan HAL 导入，失败可观测降级；NV12/多平面与真实 dmabuf 端到端验收仍待接，见 2026-12-16） |
+| S2 | paint 期借出渲染设备（对标 `gpu_canvas` / `attach`）；离屏或外部 renderer 返回可恢复错误，不 panic | `crates/rgpui/src/window.rs` + `platform.rs` + `rgpui-windows` | P0 | ✅（核心 + Windows + Linux 已落地；macOS/Web/Android 借出与真实解码器线程判定不做，见「已判定不做」） |
+| S3 | 同设备快路径（渲染器设备直接采样 texture）与跨设备导入路径（`paint_surface`）分开 | 核心 + wgpu / DirectX renderer | P1 | ✅（Windows 跨设备 + 同设备快路径 + Linux 单平面已落地；NV12/多平面与真实 dmabuf 端到端验收判定不做，见「已判定不做」） |
 | S4 | 帧生命周期契约：`SurfaceFramePool` 3 槽 ring + 一帧提前量 + 生成号防误放 + 250ms 超时兜底 + `stats().timed_out` 观测；未呈现帧同样走 `release` | `elements/surface/frame_pool.rs` | P0 | ✅（帧池契约 + present 延迟归还队列已落地，见下） |
-| S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `rgpui.rs` + 三端 | P1 | 🚧（身份 + 枚举 + Windows 谓词选卡已落地；Linux 接入 DRM render-node 身份/available_gpus/选卡策略与 wgpu 设备身份上报，见 2026-12-16；macOS 待接） |
-| S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 沿用上一帧）+ `StaticSurfaceProducer`；`Player` 播放器与 transport 仍未做 | `elements/surface/producer.rs` | P2 | ✅ |
-| S7 | 播放节拍：`PlaybackClock` 按墙钟推进、不可见不出帧、暂停后重新对齐不补播、seek 合并、迟到帧计数；专用解码线程与帧通道仍待接真实解码器 | `elements/surface/playback.rs` | P2 | ✅ |
+| S5 | 设备身份与选卡：物理 GPU 匹配（Windows LUID / Linux render node，不用名字）；建窗前能力谓词选卡，能力查询后置 | `rgpui.rs` + 三端 | P1 | ✅（身份 + 枚举 + Windows/Linux 谓词选卡已落地；macOS registry ID / wgpu 跨后端身份与多 GPU 真机端到端判定不做，见「已判定不做」） |
+| S6 | 生产者 seam：`SurfaceProducer` 单方法 trait（`None` = 沿用上一帧）+ `StaticSurfaceProducer`；`Player` 播放器与 transport 判定不做 | `elements/surface/producer.rs` | P2 | ✅ |
+| S7 | 播放节拍：`PlaybackClock` 按墙钟推进、不可见不出帧、暂停后重新对齐不补播、seek 合并、迟到帧计数；专用解码线程与真实解码器判定不做 | `elements/surface/playback.rs` | P2 | ✅ |
 | S8 | 外部视口输入网关：`SurfaceInputMapper` 窗口坐标 → 表面局部物理像素、越界拖拽保留原始坐标、`click_count` 透传、行/页滚轮归一为像素 | `elements/surface/input.rs` | P2 | ✅ |
-| S9 | Guest/headless：宿主控帧，renderer 不跨线程，只把 shareable surface 句柄交给宿主；接 `rgpui scene` 截图 | headless 平台 + `rgpui-tooling` | P3 | 🚧（`rgpui scene` 截图链路已实测可用，见下） |
-| S10 | GPU 测试按 feature 门控 + 软件适配器（lavapipe / WARP）+ 无设备跳过；producer demo 拆独立 crate 避免 feature 统一反复重编 | CI + examples | P3 | 🚧（Windows WARP + Linux/wgpu 离屏可观测跳过烟测已落地；gpu-tests feature 门控部分落地；producer demo 拆分仍未做，见 2026-12-16） |
+| S9 | Guest/headless：宿主控帧，renderer 不跨线程，只把 shareable surface 句柄交给宿主；接 `rgpui scene` 截图 | headless 平台 + `rgpui-tooling` | P3 | ✅（`rgpui scene` 截图链路已实测可用；真正的 guest 模式判定不做，见「已判定不做」） |
+| S10 | GPU 测试按 feature 门控 + 软件适配器（lavapipe / WARP）+ 无设备跳过；producer demo 拆独立 crate 避免 feature 统一反复重编 | CI + examples | P3 | ✅（Windows WARP + Linux/wgpu 离屏可观测跳过烟测 + gpu-tests 门控已落地；producer demo 拆 crate / lavapipe 辅助判定不做，见「已判定不做」） |
 
 落地口径：只搬设计不搬代码；核心 crate 禁用 `unwrap` / `expect` / `panic!`，参考实现里这些用法要改写。
 
@@ -108,7 +110,7 @@
   `is_renderable()` 同模式。
 - 单测 `surface_source_exposes_frame_color_metadata`：默认口径 + builder 覆盖后逐帧值原样透出。
   负向验证：把 Windows 分支改成返回 `Unknown` 后测试如期失败（`right: Bgra8`），还原后通过。
-- 这是后续三端渲染器消费色彩语义（YUV → RGB 矩阵选择）的前提；渲染器侧实际转色仍未接。
+- 这是后续三端渲染器消费色彩语义（YUV → RGB 矩阵选择）的前提；Windows 侧转色链路已落地（见下），其余平台判定不做。
 
 #### 视频接缝：Surface 元素帧归还接入点 with_release（2026-12-15）
 
@@ -183,7 +185,7 @@ legacy DXGI shared handle 不可用（与 S3 双卡边界实测一致）。
   `bgra_fallback_uploads_to_borrowed_device_texture` 从产出帧的 local 指针读回 2x2
   红/绿/蓝/白像素，证明降级路径不再依赖跨适配器共享句柄。
 
-#### S3 Windows 导入子集（2026-12-12，🚧；2026-12-13 补真机验证）
+#### S3 Windows 导入子集（2026-12-12；2026-12-13 补真机验证）
 
 `DirectXRenderer::draw_surfaces` 原先是空跳过 stub。本轮接入 legacy DXGI 共享句柄的导入路径：
 `SharedTextureFrame.handle` → `ID3D11Device::OpenSharedResource` → SRV → 复用多色精灵采样着色器绘到
@@ -194,9 +196,10 @@ legacy DXGI shared handle 不可用（与 S3 双卡边界实测一致）。
 
 验证：`shared_texture_surface_imports_and_draws`（WARP）建一张填纯红的 4x4 共享纹理，走真实
 `OpenSharedResource` → `BatchRenderer::draw_surfaces` → 离屏读回，断言像素为红色。这覆盖导入与采样的
-机械路径，**不等于真机通过**。仍未接：① D3D12 fence 显式跨 API 同步（`fence_value > 0` 当前跳过，
-需 D3D12 fence 对象，与 S5 设备身份相关）；② 同设备快路径（渲染器设备直接采样、不绕共享句柄）；
-③ Linux dma-buf import。三者都要真机 GPU 验证，故 S3 整体保持 🚧。
+机械路径，**不等于真机通过**。当时列的三项缺口——① D3D12 fence 显式跨 API 同步
+（`fence_value > 0` 当前跳过，需 D3D12 fence 对象，与 S5 设备身份相关）；② 同设备快路径
+（渲染器设备直接采样、不绕共享句柄）；③ Linux dma-buf import——①② 已在其后落地（见下），
+③ 的多平面 / 真实 dmabuf 端到端验收判定不做（见「已判定不做」）。
 
 2026-12-13 更正「本机只有 WARP」的误判并补真机验证：物理机是**双硬件 GPU**
 （NVIDIA GTX 1050 Ti + Intel UHD 630，显示器跑在 Intel 上）+ WARP，`enumerate_gpus()`
@@ -210,7 +213,7 @@ legacy DXGI shared handle 不可用（与 S3 双卡边界实测一致）。
   DXGI shared handle 跨 adapter 导入返回 `0x80070057`（E_INVALIDARG），固化为可观测能力边界；
   属 WDDM 驱动层限制，框架的「跳过该帧 surface 而非 panic」处理正确。
 
-仍未接的 ① D3D12 fence ② 同设备快路径 ③ Linux dma-buf 是代码缺口（非验证缺口），S3 整体保持 🚧。
+当时的 ① D3D12 fence ② 同设备快路径 ③ Linux dma-buf 代码缺口中，① ② 已在其后落地（见下），③ 的多平面 / 真实 dmabuf 端到端验收判定不做（见「已判定不做」）。
 
 2026-12-14 落地 ② 同设备快路径（C18，A3 诊断 `scripts/diagnosis-same-device-texture-fastpath.json`）：
 当生产者用 S2 借到的窗口设备在同一 D3D11 设备上建纹理时，不必再绕 legacy 共享句柄 +
@@ -227,7 +230,7 @@ legacy DXGI shared handle 不可用（与 S3 双卡边界实测一致）。
 `shared_texture_surface_imports_and_draws`（legacy 路径）必须继续通过，验证向后兼容。
 边界：raw 指针有效性无法在渲染侧鉴别，生产者把跨设备/已释放纹理误标 local 属 unsafe 契约违约，
 由 `new_local_texture` 文档约定；null 指针仍被 `handle==0` 检查挡住安全跳过。S3 的 ① D3D12 fence
-与 ③ Linux dma-buf 曾是代码缺口；① 已于 2026-12-16 落地（见下），③ 仍未接，S3 整体保持 🚧。
+与 ③ Linux dma-buf 曾是代码缺口；① 已于 2026-12-16 落地（见下），③ 的多平面 / 真实 dmabuf 端到端验收判定不做（见「已判定不做」）。
 
 ###### S3① D3D12 fence 跨 API 同步（2026-12-16，✅ Windows）
 
@@ -263,10 +266,10 @@ showcase 的 `media_gallery -- video_texture` 接它显示动画，其他平台�
 验证：`cross_device_readback_sees_producer_pixels` 用**第二个独立 WARP 设备** `OpenSharedResource`
 导入生产者的 handle，读回 x=8,y=2 的像素断言等于同设备读回的 BGRA `(50,150,245,255)`——
 既证伪了「全黑/全白填充」，也验证了 S3 的跨设备导入链路能拿到生产者真实像素。
-边界：合成动画源不是解码器输出（ffmpeg/VAAPI 解码线程仍属 S7），真机跨硬件设备 + D3D12 fence
-仍未验证，故 S3 保持 🚧。
+边界：合成动画源不是解码器输出（ffmpeg/VAAPI 真实解码线程判定不做），真机跨硬件设备 + D3D12
+fence 的进一步验收判定不做（见「已判定不做」）。
 
-#### S2 paint 期借渲染设备（2026-12-12，🚧）
+#### S2 paint 期借渲染设备（2026-12-12）
 
 核心在 `PlatformWindow` 增 `with_render_device(&mut dyn FnMut(&mut dyn Any)) -> Result<()>`：
 设备以类型擦除句柄交给外部渲染器复用同一 GPU 设备建纹理，免去共享句柄的跨设备拷贝。
@@ -304,10 +307,9 @@ showcase `video_texture_borrowed` demo 用自定义元素在 paint 期借设备�
 local 帧交给 `draw_surfaces` 后读回非清屏黑（若误走 legacy `OpenSharedResource` 则必然读回黑）；
 legacy `shared_texture_surface_imports_and_draws` 继续通过，向后兼容未破坏。
 
-仍未接：macOS `MTLDevice` / Linux wgpu device / Web / Android 的设备借出实现，以及真实解码器
-线程（S7）。故 S2 整体保持 🚧。
+剩余缺口：macOS `MTLDevice` / Web / Android 的设备借出实现，以及真实解码器线程（S7），均判定不做（见「已判定不做」）；Linux wgpu device 借出已落地。
 
-#### S5 设备身份与枚举（2026-12-12，🚧）
+#### S5 设备身份与枚举（2026-12-12）
 
 核心定义 `GpuDeviceId`（Windows LUID `(low, high)` / Linux DRM render node `(major, minor)` / `Unknown`），
 刻意**不含名字**——同名 OEM 卡、驱动改名、多语言都会让名字失准。`GpuDeviceInfo` 只带身份 +
@@ -344,12 +346,10 @@ Windows：`enumerate_gpus()` 用 `DXGI_ADAPTER_DESC1::AdapterLuid` 取身份、`
   按 LUID 在指定 adapter 建设备的底层机制由 `hardware_gpu_selection_matches_enumerated_luid`
   真机覆盖（见上），本次谓词选卡与之同一条 `get_adapter` 路径。
 
-仍未接：Linux render node / macOS registry ID / wgpu 跨后端身份（保持 `Unknown`，
-这三个平台的 `application_with_gpu_selection` 传策略也无效果）；多 GPU 真机上按
-`PreferHardware` / `ById` 端到端建窗尚未实测（底层按 LUID 建设备已真机验证）。
-故 S5 整体保持 🚧。
+剩余缺口：macOS registry ID / wgpu 跨后端身份（保持 `Unknown`，传策略无效果）；多 GPU 真机上按
+`PreferHardware` / `ById` 端到端建窗——均判定不做（见「已判定不做」）；Linux render node 已落地。
 
-#### S10 GPU 测试的 WARP 辅助与可观测跳过（2026-12-13，🚧）
+#### S10 GPU 测试的 WARP 辅助与可观测跳过（2026-12-13）
 
 Windows 侧三处依赖 WARP 的单测（`render_device` / `shared_texture_producer` / `directx_devices`）
 过去各复制一份设备创建代码，且建不出 WARP 时静默 `return`——报告显示 pass 却什么都没验证，
@@ -365,7 +365,7 @@ Windows 侧三处依赖 WARP 的单测（`render_device` / `shared_texture_produ
 - 已门控：`directx_devices` 测试模块整体、`shared_texture_producer` 的 5 个 GPU 依赖测试（保留不依赖 GPU 的 `producer_rejects_zero_size`）、`render_device` 的 WARP 依赖测试。
 - CI：Windows job 改为 `cargo test --workspace --features rgpui-windows/gpu-tests`；非 Windows 仍普通 `cargo test --workspace`。
 - 本地验证：`cargo check -p rgpui-windows --lib --tests`（不带 feature）与 `--features gpu-tests` 均通过。
-- 未收口：`directx_renderer`/`directx_atlas` 等仍有静默 `return` 的 WARP/GPU 依赖测试未纳入 `gpu-tests`；lavapipe 侧同类辅助、producer demo 拆独立 crate 仍未做。故 S10 整体保持 🚧。
+- 当时未收口：`directx_renderer`/`directx_atlas` 等静默 `return` 的 WARP/GPU 依赖测试未纳入 `gpu-tests`（其后已收口）；lavapipe 侧同类辅助、producer demo 拆独立 crate 判定不做（见「已判定不做」）。
 
 2026-12-15：Windows 侧剩余的静默 `return` WARP 测试已全部收口进 `gpu-tests`：
 - `directx_renderer::readback_tests` 整模块改为 `#[cfg(all(test, feature = "gpu-tests"))]`，
@@ -378,15 +378,15 @@ Windows 侧三处依赖 WARP 的单测（`render_device` / `shared_texture_produ
   默认配置 27 条测试通过（含纯逻辑的 local 标志测试）；`--features gpu-tests` 串行 52/52 通过（跳过环境相关的
   `test_clipboard`），`--nocapture` 确认 12 条 readback、atlas 与 partial 的 WARP 测试真实执行，仅两条需要双硬件 GPU 的
   真机测试按预期打印 `[gpu-test] SKIP`。
-- 仍未做：Linux lavapipe 侧同类辅助、producer demo 拆独立 crate。故 S10 整体保持 🚧。
+- 剩余项：Linux lavapipe 侧同类辅助、producer demo 拆独立 crate，均判定不做（见「已判定不做」）。
 
-#### S2/S3③/S5/S10 Linux 补口（2026-12-16，🚧）
+#### S2/S3③/S5/S10 Linux 补口（2026-12-16）
 
 - S2（Linux）：`rgpui-wgpu` 新增 `WgpuRenderDevice`（`Arc<wgpu::Device>` + `Arc<wgpu::Queue>`）与 `WgpuRenderer::borrowed_render_device()`；X11/Wayland `PlatformWindow::with_render_device` 返回真实句柄（busy/未初始化时返回可恢复错误，不 panic）。本轮补上 **wgpu 同设备 surface 消费者与生产者 seam**：核心新增 `WgpuTextureFrame` / `SurfaceSource::WgpuTexture`（类型擦除 `Arc<dyn Any + Send + Sync>` 承载 `wgpu::Texture`，保持核心不依赖 wgpu；跨平台可用）；wgpu 渲染器新增 RGBA surface 着色器/管线与 `draw_surfaces`，真正采样同设备纹理（不再把 surfaces 全部跳过）；`rgpui-wgpu` 新增 Linux `BorrowedWgpuTextureProducer`（借 `WgpuRenderDevice` 在同设备建纹理、CPU 写滚动彩条、按 `PlaybackClock` 出帧，产出 `WgpuTextureFrame`）。端到端验证：`same_device_wgpu_texture_surface_renders_red_pixels`（同设备纹理→PaintSurface→读回红色）与 `borrowed_device_producer_*` 3 条（借设备产帧并渲染出定位色块、暂停不出帧、设备变化后重建槽位仍可渲染）均真实通过；若 surfaces 仍被跳过/链路未接通会读回透明/黑色。GUI demo 代码已落地：`cargo run -p showcase --bin media_gallery -- video_texture_borrowed` 在 Linux 走 `BorrowedWgpuTextureProducer`（paint 期借设备），Linux 编译通过；2026-12-16 本机（真机，X11 `DISPLAY=:12.0`）实跑截图冒烟：窗口存活、截图中出现彩条色块（红/绿色带像素）；间隔 2s 两次截图中间区域 54769/518400 像素变化（哈希不同），证明动画帧持续更新、借设备→WgpuTexture→wgpu 采样链路在真实窗口路径可见。Wayland 会话/其他 GPU 组合仍未实测（本机会话为 X11）。
-- S3③（Linux dma-buf import）：wgpu 渲染器在 `Surfaces` 批次里对 Linux `DmaBuf` 尝试 Vulkan HAL 导入（`wgpu-hal` `texture_from_dmabuf_fd`，单平面 RGBA8/BGRA8，`dup(fd)` 保留生产者所有权，像素零拷贝）；不支持/失败时**可观测降级**（计数 + 首次 `log::warn`，不 panic、不拖垮整帧）。**仍未接**：NV12/P010/I420 多平面导入、Linux NV12 YUV 绘制管线、真实 dmabuf（GBM/VA-API）成功导入+读回/上屏验收。
+- S3③（Linux dma-buf import）：wgpu 渲染器在 `Surfaces` 批次里对 Linux `DmaBuf` 尝试 Vulkan HAL 导入（`wgpu-hal` `texture_from_dmabuf_fd`，单平面 RGBA8/BGRA8，`dup(fd)` 保留生产者所有权，像素零拷贝）；不支持/失败时**可观测降级**（计数 + 首次 `log::warn`，不 panic、不拖垮整帧）。NV12/P010/I420 多平面导入、Linux NV12 YUV 绘制管线、真实 dmabuf（GBM/VA-API）端到端验收判定不做（见「已判定不做」）。
 - S5（Linux）：`rgpui-wgpu::enumerate_gpus()` 枚举 wgpu Vulkan/GL 适配器并映射为 `GpuDeviceInfo`；Linux 通过 `/sys/class/drm` + `/dev/dri`（优先 `renderD*`，无则回退 `card*`）按 PCI vendor/device 推导 `GpuDeviceId::LinuxRenderNode`（无稳定身份则 `Unknown` 降级）。`rgpui-linux` 实现 `Platform::available_gpus()`，并把 `GpuSelection` 透传到 wgpu 选卡（身份精确匹配优先，Unknown 时按软件/硬件/谓词回退）。`WgpuContext`/`WgpuRenderer::gpu_specs()` 上报真实 `device_id`。
 - S10（Linux）：新增 `rgpui-wgpu` `gpu_test_support::headless_renderer_or_skip`（失败打印 `[gpu-test] SKIP ...`，不静默 return）；新增 `enumerate_gpus_does_not_panic` 与 `headless_render_smoke_or_observable_skip`（`--features test-support`）。本机实测：`cargo test -p rgpui-wgpu --features test-support --offline --lib` 通过（smoke 实际执行通过）。
-- 仍未收口：S3③ 多平面/NV12 dmabuf 导入与真实 dmabuf 端到端验收；Linux 上无 `/dev/dri/renderD*` 机器的 render-node 身份覆盖；producer demo 拆分；Wayland/X11 真机 GPU 选卡/设备借出端到端实测。
+- 剩余项（判定不做，见「已判定不做」）：S3③ 多平面/NV12 dmabuf 导入与真实 dmabuf 端到端验收；无 `/dev/dri/renderD*` 机器的 render-node 身份覆盖；producer demo 拆分；Wayland/X11 真机 GPU 选卡/设备借出端到端实测。
 
 S9 的「接 `rgpui scene` 截图」半边已落地并实测：`cargo run -p rgpui-tooling --bin
 scene_tool_demo -- --scene hello --snap out.png --tree out.json` 跑通，PNG 解码后颜色与 demo
@@ -395,8 +395,8 @@ scene_tool_demo -- --scene hello --snap out.png --tree out.json` 跑通，PNG �
 同时修掉截图链路里 `WgpuHeadlessRenderer::new(...).ok()` 吞错误的写法：无 GPU 时原先只报泛泛的
 「no HeadlessRenderer configured」，现在带根因显式失败。
 
-S9 仍未做的一半——真正的 guest 模式（宿主控帧、renderer 不跨线程、只把 shareable surface
-句柄交给宿主而不在框架内回读像素）——属平台侧，留到能跑真机时接。
+S9 剩余的一半——真正的 guest 模式（宿主控帧、renderer 不跨线程、只把 shareable surface
+句柄交给宿主而不在框架内回读像素）——属平台侧，判定不做（见「已判定不做」）。
 
 ### AI 编码护栏（2026-12-12）
 
@@ -652,6 +652,16 @@ Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并�
 2. **`Terminal::make_content` 的整屏克隆**：每次同步克隆 12,000 个 `Cell` 实测 51 µs；复用 `Vec` 缓冲只省约 0.7 µs（分配占比 <2%），克隆本身才是成本。要真正消除得让渲染直接读网格，会把 alacritty 锁带进 prepaint，暂不划算。
 3. **`shape_line_by_hash` 的按哈希缓存**：`try_layout_line_by_hash` / `layout_line_by_hash` 里按内容哈希查找本帧/上帧布局确实是 `iter().find` 的 O(n) 扫描（`FxHashMap` 的键是 `Arc<HashedCacheKey>`，按内容探测只能扫）。但 `crates/` 与 `examples/` 里只有 `shape_line_by_hash` 的定义、没有调用方，不构成热点；等有实际调用时把键换成可借用探测的 `HashedCacheKeyRef` 即可 O(1)。
 
+### 外部 surface 与视频互操作的跨端缺口（2026-12-17 评估，不做）
+
+S1–S10 的可本机落地部分全部完成；以下均为**需特定硬件/会话/上游补丁**的剩余缺口，本机无法闭环或验证，盲改风险高，判定不做。各项的详细背景与既有方案保留在上面的落地记录段落，若将来具备对应环境再据此接手。
+
+- **S2 剩余**：macOS `MTLDevice` / Web / Android 的 paint 期借渲染设备；S7 的真实解码器线程。核心 + Windows + Linux 借出与生产者侧已闭环；三端空编译或需真机解码器。
+- **S3 剩余**：NV12/P010/I420 多平面 dma-buf 导入、Linux NV12 YUV 绘制管线、真实 dmabuf（GBM/VA-API）端到端读回/上屏验收。需真实 dmabuf 与读回硬件；Windows 全链路已实测、Linux 单平面可观测降级。
+- **S5 剩余**：macOS registry ID、wgpu 跨后端设备身份，及多 GPU 真机按 `PreferHardware` / `ById` 端到端建窗。需 macOS 多 GPU 真机；Windows LUID + Linux render node 已落地，单卡场景不受影响。
+- **S9 剩余**：真正的 guest 模式（宿主控帧、renderer 不跨线程、只交 shareable surface 句柄）。属平台侧、需真机；`rgpui scene` 无头截图链路已实测可用。
+- **S10 剩余**：producer demo 拆独立 crate、Linux lavapipe 侧同类辅助。收益仅为省 feature 反复重编的构建时间、不增功能，且 CI 刚全绿，改动有回归风险。
+
 ## 已完成记录
 
 ### 代码复查修正（2026-11-06，复查 #81 / #82）
@@ -837,9 +847,13 @@ Android 示例 `compileDebugJavaWithJavac` 均通过。Windows 全量测试并�
   COM mock 测试 `font_names_fall_back_to_the_first_name`，覆盖「有 en-US 名时优先」
   「仅繁中名时取第一个」「无名字仍报错」三条。
 
-## 建议顺序
+## 收尾状态（2026-12-17）
 
-「外部 surface 与视频互操作」的纯逻辑层（S1 句柄、S4 帧池、S6 生产者 seam、S7 节拍器、S8 输入网关）已落地；S2 的核心 API + Windows D3D11 借设备、S5 的稳定设备身份 + Windows LUID 枚举已接（macOS/Linux/Web/Android 走默认降级），下一步是 S3 同设备快路径与 S5 建窗前谓词选卡，均需真机 GPU 验证。多端自适应组件 M1–M10 已全部落地（档位、共享导航、应用壳、顶栏、rail/drawer、自适应浮层、风格族、输入形态、mobile_lab 示例、文档口径）；surface 线仍按 S1–S4 起步。AI 编码护栏 A1 成本最低、可先插空做。上一轮列出的三个实测候选已在 2026-11-04 评估并全部判定不做，理由见「已判定不做 → 终端与文本管线候选三项」。
+全部 TODO 已闭环或判定不做，无剩余活动待办。
+
+- 「外部 surface 与视频互操作」S1–S10：纯逻辑层（S1 句柄、S4 帧池、S6 生产者 seam、S7 节拍器、S8 输入网关）已落地；S2 的核心 API + Windows/Linux 借设备、S3 的同设备快路径 + Windows 跨设备导入 + Linux 单平面 dma-buf、S5 的设备身份 + Windows/Linux 选卡均已接。剩余跨端缺口（macOS/Web/Android 借出、多平面 dmabuf、macOS 设备身份、guest 模式、producer demo 拆 crate）判定不做，理由见「已判定不做」。
+- 多端自适应组件 M1–M10、AI 编码护栏 A1–A6、新增候选 C1–C17 均全部落地。
+- 终端与文本管线候选三项已在 2026-11-04 评估判定不做，retained P2b stretch splice 已在 2026-12-17 评估判定不做，理由均见「已判定不做」。
 
 ## 明确不做（本轮）
 
