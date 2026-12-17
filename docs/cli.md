@@ -1,0 +1,432 @@
+# rgpui CLI 使用指南
+
+> 面向使用者与 CI：`rgpui-cli` 是 rgpui 的独立开发工具，负责环境体检、项目生成、桌面/Android 构建运行、
+> 终端（TUI）示例运行、热更新补丁服务和「无头场景自检」入口。源码在 [`crates/rgpui-cli/`](../crates/rgpui-cli/)。
+>
+> 相关文档：Android 细节见 [`docs/mobile/cli-guide.md`](mobile/cli-guide.md)；热更新实现蓝图见
+> [`docs/own-cli.md`](own-cli.md) 与 [`docs/hot-reload.md`](hot-reload.md)；无头场景工具见
+> [`skills/rgpui/references/tooling.md`](../skills/rgpui/references/tooling.md)；MCP 见 [`docs/mcp.md`](mcp.md)。
+
+## 0. 它是什么、默认是否启用
+
+`rgpui` 是一个**命令行工具**（crate 名 `rgpui-cli`，二进制名 `rgpui`，另带一个内部链接垫片 `rgpui-linker`）。
+
+- **默认不启用、不安装**：它不进入任何应用或框架 crate 的依赖图，`cargo build` / `cargo run` 不会构建它，
+  也不会在运行时加载任何 CLI 代码。不安装它，rgpui 应用照常开发运行。
+- **没有守护进程**：只有你显式执行 `rgpui <子命令>` 时才运行；`dev serve` / `android dev` 这类长驻命令
+  只在手动启动后占用本地端口并代管应用进程，Ctrl+C 即停。
+- **只改显式目标**：`new` 生成新目录；`android init --force`、`android sync` 会写宿主工程文件（见 §7 风险）；
+  其余构建/检查命令只读当前目录或调用外部工具链。
+
+### 安装与调用名
+
+在仓库根目录：
+
+```bash
+cargo install --path crates/rgpui-cli   # 安装到 ~/.cargo/bin
+# 或只构建不安装：
+cargo build -p rgpui-cli                # 产物 target/debug/rgpui(.exe)
+```
+
+安装后直接执行 `rgpui <子命令>`（以及 `rgpui --help`、`rgpui <平台> --help`）。
+
+> **关于 `cargo rgpui`**：仓库早期文档与部分提示语写作 `cargo rgpui ...`。Cargo 子命令约定要求可执行文件名为
+> `cargo-rgpui`，而本 crate 安装的是 `rgpui` 与 `rgpui-linker`，所以 `cargo rgpui` 默认不可用；
+> 请直接执行 `rgpui ...`。如果团队习惯 `cargo rgpui`，可自行在 PATH 放一个转发到 `rgpui` 的 `cargo-rgpui` 脚本。
+
+## 1. 命令总览
+
+命令树由平台注册表动态生成（`crates/rgpui-cli/src/cli.rs`）：
+
+```text
+rgpui
+├── doctor [PLATFORM]                检查全部或指定平台环境
+├── new <name>                       生成新项目骨架（Cargo.toml + src + android/ + rgpui.toml）
+├── config show | init               查看生效配置 / 生成默认 rgpui.toml
+├── dev <子命令>                     桌面热更新与底层诊断（见 §5）
+├── scene [选项] [--] [参数...]       无头场景自检入口（转发给应用的 scene bin）
+└── <platform>                       android | ios | windows | linux | macos | tui
+    ├── doctor                       检查该平台环境（省略子命令时默认执行 doctor）
+    ├── build [通用参数]             构建
+    ├── run [通用参数]               构建并运行
+    ├── android 额外提供 dev / install / init / sync
+    └── tui 额外提供 examples / example / mode，run 支持 TUI 输出开关
+```
+
+`build` / `run` 的通用参数：
+
+| 参数 | 含义 |
+|------|------|
+| `--release` | release 模式（桌面透传 `cargo build --release`；Android 走 `assembleRelease`） |
+| `--target <T>` | 桌面为目标 triple；Android 解释为 ABI（覆盖 `rgpui.toml` 的 `android.abis`） |
+| `--bin <BIN>` | 指定二进制名（桌面多 bin 时用；Android 当前忽略） |
+| `--no-strip` | Android 跳过 `llvm-strip`；其它平台忽略 |
+| `--package <PKG>` / `--example <NAME>` | 仅 `tui`：转发给 `cargo`，用于工作区多包与 `rgpui-tui` 示例 |
+
+## 2. 快速上手
+
+### 桌面平台（Windows / Linux / macOS）
+
+```bash
+rgpui doctor windows                # 或 rgpui windows doctor / rgpui windows
+cd examples/hello
+rgpui windows build --release --bin hello
+rgpui windows run --bin hello       # cargo build 后直接执行产物，阻塞到应用退出
+```
+
+`windows` / `linux` / `macos` 的 `build` 就是本机原生 `cargo build`（可带 `--release` / `--bin` / `--target`）；
+`run` 先构建，再用 `cargo metadata` 解析 bin 名并执行 `target/<profile>/<bin>`（尊重 `CARGO_TARGET_DIR`），
+不会把额外参数透传给应用。
+
+### Android
+
+```bash
+rgpui doctor android                # 检查 JDK/SDK/NDK/target/cargo-ndk/llvm-strip/设备
+rgpui new my_app --package-prefix com.example.
+cd my_app
+rgpui android build                 # cargo ndk → llvm-strip → gradlew assembleDebug
+rgpui android install               # 安装已构建的 APK（adb install -r -d）
+rgpui android run                   # build + install + force-stop + am start + logcat
+rgpui android dev                   # 真机热更新下发（见 §5）
+```
+
+### 终端（TUI）后端
+
+```bash
+rgpui tui doctor                    # 检查终端 TTY、TERM、输出模式、字符格与字体
+rgpui tui mode                      # 只打印探测到的输出模式与原因
+rgpui tui examples                  # 列出 rgpui-tui 自带的 11 个示例
+rgpui tui example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
+rgpui tui run --package rgpui-tui --example hello   # 等价于 cargo run -p rgpui-tui --example hello
+rgpui tui run --bin my_tui_app      # 运行当前项目，注入 RGPUI_BACKEND=tui
+```
+
+`tui` 不是交叉编译目标：`build` / `run` 直接转发给 `cargo`，`run` 额外注入 `RGPUI_BACKEND=tui`
+以及 `--mode` / `--cell` / `--alternate` / `--font` / `--auto-quit-ms` 对应的 `RGPUI_TUI_*` 环境变量。
+应用本身需使用 `rgpui-platform` 的 `tui` feature 并选择 `tui_application()` / `tui_platform()`（或像
+`platform_switch` 那样读取 `RGPUI_BACKEND`）；CLI 不会把普通 GUI 应用自动变成 TUI 应用。
+
+### 无头自检与热更新
+
+```bash
+rgpui scene --list                  # 转发给仓库自带 rgpui-tooling / scene_tool_demo
+rgpui scene --scene hello --snap out.png --tree out.json
+rgpui dev serve --bin hello         # 桌面热更新：构建、起服务、起应用、盯源码、编补丁、下发
+rgpui dev watch --src src           # 只盯目录并打印「能补丁 / 需重建」判定
+```
+
+## 3. 顶层命令
+
+### 3.1 `doctor` — 环境体检
+
+```bash
+rgpui doctor                        # 汇总检查全部平台
+rgpui doctor android                # 只检查一个平台
+rgpui android doctor                # 等价写法
+```
+
+逐项打印 `✅ / ❌`、探测结果与修复建议。各平台检查项：
+
+| 平台 | 检查项 |
+|------|--------|
+| `android` | JDK 17+、Android SDK（`ANDROID_HOME`/`ANDROID_SDK_ROOT`，含 platform-tools、`platforms/android-34`、`build-tools 34.0.0/34`）、NDK（`ANDROID_NDK_HOME` 或 SDK 下最新 `ndk/`）、Rust target `aarch64-linux-android`、`cargo-ndk`、NDK 的 `llvm-strip`、设备连接（`adb devices`） |
+| `windows` | Rust target `x86_64-pc-windows-msvc`、`link.exe`、Windows SDK |
+| `linux` | Rust target `x86_64-unknown-linux-gnu`、`cc`、`pkg-config`、系统库 `fontconfig`、`xkbcommon` |
+| `macos` | Rust target `aarch64-apple-darwin`、Xcode Command Line Tools、`clang` |
+| `ios` | Rust target `aarch64-apple-ios`、`xcodebuild`（仅检查，构建/运行未接入） |
+| `tui` | stdout 是否为交互式 TTY、`TERM` / `TERM_PROGRAM` / `WT_SESSION`、按 `RGPUI_TUI_MODE` 与终端环境探测的输出模式、`RGPUI_TUI_CELL` 格式、`RGPUI_TUI_FONT` 文件是否存在 |
+
+注意：
+
+- 探测命令有 5–10 秒超时，卡住的工具按「未检测到」处理，避免 doctor 挂死。
+- **doctor 即使有失败项也返回退出码 0**（只打印红色汇总）；脚本/CI 需要解析输出或直接跑后续构建来判断。
+- 桌面平台的 target 检查写死了常见主机 triple（`x86_64-*` / `aarch64-apple-darwin`），
+  在 ARM Linux 或 Intel Mac 上可能误报，可按实际环境判断。
+
+### 3.2 `new` — 生成项目骨架
+
+```bash
+rgpui new my_app
+rgpui new my_app --package-prefix com.mycompany. --branch main
+```
+
+- `<name>` 只允许小写字母、数字、`_`、`-`；目标目录已存在则拒绝覆盖。
+- `--package-prefix` 覆盖 `applicationId` 前缀（默认 `com.example.`）；`--branch` 覆盖依赖的 rgpui git 分支
+  （默认值见 `config.rs`，当前为 `feat/1.9.0`）。
+- 生成 `Cargo.toml`、`src/lib.rs`（共享 UI + `android_main` 入口）、`src/main.rs`（桌面入口）、
+  完整 `android/` 宿主（Gradle、Manifest、资源、`gradlew`、框架胶水 Java）以及 `rgpui.toml`（固化本次生效配置）。
+- 生成后会做不变量校验：`lib_name` 与 Manifest 一致、`namespace == applicationId`、`minSdk >= 26`、
+  `abiFilters` 含主 ABI、使用 `RgpuiInputActivity` 等；校验失败会列出问题并报错。
+
+### 3.3 `config` — 配置管理
+
+```bash
+rgpui config init                   # 在当前目录生成带注释的 rgpui.toml（已存在则拒绝覆盖）
+rgpui config show                   # 打印合并后的生效值、已加载来源与优先级
+```
+
+优先级从高到低：
+
+```text
+CLI 参数  >  项目 ./rgpui.toml  >  全局 <config-dir>/rgpui/config.toml  >  内置默认
+```
+
+`<config-dir>` 来自 `dirs::config_dir()`：Windows 为 `%APPDATA%`，Linux 为 `$XDG_CONFIG_HOME` 或 `~/.config`，
+macOS 为 `~/Library/Application Support`。
+
+配置字段与默认值：
+
+```toml
+[project]
+git = "https://github.com/launcher-rs/rgpui.git"   # 生成项目的 rgpui 依赖仓库
+branch = "feat/1.9.0"                              # 依赖分支 / tag / commit
+package_prefix = "com.example."                    # applicationId 前缀
+edition = "2024"                                   # 生成项目的 Rust edition
+
+[android]
+abis = ["arm64-v8a"]   # 目标 ABI，第一个为主 ABI（控制 cargo-ndk -t 与 gradle abiFilters）
+min_sdk = 26           # gradle minSdk（rgpui-android 要求 >= 26）
+compile_sdk = 34       # gradle compileSdk
+target_sdk = 34        # gradle targetSdk
+platform_api = 31      # cargo-ndk 的 -P 参数
+strip = true           # 打包前 llvm-strip --strip-debug
+
+[scene]
+# bin_path 优先，填了就直接执行该可执行文件；否则用 cargo run -p <package> --bin <bin>
+# bin_path = "target/debug/scene_tool"
+package = "rgpui-tooling"
+bin = "scene_tool_demo"
+```
+
+### 3.4 `scene` — 无头场景自检入口
+
+`rgpui scene` 自身不链接 `rgpui` / `rgpui-wgpu` 图形栈，而是把参数转发给**应用自己的场景工具**：
+
+```bash
+rgpui scene --list
+rgpui scene --scene hello --snap out.png --tree out.json
+rgpui scene --package my-app --bin scene_tool -- --scene form --tree out.json
+rgpui scene --exe ./target/debug/scene_tool -- --list
+```
+
+CLI 自己消费的转发选项：
+
+| 选项 | 含义 |
+|------|------|
+| `--exe`, `-e <path>` | 直接执行指定可执行文件（优先于 `[scene].bin_path`） |
+| `--package`, `-p <pkg>` | cargo 包名（默认取 `[scene].package`，否则 `rgpui-tooling`） |
+| `--bin`, `-b <bin>` | cargo bin 名（默认取 `[scene].bin`，否则 `scene_tool_demo`） |
+| `--` | 之后的参数全部原样透传（含 `--help`） |
+| `--help`, `-h` | 打印转发入口帮助 |
+
+其余参数原样交给场景工具，常见有 `--scene <name>`、`--snap <png>`、`--tree <json>`、
+`--script <json>`、`--trace <jsonl>`、`--width/--height`、`--at <seconds>`、`--list`。
+子进程的 stdin 被设为 null（避免无头/CI 卡在交互提示），**退出码原样透传**给调用方。
+
+## 4. 平台子命令
+
+### 4.1 桌面：`windows` / `linux` / `macos`
+
+- `doctor`：见 §3.1。
+- `build`：`cargo build [--release] [--bin <bin>] [--target <triple>]`，输出在 `target/<profile>/`（或 `CARGO_TARGET_DIR`）。
+- `run`：先执行同样的构建，再按 `cargo metadata --no-deps` 找到当前包的 bin（优先与包同名的 bin，否则第一个），
+  拼接产物路径并执行。找不到产物时提示用 `--bin` 指定。
+
+### 4.2 Android：`android`
+
+```bash
+rgpui android doctor
+rgpui android build [--release] [--target <abi>] [--no-strip]
+rgpui android run   [--release] [--target <abi>] [--no-strip]
+rgpui android install [--release] [--abi <abi>]
+rgpui android init [--force]
+rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest]
+rgpui android dev [选项]
+```
+
+- **`build`** 三步：
+  1. `cargo ndk -t <主 ABI> -P <platform_api> -o android/app/src/main/jniLibs build [--release] -p <crate>`
+  2. `llvm-strip --strip-debug jniLibs/<abi>/lib<crate>.so`（`strip = false` 或 `--no-strip` 时跳过；失败只告警）
+  3. `gradlew -p android assembleDebug`（release 为 `assembleRelease`）
+
+  产物：`android/app/build/outputs/apk/debug/app-debug.apk`（release 为 `.../release/app-release.apk`）。
+  当前目录需有 `Cargo.toml` 与 `android/`。
+
+- **`install`**：只安装**已存在**的 APK（`adb install -r -d <apk>`），不会自动构建；APK 不存在时报错提示先
+  `rgpui android build`。`--abi` 参数当前不参与安装路径选择（安装的是已构建产物）。
+- **`run`**：执行 `build` → `install` → `adb shell am force-stop <package>` →
+  `adb shell am start -n <package>/launcher.rgpui.RgpuiInputActivity` → `adb logcat -s <crate 名>`（Ctrl+C 退出）。
+  包名优先从 `android/app/build.gradle.kts` 读取 `applicationId`（debug 追加 `applicationIdSuffix`），
+  读不到时回退为「`package_prefix` + crate 名」。
+- **`init`**：给已有 Rust 项目补齐 `android/` 目标目录；应用可定制文件（Gradle、Manifest、资源）只在缺失时创建，
+  `--force` 才允许在 `android/` 已存在时覆盖框架管理文件。
+- **`sync`**：把框架胶水 Java（`android/app/src/main/java/launcher/rgpui/Rgpui*.java`）同步到当前 rgpui 版本，
+  并检查 Manifest/Gradle；`--dry-run` 只预览，`--migrate-package` 迁移旧胶水包名，`--fix-manifest` 补齐缺失组件。
+  **会覆盖胶水 Java 文件**，不要在这些类里写业务逻辑。
+- **`dev`**：真机热更新（见 §5.2）。
+
+### 4.3 iOS：`ios`
+
+`rgpui ios doctor` 可检查 `aarch64-apple-ios` target 与 `xcodebuild`；`rgpui ios build` / `rgpui ios run`
+当前直接报错「尚未接入 CLI」（结构预留，见 `docs/mobile/ios-guide.md`）。
+
+### 4.4 TUI：`tui`
+
+```bash
+rgpui tui doctor
+rgpui tui build [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
+rgpui tui run   [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
+                [--mode kitty|hybrid|iterm2|sixel|text|ansi] [--cell WxH]
+                [--alternate] [--font <ttf>] [--auto-quit-ms <ms>]
+rgpui tui examples
+rgpui tui example <name> [--release] [--mode ...] [--cell WxH] [--alternate] [--font <ttf>] [--auto-quit-ms <ms>]
+rgpui tui mode
+```
+
+- **`doctor`**：检查终端能力并给出探测到的输出模式；管道 / 重定向 / CI 下 stdout 不是 TTY 会标为失败项，
+  但不影响在非 TTY 环境运行（后端会跳过 raw mode 并照常输出画面）。
+- **`run`**：`cargo run` 转发；`--package` / `--example` 直接运行工作区包或示例，`--bin` 指定二进制。
+  同时注入 `RGPUI_BACKEND=tui`，并在给出对应开关时设置 `RGPUI_TUI_MODE` / `RGPUI_TUI_CELL` /
+  `RGPUI_TUI_ALTERNATE` / `RGPUI_TUI_FONT` / `RGPUI_TUI_AUTO_QUIT_MS`。
+- **`example` / `examples`**：直接运行或列出 `crates/rgpui-tui/examples/` 的 11 个示例（在仓库内可用）。
+- **`mode`**：只打印当前终端探测到的输出模式与原因（`kitty` / `hybrid` / `iterm2` / `sixel` / `text` / `ansi`）。
+- 输出模式、环境变量与已知限制详见 [`docs/tui-backend.md`](tui-backend.md)。
+
+## 5. 热更新相关子命令
+
+### 5.1 桌面 `rgpui dev`
+
+```text
+rgpui dev build       [--package P] [--bin B] [--profile rgpui-hot] [--features hot-reload] [--target-dir D] [-- <cargo 参数>]
+rgpui dev symbols     --exe <exe> [--pdb <pdb>] [--filter <子串>] [--limit N]
+rgpui dev link-probe  [--bin B] [--package P] [--profile ...] [--real-linker <link.exe>] [--dump]
+rgpui dev link-dll    [--bin B] [--out patch.dll] [--extra <参数>]
+rgpui dev patch       [--bin B] [--out patch.dll] [--exe <旧 exe>] [--aslr-reference N]
+rgpui dev jump        --patch <patch.dll|patch.so> --exe <旧 exe|旧 so> [--elf] [--out jump.json]
+rgpui dev serve       [--package P] [--bin B] [--profile ...] [--features ...] [--target-dir D]
+                      [--port 9898] [--src <目录>]... [--exe <旧 exe>] [--interval <ms>] [--no-spawn]
+rgpui dev watch       [--src <目录>]... [--interval <ms>] [--once]
+```
+
+| 子命令 | 作用 |
+|--------|------|
+| `build` | 用 `cargo` 构建并打印 exe / pdb 位置（靠 `--message-format=json` 定位，不猜目录） |
+| `symbols` | 解析 PDB 的「符号名 → RVA」，打印总数、`main` 的 RVA 与匹配子串的符号 |
+| `link-probe` | 用自带链接垫片抓一次完整链接命令并解析对象/库/库路径（`--dump` 看全部参数） |
+| `link-dll` | 把抓到的命令原样重放成 DLL（会带第二份 std，仅作对照） |
+| `patch` | 只链 tip crate 对象 + `stub.o`，产出可用补丁 DLL（`--aslr-reference` 供离线验证） |
+| `jump` | 读旧模块与补丁符号表生成跳板表；默认 Windows（PDB + PE 导出表），`--elf` 走 Linux/Android（ELF `.symtab`） |
+| `serve` | 一条命令跑完整链路：胖构建 → 起 devserver → 起应用 → 盯源码 → 编补丁 → 下发 |
+| `watch` | 独立盯目录，只打印「能补丁 / 需重建」启发式判定，不启停进程（`--interval` 默认 300ms，最小 50） |
+
+`serve` 默认端口 `9898`、轮询 `400ms`、盯 `./src`、构建 profile `rgpui-hot` + features `hot-reload`；
+应用启动时读 `RGPUI_DEVSERVER_ADDR` 连接。前置条件：应用的 `[profile.<name>]` 需 `inherits = "dev"`
+（保留 `debug_assertions`）、`[features] hot-reload` 需转发到 `rgpui/hot-reload`、应用需在 `open_window` 前调用
+`rgpui::hot_reload::connect()`。Ctrl+C 退出后**不会带走应用进程**，需要手动关窗口。
+完整边界（只 patch tip crate、结构改动触发重启、macOS 缺重绘钩子等）见 [`docs/hot-reload.md`](hot-reload.md)。
+
+### 5.2 Android 真机热更新 `rgpui android dev`
+
+```bash
+rgpui android dev [--package P] [--app-id ID] [--abi arm64-v8a] [--api 26]
+                  [--features hot-reload] [--port 9898] [--src <目录>]...
+                  [--interval 250] [--no-spawn]
+```
+
+流程与桌面 `dev serve` 一致，但补丁产物是 Android `.so`：构建带 `hot-reload` 的 app so → `adb push` 到
+`/data/local/tmp/rgpui/` → WebSocket 下发跳板表。前置：设备已装同版本 APK、`cargo-ndk` 可用、应用调用了
+`connect()`。改函数体/常量值即生效；结构改动需重装 APK。`--no-spawn` 不自动 `am start`。
+
+## 6. 好处与代价
+
+**好处**
+
+- 一站式：环境体检、项目生成、桌面/Android 构建运行、TUI 示例运行、配置管理、热更新、无头自检收在一个二进制里，
+  不必记一堆分散脚本与 `cargo ndk` / `gradlew` / `adb` 参数。
+- 不侵入应用：CLI 是独立 crate，不进入应用依赖图、不增加运行时开销；不用就不装。
+- 平台可扩展：平台能力抽象为 `Platform` trait + `platforms/mod.rs` 注册表，新增平台只加模块和注册一行。
+- 失败可操作：`doctor` 对每个失败项给出修复命令；`build`/`run` 失败保留子进程输出与退出码。
+- 无头友好：`scene` 透传子进程退出码、关闭 stdin，适合 CI；热更新 `dev` 不依赖 `dx` 等外部启动器。
+- 配置分层：全局/项目/CLI 三层覆盖，`config show` 能看清每个生效值与来源。
+
+**代价与风险**
+
+- **依赖外部工具链**：桌面依赖 Rust/MSVC 或 Xcode/clang 或 pkg-config 系统库；Android 还依赖 JDK、SDK、NDK、
+  `cargo-ndk`、`llvm-strip`、Gradle、adb。缺任何一项都会在对应步骤失败，先用 `doctor` 排查。
+- **会写文件**：`android init --force` 覆盖框架管理文件；`android sync` 覆盖框架胶水 Java；
+  `new` 会创建完整项目目录。执行前确认工作区状态，业务逻辑不要写进 `launcher.rgpui.Rgpui*`。
+- **会拉起外部进程与网络**：`build` 调 `cargo ndk` 与 `gradlew`（可能下载 Gradle 依赖），`install`/`run` 调 adb，
+  `dev serve` 在本机监听端口并启动/重启应用进程。
+- **热更新有边界**：只 patch tip crate；结构体/布局改动会被守卫拦截并要求重建；Windows 依赖 PDB 与导出表，
+  Linux/Android 走 ELF；macOS 重绘钩子未完成；iOS 明确不支持。`dev` 的符号探测是启发式的，以 `serve`
+  的「补丁已下发」为准。
+- **doctor 退出码恒为 0**：有失败项也返回成功，不能只靠 `$?` 判定 CI 是否通过。
+- **默认值可能滞后**：`new` 的默认分支/仓库地址来自 `config.rs` 常量（当前为 `feat/1.9.0`），
+  升级到新版本后建议在 `rgpui.toml` 或 `--branch` 里显式指定。
+- **iOS 未闭环**：只有 `doctor`，`build`/`run` 直接报错。
+- **TUI 不会自动切换后端**：`rgpui tui run` 只注入环境变量并转发 `cargo run`；应用必须在代码里选择
+  `tui_application()` / `tui_platform()` 或读取 `RGPUI_BACKEND`，否则仍按自身入口启动。
+- **调用名易混**：安装出的命令是 `rgpui`，`cargo rgpui` 需要额外的 `cargo-rgpui` 可执行文件，当前不自动提供。
+
+## 7. 如何关闭 / 卸载 / 清理
+
+CLI 没有常驻服务，也没有全局开关，关闭就是「不运行 / 不安装」：
+
+```bash
+cargo uninstall rgpui-cli             # 卸载 rgpui 与 rgpui-linker
+```
+
+- 不安装即完全不参与：应用构建、运行、发布都不依赖 CLI。
+- 项目里不再使用 CLI 时，可删除项目根的 `rgpui.toml`；全局配置在 `<config-dir>/rgpui/config.toml`，
+  删除不影响任何已构建应用。
+- 正在运行的 `dev serve` / `android dev`：Ctrl+C 停止服务（桌面应用进程不会被自动结束，需手动关窗口）；
+  应用侧的 `hot_reload::connect()` 在没有 devserver 环境变量时是空操作，可以留在代码里。
+- 用 CLI 生成的项目本身仍是普通 Cargo 工程，卸载 CLI 后照常 `cargo build` / `cargo run`；
+  Android 仍可手动执行 `cargo ndk`、`llvm-strip`、`gradlew`、`adb`。
+
+## 8. 源码结构与扩展
+
+| 路径 | 职责 |
+|------|------|
+| `src/main.rs` | 入口：取平台注册表 → 构建命令树 → 分发 |
+| `src/cli.rs` | clap 命令树：顶层命令 + 按平台注册表动态生成的子命令 |
+| `src/platform.rs` | `Platform` trait、`BuildOpts`、`Check`、桌面通用 `cargo build/run` |
+| `src/platforms/{android,ios,windows,linux,macos,tui}.rs` | 各平台 `doctor` 与特有子命令；`tui.rs` 含终端探测与 `rgpui-tui` 示例入口 |
+| `src/platforms/mod.rs` | `registry()`：顺序即帮助顺序；新增平台 = 加模块 + 注册一行 |
+| `src/doctor.rs` / `src/render.rs` | Android 检查项与 doctor 输出渲染 |
+| `src/new.rs` / `src/android.rs` | 项目骨架、`android init`、`android sync`、胶水 Java 列表 |
+| `src/build.rs` / `src/install.rs` / `src/run.rs` | Android 构建三步、安装、启动与 logcat |
+| `src/dev/` | 热更新：`serve`、`watch`、`guard`、`fat`、`thin`、`jump`、`shim`、`stub`、`android_serve` |
+| `src/scene.rs` | `rgpui scene` 参数解析与转发 |
+| `src/config.rs` | 三层配置加载、合并与默认模板 |
+| `src/templates/android/` | Android 宿主模板（`gradlew`、wrapper jar、胶水 Java） |
+
+新增平台：复制 `platforms/windows.rs`，实现 `Platform`（至少 `name` / `about` / `doctor`），
+在 `platforms/mod.rs` 的 `mod` 与 `registry()` 各加一行；命令树与 `rgpui doctor` 会自动包含它。
+
+## 9. 常见问题
+
+- **`rgpui: command not found`**：确认已 `cargo install --path crates/rgpui-cli`，且 `~/.cargo/bin` 在 PATH；
+  或在仓库内用 `cargo run -p rgpui-cli -- <子命令>`。
+- **`error: no such command: rgpui`（执行 `cargo rgpui` 时）**：见 §0，直接执行 `rgpui`，或自建 `cargo-rgpui` 转发脚本。
+- **`rgpui android install` 报 APK 不存在**：它只安装已有 APK，先执行 `rgpui android build`（或直接 `rgpui android run`）。
+- **`rgpui android run` 找不到包名/启动失败**：检查 `android/app/build.gradle.kts` 的 `applicationId`
+  与 Manifest 中的 `RgpuiInputActivity`；`rgpui android sync --fix-manifest` 可补齐缺失组件。
+- **`rgpui dev serve` 报没有 exe / 找不到 pdb**：确认 profile `inherits = "dev"` 且开启调试信息；
+  `rgpui dev build` 看 exe/pdb 路径，`rgpui dev symbols --exe ...` 检查 `main` 符号是否存在。
+- **`rgpui scene` 没有输出或场景报错**：先 `rgpui scene --list` 确认转发到哪个工具；
+  应用自定义场景在 `rgpui.toml` 的 `[scene]` 配置 `package`/`bin` 或 `bin_path`，也可用 `--exe`/`--package`/`--bin` 临时覆盖。
+- **`config` 改了不生效**：确认在项目根目录执行（项目配置是 `./rgpui.toml`），
+  且 CLI 参数优先级最高；用 `rgpui config show` 看实际加载了哪些来源。
+- **`rgpui tui run` 没有进入终端界面**：确认应用的入口使用 `rgpui-platform` 的 `tui` feature +
+  `tui_application()`，或读取 `RGPUI_BACKEND=tui`；用 `rgpui tui doctor` / `rgpui tui mode` 查看终端能力与输出模式。
+- **`rgpui tui example` 找不到包**：`example` 从当前目录转发 `cargo run -p rgpui-tui --example ...`，
+  需在 rgpui 仓库根目录或其子目录运行；在别的项目里请用 `rgpui tui run --example <name>`（当前包示例）。
+
+## 10. 相关文档
+
+- Android 专项指南：[`docs/mobile/cli-guide.md`](mobile/cli-guide.md)、[`docs/mobile/android-guide.md`](mobile/android-guide.md)
+- 热更新用法与边界：[`docs/hot-reload.md`](hot-reload.md)、[`docs/own-cli.md`](own-cli.md)
+- 无头场景工具：[`skills/rgpui/references/tooling.md`](../skills/rgpui/references/tooling.md)
+- 1.9.0 新能力总览：[`docs/1.9.0-new-features.md`](1.9.0-new-features.md)
+- 教程章节：[`docs/rgpui-book/17-cli-guide.md`](rgpui-book/17-cli-guide.md)

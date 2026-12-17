@@ -1,8 +1,9 @@
 # rgpui-cli
 
-`rgpui` 移动端开发 CLI：环境检查、项目创建、构建部署一站式工具。
+`rgpui` 统一开发 CLI：环境检查、项目创建、多平台构建部署、TUI 示例运行、热更新与无头场景自检。
 
-> 当前版本面向 **Android**；iOS 仅做结构预留，CLI 暂不产出 iOS 包。
+> 平台支持：Android 完整（构建/安装/运行/热更新）；Windows / Linux / macOS 提供 `doctor` 与原生 `build`/`run`；
+> `tui` 提供终端能力检查、输出模式探测、自带示例与运行；iOS 仅做环境检查与结构预留，暂不产出 iOS 包。
 
 ## 安装
 
@@ -12,27 +13,36 @@
 cargo install --path crates/rgpui-cli
 ```
 
-安装后得到二进制 `rgpui`（`[[bin]] name = "rgpui"`）。仓库文档中的示例统一写作 `cargo rgpui <子命令>`；实际调用以本地安装出的命令名为准。
+安装后得到命令 `rgpui`（以及内部链接垫片 `rgpui-linker`）。直接执行 `rgpui <子命令>`；
+仓库早期文档里的 `cargo rgpui ...` 需要额外的 `cargo-rgpui` 可执行文件，本 crate 不自动安装该别名。
 
 ## 命令
 
 | 命令 | 作用 |
 |------|------|
-| `rgpui doctor` | 检查移动端开发环境（JDK / Android SDK / NDK / Rust target / cargo-ndk / llvm-strip / 设备） |
-| `rgpui new <name>` | 生成新的 rgpui 移动端项目骨架 |
-| `rgpui build [--release] [--abi <abi>] [--no-strip]` | `cargo ndk` → `llvm-strip` → `gradlew assemble` |
-| `rgpui install [--release] [--abi <abi>] [--no-strip]` | 构建并 `adb install -r -d` 到设备 |
-| `rgpui run [--release] [--abi <abi>] [--no-strip]` | 构建 + 安装 + 启动 Activity + 实时 logcat |
-| `rgpui config show` | 显示合并后的生效配置及来源 |
-| `rgpui config init` | 在当前目录生成 `rgpui.toml`（已存在则不覆盖） |
+| `rgpui doctor [PLATFORM]` | 检查全部或指定平台环境 |
+| `rgpui new <name>` | 生成新的 rgpui 项目骨架（Cargo.toml + src + android/ + rgpui.toml） |
+| `rgpui config show` / `config init` | 显示合并后的生效配置 / 在当前目录生成 `rgpui.toml` |
+| `rgpui <platform> doctor` | 检查平台环境（`android` / `ios` / `windows` / `linux` / `macos` / `tui`；省略子命令时默认 doctor） |
+| `rgpui <platform> build [--release] [--target T] [--bin B] [--no-strip]` | 构建（桌面透传 `cargo build`；Android 走 `cargo ndk → llvm-strip → gradlew`） |
+| `rgpui <platform> run [通用参数]` | 构建并运行 |
+| `rgpui android install [--release]` | 安装已构建的 APK（`adb install -r -d`） |
+| `rgpui android init [--force]` | 给已有项目补齐 `android/` 目标目录 |
+| `rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest]` | 同步框架胶水 Java 并检查 Manifest/Gradle |
+| `rgpui android dev [选项]` | Android 真机热更新下发 |
+| `rgpui dev <build/symbols/link-probe/link-dll/patch/jump/serve/watch>` | 桌面热更新补丁服务与底层诊断 |
+| `rgpui tui doctor` / `tui mode` | 检查终端能力 / 打印探测到的输出模式与原因 |
+| `rgpui tui examples` / `tui example <name>` | 列出 / 运行 rgpui-tui 自带的 11 个示例 |
+| `rgpui tui build` / `tui run` | 转发 cargo 构建 / 运行（`run` 注入 `RGPUI_BACKEND=tui` 与 `RGPUI_TUI_*`，支持 `--package` / `--example` / `--mode` / `--cell`） |
+| `rgpui scene [选项] [--] [参数...]` | 转发给应用的场景工具做无头自检（PNG / 元素树 / 时间线） |
 
 ## 典型流程
 
 ```bash
-rgpui doctor
+rgpui doctor android
 rgpui new my_app
 cd my_app
-rgpui run
+rgpui android run
 ```
 
 ## 配置
@@ -47,6 +57,7 @@ CLI 参数 > 项目 ./rgpui.toml > 全局 <config-dir>/rgpui/config.toml > 内�
 
 ## 详细文档
 
-- 使用指南：[`docs/mobile/cli-guide.md`](../../docs/mobile/cli-guide.md)
-- 实现状态/设计依据：[`docs/mobile/cli-tool-plan.md`](../../docs/mobile/cli-tool-plan.md)
+- 完整 CLI 手册（全部子命令、配置、代价风险、卸载与扩展）：[`docs/cli.md`](../../docs/cli.md)
+- Android 专项指南：[`docs/mobile/cli-guide.md`](../../docs/mobile/cli-guide.md)
+- 热更新实现蓝图：[`docs/own-cli.md`](../../docs/own-cli.md)
 - Android 环境配置：[`docs/mobile/android-guide.md`](../../docs/mobile/android-guide.md)

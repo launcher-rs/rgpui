@@ -1,38 +1,43 @@
-# `cargo rgpui` CLI 使用指南
+# Android 专项：`rgpui` CLI 使用指南
 
-> 面向使用者：环境检查、项目创建、构建部署一步到位。实现状态与命令细节见
-> [`cli-tool-plan.md`](cli-tool-plan.md)，平台环境配置见 [`android-guide.md`](android-guide.md)。
+> 面向 Android 使用者：环境检查、项目创建、构建部署一步到位。通用 CLI（桌面平台、`dev`、`scene`、配置与卸载）
+> 见 [`../cli.md`](../cli.md)；实现状态与命令细节见 [`cli-tool-plan.md`](cli-tool-plan.md)，
+> 平台环境配置见 [`android-guide.md`](android-guide.md)。
 >
-> 当前版本面向 **Android**（iOS 只做结构预留，CLI 暂不产出 iOS 包）。
+> 当前版本 Android 构建/部署已完整接入；iOS 只做结构预留，CLI 暂不产出 iOS 包。
 
 ## 安装 CLI
 
 ```bash
-cargo install --path crates/rgpui-cli   # 仓库内安装
-# 安装后即可以 `cargo rgpui <子命令>` 调用（二进制名 rgpui）
+cargo install --path crates/rgpui-cli   # 仓库内安装，命令名为 rgpui
+rgpui --help
 ```
 
-所有子命令都需在**项目根目录**（同时有 `Cargo.toml` 与 `android/` 的目录）运行，
-只有 `doctor` 与 `config init` 例外。
+> 安装后的二进制是 `rgpui`（另有内部链接垫片 `rgpui-linker`）。旧文档里的 `cargo rgpui ...` 需要额外的
+> `cargo-rgpui` 可执行文件，本 crate 不提供，请直接执行 `rgpui ...`。
+
+Android 的 `build`/`install`/`run` 需在**项目根目录**（同时有 `Cargo.toml` 与 `android/` 的目录）运行，
+`doctor` 与 `config init` 例外。
 
 ## 命令一览
 
 | 命令 | 作用 | 状态 |
 |------|------|------|
-| `cargo rgpui doctor` | 检查移动端开发环境（JDK / SDK / NDK / Rust target / cargo-ndk / strip / 设备） | 已实现 |
-| `cargo rgpui new <name>` | 生成新的 rgpui 移动端项目骨架 | 已实现 |
-| `cargo rgpui build` | `cargo ndk` → `llvm-strip` → `gradlew assembleDebug/Release` | 已实现 |
-| `cargo rgpui install` | build + `adb install -r -d` 到设备 | 已实现 |
-| `cargo rgpui run` | install + 强制停旧实例 + 启动 Activity + 实时 logcat | 已实现 |
-| `cargo rgpui config show` | 显示合并后的生效配置及各来源 | 已实现 |
-| `cargo rgpui config init` | 在当前目录生成 `rgpui.toml`（已存在则不覆盖） | 已实现 |
-| `cargo rgpui android init [--force]` | 给已有项目补 Android 目标目录 | 已实现（基础） |
-| `cargo rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest]` | 同步框架胶水 Java 文件；检查 manifest/gradle；可清理旧 `rs/rgpui` 胶水并自动补齐缺失 manifest 组件 | 已实现（基础） |
+| `rgpui doctor android` | 检查 Android 开发环境（JDK / SDK / NDK / Rust target / cargo-ndk / strip / 设备） | 已实现 |
+| `rgpui new <name>` | 生成新的 rgpui 项目骨架（含 `android/` 宿主与 `rgpui.toml`） | 已实现 |
+| `rgpui android build [--release] [--target <abi>] [--no-strip]` | `cargo ndk` → `llvm-strip` → `gradlew assembleDebug/Release` | 已实现 |
+| `rgpui android install [--release]` | 安装**已构建**的 APK（`adb install -r -d`） | 已实现 |
+| `rgpui android run [--release] [--target <abi>] [--no-strip]` | build + install + 强制停旧实例 + 启动 Activity + 实时 logcat | 已实现 |
+| `rgpui android dev [选项]` | 真机热更新：构建 .so → adb push → WebSocket 下发 | 已实现 |
+| `rgpui config show` | 显示合并后的生效配置及各来源 | 已实现 |
+| `rgpui config init` | 在当前目录生成 `rgpui.toml`（已存在则不覆盖） | 已实现 |
+| `rgpui android init [--force]` | 给已有项目补 Android 目标目录 | 已实现 |
+| `rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest]` | 同步框架胶水 Java 文件；检查 manifest/gradle；可清理旧 `rs/rgpui` 胶水并自动补齐缺失 manifest 组件 | 已实现 |
 
 ## 1. `doctor` — 环境检查
 
 ```bash
-cargo rgpui doctor
+rgpui doctor android        # 也可写 rgpui android doctor / rgpui android
 ```
 
 逐项检查并输出状态，失败项给出修复建议。共有 7 项：
@@ -66,16 +71,16 @@ cargo rgpui doctor
 ## 2. `new` — 创建项目
 
 ```bash
-cargo rgpui new my_app
-cargo rgpui new my_app --package-prefix com.mycompany.   # 覆盖包名前缀
-cargo rgpui new my_app --branch main                       # 覆盖 rgpui git 分支
+rgpui new my_app
+rgpui new my_app --package-prefix com.mycompany.   # 覆盖包名前缀
+rgpui new my_app --branch main                       # 覆盖 rgpui git 分支
 ```
 
 参数：
 
 - `<name>`：项目名（建议 kebab-case，如 `my-app`）。
 - `--package-prefix <P>`：生成项目的 `applicationId` 前缀，默认 `com.example.`。
-- `--branch <B>`：生成项目依赖 rgpui 的 git 分支，默认 `feat/1.4.0`。
+- `--branch <B>`：生成项目依赖 rgpui 的 git 分支，默认 `feat/1.9.0`。
 
 生成内容（模板随实现演进，以 `crates/rgpui-cli/src/templates/android/` 为准）：
 
@@ -111,8 +116,8 @@ CLI 参数  >  项目 ./rgpui.toml  >  全局 <config-dir>/rgpui/config.toml  > 
 `$XDG_CONFIG_HOME` 或 `~/.config`，macOS 为 `~/Library/Application Support`）。
 
 ```bash
-cargo rgpui config init    # 在当前目录生成带注释的 rgpui.toml（已存在则拒绝覆盖）
-cargo rgpui config show    # 显示合并后的生效值、配置来源与优先级
+rgpui config init    # 在当前目录生成带注释的 rgpui.toml（已存在则拒绝覆盖）
+rgpui config show    # 显示合并后的生效值、配置来源与优先级
 ```
 
 配置段：
@@ -120,7 +125,7 @@ cargo rgpui config show    # 显示合并后的生效值、配置来源与优先
 ```toml
 [project]
 git = "https://github.com/launcher-rs/rgpui.git"  # 依赖仓库
-branch = "feat/1.4.0"                              # 依赖分支/tag/commit
+branch = "feat/1.9.0"                              # 依赖分支/tag/commit
 package_prefix = "com.example."                    # applicationId 前缀
 edition = "2024"                                   # 生成项目的 Rust edition
 
@@ -135,13 +140,13 @@ strip = true           # 打包前 strip .so（显著减小 APK）
 
 各字段缺省值即上表所示；`config show` 会标注哪些配置来源实际加载成功。
 
-## 4. `build` — 构建
+## 4. `android build` — 构建
 
 ```bash
-cargo rgpui build
-cargo rgpui build --release
-cargo rgpui build --abi x86_64     # 覆盖配置里的 ABI（模拟器常用）
-cargo rgpui build --no-strip       # 跳过 strip
+rgpui android build
+rgpui android build --release
+rgpui android build --target x86_64     # 覆盖配置里的 ABI（模拟器常用）
+rgpui android build --no-strip          # 跳过 strip
 ```
 
 三个步骤：
@@ -153,22 +158,22 @@ cargo rgpui build --no-strip       # 跳过 strip
 输出 APK：`android/app/build/outputs/apk/debug/app-debug.apk`（release 为
 `.../release/app-release.apk`）。strip 失败只告警不中断，APK 会偏大。
 
-## 5. `install` — 安装
+## 5. `android install` — 安装
 
 ```bash
-cargo rgpui install [--release] [--abi <abi>] [--no-strip]
+rgpui android install [--release]
 ```
 
-先执行与 `build` 相同的构建流程，再 `adb install -r -d <apk>`。
-参数与 `build` 一致。
+只把**已构建**的 APK 安装到设备：`adb install -r -d <apk>`，不会自动触发构建；APK 不存在时先执行
+`rgpui android build`。`--abi` 参数目前不参与安装路径选择。
 
-## 6. `run` — 构建 + 安装 + 启动 + 日志
+## 6. `android run` — 构建 + 安装 + 启动 + 日志
 
 ```bash
-cargo rgpui run [--release] [--abi <abi>] [--no-strip]
+rgpui android run [--release] [--target <abi>] [--no-strip]
 ```
 
-在 `install` 基础上：
+先执行与 `android build` 相同的构建，再安装并启动：
 
 1. `adb shell am force-stop <package>`
 2. `adb shell am start -n <package>/launcher.rgpui.RgpuiInputActivity`
@@ -177,25 +182,38 @@ cargo rgpui run [--release] [--abi <abi>] [--no-strip]
 包名从 `android/app/build.gradle.kts` 的 `applicationId`（debug 追加
 `applicationIdSuffix`）读取；读不到时回退为「配置前缀 + crate 名」。
 
+## 6.1 `android dev` — 真机热更新
+
+```bash
+rgpui android dev [--package P] [--app-id ID] [--abi arm64-v8a] [--api 26]
+                  [--features hot-reload] [--port 9898] [--src <目录>]...
+                  [--interval 250] [--no-spawn]
+```
+
+构建带 `hot-reload` 的 app so → `adb push` 到 `/data/local/tmp/rgpui/` → WebSocket 下发跳板表。
+前置：设备已装同版本 APK、`cargo-ndk` 可用、应用在 `open_window` 前调用了 `rgpui::hot_reload::connect()`。
+改函数体/常量值即生效；结构改动需重装 APK。默认端口 `9898`、ABI 取配置主 ABI（默认 `arm64-v8a`）、
+API 26、轮询 250ms；`--no-spawn` 不自动 `am start`。
+
 ## 典型工作流
 
 ```bash
 # 首次：装工具链 → 检查环境 → 建项目
 rustup target add aarch64-linux-android
 cargo install cargo-ndk
-cargo rgpui doctor
-cargo rgpui new my_app && cd my_app
-cargo rgpui config init     # 按需修改 rgpui.toml
+rgpui doctor android
+rgpui new my_app && cd my_app
+rgpui config init     # 按需修改 rgpui.toml
 
 # 日常：一键构建部署
-cargo rgpui run             # 改代码后重复这一步
+rgpui android run     # 改代码后重复这一步
 
 # 模拟器（x86_64 AVD）
-cargo rgpui run --abi x86_64
+rgpui android run --target x86_64
 
 # 排查构建问题
-cargo rgpui build --no-strip
-cargo rgpui config show
+rgpui android build --no-strip
+rgpui config show
 ```
 
 ## 7. 框架胶水、同步与自定义扩展
@@ -204,9 +222,9 @@ cargo rgpui config show
 
 `android/app/src/main/java/launcher/rgpui/Rgpui*.java` 是 rgpui 框架胶水，用于桥接 Android SDK 能力（IME、权限、文件选择、通知等）。这些文件应视为**框架管理**：
 
-- 新项目：`cargo rgpui new` 生成。
-- 已有项目：`cargo rgpui android init` 补齐 Android 目标目录（在包含 `[package]` 的 crate 目录运行）。
-- rgpui 升级：`cargo rgpui android sync --dry-run` 预览差异，`cargo rgpui android sync` 同步框架胶水 Java；若缺少 manifest 组件可加 `--fix-manifest` 自动补齐。长期目标是 AAR 化，减少应用仓库中的复制源码。
+- 新项目：`rgpui new` 生成。
+- 已有项目：`rgpui android init` 补齐 Android 目标目录（在包含 `[package]` 的 crate 目录运行）。
+- rgpui 升级：`rgpui android sync --dry-run` 预览差异，`rgpui android sync` 同步框架胶水 Java；若缺少 manifest 组件可加 `--fix-manifest` 自动补齐。长期目标是 AAR 化，减少应用仓库中的复制源码。
 
 不要把应用业务逻辑直接塞进 `launcher.rgpui.Rgpui*` 胶水类，否则升级同步会冲突。
 

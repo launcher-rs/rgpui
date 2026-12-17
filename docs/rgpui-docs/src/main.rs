@@ -43,7 +43,7 @@ struct TopTab {
 const TOP_TABS: &[TopTab] = &[
     TopTab {
         title: "文档",
-        sections: &["开始", "框架指南", "参考"],
+        sections: &["开始", "1.9.0 新特性", "框架指南", "参考"],
     },
     TopTab {
         title: "基础组件",

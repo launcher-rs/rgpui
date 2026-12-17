@@ -353,6 +353,7 @@ pub fn registry() -> Vec<Section> {
         },
     ];
 
+    sections.extend(guide_pages::release_sections());
     sections.extend(guide_pages::guide_sections());
     sections.extend(guide_pages::skill_sections());
     sections

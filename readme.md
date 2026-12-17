@@ -134,8 +134,12 @@ cargo run -p showcase --bin <名称>   # 运行核心示例（见 examples/READM
 
 ## 文档
 
-- [教程](docs/rgpui-book/)（11 章）：快速入门 → 实体系统 → 订阅 → 快捷键 → 异步任务 → 元素系统 → 窗口管理 → 组件库 → 常用功能
+- [教程](docs/rgpui-book/)（17 章）：快速入门 → 实体系统 → 订阅 → 快捷键 → 异步任务 → 元素系统 → 窗口管理 → 组件库 → 常用功能 → 控制通道/MCP → TUI → Android → 1.9.0 新特性 → CLI 使用指南
 - [组件速查](docs/rgpui-book/10-component-picker.md)：按意图找组件
+- [1.9.0 新能力指南](docs/1.9.0-new-features.md)：默认状态、用法、演示与验收索引
+- [MCP 与控制通道](docs/mcp.md)：好处、代价、启停方式、命令暴露级别与安全清单
+- [rgpui CLI 使用指南](docs/cli.md)：安装、全部子命令、多平台构建、配置、热更新/无头入口、代价风险与卸载
+- [终端渲染后端 rgpui-tui](docs/tui-backend.md)：六种输出模式、接入方式、环境变量与已知限制
 - [编辑器输入指南](docs/editor-input-guide.md)：`Input` 与 `EditorInput` 的适用场景与取舍
 - [保留模式](docs/retained-mode.md)：行为变化、实测收益与应用层契约
 - [框架级热更新](docs/hot-reload.md)：用法、实测数据、硬边界与已知问题

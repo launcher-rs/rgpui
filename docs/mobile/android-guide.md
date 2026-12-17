@@ -388,7 +388,7 @@ let battery = cx.battery_status(); // level_percent: Option<u8>, charging: bool
 - `launcher.rgpui.RgpuiInputConnection(BaseInputConnection)`：提交方向全量透传
   JNI（组词/提交/删环绕/按键/动作）；查询方向现阶段回空（M3-2b 接快照）。
 -manifest 的 activity 必须指 `launcher.rgpui.RgpuiInputActivity`
- （CLI 模板同改；`cargo rgpui run` 的启动组件也同步改了）。
+ （CLI 模板同改；`rgpui android run` 的启动组件也同步改了）。
 
 Rust 侧三段式（线程规则见 `ime.rs` 模块头）：
 
@@ -502,9 +502,9 @@ adb logcat -d | Select-String 'rukit|rgpui|FATAL|panic'
 
 ### 14.2 当前分发方式与限制
 
-- `cargo rgpui new` 会从 CLI 模板生成这些文件（快照）。
+- `rgpui new` 会从 CLI 模板生成这些文件（快照）。
 - `examples/hello_mobile`、CLI 模板、应用项目中的胶水需要保持一致。
-- rgpui 升级后，当前**没有自动同步命令**；需要手动对照模板/示例更新。规划中的 `cargo rgpui android sync` 会提供 diff/同步；长期目标是 AAR 化，让应用不再复制这些 Java 源码。
+- rgpui 升级后用 `rgpui android sync --dry-run` 预览差异、`rgpui android sync` 同步框架胶水 Java（会覆盖胶水文件）；长期目标是 AAR 化，让应用不再复制这些 Java 源码。
 
 ### 14.3 应用应自己维护的部分
 
