@@ -5,9 +5,11 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Environment;
 import android.provider.MediaStore;
+import androidx.core.content.FileProvider;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -43,16 +45,37 @@ public final class RgpuiImagePicker {
                 intent.putExtra("android.intent.extras.LENS_FACING_FRONT", 1);
                 intent.putExtra("android.intent.extra.USE_FRONT_CAMERA", true);
             }
+            // 指定 EXTRA_OUTPUT，让系统相机把全尺寸照片直接写入应用缓存文件。
+            // 不指定的话相机只在 data 里回一个缩略图 Bitmap，getData() 为 null，
+            // RgpuiPickerActivity 拿不到结果会被误判为“用户取消”。
+            File photo = createCameraFile(activity);
+            if (photo != null) {
+                Uri photoUri = FileProvider.getUriForFile(
+                        activity, activity.getPackageName() + ".fileprovider", photo);
+                intent.putExtra(MediaStore.EXTRA_OUTPUT, photoUri);
+                intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                intent.putExtra(RgpuiPickerActivity.EXTRA_CAMERA_OUTPUT,
+                        photo.getAbsolutePath());
+            }
         } else {
             intent = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
             intent.setType("image/*");
         }
+        // 相册返回 content:// URI（末段是数字 ID，无扩展名），需要导入缓存换实路径。
+        intent.putExtra(RgpuiPickerActivity.EXTRA_IMPORT_TO_CACHE, true);
 
         ArrayList<String> result = launchPicker(activity, intent);
         if (result != null && !result.isEmpty()) {
             return result.get(0);
         }
         return null;
+    }
+
+    /** 在应用缓存目录创建相机照片文件。 */
+    private static File createCameraFile(Activity activity) {
+        File dir = new File(activity.getCacheDir(), "rgpui-camera");
+        if (!dir.exists() && !dir.mkdirs()) return null;
+        return new File(dir, "photo-" + UUID.randomUUID() + ".jpg");
     }
 
     /**
@@ -65,6 +88,7 @@ public final class RgpuiImagePicker {
         Intent intent = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
         intent.setType("image/*");
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.putExtra(RgpuiPickerActivity.EXTRA_IMPORT_TO_CACHE, true);
 
         ArrayList<String> result = launchPicker(activity, intent);
         if (result != null) {

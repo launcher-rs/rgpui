@@ -1,13 +1,23 @@
 package launcher.rgpui;
 
 import android.app.Activity;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -32,6 +42,16 @@ public class RgpuiPickerActivity extends Activity {
     static final String PREFS_NAME = "gpui_picker_prefs";
     static final String PREF_PENDING_RESULT = "pending_result";
     static final String PREF_HAS_PENDING = "has_pending_result";
+
+    /**
+     * Intent extra: 把选择的 content:// 文档导入应用缓存后返回文件系统实路径。
+     * 图片选择器必须带此标记：Rust 侧 build_chat_attachment_from_path 依赖文件
+     * 扩展名识别图片类型，content:// URI 的最后一段是数字 ID（无扩展名），会
+     * 被误判为“文件”。文件选择器（保存/目录）不能带，它们需要原始 URI 写回。
+     */
+    static final String EXTRA_IMPORT_TO_CACHE = "rgpui_import_to_cache";
+    /** Intent extra: 相机 EXTRA_OUTPUT 指向的缓存文件绝对路径。 */
+    static final String EXTRA_CAMERA_OUTPUT = "rgpui_camera_output";
 
     /** Latch that the calling thread waits on. */
     static CountDownLatch sLatch;
@@ -83,13 +103,62 @@ public class RgpuiPickerActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         mWaitingForResult = false;
 
-        ArrayList<String> uris = null;
-        if (requestCode == REQUEST_CODE && resultCode == RESULT_OK && data != null) {
-            uris = extractUris(data);
+        Intent source = sPendingIntent;
+        if (requestCode != REQUEST_CODE || resultCode != RESULT_OK) {
+            deliverResult(null);
+            finish();
+            return;
         }
 
-        deliverResult(uris);
-        finish();
+        boolean importToCache = source != null
+                && source.getBooleanExtra(EXTRA_IMPORT_TO_CACHE, false);
+        String cameraOutput = source == null ? null : source.getStringExtra(EXTRA_CAMERA_OUTPUT);
+
+        // 相机：优先返回 EXTRA_OUTPUT 已写入的缓存文件（全尺寸、带 .jpg 扩展名）。
+        // 部分 OEM 相机忽略 EXTRA_OUTPUT 只回缩略图，此时落盘缩略图兜底。
+        if (cameraOutput != null) {
+            final String output = cameraOutput;
+            new Thread(() -> {
+                ArrayList<String> result = null;
+                File photo = new File(output);
+                if (photo.exists() && photo.length() > 0) {
+                    result = new ArrayList<>();
+                    result.add(photo.getAbsolutePath());
+                } else if (data != null && data.getExtras() != null) {
+                    Object thumb = data.getExtras().get("data");
+                    if (thumb instanceof Bitmap) {
+                        File cached = saveBitmapToCache((Bitmap) thumb);
+                        if (cached != null) {
+                            result = new ArrayList<>();
+                            result.add(cached.getAbsolutePath());
+                        }
+                    }
+                }
+                deliverResult(result);
+                runOnUiThread(this::finish);
+            }, "rgpui-camera-result").start();
+            return;
+        }
+
+        ArrayList<String> uris = data == null ? null : extractUris(data);
+        if (!importToCache || uris == null || uris.isEmpty()) {
+            deliverResult(uris);
+            finish();
+            return;
+        }
+
+        // 相册选择：content:// URI 导入缓存，保留真实文件名与扩展名。
+        // 必须在后台线程读 ContentResolver，主线程做会触发 StrictMode 卡顿。
+        final ArrayList<String> sourceUris = uris;
+        new Thread(() -> {
+            ArrayList<String> paths = new ArrayList<>();
+            for (String uriString : sourceUris) {
+                File imported = importToCache(Uri.parse(uriString));
+                if (imported != null) paths.add(imported.getAbsolutePath());
+            }
+            deliverResult(paths.isEmpty() ? null : paths);
+            runOnUiThread(this::finish);
+        }, "rgpui-image-import").start();
     }
 
     @Override
@@ -132,6 +201,61 @@ public class RgpuiPickerActivity extends Activity {
             uris.add(data.getData().toString());
         }
         return uris;
+    }
+
+    /**
+     * 把 content:// 文档复制到应用缓存目录，返回可读的实路径文件。
+     * 保留 provider 报告的真实文件名（含扩展名），使 Rust 侧能正确识别图片类型。
+     * 失败返回 null，由调用方按“取消”处理。
+     */
+    private File importToCache(Uri uri) {
+        String name = null;
+        try (Cursor cursor = getContentResolver().query(
+                uri, new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
+        } catch (Exception ignored) {
+            // 部分 provider 不支持 DISPLAY_NAME 查询，回退用 URI 末段。
+        }
+        if (name == null || name.isEmpty()) name = uri.getLastPathSegment();
+        if (name == null || name.isEmpty()) name = "image";
+        name = name.replace('/', '_').replace('\\', '_').replace('\0', '_');
+        // 相机/截图 URI 末段可能是纯数字 ID，补 jpg 扩展名，使 Rust 侧能识别为图片。
+        if (!name.contains(".")) name = name + ".jpg";
+
+        File dir = new File(getCacheDir(), "rgpui-image-" + UUID.randomUUID());
+        if (!dir.mkdirs()) return null;
+        File dest = new File(dir, name);
+        try (InputStream input = getContentResolver().openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(dest)) {
+            if (input == null) throw new IOException("Could not read selected image");
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            while ((count = input.read(buffer)) != -1) out.write(buffer, 0, count);
+            return dest;
+        } catch (Exception error) {
+            android.util.Log.e("RgpuiPicker", "导入图片到缓存失败", error);
+            dest.delete();
+            dir.delete();
+            return null;
+        }
+    }
+
+    /**
+     * 把相机返回的缩略图 Bitmap 落盘到缓存，作为忽略 EXTRA_OUTPUT 的兜底。
+     */
+    private File saveBitmapToCache(Bitmap bitmap) {
+        File dir = new File(getCacheDir(), "rgpui-image-" + UUID.randomUUID());
+        if (!dir.mkdirs()) return null;
+        File dest = new File(dir, "camera-thumb.jpg");
+        try (FileOutputStream out = new FileOutputStream(dest)) {
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out);
+            return dest;
+        } catch (Exception error) {
+            android.util.Log.e("RgpuiPicker", "保存相机缩略图失败", error);
+            dest.delete();
+            dir.delete();
+            return null;
+        }
     }
 
     /**

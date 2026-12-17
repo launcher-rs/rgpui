@@ -126,6 +126,19 @@ fn android_main(app: android_activity::AndroidApp) {
   直接拒绝拉起相机，表现为“点拍照没反应”。委托拍摄时权限由系统相机 App 自己处理，
   删掉该声明即可；确实要用 Camera2 直出时才声明并自行申请。
 - `RgpuiPickerActivity` 启动选择器失败时会弹 Toast 说明原因，不再静默当作取消。
+- **图片选择结果返回实路径，不是 `content://` URI**：相册选图经 `RgpuiImagePicker`
+  给 Intent 打 `rgpui_import_to_cache` 标记，`RgpuiPickerActivity` 在后台线程用
+  `ContentResolver` 把选中文档复制到 `cache/rgpui-image-*/`，保留 provider 报告的真实
+  文件名（含扩展名），再返回文件系统实路径。这样调用方用 `std::fs::read` / `cx.read_file`
+  都能直接读，也能靠扩展名识别图片类型（`content://` URI 末段是数字 ID、无扩展名，
+  会被误判为“文件”）。文件名无扩展名时补 `.jpg`。
+- **相机拍照用 `EXTRA_OUTPUT` 写全尺寸照片**：`RgpuiImagePicker` 在缓存目录创建
+  `rgpui-camera/photo-*.jpg`，经 FileProvider（Manifest 已配 `file_paths.xml` 的 `cache-path`）
+  作为 `MediaStore.EXTRA_OUTPUT` 传给系统相机，返回该文件实路径。部分 OEM 相机忽略
+  `EXTRA_OUTPUT` 只在 `data` 回缩略图 Bitmap，`RgpuiPickerActivity` 会把 Bitmap 落盘到
+  `cache/rgpui-image-*/camera-thumb.jpg` 兜底，避免结果丢失被误判为“用户取消”。
+- 上述标记只加在图片选择 Intent 上；`RgpuiFilePicker` 的保存/目录选择仍返回原始 `content://`
+  URI（`SavePath::commit` 写回、`list_directory` 遍历都依赖它），行为不受影响。
 
 ## 5. Gradle 工程全解
 
