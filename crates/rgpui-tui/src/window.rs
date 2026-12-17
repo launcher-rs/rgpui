@@ -122,6 +122,28 @@ impl TuiWindow {
         result
     }
 
+    /// 终端 resize 的完整几何同步入口：像素尺寸与字符格尺寸必须在同一次借用里更新。
+    ///
+    /// `FrameSink::resize` 会重新探测字符格像素（终端换行/字体变化、或
+    /// `RGPUI_TUI_CELL` 覆盖值变化都会改变它）。若只更新像素尺寸而沿用启动时
+    /// 的 `cell_size`，`draw` 反推出的 cols/rows 就与真实终端网格错位，帧缓冲
+    /// 会被按错误的行列数栅格化。平台 resize 路径必须走这里，而不是裸 `resize`。
+    pub(crate) fn apply_terminal_resize(
+        &self,
+        size: Size<rgpui::Pixels>,
+        cell_w: usize,
+        cell_h: usize,
+    ) {
+        let mut state = self.0.borrow_mut();
+        state.bounds.size = size;
+        state.pixel_size = (
+            size.width.as_f32().max(1.0) as usize,
+            size.height.as_f32().max(1.0) as usize,
+        );
+        state.cell_size = (cell_w.max(1), cell_h.max(1));
+        *state.needs_render.borrow_mut() = true;
+    }
+
     /// 平台收到 resize 后通知 rgpui。回调内部可能回访窗口（draw 时会
     /// take_input_handler），因此同样必须先释放 state 借用再执行。
     pub(crate) fn dispatch_resize(&self, size: Size<rgpui::Pixels>, scale: f32) {
@@ -192,6 +214,15 @@ impl TuiWindow {
     }
 }
 
+/// 由像素尺寸与字符格尺寸反推终端行列；draw 与单测共用同一套口径。
+/// 两侧都先 `.max(1)`，避免零尺寸终端把行列算成 0 或除零。
+pub(crate) fn grid_dimensions(pixel_size: (usize, usize), cell_size: (usize, usize)) -> (u16, u16) {
+    (
+        (pixel_size.0.max(1) / cell_size.0.max(1)) as u16,
+        (pixel_size.1.max(1) / cell_size.1.max(1)) as u16,
+    )
+}
+
 /// 终端窗口标题：`ESC ] 0 ; <title> BEL`。过滤控制字符避免终止序列被提前截断。
 pub(crate) fn osc_title_sequence(title: &str) -> String {
     let clean: String = title.chars().filter(|ch| !ch.is_control()).collect();
@@ -235,14 +266,10 @@ impl PlatformWindow for TuiWindow {
     }
 
     fn resize(&mut self, size: Size<rgpui::Pixels>) {
-        let mut state = self.0.borrow_mut();
-        state.bounds.size = size;
-        // 同步光栅化目标尺寸：否则 resize 后帧会被渲染线程按旧长度丢弃。
-        state.pixel_size = (
-            size.width.as_f32().max(1.0) as usize,
-            size.height.as_f32().max(1.0) as usize,
-        );
-        *state.needs_render.borrow_mut() = true;
+        // 平台侧 resize 走 apply_terminal_resize 同步新探测的 cell 尺寸；
+        // 这里仅保留 trait 契约的降级路径（如内核主动改 bounds），沿用当前 cell 尺寸。
+        let cell_size = self.0.borrow().cell_size;
+        self.apply_terminal_resize(size, cell_size.0, cell_size.1);
     }
 
     fn scale_factor(&self) -> f32 {
@@ -367,8 +394,7 @@ impl PlatformWindow for TuiWindow {
 
     fn draw(&self, scene: &Scene) {
         let state = self.0.borrow();
-        let cols = (state.pixel_size.0.max(1) / state.cell_size.0.max(1)) as u16;
-        let rows = (state.pixel_size.1.max(1) / state.cell_size.1.max(1)) as u16;
+        let (cols, rows) = grid_dimensions(state.pixel_size, state.cell_size);
 
         let msg = if state.mode == RenderMode::Text || state.mode == RenderMode::Hybrid {
             let grid = text_grid::rasterize_text(
@@ -534,6 +560,53 @@ mod tests {
         }));
 
         window.dispatch_resize(rgpui::size(rgpui::px(80.0), rgpui::px(24.0)), 1.0);
+    }
+
+    #[test]
+    fn grid_dimensions_derives_cols_rows_from_cell_size() {
+        // 同一像素尺寸：cell 从 10×20 变成 8×16 后，行列数必须跟着变。
+        assert_eq!(grid_dimensions((800, 480), (10, 20)), (80, 24));
+        assert_eq!(grid_dimensions((800, 480), (8, 16)), (100, 30));
+        // 零尺寸回退到 1，避免除零。
+        assert_eq!(grid_dimensions((0, 0), (0, 0)), (1, 1));
+    }
+
+    #[test]
+    fn apply_terminal_resize_syncs_pixel_and_cell_size_together() {
+        let window = test_window();
+        assert_eq!(window.state().borrow().cell_size, (10, 20));
+
+        // 模拟终端 resize 后 FrameSink 探测到新的 cell 尺寸 8×16、像素 800×480。
+        window.apply_terminal_resize(rgpui::size(rgpui::px(800.0), rgpui::px(480.0)), 8, 16);
+
+        let state = window.state().borrow();
+        assert_eq!(state.pixel_size, (800, 480));
+        // 回归点：旧路径只更新 pixel_size，cell_size 会停留在 (10,20)，
+        // draw() 据此反推出 (80,24) 而非真实网格 (100,30)，帧缓冲与终端错位。
+        assert_eq!(state.cell_size, (8, 16));
+        assert_eq!(
+            grid_dimensions(state.pixel_size, state.cell_size),
+            (100, 30)
+        );
+        assert_eq!(state.bounds.size.width.as_f32(), 800.0);
+        assert!(*state.needs_render.borrow(), "resize 后必须请求重绘");
+    }
+
+    #[test]
+    fn trait_resize_preserves_current_cell_size() {
+        let mut window = test_window();
+        PlatformWindow::resize(
+            &mut window,
+            rgpui::size(rgpui::px(1200.0), rgpui::px(600.0)),
+        );
+        let state = window.state().borrow();
+        assert_eq!(state.pixel_size, (1200, 600));
+        // 内核主动改 bounds 的降级路径沿用当前 cell 尺寸，不重置为默认值。
+        assert_eq!(state.cell_size, (10, 20));
+        assert_eq!(
+            grid_dimensions(state.pixel_size, state.cell_size),
+            (120, 30)
+        );
     }
 
     #[test]

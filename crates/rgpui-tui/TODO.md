@@ -98,6 +98,22 @@
 - [x] **15. 文档同步**
   每项完成后同步 `README.md` 已知限制与 `DESIGN.md` 阶段记录；最终全量跑 `cargo fmt` / `test --all-targets` / `clippy --all-targets -- -D warnings` 与 showcase 自动退出验收。
 
+## 集成后补充修复
+
+- [x] **16. resize 后 `cell_size` 未同步导致行列反推错位**（2026-12-16）
+  现状：`FrameSink::resize()` 会重新探测字符格像素（`RGPUI_TUI_CELL` 覆盖值或终端
+  上报变化），但平台 resize 路径只调 `window.resize(new_size)`，只更新 `pixel_size`
+  与 bounds，`TuiWindow.cell_size` 停留在启动时的值。`draw()` 用
+  `pixel_size / cell_size` 反推 cols/rows，cell 尺寸变化后会算成错误网格，帧缓冲
+  按错误行列数栅格化、与终端字符格错位。
+  方案：新增 `TuiWindow::apply_terminal_resize(size, cell_w, cell_h)` 在同一次借用里
+  原子更新 bounds / pixel_size / cell_size；平台 resize 路径改走该入口；抽出纯函数
+  `grid_dimensions()` 供 draw 与单测共用；`PlatformWindow::resize` 降级路径沿用当前
+  cell 尺寸。
+  验收：3 条单测（纯函数行列反推与零尺寸兜底、新入口同步 cell 尺寸、trait resize
+  保留当前 cell）。负向验证：删掉 `apply_terminal_resize` 里的 cell_size 赋值后，
+  回归测试精确失败（`left: (10, 20)` / `right: (8, 16)`），恢复后通过。
+
 ## 完成情况与降级说明
 
 15 项均已完成并勾选。其中以下项按「终端能力边界」做了明确降级，而非假装支持：

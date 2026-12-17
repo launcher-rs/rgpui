@@ -164,7 +164,7 @@ impl TuiPlatform {
     }
 
     fn dispatch_crossterm_event(&self, event: Event) {
-        let Some(mut window) = self.active_window.borrow().clone() else {
+        let Some(window) = self.active_window.borrow().clone() else {
             return;
         };
         // bracketed paste 已开启，但 rgpui 没有独立的 PlatformInput::Paste：
@@ -284,7 +284,9 @@ impl TuiPlatform {
                 let metrics = self.frame_sink.metrics.get();
                 let new_size = terminal_size(cols, rows, metrics.cell_w, metrics.cell_h);
                 self.display.set_bounds(new_size);
-                window.resize(new_size);
+                // 像素尺寸与新探测的 cell 尺寸必须同步写入窗口；裸 resize 会
+                // 沿用启动时的 cell_size，使 draw 反推的 cols/rows 与真实网格错位。
+                window.apply_terminal_resize(new_size, metrics.cell_w, metrics.cell_h);
                 window.dispatch_resize(new_size, 1.0);
                 window.schedule_frame();
                 None
