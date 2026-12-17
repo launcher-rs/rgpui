@@ -30,7 +30,7 @@ mod indent;
 /// 表单输入子系统。
 mod input;
 mod layout;
-/// 长行等宽网格索引与横向窗口（见 `docs/TODO-1.9.0-gaps.md`）。
+/// 长行等宽网格索引与横向窗口（见 `docs/TODO.md`）。
 pub(crate) mod long_line;
 mod movement;
 mod rope_ext;

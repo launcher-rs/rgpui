@@ -3,7 +3,7 @@
 > 分支：`fix/linux-api-parity`
 > 审计日期：2026-11-26
 > 范围：**元素层 / 核心层跨平台 API 在 Linux 的静默失效**、后端能力不对等、文档与守卫缺口
-> 上一轮：`docs/linux-platform-audit.md`（渲染、tray、feature 门控、`Platform` 假实现、窗口层方法缺失）
+> 上一轮审计（文档已归档删除）：渲染、tray、feature 门控、`Platform` 假实现、窗口层方法缺失
 
 ---
 
@@ -28,7 +28,7 @@ RuTerm（自绘标题栏）在 Linux/Wayland 上「拖拽、最小化、最大�
 
 ### 与上一轮审计的分工
 
-`docs/linux-platform-audit.md` 已覆盖并大部修复：`Platform` 假实现（通知/热键/权限/电源/
+上一轮审计已覆盖并大部修复：`Platform` 假实现（通知/热键/权限/电源/
 网络状态）、窗口层方法缺失（titlebar 可见性、鼠标穿透、独占区域、离屏渲染）、渲染链路、
 feature 未开启、托盘。**本轮不重复这些**，聚焦上一轮没有系统审计的维度：
 
@@ -38,9 +38,9 @@ feature 未开启、托盘。**本轮不重复这些**，聚焦上一轮没有�
 - 启动期硬 panic 与 feature 组合不一致；
 - 文档、示例与自动化守卫的缺口。
 
-> ⚠️ 上一轮文档自身也有过期项：`docs/linux-platform-audit.md` §4.3 列的
-> `show_dialog` / `on_media_key_event` / `read_write_find_pasteboard` 等已在 1.5.0
-> 删除（`CHANGELOG.md:463-466`）。读那份清单时以当前 `platform.rs` 为准，本清单第 38 项已登记。
+> ⚠️ 上一轮审计自身也有过期项：其列出的 `show_dialog` / `on_media_key_event` /
+> `read_write_find_pasteboard` 等已在 1.5.0 删除（`CHANGELOG.md:463-466`）。
+> 排查时以当前 `platform.rs` 为准，本清单第 38 项已登记。
 
 ### 严重度口径
 
@@ -100,13 +100,13 @@ feature 未开启、托盘。**本轮不重复这些**，聚焦上一轮没有�
 | 31 | `gpu_specs` 文档与实现相反 | `window.rs:6633-6637` 写「Mac 和 Windows 上返回 None」，但三个 Linux 后端都实现了（`x11/window.rs:2491`、`wayland/window.rs:2151`、`headless/window.rs:228`） | 文档误导，应用可能因此跳过 Linux 的 GPU 信息展示 | **已修** |
 | 32 | `map_window` 在 Wayland 走默认 `Ok(())`，文档未说明 | `platform.rs:1343-1346`；Wayland 无 override（建窗时 `surface.commit()` 已隐式映射） | 调用方无法区分「已映射」与「平台隐式完成」，排障时误导 | **文档已修** |
 | 33 | `Platform` 默认实现 rustdoc 把「返回 `Ok(())` / 空值」写成成功 —— 1.4.1 假实现模式残留 | `platform.rs:514-526`、`528-535`（`register_global_hotkey` / `show_notification` / `set_auto_launch` 默认 `Ok(())` 但什么都没做） | 任何未 override 的后端都会骗调用方；这是本轮一大批问题的**系统性根源** | **文档已修**：三个默认实现明确「Ok 但什么都没做」 |
-| 34 | 技能索引没有 Linux 入口，只有 Windows 平台条目 | `skills/rgpui/SKILL.md:6-54/77-84`；`readme.md:144-151` 未链接 `docs/linux-platform-audit.md` | Linux 审计文档对加载技能的调用者完全不可发现，**放大本清单每一条** | **已修**：SKILL.md 导航与附录新增 Linux/macOS 审计入口 |
+| 34 | 技能索引没有 Linux 入口，只有 Windows 平台条目 | `skills/rgpui/SKILL.md:6-54/77-84`；`readme.md:144-151` 未链接本审计文档 | Linux 审计文档对加载技能的调用者完全不可发现，**放大本清单每一条** | **已修**：SKILL.md 导航与附录新增 Linux/macOS 审计入口 |
 | 35 | 托盘技能把 `set_tray_panel_mode` / `tray_icon_bounds` 写成可用 | `skills/rgpui/references/tray.md:100-102/162-163`；`app.rs:2713-2734`；Linux `platform.rs:433-441`（Ubuntu host 忽略）、`get_tray_icon_bounds` 恒 `None` | 「托盘图标下方定位窗口」在 Linux 直接失效 | **文档已修** |
 | 36 | `TrayIconEvent` 文档按 Windows/macOS 语义写，Ubuntu 主机实际不同 | `tray.md:38-42/93`；`system/tray.rs:9-16`；SNI `tray_sni.rs:120/129` | Ubuntu/appindicators：左键打开菜单、**双击**才触发 `Activate`、右键永不产出 `LeftClick` | **文档已修** |
 | 37 | `title-bar.md` 未标 `on_close_window` 为 Linux-only，且示例指向不存在的 bin | `title-bar.md:49/37` | 标题栏入门者照抄无效 API / 跑不存在的命令 | **已修**：标注 Linux-only，示例改为 `window_showcase --bin custom_title_bar` |
 | 38 | 剪贴板技能表未标 `find_pasteboard` 仅 macOS、`primary` 仅 Linux/FreeBSD | `platform.md:48` | Linux 上调用 `find_pasteboard` 直接编译失败 | **已修** |
 | 39 | `window_decorations` 文档写「仅 Wayland」，实际 X11 已实现且 `TitleBar` 在 Linux 默认开 CSD | `platform.rs:2232-2234`；`window.rs:2477-2479`；X11 `window.rs:2437-2467`；`title_bar.rs:79-81` | 文档口径与实现不一致，调用者误判适用范围 | **已修** |
-| 40 | `docs/linux-platform-audit.md` 自身「已知问题清单」过期 | 该文件 `:3`、`:922-949` 列了 `show_dialog` / `on_media_key_event` / `read_write_find_pasteboard` 等 | 其中多项已在 1.5.0 删除（`CHANGELOG.md:463-466`），照它排查会去找不存在的接口 | **文档已修** |
+| 40 | 上一轮审计的「已知问题清单」过期 | 曾列 `show_dialog` / `on_media_key_event` / `read_write_find_pasteboard` 等 | 其中多项已在 1.5.0 删除（`CHANGELOG.md:463-466`），照它排查会去找不存在的接口 | **文档已归档删除** |
 | 41 | `docs/rgpui-book` 窗口管理 / 入门 / 托盘三章 API 全面过期 | `01-getting-started.md:8/20-25/31-45`、`07-window-management.md:7-11/17-45/152-166/203-243` | `Window::default()` / `App::new()` / `gpui::blue()` 等当前 API 下任何平台都编译不过 | **已修** |
 
 ### P2 / P3（静默降级与日志缺失）
@@ -133,7 +133,7 @@ feature 未开启、托盘。**本轮不重复这些**，聚焦上一轮没有�
 | 56 | 多 seat 只取第一个，`// TODO: Multi seat support` | `wayland/client.rs:236`、`576-582`、`649` | **待做**：需把 seat 改为集合并按事件源分派 |
 | 57 | `examples/README.md:59` 把 `set_menus` 简写为「原生菜单」 | 示例自身已如实说明 Windows/Linux 只存储不渲染，README 没同步 | **已修** |
 | 58 | `window_showcase` 的 Hide Titlebar 按钮在 Wayland / CSD 下必然无效 | `examples/window_showcase/src/bin/window.rs:254-267`；`TitleBar::window_options()` 默认 CSD | **已修** |
-| 60 | 透明窗口示例无 X11/软件渲染环境限制提示 | `window_showcase/README.md:13`；`docs/linux-platform-audit.md:588-589` | **已修** |
+| 60 | 透明窗口示例无 X11/软件渲染环境限制提示 | `window_showcase/README.md:13` | **已修** |
 | 61 | `platform.md:185-206` 能力矩阵只列 8 项，给人「其余已对齐」错觉 | 恰好漏掉 `show_native_menu`、`prompt`、托盘 bounds/panel mode、`request_attention`、`window_control_area` 等 | **已修**：矩阵加注「只列已核对 8 项，其余见审计文档」 |
 | 62 | `start_window_move` / `start_window_resize` 文档未提 Wayland 需 MousePress serial | `platform.rs:1331-1334`、`window.rs:2925-2931` | **文档已修**：标注需从鼠标按下上下文触发 |
 | 63 | wayland-only + screen-capture 组合编译失败：`scap` 未转发 `wayland` feature（只有 x11 分支写了 `scap?/x11`） | `crates/rgpui-linux/Cargo.toml:20-36`、`:37-44`；`scap-rs` 自带 `compile_error!` | 已核实：补 `scap?/wayland` 虽能过编译门禁，但会引入 `libpipewire-0.3` 系统库依赖、破坏现有 workspace clippy，故本次未改；需在 CI 能装 pipewire 后单独处理 |

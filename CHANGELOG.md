@@ -2,7 +2,14 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.9.0] - 2026-12-06
+
+本版主线三条：① 把热更新从「三个互不相干的原型」收敛成一条框架级通道（subsecond 补丁 dylib +
+dev server 推送 + 自动重绘），并下沉到叶子 `render`、补齐 Android 与 Linux 端到端链路；
+② 打通外部 surface 与视频互操作，补齐多端自适应组件；③ 新增不依赖 GPU 的终端渲染后端 `rgpui-tui`。
+同时把检查器元素树补到「能读出页面上写了什么」，让无头导出取代截图；其余为编辑器长行、AI 编码护栏、
+平台与上游修复、性能专项。含 12-06 定版后继续整合的移动端、surface、TUI 等能力（截至 2026-12-17）。
+库的公开 API 向后兼容；工具链侧编辑守卫统一收进 `rgpui dev`，原独立 bin 与 dx 启动器移除。
 
 ### 新增
 
@@ -39,10 +46,26 @@
 - **终端渲染后端 `rgpui-tui`**：新增不依赖 GPU 的跨平台 TUI 后端，六种渲染模式
   （Kitty / iTerm2 / Sixel / hybrid / ANSI / 字符），审计出的 15 项能力缺口全部闭环
   （焦点事件链、稳定 GlyphId、等像素 resize、键位映射、光标生命周期、备用屏与 panic 恢复、
-  OSC 52 剪贴板、多窗口、字体契约、鼠标状态等），不支持的能力按终端边界明确降级而非静默假装成功。
+  OSC 52 剪贴板、多窗口、字体契约、鼠标状态等）；resize 时同步字符格尺寸避免行列反推错位，
+  定时器统一单 worker 支持取消与退出清理，渲染与主线程 stdout 写入串行化避免控制序列交错花屏。
+  不支持的能力按终端边界明确降级而非静默假装成功。
 - **AI 编码护栏**（A1–A6）：`scripts/agent-audit.py` 即时反模式扫描、`scripts/verify-receipt.py`
   验证收据（严格区分 verified/degraded/skipped 并做 base/head 回归拦截）、`AGENTS.md`
   证据链闭环与锁定口径表、`scripts/project-health.py` 按需工程体检。
+- **框架级热更新（`hot-reload` feature，仅调试构建生效）**：`AnyView::render` 加 subsecond 边界，
+  由 dx 的 devserver 推送补丁 dylib、`apply_patch` 就地替换函数体。应用侧两条
+  （依赖/自 crate 开 feature + `rgpui::hot_reload::connect()`），`scripts/rgpui-dev.sh` 封装
+  `dx serve --hot-patch`。实测改函数体 **28s**（showcase）/ **6s**（小型 bin）生效，
+  进程不重启、`Entity` 状态与输入内容全保留。新增 `docs/hot-reload.md`
+  （用法、实测数据、硬边界、P1–P11 已知问题、按收益排序的优化候选）。
+- **保存即自动重绘**：`hot_reload::set_redraw_hook` / `request_redraw`。Windows 平台注册钩子，
+  向每个窗口投递 `WM_GPUI_FORCE_UPDATE_WINDOW`，补丁装载后不必动鼠标就能看到新界面。
+- **检查器元素树带出可见文本**：新增 `Element::inspector_text()`（`Text` / `&'static str` /
+  `SharedString` 三处实现），没有独立节点的文本上提到最近的已记录祖先；`SnapshotNode` 增加
+  `text` 字段（`None` 不序列化），`inspector_tree_text` 每行附 `= "内容"`。
+  `rgpui-tooling --tree` 导出前调用 `Window::force_a11y_active_for_test`，无头下 `a11y` 不再恒为 `null`。
+- **`skills/rgpui/references/tooling.md`**：无头场景 + 同一渲染器的结构化导出（`--tree` / `--snap` /
+  `--script` / `--trace`），以及 AI 读页面的正确顺序与当前拿不到什么。
 
 ### 变更
 
@@ -71,6 +94,12 @@
   原样转发给场景工具，默认指向 `rgpui-tooling` 的 demo bin。场景注册表仍由应用自己提供，
   `rgpui-tooling` 保留为库，CLI 不引入 `rgpui`/`rgpui-wgpu` 图形栈。转发目标可用
   `rgpui.toml` 的 `[scene]` 段（`bin_path` / `package` / `bin`）或 `--exe/--package/--bin` 指定。
+- **旧热更新三原型下线**：`examples/hot_reload`（移动端数据帧）、`hot_reload_abi`（换库）、
+  `hot_reload_view`（热替换视图模块）及其文档一并移除，框架级方案成为唯一实现。
+- **文档站清理**：删除 `docs/1.1.0` ~ `docs/1.5.0` 的历史归档（过期的开发计划与设计稿），
+  文档构建改用 `cargo-binstall` 安装 trunk。
+- **README 精简**：去掉检查器整节与版本标注，文档清单改为按价值列举（教程 11 章、热更新、
+  保留模式、编辑器输入、UTF-8 安全、旧包迁移、任务状态板等）。
 
 ### 修复
 
@@ -89,45 +118,9 @@
 - **retained 嵌套视图状态读取**：嵌套视图重建时，仅在 gap 中被读取的滚动/列表状态取本帧值
   （P2a 保守重建 + 回归测试 `nested_rebuild_state_read_keeps_this_frames_version`）；
   stretch splice（P2b）性能优化评估后判定不做。
-- **`rgpui-tui` 集成后修复**：resize 同步 `cell_size` 避免行列反推错位；`dispatch_after`
-  从每定时器一线程改为单 worker + 最小堆 + Condvar，支持取消与退出清理；渲染线程与主线程
-  stdout 写入统一加锁避免控制序列交错花屏（panic hook 刻意不取锁防死锁）。
 - **CI**：macOS `SurfaceSource` 新增变体后 metal renderer 不可反驳绑定改为 `let-else` 安全跳过；
   Linux DRM 测试在 sysfs 身份不可读时改为可观测跳过；非 Linux 平台 surface 快路径死代码
   以 `cfg_attr` 豁免，恢复全平台 clippy `-D warnings` 全绿。
-
-### 性能
-
-- **终端 `layout_grid`**（T13）去整屏克隆 + 背景合并线性化：12,000 格整屏布局
-  817 → 628 µs，逐格交错底色 241 ms → 1.85 ms；DirectWrite `IDWriteTextFormat1` 缓存约 −16%、
-  `paint_line` 行级/字形级裁剪约 −4%；新增仓库内 `text_shaping` / `scene_build` 基准。
-- **Markdown 增量**：`MarkdownState` 流式防抖解析 + 容量 8 LRU 缓存（T6）、文档级选区与复制（T7）。
-
-## [1.9.0] - 2026-12-06
-
-本版主线是把热更新从「三个互不相干的原型」收敛成一条框架级通道（subsecond 补丁 dylib + dx 推送 +
-自动重绘），同时把检查器的元素树补到「能读出页面上写了什么」，让无头导出取代截图；其余为 SVG 修复与文档清理。
-本版为小版本，公开 API 向后兼容。
-
-### 新增
-
-- **框架级热更新（`hot-reload` feature，仅调试构建生效）**：`AnyView::render` 加 subsecond 边界，
-  由 dx 的 devserver 推送补丁 dylib、`apply_patch` 就地替换函数体。应用侧两条
-  （依赖/自 crate 开 feature + `rgpui::hot_reload::connect()`），`scripts/rgpui-dev.sh` 封装
-  `dx serve --hot-patch`。实测改函数体 **28s**（showcase）/ **6s**（小型 bin）生效，
-  进程不重启、`Entity` 状态与输入内容全保留。新增 `docs/hot-reload.md`
-  （用法、实测数据、硬边界、P1–P11 已知问题、按收益排序的优化候选）。
-- **保存即自动重绘**：`hot_reload::set_redraw_hook` / `request_redraw`。Windows 平台注册钩子，
-  向每个窗口投递 `WM_GPUI_FORCE_UPDATE_WINDOW`，补丁装载后不必动鼠标就能看到新界面。
-- **检查器元素树带出可见文本**：新增 `Element::inspector_text()`（`Text` / `&'static str` /
-  `SharedString` 三处实现），没有独立节点的文本上提到最近的已记录祖先；`SnapshotNode` 增加
-  `text` 字段（`None` 不序列化），`inspector_tree_text` 每行附 `= "内容"`。
-  `rgpui-tooling --tree` 导出前调用 `Window::force_a11y_active_for_test`，无头下 `a11y` 不再恒为 `null`。
-- **`skills/rgpui/references/tooling.md`**：无头场景 + 同一渲染器的结构化导出（`--tree` / `--snap` /
-  `--script` / `--trace`），以及 AI 读页面的正确顺序与当前拿不到什么。
-
-### 修复
-
 - **Windows x64 补丁后必崩的栈探测崩溃**：subsecond 跳板是 `movabs rax, <addr>; jmp rax`，
   而栈帧 >4KB 的函数序言为 `mov eax, <size>; call __chkstk`，探测长度就放在 `rax` 里——
   跳板先吃掉 `rax`，长度变成函数地址，`__chkstk` 一路踩到 guard page。跳板地址正确也照样崩。
@@ -141,19 +134,14 @@
 
 ### 性能
 
+- **终端 `layout_grid`**（T13）去整屏克隆 + 背景合并线性化：12,000 格整屏布局
+  817 → 628 µs，逐格交错底色 241 ms → 1.85 ms；DirectWrite `IDWriteTextFormat1` 缓存约 −16%、
+  `paint_line` 行级/字形级裁剪约 −4%；新增仓库内 `text_shaping` / `scene_build` 基准。
+- **Markdown 增量**：`MarkdownState` 流式防抖解析 + 容量 8 LRU 缓存（T6）、文档级选区与复制（T7）。
 - **release 产物里的死钩子**：平台构造无条件注册重绘钩子，而 release 下 `connect()` 是空实现，
   钩子永不触发，却把闭包与 `PostMessageW` 投递代码编进发布产物（实测 +19968 B / +0.15%）。
   按 `debug_assertions` 门控后降到 **+512 B（+0.004%）**；同时确认 `subsecond` /
   `dioxus-devtools` 在 release 下完全不进产物，开启该 feature 无发布代价、也无收益。
-
-### 变更
-
-- **旧热更新三原型下线**：`examples/hot_reload`（移动端数据帧）、`hot_reload_abi`（换库）、
-  `hot_reload_view`（热替换视图模块）及其文档一并移除，框架级方案成为唯一实现。
-- **文档站清理**：删除 `docs/1.1.0` ~ `docs/1.5.0` 的历史归档（过期的开发计划与设计稿），
-  文档构建改用 `cargo-binstall` 安装 trunk。
-- **README 精简**：去掉检查器整节与版本标注，文档清单改为按价值列举（教程 11 章、热更新、
-  保留模式、编辑器输入、UTF-8 安全、旧包迁移、任务状态板等）。
 
 ## [1.8.6] - 2026-12-04
 
@@ -340,8 +328,7 @@ Linux / macOS 平台 API 契约对等性修复与示例整理。
 ## [1.8.0] - 2026-11-21
 
 本版所有发布 crate 统一到 1.8.0。主线是上游借鉴批次 A–D 的渲染管线升级
-（路径 / 深度缓冲 / 批处理 / 部分重绘）与文本系统升级（UAX #14、大文档），
-完整对照与升级指南见 `docs/1.8-vs-1.7-upgrade.md`。
+（路径 / 深度缓冲 / 批处理 / 部分重绘）与文本系统升级（UAX #14、大文档）。
 
 ### 新增
 
@@ -392,7 +379,6 @@ Linux / macOS 平台 API 契约对等性修复与示例整理。
 - SVG 场景层动画帧纳入三档帧节流；节流早退改用一次性 timer 延迟续帧，避免动画卡死。
 - opaque quad 与非 quad 图元的 z-order：三后端引入视口深度游标，非 quad 批按深度
   测试剔除被不透明矩形遮挡的片元。
-- 二次审查完整记录与验证数据见 `docs/1.8-review-2026-11-21.md`。
 
 ## [1.7.0] - 2026-11-06
 
@@ -816,7 +802,7 @@ atlas 提供 `upload_texture` 钩子）、透明 pass 的真 alpha 混合。
 > `version = "1.4.2"`，跳出了「全 workspace 版本统一」的约定，**下次发版需改回
 > `version.workspace = true`**。下游按 `cargo update -p rgpui-linux` 单独取用即可。
 
-### Linux / X11：窗口可见性与启动行为（Rupix 反馈，详见 `docs/linux-platform-audit.md` §3.5 / §2.5 / §2.7 / §2.8）
+### Linux / X11：窗口可见性与启动行为（Rupix 反馈）
 
 - **不透明窗口不再被强制走 32 位 ARGB visual**：visual 选择改成三条与 —— 请求的背景非
   `Opaque`、X 服务器存在 32 位 visual、且合成管理器在场；任一不满足即回退不透明 visual。

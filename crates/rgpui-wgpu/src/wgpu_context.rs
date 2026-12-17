@@ -663,7 +663,7 @@ impl WgpuContext {
     /// 渲染一次 16×16 的清空并回读，验证这台驱动真的会退休 `MAP_READ` 提交。
     ///
     /// 等待只用 `PollType::Poll` 自旋：`Wait{timeout}` 在本机 lavapipe 上立即返回
-    /// `Timeout` 且不推进围栏（详见 `docs/linux-platform-audit.md` §2.6）。
+    /// `Timeout` 且不推进围栏。
     #[cfg(not(target_family = "wasm"))]
     fn probe_offscreen_readback(device: &wgpu::Device, queue: &wgpu::Queue) -> anyhow::Result<()> {
         const SIZE: u32 = 16;

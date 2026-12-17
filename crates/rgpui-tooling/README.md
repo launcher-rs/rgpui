@@ -201,8 +201,8 @@ cargo run -p rgpui-tooling --release --bin perf_budget -- \
 
 输出单行 `BUDGET verdict=pass|fail p50=... p95=... frames=...`。不给阈值时只报告不失败。
 测量口径是 `window.draw()` 的 CPU 段（布局 + 场景构建 + 文本排版），不含 GPU 提交；
-绝对毫秒数随机器差异很大，阈值须按目标机器标定。与端到端 FPS 探针
-（`docs/local-perf-baseline.md`）互补：门禁求稳、可复现，FPS 求真实体感。
+绝对毫秒数随机器差异很大，阈值须按目标机器标定。与端到端 FPS 探针互补：
+门禁求稳、可复现，FPS 求真实体感。
 
 无头假平台的文本图元边界为零，该场景的 `damage` 读数恒为 0，故门禁只判耗时；
 脏区维度的判定能力保留在 `rgpui::FrameBudget`，供真实窗口调用方使用。

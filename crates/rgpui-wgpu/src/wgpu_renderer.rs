@@ -1613,8 +1613,8 @@ impl WgpuRenderer {
     /// 的纹理，随后把这张纹理拷进 `MAP_READ` 缓冲并等待 GPU 完成。
     ///
     /// 注意：这是**活窗口**路径，本机只做过编译验证。它要求 GPU 队列能在调用者阻塞期间
-    /// 退休提交，而主线程阻塞时交换链帧通常要等事件循环释放，所以同步调用可能等不到完成
-    /// （边界与实测记录见 `docs/linux-platform-audit.md` §2.6 末）；要稳定出图请用无头渲染器。
+    /// 退休提交，而主线程阻塞时交换链帧通常要等事件循环释放，所以同步调用可能等不到完成；
+    /// 要稳定出图请用无头渲染器。
     pub fn render_scene_to_pixels(&mut self, scene: &Scene) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         if !self.surface_configured {
             anyhow::bail!("surface 未配置，无法离屏渲染");
