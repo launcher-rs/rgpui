@@ -119,6 +119,12 @@ fn build_command(name: &'static str, platform: &str) -> Command {
                 .long("bin")
                 .value_name("BIN")
                 .help("指定 bin"),
+        )
+        .arg(
+            Arg::new("features")
+                .long("features")
+                .value_name("FEAT")
+                .help("cargo features，多个用逗号分隔（如 hot-reload）"),
         );
 
     // TUI 不是交叉编译目标，build/run 直接转发给 cargo，因此支持 --package / --example；
@@ -191,6 +197,7 @@ fn opts_from(matches: &ArgMatches) -> BuildOpts {
         bin: opt_str("bin"),
         package: opt_str("package"),
         example: opt_str("example"),
+        features: opt_str("features"),
         no_strip: matches
             .try_get_one::<bool>("no-strip")
             .ok()
@@ -285,5 +292,30 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
             build(platforms).print_help()?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_command, opts_from};
+
+    /// 锁住 `--features` 到 BuildOpts 的透传：热更新 APK 依赖它把
+    /// `hot-reload` 传给 cargo（CLI 之前不支持，导致无法构建可热补丁的包）。
+    #[test]
+    fn build_parses_features() {
+        let cmd = build_command("build", "android");
+        let matches = cmd.try_get_matches_from(["build", "--features", "hot-reload", "--no-strip"]);
+        let matches = matches.expect("--features 是合法参数");
+        let opts = opts_from(&matches);
+        assert_eq!(opts.features.as_deref(), Some("hot-reload"));
+        assert!(opts.no_strip);
+    }
+
+    #[test]
+    fn build_features_default_to_none() {
+        let cmd = build_command("build", "android");
+        let matches = cmd.try_get_matches_from(["build"]).expect("无参数也可解析");
+        let opts = opts_from(&matches);
+        assert_eq!(opts.features, None);
     }
 }

@@ -27,7 +27,7 @@ impl Platform for Android {
 
     fn build(&self, opts: &BuildOpts) -> Result<()> {
         let cfg = load_cfg(Some(opts))?;
-        crate::build::run(opts.release, &cfg)
+        crate::build::run(opts.release, &cfg, opts.features.as_deref())
     }
 
     fn run(&self, opts: &BuildOpts) -> Result<()> {

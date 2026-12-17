@@ -54,6 +54,8 @@ pub struct BuildOpts {
     pub package: Option<String>,
     /// 指定 cargo 示例名（`cargo run --example`）。
     pub example: Option<String>,
+    /// 传给 cargo 的 features（如 `hot-reload`，多个用逗号分隔）。
+    pub features: Option<String>,
     /// 是否跳过 strip（仅 Android 有意义）。
     pub no_strip: bool,
     /// TUI 专用运行选项（其它平台忽略）。
@@ -128,6 +130,9 @@ pub mod desktop {
         }
         if let Some(bin) = &opts.bin {
             cmd.args(["--bin", bin]);
+        }
+        if let Some(features) = &opts.features {
+            cmd.args(["--features", features]);
         }
         // 桌面平台允许 --target 覆盖（如 x86_64-pc-windows-msvc on Windows）。
         if let Some(target) = &opts.target {

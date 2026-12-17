@@ -6,7 +6,9 @@ use std::process::Command;
 use crate::config::Config;
 
 /// `rgpui android build` — cargo ndk → llvm-strip → gradlew assembleDebug
-pub fn run(release: bool, cfg: &Config) -> Result<()> {
+///
+/// `features`：透传给 cargo ndk build（如 `hot-reload` 构建可热补丁的调试包）。
+pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
     // 找到项目名（当前目录的 Cargo.toml 中的 name）
     let manifest = std::fs::read_to_string("Cargo.toml")
         .context("当前目录找不到 Cargo.toml，请在 rgpui 项目根目录运行")?;
@@ -49,6 +51,10 @@ pub fn run(release: bool, cfg: &Config) -> Result<()> {
     }
     ndk_args.push("-p".to_string());
     ndk_args.push(name);
+    if let Some(features) = features {
+        ndk_args.push("--features".to_string());
+        ndk_args.push(features.to_string());
+    }
 
     let status = Command::new("cargo")
         .args(&ndk_args)
