@@ -146,6 +146,14 @@ fn android_main(app: android_activity::AndroidApp) {
   不要手抄 `.so`。
 - `signingConfigs.release` 读 `keystore.properties`（见 §7），文件不存在时
   自动回退 debug 签名，保证 CI 也能出包。
+- `dependencies { ... }`：框架胶水 Java（`Rgpui*.java`）需要的 AndroidX 依赖，
+  由 `rgpui new` 生成的模板已包含；已有项目升级后若缺少，`rgpui android sync`
+  会在 Gradle 检查中告警并列出所需依赖：
+  - `androidx.core:core:1.13.1`（FileProvider 等）
+  - `androidx.fragment:fragment:1.5.4` + `androidx.biometric:biometric:1.1.0`（`RgpuiAuthActivity` 生物识别）
+  - `androidx.media:media:1.7.0`（`RgpuiMediaSession` 媒体通知/按键）
+  - 同时用 `configurations.all { resolutionStrategy { force(kotlin-stdlib-jdk7/jdk8:1.8.22) } }`
+    统一 Kotlin stdlib 版本，避免与传递依赖里的旧 `1.6.21` 在 dex 阶段报 Duplicate class。
 
 Gradle Wrapper：`gradlew`/`gradlew.bat` + `gradle/wrapper/`（含 jar，
 按惯例提交）已在仓库里，`./gradlew` 开箱即用；首次运行自动下载
@@ -409,6 +417,30 @@ Rust 侧三段式（线程规则见 `ime.rs` 模块头）：
 `.text_color(白)` 会继承进输入框，暗底白框必须给 `Input` 显式深色；
 增量构建的旧 `.so` 曾多次污染验证（`NO_CERTIFICATES` / 符号缺失），
 真机测试前认准 `mergeDebugNativeLibs` 重跑或直接 `clean`。
+
+**硬件键 / 外接键盘**：软键盘字符由 `InputConnection` 上屏，而实体键盘与
+`adb shell input text` 的可打印键走 `KeyDown`。`rgpui-android` 的应用若未消费
+该按键（仅 shift 修饰），会把 `keystroke.key_char` 补发给当前聚焦的输入处理器。
+所以输入框必须真正聚焦；自定义控件若要接收硬件键字符，需要注册
+`PlatformInputHandler`，不能只画一个像输入框的元素。
+
+**触屏焦点与系统返回键**：移动端触摸开始时会让当前输入框失焦、收软键盘，
+但焦点会**降级到最外层可聚焦祖先**（通常是应用根容器）而不是清空。
+按钮类控件会 `prevent_default()` 抑制自身聚焦，若窗口焦点被清成空，返回键
+只剩合成根节点，应用根 div 的 `on_key_down` 收不到 Escape，系统会直接退出
+应用。因此应用根节点要持久化一个 `FocusHandle`（构造时 `cx.focus_handle()`，
+不要每帧新建），用 `.track_focus(&self.focus_handle)` 挂到根 div，并在
+`on_key_down` 里对 Escape 调用 `cx.stop_propagation()` 再切页；页面切换后用
+`window.focus(&handle, cx)` 主动恢复。详见 `skills/rgpui/references/focus-handle.md`。
+
+**权限提示**：新项目模板默认不声明 `INTERNET`。应用一旦启用局域网服务、
+HTTP 客户端或 LLM 远程调用，必须在 `AndroidManifest.xml` 加
+`<uses-permission android:name="android.permission.INTERNET" />`，否则 Android
+上 `socket()` 直接 `EACCES`（表现为 `Permission denied (os error 13)`）。
+同时胶水依赖 `androidx.core:core:1.13.1` / `androidx.fragment:fragment:1.5.4` /
+`androidx.biometric:biometric:1.1.0` / `androidx.media:media:1.7.0`，并用
+`resolutionStrategy.force` 把 `kotlin-stdlib-jdk7/jdk8` 统一到 1.8.22，否则
+dex 报 `Duplicate class`。`rgpui android doctor` 会检查这些依赖并在缺失时告警。
 
 ## 11. 移动端 UI 约束（cookbook，写应用前读一遍）
 

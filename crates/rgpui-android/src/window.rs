@@ -68,7 +68,10 @@ pub type RequestFrameCallback = Box<dyn FnMut() + Send + 'static>;
 /// 触摸点回调。
 pub type TouchCallback = Box<dyn FnMut(TouchPoint) + Send + 'static>;
 /// 按键事件回调；返回值表示事件是否被应用消费（用于放行系统默认处理）。
-pub type KeyCallback = Box<dyn FnMut(AndroidKeyEvent) -> bool + Send + 'static>;
+///
+/// 不带 `Send`：回调虽存在 `WindowState`（有 `unsafe impl Send`）里共享，
+/// 但只在事件循环线程触发；且需捕获非 `Send` 的输入处理器槽补发硬件键字符。
+pub type KeyCallback = Box<dyn FnMut(AndroidKeyEvent) -> bool + 'static>;
 /// IME 组合回调（`InputConnection` 操作进队后，主循环消化经此交核心）。
 pub type ImeCallback = Box<dyn FnMut(rgpui::ImeEvent) + Send + 'static>;
 /// 尺寸变化回调（设备像素尺寸 + 缩放；仅真机存槽）。
@@ -137,9 +140,9 @@ struct WindowState {
 }
 
 // SAFETY：`WindowState` 只在持锁时访问；`GpuContext`（`Rc`）的 GPU 活
-// 全在 Android 主线程，`Rc` 永不逃到他线程；`Send` 只为满足外层
-// `Arc<AndroidWindow>` 的界。
-#[cfg(target_os = "android")]
+// 全在 Android 主线程，`Rc` 永不逃到他线程；`key_callback` 捕获的
+// 输入处理器槽也只在事件循环线程借用。主机桩目标下同样只有单线程
+// 触达这些回调，故 `Send` 不按平台门控（满足外层 `Arc<AndroidWindow>` 的界）。
 unsafe impl Send for WindowState {}
 
 /// Android 窗口（通常一应用一窗，折叠屏可多窗）。
@@ -1309,6 +1312,10 @@ impl PlatformWindow for AndroidPlatformWindow {
         // 再按 keystroke 发 KeyDown/KeyUp。
         {
             let shared = Arc::clone(&shared);
+            // 聚焦输入框处理器：硬件键未被应用消费时把可打印字符送进输入框。
+            // Android 没有 WM_CHAR / 原生文本上下文——软键盘经 InputConnection
+            // 进核心，外接键盘（含 `adb shell input text`）只能在此补发。
+            let input_handler = Rc::clone(&self.input_handler);
             // 返回键 DOWN 的消费结果，配对进 UP，避免 DOWN 已被消费而 UP 触发系统退出。
             let mut back_down_consumed = false;
             self.window
@@ -1358,7 +1365,28 @@ impl PlatformWindow for AndroidPlatformWindow {
                     } else {
                         return false;
                     };
+                    // 可打印键（仅 shift 修饰）的字符在事件未消费后补发给输入框。
+                    let key_char = match &event {
+                        PlatformInput::KeyDown(key_down)
+                            if key_down
+                                .keystroke
+                                .modifiers
+                                .is_subset_of(&Modifiers::shift()) =>
+                        {
+                            key_down.keystroke.key_char.clone()
+                        }
+                        _ => None,
+                    };
                     let result = shared.lock()(event);
+                    if result.propagate
+                        && let Some(key_char) = key_char
+                    {
+                        let taken = input_handler.borrow_mut().take();
+                        if let Some(mut handler) = taken {
+                            handler.replace_text_in_range(None, &key_char);
+                            *input_handler.borrow_mut() = Some(handler);
+                        }
+                    }
                     // 应用是否消费了该按键（阻止系统默认处理，如 Android 返回键退出）。
                     let consumed = result.default_prevented || !result.propagate;
                     if key_event.key_code == super::keyboard::AKEYCODE_BACK {

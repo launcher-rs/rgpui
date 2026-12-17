@@ -6110,12 +6110,33 @@ impl Window {
                 TouchPhase::Started => {
                     self.touch_drag_active = false;
                     self.touch_drag_start = Some(position);
-                    // 移动端：点按先清除已有焦点，便于点空白处收起软键盘；
-                    // 若点中输入框，后续 mouse_down 会重新聚焦并拉起键盘。
+                    // 移动端：点按先失去当前输入焦点（收软键盘），若点中输入框，
+                    // 后续 mouse_down 会重新聚焦并拉起键盘。不能把焦点清成空：
+                    // 按钮等控件会 `prevent_default()` 抑制聚焦，窗口无焦点后
+                    // 硬件键（Android 返回键）只剩合成根节点路径，应用根节点上的
+                    // `on_key_down` 收不到事件就会被系统直接退出。因此优先把焦点
+                    // 降级到最外层可聚焦祖先（应用根容器），只有当前焦点本身就是
+                    // 最外层（无祖先可退）且软键盘展开时才真正 blur。
                     #[cfg(any(target_os = "android", target_os = "ios"))]
-                    if self.focus.is_some() {
-                        self.blur();
-                        self.platform_window.hide_soft_keyboard();
+                    if let Some(focus_id) = self.focus {
+                        let root_focus = {
+                            let path = self.rendered_frame.dispatch_tree.focus_path(focus_id);
+                            (path.len() > 1).then(|| path[0])
+                        };
+                        if let Some(root_focus) = root_focus {
+                            if let Some(handle) = FocusHandle::for_id(root_focus, &cx.focus_handles)
+                            {
+                                self.focus(&handle, cx);
+                            } else {
+                                self.blur();
+                            }
+                        } else if self.soft_keyboard_visible {
+                            self.blur();
+                        }
+                        if self.soft_keyboard_visible {
+                            self.platform_window.hide_soft_keyboard();
+                            self.soft_keyboard_visible = false;
+                        }
                     }
                     let mouse_down = MouseDownEvent {
                         button: MouseButton::Left,

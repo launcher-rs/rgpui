@@ -495,6 +495,25 @@ android {{
         }}
     }}
 }}
+
+// AndroidX 依赖链同时带入 kotlin-stdlib 1.8.22 与旧的 jdk7/jdk8 1.6.21，
+// 1.8 起 jdk7/jdk8 类已并入 kotlin-stdlib，不统一会在 dex 阶段 Duplicate class。
+configurations.all {{
+    resolutionStrategy {{
+        force("org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22")
+        force("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22")
+    }}
+}}
+
+dependencies {{
+    // 框架胶水 Java 所需依赖：
+    // core（FileProvider 等）、fragment + biometric（RgpuiAuthActivity）、
+    // media（RgpuiMediaSession 媒体通知与按键）
+    implementation("androidx.core:core:1.13.1")
+    implementation("androidx.fragment:fragment:1.5.4")
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.media:media:1.7.0")
+}}
 "#
     )
 }

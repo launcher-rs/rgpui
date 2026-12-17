@@ -471,6 +471,36 @@ fn check_gradle(project_dir: &Path) {
     if !text.contains("applicationId") {
         warnings.push("缺少 applicationId 配置".to_string());
     }
+    // 框架胶水 Java 依赖这些 AndroidX 包，缺任意一个都会在 compileDebugJavaWithJavac 失败。
+    let required_deps = [
+        (
+            "androidx.core:core",
+            "androidx.core:core:1.13.1（FileProvider 等）",
+        ),
+        (
+            "androidx.fragment:fragment",
+            "androidx.fragment:fragment:1.5.4（RgpuiAuthActivity）",
+        ),
+        (
+            "androidx.biometric:biometric",
+            "androidx.biometric:biometric:1.1.0（RgpuiAuthActivity）",
+        ),
+        (
+            "androidx.media:media",
+            "androidx.media:media:1.7.0（RgpuiMediaSession）",
+        ),
+    ];
+    let missing_deps: Vec<&str> = required_deps
+        .iter()
+        .filter(|(dep, _)| !text.contains(dep))
+        .map(|(_, hint)| *hint)
+        .collect();
+    if !missing_deps.is_empty() {
+        warnings.push(format!(
+            "Gradle 缺少胶水所需依赖（请在 dependencies {{ }} 中添加 implementation(...)）：{}",
+            missing_deps.join("；")
+        ));
+    }
 
     if warnings.is_empty() {
         println!("  {} Gradle 关键配置检查通过", style("✅").green());

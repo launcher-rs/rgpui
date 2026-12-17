@@ -262,6 +262,8 @@ rgpui android dev [选项]
   `--force` 才允许在 `android/` 已存在时覆盖框架管理文件。
 - **`sync`**：把框架胶水 Java（`android/app/src/main/java/launcher/rgpui/Rgpui*.java`）同步到当前 rgpui 版本，
   并检查 Manifest/Gradle；`--dry-run` 只预览，`--migrate-package` 迁移旧胶水包名，`--fix-manifest` 补齐缺失组件。
+  同时校验 `app/build.gradle.kts` 中胶水 Java 所需的 AndroidX 依赖（core / fragment / biometric / media），
+  缺失时告警并列出应添加的 `implementation(...)`；新项目模板已内置这些依赖。
   **会覆盖胶水 Java 文件**，不要在这些类里写业务逻辑。
 - **`dev`**：真机热更新（见 §5.2）。
 

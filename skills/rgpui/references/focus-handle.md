@@ -283,3 +283,42 @@ div()
 div()
     .track_focus(&cx.focus_handle())
 ```
+
+### ❌ 不要：在 render 里新建临时句柄
+
+`cx.focus_handle()` 每次调用都生成**新的**句柄。`render` 里
+`.track_focus(&cx.focus_handle())` 与 `window.focus(&其他句柄)` 用的不是同一个
+ID，按键事件不会进入根节点的 `on_key_down`——移动端最明显的症状是 Android
+系统返回键直接退出应用（没有监听器消费 Escape）。句柄必须在视图构造时创建
+并持久化成字段，`render` / `focus` / 页面切换共用同一份：
+
+```rust
+struct Root {
+    focus_handle: FocusHandle, // 构造时 cx.focus_handle()，全程复用
+}
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
+                if event.key == Key::Escape { cx.stop_propagation(); }
+            }))
+    }
+}
+
+// 切页后恢复焦点也用同一句柄：window.focus(&root.read(cx).focus_handle.clone(), cx)
+```
+
+相关平台行为（Android / iOS）：触摸开始时会让当前输入框失焦收起软键盘，
+焦点优先**降级到最外层可聚焦祖先**（应用根容器），不会清成空；这样按钮
+`prevent_default()` 抑制自身聚焦时，根节点上的按键监听仍然收得到事件。
+
+### 硬件键字符与软键盘的分工（Android）
+
+- 软键盘字符经 `InputConnection` → `ImeEvent` → `PlatformInputHandler` 上屏。
+- 外接键盘 / `adb shell input text` 的可打印键走 `on_input` 的 `KeyDown`：
+  `rgpui-android` 在应用未消费该事件时把 `key_char` 补发给当前聚焦的
+  `PlatformInputHandler`（仅 shift 修饰），无需应用自己转发。
+- 因此输入框必须真正聚焦（`track_focus` + 持久化句柄）；只显示光标但未
+  注册输入处理器的自定义控件收不到硬件键字符。
