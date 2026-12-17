@@ -142,8 +142,8 @@ cargo run -p showcase --bin <名称>   # 运行核心示例（见 examples/READM
 - [UTF-8 切片安全](docs/utf8-slice-safety.md)：中文输入导致的 panic 与规范
 - [Web DOM 后端用法](docs/web-dom-backend-usage.md)
 - [从 rgpui-component 迁移](docs/migration-guide-from-rgpui-component.md)：旧 `rgpui-component` / `rgpui-tokio` / `rgpui-ui` 用户
-- [任务状态板](docs/TODO.md)：已完成 / 进行中 / 未开始，含落地位置与回归测试
-- [开发指南](AGENTS.md) · [贡献指南](CONTRIBUTING.md) · [变更日志](CHANGELOG.md)
+- [变更日志](CHANGELOG.md)：各版本已完成工作（原任务状态板已归档至此）
+- [开发指南](AGENTS.md) · [贡献指南](CONTRIBUTING.md)
 
 ## 许可证
 

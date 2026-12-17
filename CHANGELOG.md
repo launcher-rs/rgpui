@@ -20,6 +20,29 @@
   ELF 链路（基线 exe 导出 `main`、patch `.so` 哨兵、`.symtab` 跳板表、WebSocket 下发），
   不依赖 Windows 垫片 / PDB。已在 Xorg/xrdp 虚拟机（X11 + llvmpipe Vulkan）端到端验证：
   无输入自动刷新、连续补丁生效、进程不重启。
+- **外部 surface 与视频互操作**（S1–S10）：核心新增 `SurfaceSource` 的 Linux dma-buf /
+  Windows D3D12 共享纹理变体、3 槽帧池 `SurfaceFramePool` 与 present 延迟归还、生产者 seam
+  （`SurfaceProducer` / `StaticSurfaceProducer`）、墙钟节拍器 `PlaybackClock`、输入映射
+  `SurfaceInputMapper`、逐帧色彩语义入口（`format_kind` / `color_space` / `to_rgb`）；
+  Windows 接通 DXGI 共享纹理导入 + 同设备快路径 + D3D12 fence 跨 API 同步 + NV12/P010
+  GPU 转色全链路（`surface_yuv` 着色器），Linux 接通 wgpu 同设备纹理与单平面 dma-buf
+  零拷贝导入；`rgpui scene` 无头截图链路实测可用。需真机验证的跨端缺口（多平面 dmabuf、
+  macOS/Web/Android 设备借出、macOS 设备身份、guest 模式）经评估判定不做。
+- **多端自适应组件**（M1–M10）：布局断点改按窗口可用宽度（compact < 600 / medium /
+  expanded）而非设备类型，运行时输入形态（touch/mouse/keyboard）与 44pt 命中区；
+  新增 `AppShell` / `AppBar` / `NavRail` / `NavDrawer` / 自适应浮层与共享 `NavDestination`，
+  Material / Cupertino 两套 token 由主题与平台选择；`mobile_lab` 一份源码跨端运行。
+- **编辑器长行与新宿主钩子**（1.9.0 gaps）：无软换行等宽长行只 shape 可见横向窗口
+  （`LongLineIndex` + 缓存，回退规则覆盖 tab/宽字符/RTL/比例字体/软换行）；新增按字节范围读
+  style runs、可见行样式提供者、宿主搜索匹配器与补全插入处理器、固定行 sticky scroll、
+  缩进引导线、hover 开关、离屏编辑入口、`surround_selection` 与配对规则探针。
+- **终端渲染后端 `rgpui-tui`**：新增不依赖 GPU 的跨平台 TUI 后端，六种渲染模式
+  （Kitty / iTerm2 / Sixel / hybrid / ANSI / 字符），审计出的 15 项能力缺口全部闭环
+  （焦点事件链、稳定 GlyphId、等像素 resize、键位映射、光标生命周期、备用屏与 panic 恢复、
+  OSC 52 剪贴板、多窗口、字体契约、鼠标状态等），不支持的能力按终端边界明确降级而非静默假装成功。
+- **AI 编码护栏**（A1–A6）：`scripts/agent-audit.py` 即时反模式扫描、`scripts/verify-receipt.py`
+  验证收据（严格区分 verified/degraded/skipped 并做 base/head 回归拦截）、`AGENTS.md`
+  证据链闭环与锁定口径表、`scripts/project-health.py` 按需工程体检。
 
 ### 变更
 
@@ -48,6 +71,37 @@
   原样转发给场景工具，默认指向 `rgpui-tooling` 的 demo bin。场景注册表仍由应用自己提供，
   `rgpui-tooling` 保留为库，CLI 不引入 `rgpui`/`rgpui-wgpu` 图形栈。转发目标可用
   `rgpui.toml` 的 `[scene]` 段（`bin_path` / `package` / `bin`）或 `--exe/--package/--bin` 指定。
+
+### 修复
+
+- **平台与组件缺口**（C1–C17）：X11 `window_min_size` 转 device pixels、Windows 真实 frame
+  offset 定位、Wayland layer-shell 零尺寸按轴解析、Android system chrome 切 UI 线程 + retry/resume
+  与无障碍加固、`cmd/ctrl` 不切换输入模态、点击/释放局部重绘不整窗刷新、headless 截图后
+  显式释放 GPU context、DirectWrite 启动跳过字体同步刷新、自定义标题栏 caption button 优先、
+  `request_attention` 三端对齐、Windows 子进程用 Job Object 替代进程组清理整树；补
+  Stepper / LiveRegion / Settings / Speech / TouchSelection / Sortable / LevelMeter / Knob /
+  Fader / Mixer / Blocks 组件与受控排序。
+- **上游修复核对**（P0-1..7、U1–U13）：Windows sRGB 转换方向、连字保留、精灵排序键、
+  `uniform_list` f64 精度、换行器池引用环、`element_arena` 别名 UB、`WM_USER` 校验；
+  图集纹理释放、命中测试越界、Unicode 分隔符、副屏 DPI、COLR emoji、合成 `WM_MOUSEMOVE`、
+  修饰键超时、鼠标离开事件、自绘标题栏 UIA、taffy 缓存合并、emoji `icu_properties` 判定、
+  字体名回退。
+- **retained 嵌套视图状态读取**：嵌套视图重建时，仅在 gap 中被读取的滚动/列表状态取本帧值
+  （P2a 保守重建 + 回归测试 `nested_rebuild_state_read_keeps_this_frames_version`）；
+  stretch splice（P2b）性能优化评估后判定不做。
+- **`rgpui-tui` 集成后修复**：resize 同步 `cell_size` 避免行列反推错位；`dispatch_after`
+  从每定时器一线程改为单 worker + 最小堆 + Condvar，支持取消与退出清理；渲染线程与主线程
+  stdout 写入统一加锁避免控制序列交错花屏（panic hook 刻意不取锁防死锁）。
+- **CI**：macOS `SurfaceSource` 新增变体后 metal renderer 不可反驳绑定改为 `let-else` 安全跳过；
+  Linux DRM 测试在 sysfs 身份不可读时改为可观测跳过；非 Linux 平台 surface 快路径死代码
+  以 `cfg_attr` 豁免，恢复全平台 clippy `-D warnings` 全绿。
+
+### 性能
+
+- **终端 `layout_grid`**（T13）去整屏克隆 + 背景合并线性化：12,000 格整屏布局
+  817 → 628 µs，逐格交错底色 241 ms → 1.85 ms；DirectWrite `IDWriteTextFormat1` 缓存约 −16%、
+  `paint_line` 行级/字形级裁剪约 −4%；新增仓库内 `text_shaping` / `scene_build` 基准。
+- **Markdown 增量**：`MarkdownState` 流式防抖解析 + 容量 8 LRU 缓存（T6）、文档级选区与复制（T7）。
 
 ## [1.9.0] - 2026-12-06
 

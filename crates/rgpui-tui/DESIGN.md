@@ -224,7 +224,7 @@ ratatui 的 `minimal` / `panic` 示例把 Ctrl+C 当退出兜底，并保证退�
 
 ### 第十七阶段：平台契约审计与断链补齐（已完成，2026-12-03）
 
-对照 rgpui 的 `Platform` / `PlatformWindow` / `PlatformTextSystem` 契约与 ratatui 示例做了一次系统审计，缺口与实施顺序落在 `TODO.md`，按 P0/P1/P2 三档全部处理完：
+对照 rgpui 的 `Platform` / `PlatformWindow` / `PlatformTextSystem` 契约与 ratatui 示例做了一次系统审计，缺口按 P0/P1/P2 三档全部处理完（清单见 `CHANGELOG.md` `[Unreleased]` 段）：
 
 - **断链修复**：`EnableFocusChange` 让焦点事件真正到达；`GlyphId` 按 `(font_id, char)` 稳定映射，阻止图集与反查表逐帧膨胀；iTerm2/Sixel/ANSI 把 `(cols, rows)` 纳入帧级去重键，等像素数 resize 不再残留；`Home/End/PageUp/PageDown/Insert/BackTab` 补齐到 `Keystroke`。
 - **终端生命周期**：六路渲染统一 Hide/Show；`set_cursor_style` 映射 DECSCUSR 形状，指针隐藏由鼠标移动复位；备用屏默认关闭以保留回滚与选中，`RGPUI_TUI_ALTERNATE=1` 显式开启，panic hook 先于栈展开恢复终端。
@@ -233,7 +233,7 @@ ratatui 的 `minimal` / `panic` 示例把 Ctrl+C 当退出兜底，并保证退�
 
 验证：`cargo test --all-targets` 45/45、`cargo clippy --all-targets -- -D warnings` 全绿，`showcase` 与 `input` 均可自动退出验收。
 
-路线图（含第十六阶段之前的全部能力与第十七阶段的契约补强）已完成；遗留降级项见 `TODO.md`。
+路线图（含第十六阶段之前的全部能力与第十七阶段的契约补强）已完成；遗留降级项见 [`README.md`](README.md)「已知限制」段。
 
 ### 第十八阶段：文本样式的 SGR 表达（已完成，2026-12-04）
 

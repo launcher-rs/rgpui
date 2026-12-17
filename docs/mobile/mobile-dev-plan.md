@@ -221,7 +221,7 @@ rgpui-ios（新 crate，M1 仅桩）
       `Registry/Handle` 全量落地（`platform_view.rs`，注册/命中/销毁 4 单测，
       命中测试串行化防全局单例串扰）。真机合成已补：因 `NativeActivity` 用
       `takeSurface()` 把窗口 surface 交给 native，普通 View 挂 decorView 不可见，
-      改由独立 `PopupWindow` 承载（见 `1.9.0-todo.md` A4），`hello_mobile` 真机
+      改由独立 `PopupWindow` 承载（见 `CHANGELOG.md` `[Unreleased]` Android 段），`hello_mobile` 真机
       挂载/点击/移除已验证。
 - [x] M3-5. 性能：`frame_pacer`（120Hz `dlsym`）、空场景跳帧、
       后台 `term_window` 停帧（M2 已有）；`rgpui_story` 移动端冒烟

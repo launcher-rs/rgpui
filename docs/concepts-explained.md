@@ -20,8 +20,8 @@
 
 ## 谓词选卡：让应用自己挑一张显卡
 
-> 状态：现行文档。对应 `TODO.md` 的 S5「设备身份与选卡」。
-> 目前**只有 Windows 真正消费选卡策略**；macOS / Linux / Web / Android 会忽略策略、走默认设备。
+> 状态：现行文档。设备身份与选卡的实现记录见 `CHANGELOG.md` `[Unreleased]` 段。
+> Windows 与 Linux 消费选卡策略；macOS / Web / Android 走默认设备。
 
 ### 1. 一句话结论
 
@@ -280,7 +280,7 @@ if let Some(id) = target {
 
 ### 10. 现状与边界
 
-对应 `TODO.md` S5（已闭环，剩余缺口判定不做）：
+对应 `CHANGELOG.md` `[Unreleased]` 段的设备身份与选卡记录（已闭环，剩余缺口判定不做）：
 
 - ✅ 核心类型与策略枚举；
 - ✅ Windows：枚举 + 谓词筛选 + 按 LUID 建设备 + 设备丢失恢复复用策略；

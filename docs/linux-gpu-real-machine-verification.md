@@ -146,6 +146,6 @@ cargo test -p rgpui-wgpu --features test-support --offline --lib -- --nocapture
 
 实测后更新：
 
-- `docs/TODO.md`：S2/S3/S5/S10 对应条目状态与证据（不要把“可观测跳过”写成“导入已支持”）。
+- `CHANGELOG.md` `[Unreleased]`：surface / GPU 相关条目状态与证据（不要把“可观测跳过”写成“导入已支持”）。
 - `docs/linux-wayland-verification.md`：补真实机结果（机器型号/GPU/会话/内核/驱动/命令/结论）。
 - 如发现问题：先开 TODO/问题记录，再修复；提交前按 AGENTS 跑受影响 crate 的 check/test/clippy。
