@@ -27,6 +27,10 @@ struct GlobalParams {
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// 外部 surface（RGBA 同设备纹理）实例，与 `shaders.wgsl` 的 `SurfaceRgba` 对齐。
+///
+/// 仅 Linux 的 surface 快路径（S2/S3）使用；其他平台保留定义以备后续接通，
+/// 故在非 Linux 上豁免 dead_code——避免 `-D warnings` 把平台专属代码判为错误。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct GpuSurfaceRgba {
@@ -111,6 +115,9 @@ struct WgpuPipelines {
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
     /// 同设备外部纹理（S2/S3 快路径，RGBA）。
+    /// 管线在所有平台创建（shader 与布局的平台无关），但只在 Linux surface
+    /// 快路径中采样；非 Linux 豁免 dead_code 以通过 `-D warnings`。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     surfaces: wgpu::RenderPipeline,
 }
 
@@ -2285,6 +2292,10 @@ impl WgpuRenderer {
     /// - Linux `WgpuTexture`：同设备纹理直接采样（S2 快路径）。
     /// - Linux `DmaBuf`：通过 Vulkan HAL 导入为纹理后采样（S3 零拷贝）；不支持的
     ///   格式/后端/修饰符可观测降级跳过，不 panic。
+    ///
+    /// `instance_offset` / `pass` 只在 Linux 快路径分支用到；非 Linux 上函数体
+    /// 只跳过 surface，豁免 unused_variables 以通过 `-D warnings`。
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn draw_surfaces(
         &mut self,
         surfaces: &[rgpui::PaintSurface],
