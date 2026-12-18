@@ -1556,6 +1556,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// **默认实现为空**。各平台的实际情况：
     /// - Windows：`RedrawWindow(RDW_INVALIDATE|RDW_NOERASE|RDW_NOFRAME)`；
     /// - macOS：CVDisplayLink 以屏幕刷新率持续驱动帧回调，无需显式请求；
+    /// - Android：按需帧源向 `AChoreographer` 投一发 vsync 回调（跨线程安全）；
     /// - Wayland：`complete_frame` 的 `surface.commit()` 会触发合成器的帧回调；
     /// - X11：尚未实现（需要在 xcb 连接上异步投递重绘请求；同步调 `refresh`
     ///   会在帧回调里递归，不能照抄）。X11 上动画目前只在其它事件引起出帧时推进。

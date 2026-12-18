@@ -29,8 +29,7 @@ pub mod window;
 /// dead_code 判失败。`cfg(test)` 下仍编入，9 个纯逻辑单测照常在主机跑。
 #[cfg(any(target_os = "android", test))]
 pub mod frame_pacer;
-/// vsync 帧源（仅真机；主机无循环线程，`window.rs` 相关调用已 `cfg` 掉）。
-#[cfg(target_os = "android")]
+/// vsync 帧源（真机走 `AChoreographer`；主机用空桩保持平台包装可无 `cfg` 直调）。
 pub mod frame_source;
 
 #[cfg(target_os = "android")]

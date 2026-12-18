@@ -1238,6 +1238,13 @@ impl PlatformWindow for AndroidPlatformWindow {
         true
     }
 
+    fn request_frame(&self) {
+        // Android 是按需出帧：核心的下一帧回调 / 元素动画只把视图标脏还不够，
+        // 必须再投一次 vsync 帧需求，循环才会调用上面的窗口帧回调。
+        // `schedule_frame` 支持跨线程，主机 stub 为空操作。
+        crate::frame_source::schedule_frame();
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         // 核心回调包一层：键盘文本脏 / 新 surface 时强制全刷，
         // 整包转 Send 存槽（回调恒在主线程触发）。

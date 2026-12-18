@@ -241,10 +241,14 @@ pub(crate) use real::{
     take_frame, wake,
 };
 
-/// 主机桩：无循环线程，`resume`/`wake` 为空操作（接口与真机对齐，
-/// `window.rs` 可无 `cfg` 直调）。
+/// 主机桩：无循环线程，全部为空操作（接口与真机对齐，
+/// `window.rs` 可无 `cfg` 直调）。部分入口主机没有调用点，保留以供接口对齐。
 #[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
 mod stub {
+    /// 要一帧（主机空操作，接口与真机对齐，平台包装可无 `cfg` 直调）。
+    pub(crate) fn schedule_frame() {}
+
     /// 重投帧需求（主机空操作）。
     pub(crate) fn resume() {}
 
@@ -260,5 +264,7 @@ mod stub {
     }
 }
 
+// 主机只为接口对齐保留空桩；除 `schedule_frame` 外当前没有调用点。
 #[cfg(not(target_os = "android"))]
-pub(crate) use stub::{mark_force_redraw, resume, take_force_redraw, wake};
+#[allow(unused_imports)]
+pub(crate) use stub::{mark_force_redraw, resume, schedule_frame, take_force_redraw, wake};

@@ -2922,6 +2922,8 @@ impl Window {
     /// 即使没有其他变化，它也会导致窗口在下一帧重绘。
     ///
     /// 如果从视图内部调用，它将在下一帧通知该视图。否则，它将刷新整个窗口。
+    /// 同时向平台请求一帧：Android 等按需出帧的后端不会自己持续投递帧回调，
+    /// 只登记 `next_frame_callbacks` 会让元素动画在输入结束后立刻停住。
     ///
     /// 驱动纯装饰动画（旋转器、脉冲等）的调用者应优先使用
     /// [`AnimationExt::with_animation`](crate::AnimationExt::with_animation)，
@@ -2931,6 +2933,7 @@ impl Window {
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
         self.on_next_frame(move |_, cx| cx.notify(entity));
+        self.request_frame();
     }
 
     /// 请平台再交付一帧（即使本窗口当前没有失效区域）。
