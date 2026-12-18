@@ -272,8 +272,8 @@ fn render_scrollbar<H: ScrollbarHandle + Clone>(
 mod tests {
     use super::*;
     use crate::{
-        Context, Render, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point,
-        px,
+        Context, Render, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchEvent, TouchId,
+        TouchPhase, VisualTestContext, point, px,
     };
 
     fn draw(cx: &mut VisualTestContext) {
@@ -553,6 +553,57 @@ mod tests {
         scroll(cx, 10., 10., 0., -50.);
 
         assert!(cx.debug_bounds("last-row").unwrap().origin.y < initial_y);
+    }
+
+    #[crate::test]
+    fn touch_drag_scrolls_overflow_container(cx: &mut TestAppContext) {
+        struct TouchScrollTest;
+
+        impl Render for TouchScrollTest {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(100.))
+                    .h(px(100.))
+                    .overflow_y_scrollbar()
+                    .children((0..4).map(|ix| {
+                        div().h(px(50.)).flex_shrink_0().when(ix == 3, |this| {
+                            this.debug_selector(|| "touch-last-row".to_string())
+                        })
+                    }))
+            }
+        }
+
+        cx.update(crate::theme::init);
+        let (_, cx) = cx.add_window_view(|_, _| TouchScrollTest);
+        let cx: &mut VisualTestContext = cx;
+        draw(cx);
+
+        let initial_y = cx.debug_bounds("touch-last-row").unwrap().origin.y;
+        // 手指按下（起点在滚动区内）后向上拖动：第一段位移需超过 8px 抖动阈值。
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Started,
+            position: point(px(50.), px(80.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Moved,
+            position: point(px(50.), px(60.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Moved,
+            position: point(px(50.), px(30.)),
+            force: None,
+        });
+        draw(cx);
+
+        let scrolled_y = cx.debug_bounds("touch-last-row").unwrap().origin.y;
+        // 两段位移 20px + 30px 应精确累计为 50px：验证拖动增量按相邻触摸位置计算，
+        // 而不是在 hover 位置被移到 (-1,-1) 后拿到错误的大增量。
+        assert_eq!(scrolled_y, initial_y - px(50.));
     }
 
     #[crate::test]

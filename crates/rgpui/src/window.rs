@@ -1268,6 +1268,9 @@ pub struct Window {
     /// 移动端触摸手势是否已超过拖动阈值（用于抑制拖动后的误点击）。
     touch_drag_active: bool,
     touch_drag_start: Option<Point<Pixels>>,
+    /// 上一次触摸移动的位置：`mouse_position` 在拖动期间被移到 (-1,-1) 以隐藏
+    /// hover，不能用来算相邻移动的滚动增量。
+    touch_drag_last_position: Option<Point<Pixels>>,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -2315,6 +2318,7 @@ impl Window {
             mouse_position,
             touch_drag_active: false,
             touch_drag_start: None,
+            touch_drag_last_position: None,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -6113,6 +6117,7 @@ impl Window {
                 TouchPhase::Started => {
                     self.touch_drag_active = false;
                     self.touch_drag_start = Some(position);
+                    self.touch_drag_last_position = Some(position);
                     // 移动端：点按先失去当前输入焦点（收软键盘），若点中输入框，
                     // 后续 mouse_down 会重新聚焦并拉起键盘。不能把焦点清成空：
                     // 按钮等控件会 `prevent_default()` 抑制聚焦，窗口无焦点后
@@ -6157,54 +6162,38 @@ impl Window {
                     );
                 }
                 TouchPhase::Moved => {
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    let previous = self.mouse_position;
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    {
-                        self.mouse_position = position;
-                        let mouse_move = MouseMoveEvent {
+                    let previous = self.touch_drag_last_position.unwrap_or(self.mouse_position);
+                    self.touch_drag_last_position = Some(position);
+                    let delta = point(position.x - previous.x, position.y - previous.y);
+                    if !self.touch_drag_active {
+                        let start = self.touch_drag_start.unwrap_or(previous);
+                        let total_dx = f32::from(position.x - start.x).abs();
+                        let total_dy = f32::from(position.y - start.y).abs();
+                        // 触摸手抖阈值：小位移仍视为点击，避免按钮/列表项点按无反应。
+                        if total_dx > 8.0 || total_dy > 8.0 {
+                            self.touch_drag_active = true;
+                        }
+                    }
+                    if self.touch_drag_active {
+                        // 拖动滚动时把 hover 命中位置移出内容区，避免手指划过时行背景高亮；
+                        // 滚动事件的命中测试改按事件位置计算（见 `dispatch_mouse_event`），
+                        // 否则可滚动容器拿不到 `should_handle_scroll` 而无法滚动。
+                        self.mouse_position = point(px(-1.), px(-1.));
+                        let scroll = crate::ScrollWheelEvent {
                             position,
-                            pressed_button: Some(MouseButton::Left),
+                            delta: crate::ScrollDelta::Pixels(delta),
                             modifiers: Modifiers::default(),
+                            touch_phase: TouchPhase::Moved,
                         };
                         self.dispatch_mouse_event(
-                            &mouse_move,
+                            &scroll,
                             cx,
                             dom_keys_for_hit_test,
                             dom_layout_offset,
                         );
-                    }
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    {
-                        let delta = point(position.x - previous.x, position.y - previous.y);
-                        if !self.touch_drag_active {
-                            let start = self.touch_drag_start.unwrap_or(previous);
-                            let total_dx = f32::from(position.x - start.x).abs();
-                            let total_dy = f32::from(position.y - start.y).abs();
-                            // 触摸手抖阈值：小位移仍视为点击，避免按钮/列表项点按无反应。
-                            if total_dx > 8.0 || total_dy > 8.0 {
-                                self.touch_drag_active = true;
-                            }
-                        }
-                        if self.touch_drag_active {
-                            // 拖动滚动时把 hover 命中位置移出内容区，避免手指划过时行背景高亮。
-                            self.mouse_position = point(px(-1.), px(-1.));
-                            let scroll = crate::ScrollWheelEvent {
-                                position,
-                                delta: crate::ScrollDelta::Pixels(delta),
-                                modifiers: Modifiers::default(),
-                                touch_phase: TouchPhase::Moved,
-                            };
-                            self.dispatch_mouse_event(
-                                &scroll,
-                                cx,
-                                dom_keys_for_hit_test,
-                                dom_layout_offset,
-                            );
-                        } else {
-                            // 未进入拖动前保持位置跟踪（用于点击判定）。
-                            self.mouse_position = position;
-                        }
+                    } else {
+                        // 未进入拖动前保持位置跟踪（用于点击判定）。
+                        self.mouse_position = position;
                     }
                 }
                 TouchPhase::Ended => {
@@ -6213,6 +6202,7 @@ impl Window {
                     let click_count = if was_drag { 0 } else { 1 };
                     self.touch_drag_active = false;
                     self.touch_drag_start = None;
+                    self.touch_drag_last_position = None;
                     let mouse_up = MouseUpEvent {
                         button: MouseButton::Left,
                         position,
@@ -6254,6 +6244,7 @@ impl Window {
                 TouchPhase::Cancelled => {
                     self.touch_drag_active = false;
                     self.touch_drag_start = None;
+                    self.touch_drag_last_position = None;
                 }
             }
         }
@@ -6281,20 +6272,31 @@ impl Window {
         dom_keys: Option<&[crate::DomNodeKey]>,
         dom_layout_offset: Point<Pixels>,
     ) {
-        let hit_test = {
+        // 滚轮/触摸滚动事件按事件位置做命中测试：触摸拖动时 `mouse_position` 被移到
+        // (-1,-1) 以免内容区悬停高亮，若仍按 `mouse_position` 命中测试会得到空结果，
+        // 可滚动容器的 `should_handle_scroll` 全部为 false。命中后把 hover 计数清零，
+        // 让 `is_hovered` 保持 false（不触发悬停样式），仅 `should_handle_scroll` 生效。
+        let scroll_position = event
+            .downcast_ref::<crate::ScrollWheelEvent>()
+            .map(|scroll| scroll.position);
+        let hit_test_position = scroll_position.unwrap_or_else(|| self.mouse_position());
+        let mut hit_test = {
             #[cfg(feature = "dom-backend")]
             {
                 match dom_keys {
                     Some(keys) => self.dom_keys_hit_test(keys, dom_layout_offset),
-                    None => self.rendered_frame.hit_test(self.mouse_position()),
+                    None => self.rendered_frame.hit_test(hit_test_position),
                 }
             }
             #[cfg(not(feature = "dom-backend"))]
             {
                 let _ = (dom_keys, dom_layout_offset);
-                self.rendered_frame.hit_test(self.mouse_position())
+                self.rendered_frame.hit_test(hit_test_position)
             }
         };
+        if scroll_position.is_some() && hit_test_position != self.mouse_position() {
+            hit_test.hover_hitbox_count = 0;
+        }
         if hit_test != self.mouse_hit_test {
             self.mouse_hit_test = hit_test;
             self.reset_cursor_style(cx);
