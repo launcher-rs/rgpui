@@ -103,11 +103,23 @@ public final class RgpuiPathPicker extends Activity {
         }
     }
 
+    private boolean launched = false;
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         synchronized (RgpuiPathPicker.class) { request = pending; }
         if (request == null) { finish(); return; }
-        if (state != null) return;
+    }
+
+    /**
+     * 必须在 onResume 之后才拉起系统选择器：在 onCreate 里调 startActivityForResult
+     * 时本 Activity 的窗口还没 resume，某些 OEM（实测三星 One UI / Android 9）会把它
+     * 和上层 DocumentsUI 一起置成 "stopped but visible"，触摸不投递、结果也回不来。
+     */
+    @Override protected void onResume() {
+        super.onResume();
+        if (launched || request == null) return;
+        launched = true;
         try {
             Intent intent;
             int code;
@@ -257,56 +269,67 @@ public final class RgpuiPathPicker extends Activity {
 
     /**
      * 将 ACTION_OPEN_DOCUMENT_TREE 返回的 URI 尽量映射为文件系统路径。
-     * 支持 primary/home/raw 等常见 provider；其他 provider 可能无法映射。
+     *
+     * 仅外置存储 provider（authority 为 com.android.externalstorage.documents）的
+     * primary/home/raw docId 能可靠映射到真实文件路径。第三方 provider 的 docId
+     * 是不透明的（可能形如 "/" 或 "root"），绝不能当成文件路径——否则会把文档树
+     * 误映射到 "/" 等错误位置，导致后续 read_dir 读到系统根目录。这类 provider
+     * 一律返回 null，由调用方回退 content:// URI，走通用 SAF 读写路径。
      */
     private String treeUriToPath(Uri uri) {
+        if (!"com.android.externalstorage.documents".equals(uri.getAuthority())) {
+            return null;
+        }
         try {
             String docId = DocumentsContract.getTreeDocumentId(uri);
-            if (docId != null && docId.startsWith("/")) {
-                File target = new File(docId);
-                if (target.exists()) return target.getAbsolutePath();
-            }
-            String[] parts = docId == null ? new String[0] : docId.split(":", 2);
+            if (docId == null) return null;
+            String[] parts = docId.split(":", 2);
             String type = parts.length > 0 ? parts[0] : "";
             String rel = parts.length > 1 ? parts[1] : "";
+            File target;
             if ("primary".equalsIgnoreCase(type)) {
                 File base = Environment.getExternalStorageDirectory();
-                File target = rel.isEmpty() ? base : new File(base, rel);
-                return target.getAbsolutePath();
-            }
-            if ("home".equalsIgnoreCase(type)) {
+                target = rel.isEmpty() ? base : new File(base, rel);
+            } else if ("home".equalsIgnoreCase(type)) {
                 File docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
-                File target = rel.isEmpty() ? docs : new File(docs, rel);
-                return target.getAbsolutePath();
+                target = rel.isEmpty() ? docs : new File(docs, rel);
+            } else if ("raw".equalsIgnoreCase(type) && !rel.isEmpty()) {
+                target = new File(rel);
+            } else {
+                return null;
             }
-            if ("raw".equalsIgnoreCase(type) && !rel.isEmpty()) {
-                File target = new File(rel);
-                return target.getAbsolutePath();
-            }
-            if (!rel.isEmpty() && rel.startsWith("/")) {
-                File target = new File(rel);
-                if (target.exists()) return target.getAbsolutePath();
-            }
+            // 只有在路径真实存在时才映射，避免把不存在的 docId 当成可写目录。
+            return target.exists() ? target.getAbsolutePath() : null;
         } catch (Exception ignored) {
+            return null;
         }
-        return null;
     }
 
-    /** 列出 content:// tree/document URI 的子项。返回 "name\tisDir\turi" 数组。 */
+    /**
+     * 列出 content:// tree/document URI 的子项。返回 "name\tisDir\turi" 数组。
+     *
+     * 通用 SAF 导航必须能深入任意层级：根 tree URI（.../tree/<root>）与树内
+     * document URI（.../tree/<root>/document/<child>）要分别处理。DocumentsContract
+     * 的 getTreeDocumentId / buildDocumentUriUsingTree 内部要求路径倒数第二段是
+     * "tree"，对 document URI 会抛 IllegalArgumentException；isTreeUri() 对两者
+     * 都返回 true，不能用来区分。这里用 "倒数第二段是否为 tree" 精确判定。
+     */
     public static String[] listChildren(Activity activity, String uriString) throws Exception {
         Uri uri = Uri.parse(uriString);
+        java.util.List<String> segments = uri.getPathSegments();
+        boolean treeRoot = segments.size() >= 2 && "tree".equals(segments.get(segments.size() - 2));
+
         Uri childrenUri;
-        String docId;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && DocumentsContract.isTreeUri(uri)) {
-            docId = DocumentsContract.getTreeDocumentId(uri);
-            childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, docId);
+        if (treeRoot) {
+            // 根 tree URI：用 tree 系列 API，构建以该 tree 为根的子文档查询。
+            String rootId = DocumentsContract.getTreeDocumentId(uri);
+            childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, rootId);
         } else if (DocumentsContract.isDocumentUri(activity, uri)) {
-            docId = DocumentsContract.getDocumentId(uri);
+            // 树内 document URI（含 .../document/<child>）：用 document 系列 API。
+            String docId = DocumentsContract.getDocumentId(uri);
             childrenUri = DocumentsContract.buildChildDocumentsUri(uri.getAuthority(), docId);
         } else {
-            // 尝试当作 tree URI
-            docId = DocumentsContract.getTreeDocumentId(uri);
-            childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, docId);
+            throw new IllegalArgumentException("不支持的 SAF URI: " + uriString);
         }
 
         ArrayList<String> out = new ArrayList<>();
@@ -327,12 +350,12 @@ public final class RgpuiPathPicker extends Activity {
                     if (childId == null) continue;
                     if (name == null || name.isEmpty()) name = childId;
                     boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
-                    Uri childUri;
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && DocumentsContract.isTreeUri(uri)) {
-                        childUri = DocumentsContract.buildDocumentUriUsingTree(uri, childId);
-                    } else {
-                        childUri = DocumentsContract.buildDocumentUri(uri.getAuthority(), childId);
-                    }
+                    // 子 URI 必须沿用与父 URI 相同的形态，否则下一层导航会再次踩到
+                    // getTreeDocumentId 的倒数第二段约束。根 tree 用 usingTree，
+                    // document 分支用普通 buildDocumentUri。
+                    Uri childUri = treeRoot
+                            ? DocumentsContract.buildDocumentUriUsingTree(uri, childId)
+                            : DocumentsContract.buildDocumentUri(uri.getAuthority(), childId);
                     out.add(name + "\t" + isDir + "\t" + childUri.toString());
                 }
             }
@@ -377,7 +400,9 @@ public final class RgpuiPathPicker extends Activity {
     }
 
     @Override protected void onDestroy() {
-        if (isFinishing() && request != null) request.complete(null, null);
+        // 用户按返回 / 最近任务划掉 / 系统回收等异常路径一律放行等待方，
+        // 否则 Rust 侧的 CountDownLatch 会一直等到 300s 超时。
+        if (request != null) request.complete(null, null);
         super.onDestroy();
     }
 }

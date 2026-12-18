@@ -4189,3 +4189,45 @@ mod ime_deletion_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod saf_path_tests {
+    use super::PickedPath;
+
+    /// 通用 SAF 回退识别：第三方 provider 的 tree/document URI 必须以 content://
+    /// 前缀被识别，才能走 ContentResolver 的 list/read/write 路径，而不是被当成
+    /// 本地文件系统路径（AND-003）。
+    #[test]
+    fn content_uri_is_recognized_for_generic_tree_and_document() {
+        // 根 tree URI
+        let root = PickedPath::local(
+            "content://com.android.externalstorage.documents/tree/primary:Download",
+        );
+        assert!(root.is_content_uri());
+        // 树内 document URI（通用 SAF 深入子目录）
+        let doc = PickedPath::local(
+            "content://clipmeta.provider/documents/tree/root/document/root%2F%E6%96%B0%E9%85%8D%E7%BD%AE",
+        );
+        assert!(doc.is_content_uri());
+        // ACTION_CREATE_DOCUMENT 目标
+        let created =
+            PickedPath::local("content://com.android.providers.downloads.documents/document/42");
+        assert!(created.is_content_uri());
+    }
+
+    /// 本地路径不能被误判为 content URI（否则会错误走 SAF 路径）。
+    #[test]
+    fn local_paths_are_not_content_uris() {
+        assert!(!PickedPath::local("/sdcard/Download").is_content_uri());
+        assert!(!PickedPath::local("C:\\data\\notes.md").is_content_uri());
+        // 以 content 开头但不是 content:// scheme 的相对路径不算。
+        assert!(!PickedPath::local("content-file.txt").is_content_uri());
+        // 非 UTF-8 路径安全地返回 false，不 panic。
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(&[0xff, 0xfe]);
+            assert!(!PickedPath::local(std::path::PathBuf::from(raw)).is_content_uri());
+        }
+    }
+}

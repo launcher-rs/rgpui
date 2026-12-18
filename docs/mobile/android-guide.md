@@ -358,8 +358,17 @@ let rx = cx.prompt_for_new_path(Path::new("/sdcard/Documents"), Some("note.txt")
 
 - 通知：`RgpuiNotifications` 负责渠道与显示，系统侧已确认 channel `rgpui_default`。
 - 打开/目录：`ACTION_OPEN_DOCUMENT` / `ACTION_OPEN_DOCUMENT_TREE` 已接；
-  primary/home/raw provider 映射本地路径，其他 provider 回退 `content://` URI，
-  由 `PickedPath::is_content_uri()` 标识。
+  仅 `com.android.externalstorage.documents` 的 primary/home/raw docId 且路径
+  真实存在才映射本地路径，其他 provider 一律回退 `content://` URI，由
+  `PickedPath::is_content_uri()` 标识。**第三方 provider 的 document id 是不透明
+  的，绝不能当文件路径**——早期把以 `/` 开头的 docId 当绝对路径，会把整个文档树
+  误映射到根目录 `/`（AND-003）。
+- 通用 tree 导航：`list_directory` / `read_file` / `write_file` 支持 `content://`
+  tree 与 document URI，可逐层深入任意 provider。胶水 `RgpuiPathPicker.listChildren`
+  必须区分「根 tree URI」（`.../tree/<root>`，用 `getTreeDocumentId`）与「树内
+  document URI」（`.../tree/<root>/document/<id>`，用 `getDocumentId`）；
+  `DocumentsContract.isTreeUri()` 对两者都返回 true，不能用来判定，否则会在子目录
+  抛 `IllegalArgumentException`。子 URI 形态须与父 URI 一致。
 - 保存：`ACTION_CREATE_DOCUMENT` → `prompt_for_new_path()` 返回 `SavePath`；
   `SavePath::path` 是临时文件，写完必须 `SavePath::commit()` 才导出到用户选中的
   `content://` 目标。真机已验证文件落盘 23 字节，内容 `rgpui mobile SAF probe`，
