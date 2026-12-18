@@ -244,19 +244,12 @@ pub unsafe extern "C" fn Java_launcher_rgpui_RgpuiInputConnection_nativeSendKeyE
     raw_env: *mut jni::sys::JNIEnv,
     _class: jni::sys::jobject,
     key_code: jni::sys::jint,
-    _action: jni::sys::jint,
+    action: jni::sys::jint,
 ) {
-    super::bridge::run_jni(raw_env, |_env| match key_code {
-        super::keyboard::AKEYCODE_DEL => {
-            push_ime_op(ImeEvent::DeleteSurrounding {
-                before: 1,
-                after: 0,
-            });
+    super::bridge::run_jni(raw_env, |_env| {
+        if let Some(event) = super::keyboard::ime_event_for_key(key_code, action) {
+            push_ime_op(event);
         }
-        super::keyboard::AKEYCODE_ENTER => {
-            push_ime_op(ImeEvent::Commit("\n".to_string()));
-        }
-        _ => {}
     });
 }
 

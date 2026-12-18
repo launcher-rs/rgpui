@@ -5,7 +5,8 @@
 
 use rgpui::collections::HashMap;
 use rgpui::{
-    KeybindingKeystroke, Keystroke, Modifiers, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    ImeEvent, KeybindingKeystroke, Keystroke, Modifiers, PlatformKeyboardLayout,
+    PlatformKeyboardMapper,
 };
 
 // ── 修饰位（`<android/input.h>`） ─────────────────────────────────────────────
@@ -463,6 +464,27 @@ impl PlatformKeyboardMapper for AndroidKeyboardMapper {
     }
 }
 
+/// 输入法 `sendKeyEvent` 的动作码：`KeyEvent.ACTION_DOWN = 0`、`ACTION_UP = 1`。
+const IME_ACTION_DOWN: i32 = 0;
+
+/// 把输入法按键映射成 IME 操作（纯函数，主机可单测）。
+///
+/// 输入法对一次按键会成对发送 DOWN/UP；只处理 DOWN，否则退格删两次、
+/// 回车插两个换行。只认识退格与回车，其余返回 `None`。
+pub(crate) fn ime_event_for_key(key_code: i32, action: i32) -> Option<ImeEvent> {
+    if action != IME_ACTION_DOWN {
+        return None;
+    }
+    match key_code {
+        AKEYCODE_DEL => Some(ImeEvent::DeleteSurrounding {
+            before: 1,
+            after: 0,
+        }),
+        AKEYCODE_ENTER => Some(ImeEvent::Commit("\n".to_string())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,5 +575,24 @@ mod tests {
         assert_eq!(enter.key_char, None);
 
         assert!(android_key_to_keystroke(AKEYCODE_SHIFT_LEFT, AMETA_SHIFT_ON, 0).is_none());
+    }
+
+    /// 输入法 sendKeyEvent 只处理 ACTION_DOWN，UP 不能重复退格/换行。
+    #[test]
+    fn ime_send_key_event_only_handles_action_down() {
+        assert!(matches!(
+            ime_event_for_key(AKEYCODE_DEL, 0),
+            Some(ImeEvent::DeleteSurrounding {
+                before: 1,
+                after: 0
+            })
+        ));
+        assert!(ime_event_for_key(AKEYCODE_DEL, 1).is_none());
+        assert!(matches!(
+            ime_event_for_key(AKEYCODE_ENTER, 0),
+            Some(ImeEvent::Commit(text)) if text == "\n"
+        ));
+        assert!(ime_event_for_key(AKEYCODE_ENTER, 1).is_none());
+        assert!(ime_event_for_key(9999, 0).is_none());
     }
 }
