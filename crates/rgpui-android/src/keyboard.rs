@@ -3,10 +3,11 @@
 //! 常量取值与 `android.view.KeyEvent.KEYCODE_*` / `<android/input.h>` 的
 //! `AMETA_*` 一致；映射思路同 `rgpui-linux/src/linux/keyboard.rs`。
 
+#[cfg(any(target_os = "android", test))]
+use rgpui::ImeEvent;
 use rgpui::collections::HashMap;
 use rgpui::{
-    ImeEvent, KeybindingKeystroke, Keystroke, Modifiers, PlatformKeyboardLayout,
-    PlatformKeyboardMapper,
+    KeybindingKeystroke, Keystroke, Modifiers, PlatformKeyboardLayout, PlatformKeyboardMapper,
 };
 
 // ── 修饰位（`<android/input.h>`） ─────────────────────────────────────────────
@@ -465,12 +466,14 @@ impl PlatformKeyboardMapper for AndroidKeyboardMapper {
 }
 
 /// 输入法 `sendKeyEvent` 的动作码：`KeyEvent.ACTION_DOWN = 0`、`ACTION_UP = 1`。
+#[cfg(any(target_os = "android", test))]
 const IME_ACTION_DOWN: i32 = 0;
 
 /// 把输入法按键映射成 IME 操作（纯函数，主机可单测）。
 ///
 /// 输入法对一次按键会成对发送 DOWN/UP；只处理 DOWN，否则退格删两次、
 /// 回车插两个换行。只认识退格与回车，其余返回 `None`。
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn ime_event_for_key(key_code: i32, action: i32) -> Option<ImeEvent> {
     if action != IME_ACTION_DOWN {
         return None;

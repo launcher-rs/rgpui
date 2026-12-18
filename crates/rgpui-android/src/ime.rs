@@ -70,6 +70,23 @@ pub(crate) fn mark_snapshot_dirty() {
     SNAPSHOT_DIRTY.store(true, Ordering::Release);
 }
 
+/// 帧渲染后是否需要再推一次快照。
+///
+/// IME 回车拆块/换块后，新块的输入处理器要到下一帧绘制结束才装到窗口上，
+/// 紧随操作后的那次快照仍是旧块的文本与选区；等这一帧画完再推一次，
+/// Java 侧 `getTextBeforeCursor` / 选区缓存才能与新焦点一致。
+static SNAPSHOT_AFTER_FRAME: AtomicBool = AtomicBool::new(false);
+
+/// 标记帧渲染后补推一次快照。
+pub(crate) fn mark_snapshot_after_frame() {
+    SNAPSHOT_AFTER_FRAME.store(true, Ordering::Release);
+}
+
+/// 取走帧后补推标记（主循环消费）。
+pub(crate) fn take_snapshot_after_frame() -> bool {
+    SNAPSHOT_AFTER_FRAME.swap(false, Ordering::AcqRel)
+}
+
 /// 取走快照脏标记（主循环消费）。
 pub(crate) fn take_snapshot_dirty() -> bool {
     SNAPSHOT_DIRTY.swap(false, Ordering::AcqRel)

@@ -166,6 +166,10 @@ pub fn dispatch_text_input(text: &str) -> bool {
         if let Some(callback) = slot.borrow_mut().as_mut() {
             callback(text);
             mark_text_input_dirty();
+            // 硬件按键/文本输入同样改了文档，让主循环补推输入法快照，
+            // 否则 Java 侧缓存的文本与选区会停留在旧值。
+            #[cfg(target_os = "android")]
+            ime::mark_snapshot_dirty();
             true
         } else {
             false

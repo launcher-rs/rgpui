@@ -606,6 +606,11 @@ pub fn run_event_loop(app: &AndroidApp) {
                     log::info!("tick：欠帧取出，跑一帧");
                     if let Some(window) = platform.primary_window() {
                         window.request_frame();
+                        // 帧内可能切换了焦点（如 IME 回车拆块后的新块），
+                        // 此时输入处理器才装到窗口上，补推一次快照给 Java。
+                        if super::ime::take_snapshot_after_frame() {
+                            super::ime::refresh_snapshot(&window);
+                        }
                     }
                 }
             }
@@ -627,12 +632,17 @@ fn drain_ime_ops() {
     let Some(window) = locked_platform().and_then(|platform| platform.primary_window()) else {
         return;
     };
+    let had_ops = !ops.is_empty();
     for op in ops {
         window.handle_ime(op);
     }
     // 提交/组合/删除后刷新输入法快照：native 单向推给 Java 缓存，
     // 下一次 getTextBeforeCursor 等查询即可拿到真实文本（Java 不等 native）。
     super::ime::refresh_snapshot(&window);
+    if had_ops {
+        // 操作可能让焦点换到新块（回车拆块等），帧后再补推一次。
+        super::ime::mark_snapshot_after_frame();
+    }
 }
 
 /// 挂载原生窗口（`InitWindow` 与静默换面共用；首窗开新、旧窗重挂）。
