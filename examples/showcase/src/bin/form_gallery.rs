@@ -1,6 +1,7 @@
-//! 输入与表单示例：三个相关组件放在同一页面纵向展示。
+//! 输入与表单示例：相关组件放在同一页面纵向展示。
 //!
 //! - 输入框：`InputState` + `Input` / `NumberInput`，含前后缀、清空、密码掩码。
+//! - 文档内联编辑：`EditorInput` + `EditorMetrics` 与普通 `Input` 的点击对比。
 //! - 表单：`v_form` / `h_form` / `field`，含必填、描述、校验与提交。
 //! - 问卷向导：`QuestionnaireState` 管理步骤，宿主视图持有答值并同步有效性。
 //!
@@ -444,10 +445,13 @@ mod dialog {
 }
 
 use rgpui::components::{QuestionStep, Questionnaire, QuestionnaireEvent, QuestionnaireState};
-use rgpui::input_ui::{Input, InputContentType, InputEvent, InputState, NumberInput, TextArea};
+use rgpui::input_ui::{
+    EditorInput, EditorMetrics, Input, InputContentType, InputEvent, InputState, NumberInput,
+    TextArea,
+};
 use rgpui::{
     App, Bounds, Button, ButtonVariants, Checkbox, Context, Entity, IntoElement, ParentElement,
-    Render, SharedString, Switch, Window, WindowBounds, WindowOptions, div, field, h_form,
+    Render, SharedString, Switch, Window, WindowBounds, WindowOptions, div, field, h_flex, h_form,
     prelude::*, px, rgb, size, v_flex, v_form,
 };
 use rgpui_platform::application;
@@ -463,6 +467,16 @@ struct FormGallery {
     input_password: Entity<InputState>,
     /// 数字输入框。
     input_age: Entity<InputState>,
+
+    // 文档内联编辑示例
+    /// EditorInput 对齐演示的输入状态。
+    editor_aligned: Entity<InputState>,
+    /// 普通 Input 对比演示的输入状态。
+    editor_plain: Entity<InputState>,
+    /// 是否处于 EditorInput 编辑态。
+    editing_aligned: bool,
+    /// 是否处于普通 Input 编辑态。
+    editing_plain: bool,
 
     // 表单示例
     /// 姓名（必填）。
@@ -517,6 +531,33 @@ impl FormGallery {
             .detach();
         }
 
+        let editor_aligned = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .rows(2)
+                .default_value("点击这段文字进入编辑态。\n字号 20px、行高 32px，位置保持不变。")
+        });
+        let editor_plain = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .rows(2)
+                .default_value("点击这段文字进入编辑态。\n普通 Input 使用默认度量，文字会跳动。")
+        });
+        cx.subscribe(&editor_aligned, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Blur) && this.editing_aligned {
+                this.editing_aligned = false;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&editor_plain, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Blur) && this.editing_plain {
+                this.editing_plain = false;
+                cx.notify();
+            }
+        })
+        .detach();
+
         let this = cx.entity();
         cx.subscribe(&wizard, move |_, _, event, cx| {
             if matches!(event, QuestionnaireEvent::Submit) {
@@ -530,6 +571,10 @@ impl FormGallery {
             input_search: cx.new(|cx| InputState::new(window, cx).placeholder("搜索内容")),
             input_password: cx.new(|cx| InputState::new(window, cx).placeholder("至少 6 位")),
             input_age: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
+            editor_aligned,
+            editor_plain,
+            editing_aligned: false,
+            editing_plain: false,
             form_name: cx.new(|cx| InputState::new(window, cx).placeholder("请输入姓名")),
             form_email: cx.new(|cx| InputState::new(window, cx).placeholder("name@example.com")),
             form_bio: cx.new(|cx| InputState::new(window, cx).placeholder("一句话介绍自己")),
@@ -599,6 +644,18 @@ impl FormGallery {
     }
 }
 
+/// 文档内联编辑示例的共享度量：与静态段落保持一致。
+fn editor_metrics() -> EditorMetrics {
+    EditorMetrics {
+        font_size: px(20.0),
+        line_height: Some(px(32.0)),
+        wrap_inset: px(0.0),
+        padding_x: px(0.0),
+        padding_y: px(0.0),
+        ..Default::default()
+    }
+}
+
 /// 区块标题（仅作结构标识，不承载介绍文案）。
 fn section_title(text: impl Into<SharedString> + IntoElement) -> impl IntoElement {
     div()
@@ -621,6 +678,122 @@ impl Render for FormGallery {
             vec!["北京".into(), "上海".into(), "广州".into(), "深圳".into()];
         let city_selected = self.form_city;
         let form_ok = self.form_result.starts_with("提交成功");
+        let aligned_editing = self.editing_aligned;
+        let plain_editing = self.editing_plain;
+        let aligned_text = self.editor_aligned.read(cx).value().to_string();
+        let plain_text = self.editor_plain.read(cx).value().to_string();
+        let border = cx.theme().border;
+        let primary = cx.theme().primary;
+        let foreground = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+
+        let aligned_box = div()
+            .id("form-editor-input-aligned")
+            .w_full()
+            .min_h(px(88.0))
+            .p(px(12.0))
+            .rounded_md()
+            .border_1()
+            .border_color(if aligned_editing { primary } else { border })
+            .when(!aligned_editing, |el| {
+                el.cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.editing_aligned = true;
+                        this.editor_aligned
+                            .update(cx, |state, cx| state.focus(window, cx));
+                        cx.notify();
+                    }))
+            })
+            .child(if aligned_editing {
+                EditorInput::new(&self.editor_aligned, editor_metrics())
+                    .show_context_menu(false)
+                    .w_full()
+                    .text_color(foreground)
+                    .into_any_element()
+            } else {
+                div()
+                    .text_size(px(20.0))
+                    .line_height(px(32.0))
+                    .text_color(foreground)
+                    .child(aligned_text)
+                    .into_any_element()
+            });
+        let aligned_col = v_flex()
+            .flex_1()
+            .min_w(px(280.0))
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("EditorInput（共享 EditorMetrics）"),
+            )
+            .child(aligned_box)
+            .when(aligned_editing, |el| {
+                el.child(
+                    h_flex().justify_end().child(
+                        Button::new("form-editor-input-aligned-done")
+                            .label("完成编辑")
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editing_aligned = false;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            });
+
+        let plain_box = div()
+            .id("form-editor-input-plain")
+            .w_full()
+            .min_h(px(88.0))
+            .p(px(12.0))
+            .rounded_md()
+            .border_1()
+            .border_color(if plain_editing { primary } else { border })
+            .when(!plain_editing, |el| {
+                el.cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.editing_plain = true;
+                        this.editor_plain
+                            .update(cx, |state, cx| state.focus(window, cx));
+                        cx.notify();
+                    }))
+            })
+            .child(if plain_editing {
+                Input::new(&self.editor_plain).w_full().into_any_element()
+            } else {
+                div()
+                    .text_size(px(20.0))
+                    .line_height(px(32.0))
+                    .text_color(foreground)
+                    .child(plain_text)
+                    .into_any_element()
+            });
+        let plain_col = v_flex()
+            .flex_1()
+            .min_w(px(280.0))
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("普通 Input（默认字号与内边距）"),
+            )
+            .child(plain_box)
+            .when(plain_editing, |el| {
+                el.child(
+                    h_flex().justify_end().child(
+                        Button::new("form-editor-input-plain-done")
+                            .label("完成编辑")
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editing_plain = false;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            });
 
         div()
             .id("form-gallery")
@@ -670,7 +843,25 @@ impl Render for FormGallery {
                                 ),
                             ),
                     )
-                    // 2. 表单
+                    // 2. 文档内联编辑
+                    .child(section_title("文档内联编辑 EditorInput"))
+                    .child(
+                        v_flex().w_full().gap(px(8.0)).child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("分别点击左右两段文字进入编辑态：左侧 EditorInput 与静态段落共用度量，位置不变；右侧普通 Input 使用默认度量，文字会缩回并下沉。"),
+                        ).child(
+                            h_flex()
+                                .w_full()
+                                .items_start()
+                                .gap(px(12.0))
+                                .flex_wrap()
+                                .child(aligned_col)
+                                .child(plain_col),
+                        ),
+                    )
+                    // 3. 表单
                     .child(section_title("表单"))
                     .child(
                         v_form()
@@ -744,7 +935,7 @@ impl Render for FormGallery {
                                 .child(self.form_result.clone()),
                         )
                     })
-                    // 3. 问卷向导
+                    // 4. 问卷向导
                     .child(section_title("问卷向导"))
                     .child(
                         Questionnaire::new(&self.wizard)

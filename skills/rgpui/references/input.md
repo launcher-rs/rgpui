@@ -154,6 +154,24 @@ pub enum InputEvent {
 - `InputContextMenuBuilder`（`:39`）。
 - 根导出：`pub use input_ui::*`（`rgpui.rs:529`），故 `rgpui::Input` 等可用。
 
+## 编辑器内联输入 EditorInput
+
+`EditorInput` 与 `EditorMetrics`（`input/input/editor_input.rs`）经 `input_ui/mod.rs:70` 导出，
+位于 `rgpui::input_ui::{EditorInput, EditorMetrics}`。用于 Word / Markdown / Excel 文档内联编辑：
+静态态与编辑态共用一份度量，点击进入编辑时文字不跳动；普通表单、搜索框仍用 `Input`。
+
+- `EditorMetrics`（`Copy`，`impl Default`）：`font_size`（默认 14px）、`line_height`、`cursor_width`、
+  `wrap_width`、`wrap_inset`（默认 10px，外部已折行时设 0）、`padding_x`、`padding_y`、`row_count`。
+- `EditorMetrics::apply_to(&self, input: &Entity<InputState>, window: &mut Window, cx: &mut C)`：
+  一次性写入 `InputState`（字号 / 行高 / 光标宽度 / 折行宽度 / 行数覆盖），度量相同则去重不 notify，
+  可在 `render` 中安全调用。
+- `EditorInput::new(&Entity<InputState>, EditorMetrics)`：渲染前同步同一份度量并设置 widget 样式；
+  `state()` 取底层状态，`show_context_menu(bool)` 控制右键菜单，`text_color(...)` 设置文字色；
+  实现 `Styled` / `RenderOnce`。
+- 约束：`font_size` / `line_height` 必须与静态排版同源；仅存在静态显示态且要求精确对齐时使用。
+- 文档：`docs/rgpui-book/18-editor-input.md`、`docs/editor-input-guide.md`；示例：
+  `cargo run -p showcase --bin form_gallery`（「文档内联编辑 EditorInput」段）。
+
 ## 最佳实践
 
 - **状态用实体**：`cx.new(|cx| InputState::new(window, cx)...)`，组件只持有 `&Entity`。

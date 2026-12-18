@@ -98,6 +98,7 @@ Switch::new("live")
 | 你想做的事 | 用这个 |
 |---|---|
 | 单行 / 多行输入 | `Input` / `TextArea` |
+| 文档内联编辑（Word / Markdown / Excel，需与静态排版严丝合缝） | `EditorInput` + `EditorMetrics`（`input_ui`）；普通表单与搜索框仍用 `Input` |
 | 数字输入 | `NumberInput` |
 | 密码输入（带显隐切换） | `Input` + `InputContentType::Password` |
 | 掩码输入（日期 / 电话） | `MaskedInput` / `DatePicker` |

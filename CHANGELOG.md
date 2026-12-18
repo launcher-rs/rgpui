@@ -103,6 +103,12 @@ dev server 推送 + 自动重绘），并下沉到叶子 `render`、补齐 Andro
 
 ### 修复
 
+- **Windows 自绘标题栏关闭按钮首次点击偶发无响应**：关闭按钮没有 `on_click` 兜底，完全依赖
+  `WM_NCHITTEST` 命中测试；原实现读滞后的 `window.mouse_hit_test`（只随鼠标事件与帧渲染更新），
+  且 App 借用时回调被 `skip_if_app_borrowed` 跳过，两者都会让点击退化为 `HTCLIENT` 被吞，表现为
+  首次点击无反应、再点才关闭。改为用实时光标坐标重做命中测试消除一帧滞后，闭包内缓存上次控件
+  区域供借用期间兜底，回退分支留默认静默的 `log::debug!` 诊断日志。排查与再入手手册见
+  `docs/window-close-first-click.md`。
 - **平台与组件缺口**（C1–C17）：X11 `window_min_size` 转 device pixels、Windows 真实 frame
   offset 定位、Wayland layer-shell 零尺寸按轴解析、Android system chrome 切 UI 线程 + retry/resume
   与无障碍加固、`cmd/ctrl` 不切换输入模态、点击/释放局部重绘不整窗刷新、headless 截图后

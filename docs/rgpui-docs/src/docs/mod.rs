@@ -4,6 +4,7 @@
 
 mod advanced_pages;
 mod animation_pages;
+mod editor_input_pages;
 mod extra_pages;
 mod feature_pages;
 mod gallery_pages;
@@ -97,6 +98,13 @@ pub fn registry() -> Vec<Section> {
                 Page {
                     title: "输入框 Input",
                     build: |window, cx| cx.new(|cx| pages::InputPage::new(window, cx)).into(),
+                },
+                Page {
+                    title: "编辑器输入 EditorInput",
+                    build: |window, cx| {
+                        cx.new(|cx| editor_input_pages::EditorInputPage::new(window, cx))
+                            .into()
+                    },
                 },
                 Page {
                     title: "标签与折叠",

@@ -213,6 +213,30 @@ pub(super) fn guide_sections() -> Vec<Section> {
                 ]
             ),
             guide!(
+                "编辑器输入 EditorInput",
+                "对应 rgpui-book 第 18 章：Word / Markdown / Excel 文档内联编辑专用，静态态与编辑态共用一份度量。",
+                "docs/rgpui-book/18-editor-input.md、docs/editor-input-guide.md",
+                &[
+                    block(
+                        "和 Input 的区别",
+                        "Input 是通用输入框，度量由调用方在样式与 InputState 两条链上分别设置；EditorInput 把字号、行高、光标宽度、折行宽度、内边距与行数收进一个 EditorMetrics，渲染时同时写入状态与 widget，结构上保证一致，且度量相同时去重不触发重绘。",
+                    ),
+                    code(
+                        "最小用法",
+                        "静态段落与编辑态使用同一组 font_size / line_height / padding；点击进入编辑时由 EditorInput 渲染，位置不变。",
+                        "use rgpui::input_ui::{EditorInput, EditorMetrics};\n\nlet metrics = EditorMetrics {\n    font_size: px(20.0),\n    line_height: Some(px(32.0)),\n    wrap_inset: px(0.0),\n    ..Default::default()\n};\n\n// 状态侧：一次性写入（去重）\nmetrics.apply_to(&state, window, cx);\n\n// 渲染侧：同一份度量画 widget\nEditorInput::new(&state, metrics)\n    .show_context_menu(false)\n    .w_full()",
+                    ),
+                    block(
+                        "什么时候用",
+                        "只有存在静态显示态、点击进入编辑且要求文字位置严丝合缝（段落、单元格、PDF 文字）时才用 EditorInput；普通表单、搜索框、对话框继续用 Input。font_size 与 line_height 必须和静态渲染来自同一处计算。",
+                    ),
+                    block(
+                        "演示与示例",
+                        "交互文档「基础组件 → 编辑器输入 EditorInput」可点击对比 EditorInput 与普通 Input；可运行示例见 showcase 的 form_gallery「文档内联编辑」段。",
+                    ),
+                ]
+            ),
+            guide!(
                 "窗口管理",
                 "对应 rgpui-book 第 7 章：窗口选项、标题栏与多窗口。",
                 "docs/rgpui-book/07-window-management.md",
@@ -597,8 +621,8 @@ pub(super) fn release_sections() -> Vec<Section> {
                     ),
                     code(
                         "演示与选型",
-                        "tools_gallery 的 editor 页展示行操作、多光标、粘性顶栏、搜索面板、LSP 等；Input 与 EditorInput 的适用场景见 docs/editor-input-guide.md。",
-                        "cargo run -p showcase --bin tools_gallery",
+                        "tools_gallery 的 editor 页展示行操作、多光标、粘性顶栏、搜索面板、LSP 等；EditorInput / EditorMetrics 用于 Word / Markdown / Excel 文档内联编辑，可点击对比见「基础组件 → 编辑器输入 EditorInput」，选型详见 docs/editor-input-guide.md 与 rgpui-book 第 18 章。",
+                        "cargo run -p showcase --bin tools_gallery\ncargo run -p showcase --bin form_gallery",
                     ),
                 ]
             ),

@@ -12,7 +12,7 @@
 | 基础元素 | `elements/` | `Button`、`Checkbox`、`Radio`、`Switch`、`Slider`、`Spinner`、`Skeleton`、`Badge`、`Tag`、`Avatar`、`Separator`、`Kbd`、`Tooltip`、`Icon` |
 | 状态与容器 | `elements/` / `components/` | `Card`、`Alert`、`EmptyState`、`Timeline`、`DescriptionList`、`GroupBox`、`ExpandableCard` |
 | 表单 | `form/` | `Form`、`Field`、`FieldBuilder`、`v_form`/`h_form`/`field` |
-| 输入 | `input_ui/` / `components/` | `Input`、`MaskedInput`、`NumberInput`、`PasswordInput`、`TextArea`、`Select`、`Combobox`、`OtpInput`、`TagInput`、`DatePicker` |
+| 输入 | `input_ui/` / `components/` | `Input`、`EditorInput`、`EditorMetrics`、`MaskedInput`、`NumberInput`、`PasswordInput`、`TextArea`、`Select`、`Combobox`、`OtpInput`、`TagInput`、`DatePicker` |
 | 菜单 | `menu/` | `PopupMenu`、`ContextMenu`、`DropdownMenu`、`Popover`、`HoverCard`、`Notification`、`Toast` |
 | 对话框与浮层 | `dialog/` / `components/` | `Dialog`、`AlertDialog`、`Drawer`、`BottomSheet`、`Spotlight`、`CommandPalette` |
 | 列表 | `list/` / `elements/` | `List`、`VirtualList`、`UniformList`、`ListDelegate`、`ListState`、`SortableList` |
@@ -133,7 +133,7 @@ Spring）。「常用功能」部分按任务组织主题切换、快捷键、�
 | gpui-kit | rgpui 对应 | 交互页 |
 |----------|------------|--------|
 | Input / Textarea | `Input` / `TextArea` | 输入框 Input |
-| Editor | `input_ui::editor::Editor` / `EditorInput` | —（源码级组件，未做文档页） |
+| Editor | `input_ui::editor::Editor` / `EditorInput` | 编辑器输入 EditorInput |
 | Select / Combobox | `Select` / `Combobox` | 输入框 Input |
 | NumberInput | `NumberInput` | 输入框 Input |
 | DatePicker | `DatePickerState` | 日期与颜色 |
@@ -224,6 +224,11 @@ let form = v_form().child(
 ```
 
 - `Input` 系列（`Input`/`MaskedInput`/`NumberInput`/`PasswordInput`/`TextArea`）位于 `input_ui` 模块。
+- `EditorInput` + `EditorMetrics` 也位于 `input_ui`，用于 Word / Markdown / Excel 等文档内联编辑：
+  把字号、行高、光标宽度、折行宽度与内边距收成一份度量，静态态与编辑态共用，点击进入编辑时
+  文字不跳动。普通表单、搜索框仍用 `Input`；选型与完整用法见 [第 18 章](18-editor-input.md)，
+  交互对比见文档站「基础组件 → 编辑器输入 EditorInput」，可运行示例见
+  `cargo run -p showcase --bin form_gallery` 的「文档内联编辑 EditorInput」段。
 - `Form` + `Field` 提供表单容器与字段标签、错误提示布局。
 
 ## 菜单与对话框

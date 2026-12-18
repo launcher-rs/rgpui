@@ -101,7 +101,11 @@ present 延迟归还、生产者 seam（`SurfaceProducer` / `StaticSurfaceProduc
   缩进引导线、hover 开关、离屏编辑入口、`surround_selection` 与配对规则探针。
 
 演示：`cargo run -p showcase --bin tools_gallery`（editor 页，含行操作、多光标、粘性顶栏、搜索面板、LSP 等）。
-`Input` 与 `EditorInput` 的选型见 [`docs/editor-input-guide.md`](../editor-input-guide.md)。
+文档内联编辑用 `EditorInput` + `EditorMetrics`（`rgpui::input_ui::{EditorInput, EditorMetrics}`）：
+把字号、行高、光标宽度、折行内边距一次性写进 `InputState`，让 Word / Markdown / Excel 的编辑态与
+静态排版对齐，点击进入编辑不抖动。详见[第 18 章](18-editor-input.md)、
+[`docs/editor-input-guide.md`](../editor-input-guide.md)；交互文档「基础组件 → 编辑器输入 EditorInput」
+可点击对比，示例见 `cargo run -p showcase --bin form_gallery`。
 
 ## 16.6 无头工具链、CLI 与检查器文本
 
@@ -138,6 +142,7 @@ rgpui tui example showcase --mode hybrid   # 运行 TUI 示例
 | Android 真机 | `examples/hello_mobile` + `docs/mobile/android-guide.md` |
 | 视频纹理 / Surface | `cargo run -p showcase --bin media_gallery` |
 | 编辑器 | `cargo run -p showcase --bin tools_gallery`（editor 页） |
+| 文档内联编辑 | `cargo run -p showcase --bin form_gallery`（「文档内联编辑 EditorInput」段）或交互文档「编辑器输入 EditorInput」 |
 | 无头元素树 / 截图 | `rgpui scene --tree` / `rgpui scene --snap` |
 | CLI 环境体检 / 平台构建 | `rgpui doctor` / `rgpui android run` / `rgpui config show` |
 

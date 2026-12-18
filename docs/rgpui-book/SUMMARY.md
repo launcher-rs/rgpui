@@ -19,3 +19,4 @@
 - [Android 移动端接入](15-mobile-android.md)
 - [1.9.0 新特性速览](16-release-1.9.0.md)
 - [rgpui CLI 使用指南](17-cli-guide.md)
+- [文档内联编辑：EditorInput](18-editor-input.md)
