@@ -206,6 +206,22 @@ AGP 自动用 `~/.android/debug.keystore` 签名，`assembleDebug` 零配置。
 
 ### release（发布）
 
+推荐用 CLI 一键生成并配置（需要 JDK 自带的 `keytool`）：
+
+```powershell
+rgpui android keystore
+# 可选：rgpui android keystore --alias <别名> --validity 9125 --password <口令>
+```
+
+命令生成 PKCS12 证书（默认 RSA 2048、有效期 9125 天），写到
+`android/<lib>-release.keystore`，并写好 `android/keystore.properties`
+（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`）。未指定 `--password`
+时会自动生成 24 位随机口令并打印一次，请连同证书文件一起备份到密码管理器或离线介质——
+**证书或口令丢失后永远发不了更新包**。两个文件都已被 `.gitignore` 忽略，切勿提交；
+已存在时默认拒绝覆盖，确需重建加 `--force`（已发布应用切勿重建）。
+
+也可以手动配置（等价流程）：
+
 1. 生成证书（一次，JDK 自带 `keytool`）：
 
 ```powershell
@@ -222,14 +238,13 @@ keytool -genkeypair -v -keystore hello_mobile-release.keystore `
 3. 打包验证：
 
 ```powershell
-cd android
-./gradlew assembleRelease
+rgpui android build --release
 apksigner verify --print-certs ../target/android/app/outputs/apk/release/app-release.apk
 ```
 
-`assembleRelease` 在没有 `keystore.properties` 时自动用 debug 签名兜底
-（方便 CI 出包验证流程），但这种包**不能上架**，`apksigner` 会显示
-`CN=Android Debug`，发布前务必确认是正式证书。
+`assembleRelease`（以及 `rgpui android build --release`）在没有 `keystore.properties` 时自动用
+debug 签名兜底（方便 CI 出包验证流程），CLI 会在构建结束时警告；这种包**不能上架**，
+`apksigner` 会显示 `CN=Android Debug`，发布前务必确认是正式证书。
 
 4. 上架说明：Play 要求 **AAB + 64 位 + App Signing**：
    `./gradlew bundleRelease` 出 `.aab`，上传后 Google 管签名密钥；

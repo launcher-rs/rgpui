@@ -155,6 +155,39 @@ impl Platform for Android {
                         .help("补齐 Manifest 组件")
                         .action(clap::ArgAction::SetTrue),
                 ),
+            Command::new("keystore")
+                .about("生成 Android release 签名证书并写入 android/keystore.properties")
+                .long_about(
+                    "调用 JDK 自带 keytool 生成 PKCS12 release 证书（默认 RSA 2048、有效期 9125 天），\n\
+                     并把 storeFile / storePassword / keyAlias / keyPassword 写入\n\
+                     android/keystore.properties（已被 .gitignore 忽略）。\n\
+                     未指定 --password 时自动生成随机口令并打印一次，请务必连同证书文件一起备份；\n\
+                     证书或口令丢失后无法再为已发布应用升级。",
+                )
+                .arg(
+                    Arg::new("alias")
+                        .long("alias")
+                        .value_name("ALIAS")
+                        .help("证书别名（默认取 Cargo.toml 的 lib 名）"),
+                )
+                .arg(
+                    Arg::new("validity")
+                        .long("validity")
+                        .value_name("DAYS")
+                        .help("有效期天数（默认 9125，即 25 年）"),
+                )
+                .arg(
+                    Arg::new("password")
+                        .long("password")
+                        .value_name("PASSWORD")
+                        .help("指定证书口令（默认自动生成随机口令）"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .help("覆盖已有证书与配置（已发布应用切勿重建证书）")
+                        .action(clap::ArgAction::SetTrue),
+                ),
         ]
     }
 
@@ -232,6 +265,17 @@ impl Platform for Android {
                 matches.get_flag("fix-manifest"),
                 splash,
             ),
+            "keystore" => crate::keystore::run(crate::keystore::KeystoreOptions {
+                alias: matches.get_one::<String>("alias").cloned(),
+                validity_days: matches
+                    .get_one::<String>("validity")
+                    .map(|value| value.parse())
+                    .transpose()
+                    .context("--validity 必须是正整数（天数）")?
+                    .unwrap_or(9125),
+                password: matches.get_one::<String>("password").cloned(),
+                force: matches.get_flag("force"),
+            }),
             other => anyhow::bail!("android 不认识子命令 {other}"),
         }
     }
@@ -290,6 +334,22 @@ mod tests {
                     "{id} 缺少 --no-splash"
                 );
             }
+        }
+    }
+
+    /// `android keystore` 必须暴露别名、有效期、口令与覆盖开关。
+    #[test]
+    fn keystore_exposes_signing_options() {
+        let cmd = Android
+            .extra_commands()
+            .into_iter()
+            .find(|cmd| cmd.get_name() == "keystore")
+            .expect("缺少 android keystore 子命令");
+        for id in ["alias", "validity", "password", "force"] {
+            assert!(
+                cmd.get_arguments().any(|a| a.get_id() == id),
+                "android keystore 缺少 --{id}"
+            );
         }
     }
 

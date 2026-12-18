@@ -6996,6 +6996,7 @@ dependencies = [
  "dirs 6.0.0",
  "object 0.39.1",
  "pdb",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "syn 3.0.10",

@@ -12,6 +12,8 @@ console = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 dirs = "6.0"
+# 生成 Android release keystore 时随机口令用
+rand.workspace = true
 
 # ---- 热更新（原 rgpui-dev）----
 serde_json.workspace = true

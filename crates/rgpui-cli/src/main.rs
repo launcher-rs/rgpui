@@ -11,6 +11,7 @@ mod config;
 mod dev;
 mod doctor;
 mod install;
+mod keystore;
 mod new;
 mod platform;
 mod platforms;

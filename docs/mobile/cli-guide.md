@@ -33,6 +33,7 @@ Android 的 `build`/`install`/`run` 需在**项目根目录**（同时有 `Cargo
 | `rgpui config init` | 在当前目录生成 `rgpui.toml`（已存在则不覆盖） | 已实现 |
 | `rgpui android init [--force]` | 给已有项目补 Android 目标目录 | 已实现 |
 | `rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest]` | 同步框架胶水 Java 文件；检查 manifest/gradle；可清理旧 `rs/rgpui` 胶水并自动补齐缺失 manifest 组件 | 已实现 |
+| `rgpui android keystore [--alias <alias>] [--validity <days>] [--password <pwd>] [--force]` | 生成 release 签名证书并写入 `android/keystore.properties` | 已实现 |
 
 ## 1. `doctor` — 环境检查
 
@@ -158,6 +159,23 @@ rgpui android build --no-strip          # 跳过 strip
 输出 APK：`target/android/app/outputs/apk/debug/app-debug.apk`（release 为
 `.../release/app-release.apk`）；旧项目仍输出到 `android/app/build/outputs/apk/...`，
 CLI 会自动识别两种布局。strip 失败只告警不中断，APK 会偏大。
+
+## 4.1 `android keystore` — 配置 release 签名证书
+
+```bash
+rgpui android keystore
+rgpui android keystore --alias myapp --validity 9125
+rgpui android keystore --password 'your-strong-password'
+```
+
+调用 JDK 自带的 `keytool` 生成 PKCS12 证书（默认 RSA 2048、有效期 9125 天），默认写到
+`android/<lib>-release.keystore`，并生成 `android/keystore.properties`（`storeFile` /
+`storePassword` / `keyAlias` / `keyPassword`）。未传 `--password` 时会自动生成 24 位随机口令并
+打印一次，请连同证书文件一起备份——**证书或口令丢失后无法再为已发布应用升级**。两个文件都被
+`.gitignore` 忽略；已存在时默认拒绝覆盖，确需重建加 `--force`（已发布应用切勿重建）。
+
+配置完成后运行 `rgpui android build --release` 即可打出正式签名包；没有
+`android/keystore.properties` 时 release 包会回退 debug 证书，CLI 会在构建结束时明确警告。
 
 ## 5. `android install` — 安装
 

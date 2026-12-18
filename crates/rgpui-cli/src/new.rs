@@ -726,7 +726,10 @@ app/build/
 pub(crate) const PROJECT_GITIGNORE: &str = r#"/target/
 "#;
 
-pub(crate) const KEYSTORE_PROPERTIES_EXAMPLE: &str = r#"storeFile=your-keystore.jks
+pub(crate) const KEYSTORE_PROPERTIES_EXAMPLE: &str = r#"# 复制为 android/keystore.properties 并填写真实值；
+# 或直接运行 `rgpui android keystore` 自动生成证书并写好本配置。
+# 本文件与 *.keystore 已被 .gitignore 忽略，切勿提交；CI 用 secrets 另写一份。
+storeFile=your-keystore.jks
 storePassword=your-store-password
 keyAlias=your-key-alias
 keyPassword=your-key-password

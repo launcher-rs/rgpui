@@ -264,6 +264,7 @@ rgpui android run   [--release] [--target <abi>] [--features <feat>] [--no-strip
 rgpui android install [--release] [--abi <abi>]
 rgpui android init [--force] [--no-splash] [--fix-cargo]
 rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest] [--no-splash]
+rgpui android keystore [--alias <alias>] [--validity <days>] [--password <pwd>] [--force]
 rgpui android dev [选项]
 ```
 
@@ -300,6 +301,11 @@ rgpui android dev [选项]
   `adb shell am start -n <package>/launcher.rgpui.RgpuiInputActivity` → `adb logcat -s <crate 名>`（Ctrl+C 退出）。
   包名优先从 `android/app/build.gradle.kts` 读取 `applicationId`（debug 追加 `applicationIdSuffix`），
   读不到时回退为「`package_prefix` + crate 名」。
+- **`keystore`**：调用 JDK 自带 `keytool` 生成 release 签名证书（PKCS12，RSA 2048，默认有效期 9125 天），
+  写入 `android/<lib>-release.keystore` 与 `android/keystore.properties`（均已被 `.gitignore` 忽略）。
+  `--password` 不传时自动生成 24 位随机口令并打印一次；`--alias` 默认取 lib 名；已存在时拒绝覆盖，
+  `--force` 才重建（已发布应用切勿重建）。`android build --release` 未找到 `keystore.properties`
+  时会回退 debug 签名并打印警告，正式发布前务必配置证书。
 - **`init`**：给已有 Rust 项目补齐 `android/` 目标目录；应用可定制文件（Gradle、Manifest、资源）只在缺失时创建，
   `--force` 才允许在 `android/` 已存在时覆盖框架管理文件。还会体检 Rust 侧 Android 就绪度（`[lib]` cdylib /
   Android 目标依赖 / `android_main`），`--fix-cargo` 保守追加缺失的前两项；`--no-splash` 关闭启动页。

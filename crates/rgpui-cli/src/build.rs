@@ -148,6 +148,12 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
         apk_path,
         apk_size
     );
+    if release && !Path::new("android/keystore.properties").exists() {
+        println!(
+            "  {} 未找到 android/keystore.properties，当前 release 包使用 debug 证书签名，不能用于正式发布；\n    运行 `rgpui android keystore` 自动生成并配置 release 证书（或参考 docs/mobile/android-guide.md §7 手动配置）",
+            style("⚠").yellow()
+        );
+    }
 
     Ok(())
 }

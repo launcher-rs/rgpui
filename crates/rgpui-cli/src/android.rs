@@ -871,7 +871,7 @@ fn fix_cargo_for_android(project_dir: &Path, lib_name: &str, cfg: &Config) -> Re
     Ok(())
 }
 
-fn read_project_names(cargo_toml_path: &Path) -> Result<(String, String)> {
+pub(crate) fn read_project_names(cargo_toml_path: &Path) -> Result<(String, String)> {
     let text = fs::read_to_string(cargo_toml_path)?;
     let value: toml::Value = toml::from_str(&text).context("解析 Cargo.toml 失败")?;
     let package_name = value
@@ -896,7 +896,7 @@ fn read_project_names(cargo_toml_path: &Path) -> Result<(String, String)> {
     Ok((package_name, lib_name))
 }
 
-fn display_name(package_name: &str) -> String {
+pub(crate) fn display_name(package_name: &str) -> String {
     package_name
         .split(['-', '_'])
         .filter(|s| !s.is_empty())
