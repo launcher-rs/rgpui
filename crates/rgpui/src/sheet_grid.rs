@@ -1358,7 +1358,8 @@ impl<D: SheetDelegate> SheetGridState<D> {
         let selection = self.selection;
         let selected = selection.contains(cell);
         let is_active = selection.cursor == cell;
-        let is_fill_corner = selection.max() == cell && !is_active;
+        // 右下角始终显示填充柄（含单格选区与正向拖选），对齐 Excel/WPS。
+        let is_fill_corner = selection.max() == cell;
         let active_bg = theme.table_active;
         let active_border = theme.table_active_border;
         let hover_bg = theme.table_hover;
@@ -1468,15 +1469,20 @@ impl<D: SheetDelegate> SheetGridState<D> {
                     div()
                         .id(format!("sheet-fill:{}:{}", cell.row, cell.col))
                         .absolute()
-                        .right(px(-3.0))
-                        .bottom(px(-3.0))
-                        .size(px(6.0))
+                        // 收在单元格内：父节点 `overflow_hidden` 会把负偏移的
+                        // 手柄裁掉，导致看不见也点不中。
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .size(px(8.0))
                         .bg(active_border)
                         .border_1()
                         .border_color(surface)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |state, _event, window, cx| {
+                                // 截断冒泡：否则父单元格也会处理按下，重置选区并
+                                // 进入拖选，填充变成扩展选区。
+                                cx.stop_propagation();
                                 state.on_fill_handle_down(window, cx);
                             }),
                         ),
