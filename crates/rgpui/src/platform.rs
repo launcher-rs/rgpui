@@ -2105,6 +2105,26 @@ fn ime_deletion_range(
     boundaries[start_index]..boundaries[end_index.min(last)]
 }
 
+/// 计算 Android `setComposingText` 的 `newCursorPosition` 对应的光标位置。
+///
+/// 返回相对**新组合串开头**的 UTF-16 偏移（`0..=composing_len`），供
+/// [`PlatformInputHandler::apply_ime_event`] 交给 `replace_and_mark_text_in_range`
+/// 的 `new_selected_range_utf16`——下游会把它当作相对新插入文本的偏移，
+/// 因此这里绝不能混入文档的绝对偏移，否则长句中光标会落到组合串中间。
+///
+/// Android 语义：`cursor > 0` 表示相对组合串**末尾**（`1` = 紧跟文本，
+/// `2` = 末尾后一位）；`cursor <= 0` 表示相对组合串**开头**（`0` = 开头，
+/// 负数钳到开头）。`composing_len` 是组合串的 UTF-16 单元数。
+fn ime_composing_caret(composing_len: usize, cursor: i32) -> usize {
+    if cursor > 0 {
+        // 末尾 + (cursor - 1)：cursor=1 → composing_len，cursor=2 → +1。
+        composing_len.saturating_add(cursor.saturating_sub(1) as usize)
+    } else {
+        // 相对开头，负位置钳到 0。
+        0
+    }
+}
+
 /// 把输入法给出的选区端点钳到文档长度并规整方向。
 fn ime_selection_range(start: usize, end: usize, len: usize) -> ops::Range<usize> {
     let start = start.min(len);
@@ -2260,19 +2280,12 @@ impl PlatformInputHandler {
             }
             ImeEvent::SetComposing { text, cursor } => {
                 let composing_len = text.encode_utf16().count();
-                // 组合锚点取当前选区头；`newCursor` 语义：>0 相对组合尾 -1，
-                // <=0 相对组合头（Android `setComposingText` 文档）。
-                let anchor = self
-                    .handler
-                    .selected_text_range(false, window, cx)
-                    .map(|selection| selection.range.start)
-                    .unwrap_or(0);
-                let caret = if *cursor > 0 {
-                    anchor + composing_len.saturating_sub(1) + *cursor as usize
-                } else {
-                    anchor.saturating_sub(cursor.unsigned_abs() as usize)
-                };
-                let caret = caret.min(anchor + composing_len);
+                // `new_selected_range_utf16` 是相对新组合串的偏移（下游
+                // `replace_and_mark_text_in_range` 内部再叠加替换段起点），
+                // 因此这里只算相对组合串的 caret，不加文档绝对偏移 anchor：
+                // 短句/单字时旧公式被钳制掩盖，长句游标记为 0 时会落到组合串
+                // 中间，逐词累积错位（AND-001）。
+                let caret = ime_composing_caret(composing_len, *cursor).min(composing_len);
                 self.handler.replace_and_mark_text_in_range(
                     None,
                     text,
@@ -4077,5 +4090,102 @@ mod ime_deletion_tests {
         // 越界端点钳到文档 UTF-16 长度。
         assert_eq!(ime_selection_range(1, 99, 4), 1..4);
         assert_eq!(ime_selection_range(99, 1, 4), 1..4);
+    }
+
+    #[test]
+    fn ime_composing_caret_is_relative_to_composition() {
+        // Android `setComposingText` 的 newCursor > 0 相对组合串末尾（1=紧跟），
+        // <= 0 相对组合串开头。返回值是相对**新组合串**的 UTF-16 偏移，供
+        // `replace_and_mark_text_in_range` 的 `new_selected_range_utf16` 使用；
+        // 绝不能混入文档绝对偏移（长句中会让光标落到组合串中间）。
+        use super::ime_composing_caret;
+        assert_eq!(ime_composing_caret(2, 1), 2); // "ni" + 光标紧跟
+        assert_eq!(ime_composing_caret(2, 0), 0); // 光标在组合串开头
+        assert_eq!(ime_composing_caret(4, 2), 5); // 组合串后 1 位（含越界，由调用方钳制）
+        assert_eq!(ime_composing_caret(3, -1), 0); // 组合串开头前→钳到开头
+        // emoji 组合串按 UTF-16 计长（😀=2 单元）。
+        assert_eq!(ime_composing_caret("你😀".encode_utf16().count(), 1), 3);
+    }
+
+    /// 中文长句 IME 端到端：在已有文本后连续更新组合串再上屏，
+    /// 驱动真实的 `PlatformInputHandler::apply_ime_event` 序列（AND-001）。
+    #[crate::test]
+    fn ime_long_chinese_composition_updates_then_commits(cx: &mut crate::TestAppContext) {
+        use crate::input_ui::InputState;
+        use crate::{Bounds, ElementInputHandler, ImeEvent, PlatformInputHandler};
+
+        cx.update(crate::input_ui::init);
+        cx.update(crate::theme::init);
+        let (state, cx) =
+            cx.add_window_view(|window, cx| InputState::new(window, cx).multi_line(true));
+        // 前缀：已有中文长句的前半段，光标在末尾（UTF-16 offset 4）。
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| state.replace("你好世界", window, cx));
+        });
+        cx.update(|_, cx| state.update(cx, |state, cx| state.set_selected_range(12..12, cx)));
+
+        // 构造平台输入处理器（与 Android IME 同一条 apply_ime_event 路径）。
+        let mut make_handler = |window: &mut crate::Window, cx: &mut crate::App| {
+            let async_cx = window.to_async(cx);
+            PlatformInputHandler::new(
+                async_cx,
+                Box::new(ElementInputHandler::new(Bounds::default(), state.clone())),
+            )
+        };
+
+        // 拼音逐字更新组合串：n → ni → nihao，cursor=1（光标紧跟组合串）。
+        for composed in ["n", "ni", "nihao"] {
+            cx.update(|window, cx| {
+                let mut handler = make_handler(window, cx);
+                handler.apply_ime_event(
+                    &ImeEvent::SetComposing {
+                        text: composed.to_string(),
+                        cursor: 1,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+        // 组合串期间：前缀保留，当前显示 = 前缀 + 拼音串。
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value().to_string()),
+            "你好世界nihao"
+        );
+
+        // 输入法把光标移回组合串开头（newCursor=0，改首字母场景）。
+        // 长句前缀的文档绝对偏移是 4（UTF-16），旧逻辑会把它当成相对
+        // 组合串的偏移，光标落到组合串末尾（7），这是 AND-001 的错位根因。
+        cx.update(|window, cx| {
+            let mut handler = make_handler(window, cx);
+            handler.apply_ime_event(
+                &ImeEvent::SetComposing {
+                    text: "nihao".to_string(),
+                    cursor: 0,
+                },
+                window,
+                cx,
+            );
+        });
+        let slot = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        cx.update(|window, cx| {
+            let mut handler = make_handler(window, cx);
+            handler.apply_ime_event(&ImeEvent::Snapshot(slot.clone()), window, cx);
+        });
+        let snapshot = slot.lock().clone().expect("IME 快照应写入");
+        assert_eq!(
+            snapshot.selection_start, 4,
+            "newCursor=0 时光标应落在组合串开头（前缀 UTF-16 长度 4），而非文档偏移或组合串末尾"
+        );
+
+        // 上屏：commitText("你好") 替换组合串。
+        cx.update(|window, cx| {
+            let mut handler = make_handler(window, cx);
+            handler.apply_ime_event(&ImeEvent::Commit("你好".to_string()), window, cx);
+        });
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value().to_string()),
+            "你好世界你好"
+        );
     }
 }

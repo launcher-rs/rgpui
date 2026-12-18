@@ -446,6 +446,15 @@ Rust 侧三段式（线程规则见 `ime.rs` 模块头）：
 `on_key_down` 里对 Escape 调用 `cx.stop_propagation()` 再切页；页面切换后用
 `window.focus(&handle, cx)` 主动恢复。详见 `skills/rgpui/references/focus-handle.md`。
 
+**中文长句组合串（AND-001）**：`apply_ime_event` 的 `ImeEvent::SetComposing` 用
+`ime_composing_caret(composing_len, cursor)` 计算光标，返回的是**相对新组合串**
+的 UTF-16 偏移（`cursor>0` 相对末尾、`<=0` 相对开头并钳 0）。下游
+`InputState::replace_and_mark_text_in_range` 会把 `new_selected_range_utf16` 再叠加
+替换段起点，因此这里**绝不能混入文档的绝对偏移 `anchor`**——曾经把 `anchor` 加进
+caret，单字/`newCursor=1` 时被钳制掩盖，长句游标记为 `0`（改拼音首字母）时光标
+落到组合串末尾，逐词累积错位。判定组合串行为请写驱动真实 `apply_ime_event` 序列
+的集成测试（含 `Snapshot` 读回光标），并做变异验证确认测试能捕获回退。
+
 **权限提示**：新项目模板默认不声明 `INTERNET`。应用一旦启用局域网服务、
 HTTP 客户端或 LLM 远程调用，必须在 `AndroidManifest.xml` 加
 `<uses-permission android:name="android.permission.INTERNET" />`，否则 Android
