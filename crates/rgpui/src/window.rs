@@ -825,6 +825,11 @@ pub struct Hitbox {
     pub content_mask: ContentMask<Pixels>,
     /// 指定 hitbox 行为的标志。
     pub behavior: HitboxBehavior,
+    /// 触摸命中此 hitbox 时是否保持软键盘与当前输入焦点（移动端）。
+    ///
+    /// 默认触摸任何位置都会先收起软键盘并降级焦点；编辑工具栏等需要在输入态
+    /// 直接操作的控件可用 [`InteractiveElement::keep_soft_keyboard`] 标记。
+    pub keep_soft_keyboard: bool,
 }
 
 impl Hitbox {
@@ -5650,6 +5655,19 @@ impl Window {
     ///
     /// 此方法只能作为元素绘制的预绘制阶段的一部分调用。
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
+        self.insert_hitbox_with_flags(bounds, behavior, false)
+    }
+
+    /// 插入 hitbox 并指定附加标志。
+    ///
+    /// `keep_soft_keyboard` 为 true 时，移动端触摸命中该 hitbox 不会触发
+    /// 「点按收起软键盘 / 焦点降级」的默认处理，见 [`Hitbox::keep_soft_keyboard`]。
+    pub fn insert_hitbox_with_flags(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        behavior: HitboxBehavior,
+        keep_soft_keyboard: bool,
+    ) -> Hitbox {
         self.invalidator.debug_assert_prepaint();
 
         let content_mask = self.content_mask();
@@ -5659,6 +5677,7 @@ impl Window {
             bounds,
             content_mask,
             behavior,
+            keep_soft_keyboard,
         };
         self.next_frame.hitboxes.push(hitbox.clone());
 
@@ -6126,7 +6145,9 @@ impl Window {
                     // 降级到最外层可聚焦祖先（应用根容器），只有当前焦点本身就是
                     // 最外层（无祖先可退）且软键盘展开时才真正 blur。
                     #[cfg(any(target_os = "android", target_os = "ios"))]
-                    if let Some(focus_id) = self.focus {
+                    if !self.touch_keeps_soft_keyboard(position)
+                        && let Some(focus_id) = self.focus
+                    {
                         let root_focus = {
                             let path = self.rendered_frame.dispatch_tree.focus_path(focus_id);
                             (path.len() > 1).then(|| path[0])
@@ -6263,6 +6284,27 @@ impl Window {
             propagate: cx.propagate_event,
             default_prevented: self.default_prevented,
         }
+    }
+
+    /// 触摸落点是否命中标记了「保持软键盘」的元素（含其子元素）。
+    ///
+    /// 自顶向下扫描命中区：遇到第一个带标记的 hitbox 即返回 true；
+    /// 遇到遮挡型 hitbox（`BlockMouse`）时停止，避免穿透到被遮挡的下层控件。
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn touch_keeps_soft_keyboard(&self, position: Point<Pixels>) -> bool {
+        for hitbox in self.rendered_frame.hitboxes.iter().rev() {
+            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+            if !bounds.contains(&position) {
+                continue;
+            }
+            if hitbox.keep_soft_keyboard {
+                return true;
+            }
+            if hitbox.behavior == HitboxBehavior::BlockMouse {
+                break;
+            }
+        }
+        false
     }
 
     fn dispatch_mouse_event(

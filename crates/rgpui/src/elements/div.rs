@@ -713,6 +713,14 @@ impl Interactivity {
         self.hitbox_behavior = HitboxBehavior::BlockMouseExceptScroll;
     }
 
+    /// 移动端触摸此元素时保持软键盘与当前输入焦点，不触发默认的「点按收键盘」。
+    ///
+    /// 适用于软键盘展开时仍要直接点击的编辑工具栏/快捷条；桌面端无效果。
+    /// [`InteractiveElement::keep_soft_keyboard`] 的命令式 API 等价物。
+    pub fn keep_soft_keyboard(&mut self) {
+        self.keep_soft_keyboard = true;
+    }
+
     fn has_pinch_listeners(&self) -> bool {
         !self.pinch_listeners.is_empty()
     }
@@ -1205,6 +1213,14 @@ pub trait InteractiveElement: Sized {
     /// 参见 [`Hitbox::is_hovered`] 了解详情。
     fn block_mouse_except_scroll(mut self) -> Self {
         self.interactivity().block_mouse_except_scroll();
+        self
+    }
+
+    /// 移动端触摸此元素时保持软键盘与当前输入焦点，不触发默认的「点按收键盘」。
+    ///
+    /// 适用于软键盘展开时仍要直接点击的编辑工具栏/快捷条；桌面端无效果。
+    fn keep_soft_keyboard(mut self) -> Self {
+        self.interactivity().keep_soft_keyboard();
         self
     }
 
@@ -2191,6 +2207,8 @@ pub struct Interactivity {
     pub(crate) tooltip_show_delay: Option<Duration>,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
+    /// 触摸命中此元素时保持软键盘与输入焦点（移动端）。
+    pub(crate) keep_soft_keyboard: bool,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
     pub(crate) tab_stop: bool,
@@ -2380,7 +2398,11 @@ impl Interactivity {
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
                             let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                Some(window.insert_hitbox_with_flags(
+                                    bounds,
+                                    self.hitbox_behavior,
+                                    self.keep_soft_keyboard,
+                                ))
                             } else {
                                 None
                             };
@@ -2404,6 +2426,7 @@ impl Interactivity {
         #[cfg(not(any(feature = "inspector", debug_assertions)))]
         let inspector_active = window.is_inspector_picking(cx);
         self.hitbox_behavior != HitboxBehavior::Normal
+            || self.keep_soft_keyboard
             || inspector_active
             || self.window_control.is_some()
             || style.mouse_cursor.is_some()
@@ -2793,7 +2816,12 @@ impl Interactivity {
                     && hitbox.is_hovered(window)
                     && !window.default_prevented()
                 {
-                    window.focus(&focus_handle, cx);
+                    // 标记「保持软键盘」的控件（编辑工具栏/快捷条）不抢走输入焦点，
+                    // 否则焦点离开文字输入后软键盘仍会被收起；同时阻止外层可聚焦
+                    // 祖先（如编辑器根容器）接管焦点。
+                    if !hitbox.keep_soft_keyboard {
+                        window.focus(&focus_handle, cx);
+                    }
                     // If there is a parent that is also focusable, prevent it
                     // from transferring focus because we already did so.
                     window.prevent_default();

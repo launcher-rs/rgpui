@@ -149,11 +149,15 @@ fn create_save_target(
             let temp_path = create_temp_export_path(&safe)?;
             let commit_uri = uri.clone();
             let commit_path = temp_path.clone();
-            Ok(Some(rgpui::SavePath::with_commit(temp_path, move || {
-                write_uri(&commit_uri, &commit_path).map_err(anyhow::Error::msg)?;
-                let _ = std::fs::remove_file(&commit_path);
-                Ok(())
-            })))
+            Ok(Some(
+                rgpui::SavePath::with_commit(temp_path, move || {
+                    write_uri(&commit_uri, &commit_path).map_err(anyhow::Error::msg)?;
+                    let _ = std::fs::remove_file(&commit_path);
+                    Ok(())
+                })
+                // 把 SAF URI 带回调用方：保存成功后记住该位置，后续保存直接写回。
+                .with_target(uri),
+            ))
         }
         Ok(None) => Ok(None),
         Err(error) => {

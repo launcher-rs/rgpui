@@ -2932,12 +2932,17 @@ pub struct PathPromptOptions {
 pub struct SavePath {
     path: PathBuf,
     commit: Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>>,
+    target: Option<String>,
 }
 
 impl SavePath {
     /// 创建普通文件系统路径目标（提交为 no-op）。
     pub fn local(path: PathBuf) -> Self {
-        Self { path, commit: None }
+        Self {
+            path,
+            commit: None,
+            target: None,
+        }
     }
 
     /// 创建“先写入临时路径，完成后提交导出”的目标。
@@ -2948,7 +2953,20 @@ impl SavePath {
         Self {
             path,
             commit: Some(Box::new(commit)),
+            target: None,
         }
+    }
+
+    /// 记录平台目标标识（例如 Android SAF 的 `content://` URI），供调用方
+    /// 在保存成功后记住该位置、后续保存直接写回而不再次弹另存对话框。
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+
+    /// 平台目标标识：SAF 保存目标为 `content://` URI，普通路径目标为 `None`。
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
     }
 
     /// 调用方应写入的路径。
@@ -2986,6 +3004,7 @@ impl std::fmt::Debug for SavePath {
         f.debug_struct("SavePath")
             .field("path", &self.path)
             .field("needs_commit", &self.commit.is_some())
+            .field("target", &self.target)
             .finish()
     }
 }
