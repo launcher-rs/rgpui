@@ -30,6 +30,7 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         "src",
         "android/app/src/main/res/values",
         "android/app/src/main/res/drawable",
+        "android/app/src/main/res/xml",
         "android/app/src/main/res/mipmap-anydpi-v26",
         "android/gradle/wrapper",
     ];
@@ -62,8 +63,21 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         COLORS_XML,
     )?;
     write_file(
+        &project_dir.join("android/app/src/main/res/values/styles.xml"),
+        STYLES_XML,
+    )?;
+    write_file(
+        &project_dir.join("android/app/src/main/res/drawable/rgpui_splash_window.xml"),
+        SPLASH_WINDOW_XML,
+    )?;
+    write_file(
         &project_dir.join("android/app/src/main/res/drawable/ic_launcher_foreground.xml"),
         IC_LAUNCHER_FOREGROUND_XML,
+    )?;
+    // FileProvider 路径配置：RgpuiImagePicker 拍照与 open_with_system 依赖它。
+    write_file(
+        &project_dir.join("android/app/src/main/res/xml/file_paths.xml"),
+        FILE_PATHS_XML,
     )?;
     write_file(
         &project_dir.join("android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"),
@@ -522,15 +536,19 @@ pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 局域网分享 HTTP 服务与 LLM 远程调用需要网络权限，缺它 socket() 直接 EACCES。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- 振动器（普通权限，声明即授）：cx.vibrate 用 -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Android 13+ 通知权限（cx.show_notification 触发） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 相机委托系统相机拍摄，不声明 CAMERA 权限（见 RgpuiImagePicker）。 -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <application
         android:label="{display_name}"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:theme="@style/RgpuiTheme"
         android:allowBackup="false"
         android:supportsRtl="true"
         android:resizeableActivity="true">
@@ -561,6 +579,23 @@ pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
         />
+        <!-- 图片/相册选择代理（cx.prompt_for_images） -->
+        <activity
+            android:name="launcher.rgpui.RgpuiPickerActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+        />
+        <!-- FileProvider：open_with_system / reveal_path 分享本地文件时使用 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${{applicationId}}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>
 "#
@@ -570,7 +605,36 @@ pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
 pub(crate) const COLORS_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#101418</color>
+    <color name="splash_background">#FFFFFF</color>
 </resources>
+"##;
+
+/// 冷启动主题：系统窗口阶段就铺白底，不等 NativeActivity 的 surface。
+pub(crate) const STYLES_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="RgpuiTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@drawable/rgpui_splash_window</item>
+    </style>
+</resources>
+"##;
+
+/// 启动窗口背景：只铺纯白底，覆盖系统建窗到 PopupWindow 出现之间的空隙。
+/// 图标/文字统一由 RgpuiSplash 显示；这里若再画图标会出现「两个启动页」。
+pub(crate) const SPLASH_WINDOW_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="#FFFFFF" />
+</shape>
+"##;
+
+/// FileProvider 可分享目录：RgpuiImagePicker 拍照输出与 open_with_system 依赖。
+pub(crate) const FILE_PATHS_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
+    <external-files-path name="external_files" path="." />
+    <external-cache-path name="external_cache" path="." />
+    <external-path name="external" path="." />
+</paths>
 "##;
 
 pub(crate) const IC_LAUNCHER_FOREGROUND_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
@@ -648,11 +712,12 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
     "launcher/rgpui/RgpuiPermissionActivity.java",
     "launcher/rgpui/RgpuiPermissions.java",
     "launcher/rgpui/RgpuiPickerActivity.java",
+    "launcher/rgpui/RgpuiSplash.java",
 ];
 
 #[cfg(test)]
 mod tests {
-    use super::{android_manifest, cargo_toml};
+    use super::{FILE_PATHS_XML, STYLES_XML, android_manifest, cargo_toml};
     use crate::config::Config;
 
     #[test]
@@ -674,8 +739,37 @@ mod tests {
             "全屏主题会隐藏系统状态栏，生成的项目应显示状态栏"
         );
         assert!(
-            manifest.contains("Theme.DeviceDefault.NoActionBar"),
-            "应与 mobile_lab 一致使用非全屏主题"
+            manifest.contains("android:theme=\"@style/RgpuiTheme\""),
+            "应使用带冷启动背景的 RgpuiTheme"
+        );
+        assert!(
+            STYLES_XML.contains("Theme.DeviceDefault.NoActionBar"),
+            "RgpuiTheme 仍应继承非全屏主题，保留系统状态栏"
+        );
+        assert!(
+            STYLES_XML.contains("android:windowBackground"),
+            "启动主题必须设 windowBackground，避免冷启动黑屏"
+        );
+    }
+
+    /// 图片选择/相机与系统分享依赖的组件、权限、FileProvider 路径必须随模板生成，
+    /// 否则 rgpui new 出来的项目运行期会直接失败。
+    #[test]
+    fn generated_manifest_declares_picker_and_file_provider() {
+        let manifest = android_manifest("demo", "Demo");
+        for needle in [
+            "android.permission.INTERNET",
+            "android.hardware.camera",
+            "launcher.rgpui.RgpuiPickerActivity",
+            "androidx.core.content.FileProvider",
+            "${applicationId}.fileprovider",
+            "@xml/file_paths",
+        ] {
+            assert!(manifest.contains(needle), "生成的 manifest 缺少 {needle}");
+        }
+        assert!(
+            FILE_PATHS_XML.contains("cache-path") && FILE_PATHS_XML.contains("external-files-path"),
+            "file_paths.xml 必须覆盖拍照与外置缓存目录"
         );
     }
 

@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::new::{
-    ANDROID_GITIGNORE, COLORS_XML, GLUE_JAVA_FILES, GRADLE_WRAPPER_PROPERTIES,
+    ANDROID_GITIGNORE, COLORS_XML, FILE_PATHS_XML, GLUE_JAVA_FILES, GRADLE_WRAPPER_PROPERTIES,
     IC_LAUNCHER_FOREGROUND_XML, IC_LAUNCHER_ROUND_XML, IC_LAUNCHER_XML,
-    KEYSTORE_PROPERTIES_EXAMPLE, android_manifest, app_build_gradle, copy_file, root_build_gradle,
-    settings_gradle, template_android_dir, write_file,
+    KEYSTORE_PROPERTIES_EXAMPLE, SPLASH_WINDOW_XML, STYLES_XML, android_manifest, app_build_gradle,
+    copy_file, root_build_gradle, settings_gradle, template_android_dir, write_file,
 };
 
 /// `rgpui android init` - 给已有项目补齐 Android 目标目录。
@@ -37,6 +37,7 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
     let dirs = [
         "android/app/src/main/res/values",
         "android/app/src/main/res/drawable",
+        "android/app/src/main/res/xml",
         "android/app/src/main/res/mipmap-anydpi-v26",
         "android/gradle/wrapper",
         "android/app/src/main/java/launcher/rgpui",
@@ -65,6 +66,20 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
     write_file_if_missing(
         &project_dir.join("android/app/src/main/res/values/colors.xml"),
         COLORS_XML,
+    )?;
+    // FileProvider 路径由框架管理：图片选择拍照与系统分享依赖，缺失会运行期崩溃。
+    write_file(
+        &project_dir.join("android/app/src/main/res/xml/file_paths.xml"),
+        FILE_PATHS_XML,
+    )?;
+    // 启动页资源由框架管理：init --force 时也覆盖，保证已有目标补齐后一定生效。
+    write_file(
+        &project_dir.join("android/app/src/main/res/values/styles.xml"),
+        STYLES_XML,
+    )?;
+    write_file(
+        &project_dir.join("android/app/src/main/res/drawable/rgpui_splash_window.xml"),
+        SPLASH_WINDOW_XML,
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/src/main/res/drawable/ic_launcher_foreground.xml"),
@@ -99,7 +114,7 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// `rgpui android sync` - 同步框架胶水 Java 文件。
+/// `rgpui android sync` - 同步框架胶水 Java 与启动页资源。
 pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool) -> Result<()> {
     let project_dir = PathBuf::from(".");
     let cargo_toml_path = project_dir.join("Cargo.toml");
@@ -113,12 +128,14 @@ pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool) -> Result<
     }
 
     println!(
-        "{} 同步框架胶水 Java{}",
+        "{} 同步框架胶水与资源{}",
         style("🔄").cyan(),
         if dry_run { "（dry-run）" } else { "" }
     );
     copy_glue_java(&project_dir, &lib_name, dry_run, migrate_package)?;
+    sync_framework_resources(&project_dir, dry_run)?;
     check_manifest(&project_dir, &lib_name, dry_run, fix_manifest);
+    check_manifest_theme(&project_dir, dry_run, fix_manifest);
     check_gradle(&project_dir);
     Ok(())
 }
@@ -311,6 +328,134 @@ fn remove_dir_if_empty(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 同步框架管理的资源：启动页主题/背景与 FileProvider 路径。
+fn sync_framework_resources(project_dir: &Path, dry_run: bool) -> Result<()> {
+    let files = [
+        ("android/app/src/main/res/values/styles.xml", STYLES_XML),
+        (
+            "android/app/src/main/res/drawable/rgpui_splash_window.xml",
+            SPLASH_WINDOW_XML,
+        ),
+        (
+            "android/app/src/main/res/xml/file_paths.xml",
+            FILE_PATHS_XML,
+        ),
+    ];
+    let mut changed = 0usize;
+    for (rel, content) in files {
+        let dst = project_dir.join(rel);
+        let old = fs::read_to_string(&dst).ok();
+        if old.as_deref() == Some(content) {
+            println!("  {} {}", style("=").dim(), rel);
+            continue;
+        }
+        changed += 1;
+        if dry_run {
+            println!("  {} {}", style("~").yellow(), rel);
+        } else {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dst, content)?;
+            println!("  {} {}", style("+").green(), rel);
+        }
+    }
+    if changed == 0 {
+        println!("  {} 框架资源已是最新", style("✅").green());
+    } else if dry_run {
+        println!(
+            "  {} {changed} 个框架资源将更新（dry-run 未写入）",
+            style("i").cyan()
+        );
+    } else {
+        println!("  {} 已更新 {changed} 个框架资源", style("✅").green());
+    }
+    Ok(())
+}
+
+/// 把 `<application>` 标签的 android:theme 改为 RgpuiTheme；没有则插入。
+fn apply_rgpui_theme(tag: &str) -> Option<String> {
+    for (key, quote) in [("android:theme=\"", '"'), ("android:theme='", '\'')] {
+        if let Some(pos) = tag.find(key) {
+            let value_start = pos + key.len();
+            let end = tag[value_start..].find(quote)?;
+            let mut out = tag.to_string();
+            out.replace_range(value_start..value_start + end, "@style/RgpuiTheme");
+            return Some(out);
+        }
+    }
+    Some(tag.replace(
+        "<application",
+        "<application\n        android:theme=\"@style/RgpuiTheme\"",
+    ))
+}
+
+/// 检查主 application 是否使用带冷启动背景的 RgpuiTheme。
+fn check_manifest_theme(project_dir: &Path, dry_run: bool, fix_manifest: bool) {
+    let manifest = project_dir.join("android/app/src/main/AndroidManifest.xml");
+    let Ok(text) = fs::read_to_string(&manifest) else {
+        println!(
+            "  {} 未找到 AndroidManifest.xml，跳过启动主题检查",
+            style("!").yellow()
+        );
+        return;
+    };
+    if text.contains("android:theme=\"@style/RgpuiTheme\"") {
+        println!("  {} AndroidManifest 启动主题检查通过", style("✅").green());
+        return;
+    }
+    println!(
+        "  {} AndroidManifest 未使用 RgpuiTheme，冷启动仍会露黑底",
+        style("!").yellow()
+    );
+    if !fix_manifest {
+        println!(
+            "  {} 可运行 rgpui android sync --fix-manifest 自动切换主题",
+            style("i").cyan()
+        );
+        return;
+    }
+    let Some(start) = text.find("<application") else {
+        println!(
+            "  {} 未找到 <application> 起始标签，无法自动切换主题",
+            style("!").yellow()
+        );
+        return;
+    };
+    // 从 application 起始位置往后找它自己的 '>'，避免误用前面标签的结束符。
+    let Some(offset) = text[start..].find('>') else {
+        println!(
+            "  {} 未找到 <application> 结束标签，无法自动切换主题",
+            style("!").yellow()
+        );
+        return;
+    };
+    let end = start + offset;
+    let Some(new_tag) = apply_rgpui_theme(&text[start..end]) else {
+        println!(
+            "  {} android:theme 格式无法解析，请手工改为 @style/RgpuiTheme",
+            style("!").yellow()
+        );
+        return;
+    };
+    if dry_run {
+        println!(
+            "  {} 将把 application 主题切为 RgpuiTheme（dry-run 未写入）",
+            style("i").cyan()
+        );
+        return;
+    }
+    let mut patched = text;
+    patched.replace_range(start..end, &new_tag);
+    match fs::write(&manifest, patched) {
+        Ok(()) => println!(
+            "  {} 已把 application 主题切为 RgpuiTheme",
+            style("✅").green()
+        ),
+        Err(err) => println!("  {} 切换启动主题失败：{err}", style("!").yellow()),
+    }
+}
+
 /// 检查 AndroidManifest 中框架胶水组件声明。
 fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifest: bool) {
     let manifest = project_dir.join("android/app/src/main/AndroidManifest.xml");
@@ -325,6 +470,8 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
         "launcher.rgpui.RgpuiInputActivity",
         "launcher.rgpui.RgpuiPathPicker",
         "launcher.rgpui.RgpuiPermissionActivity",
+        "launcher.rgpui.RgpuiPickerActivity",
+        "androidx.core.content.FileProvider",
     ];
     let mut missing = Vec::new();
     for name in required {
@@ -373,6 +520,25 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
         />"#
+                }
+                "launcher.rgpui.RgpuiPickerActivity" => {
+                    r#"        <activity
+            android:name="launcher.rgpui.RgpuiPickerActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+        />"#
+                }
+                "androidx.core.content.FileProvider" => {
+                    r#"        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>"#
                 }
                 _ => "",
             };
@@ -439,6 +605,22 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
             "  {} AndroidManifest 缺少 android.app.lib_name meta-data（应为 `{}`）",
             style("!").yellow(),
             lib_name
+        );
+    }
+
+    // 网络权限与相机特性：局域网分享 / LLM / 图片选择运行期依赖，缺了不会编译期报错。
+    let mut manifest_hints = Vec::new();
+    if !text.contains("android.permission.INTERNET") {
+        manifest_hints.push("android.permission.INTERNET（局域网分享 / LLM 网络调用）");
+    }
+    if !text.contains("android.hardware.camera") {
+        manifest_hints.push("uses-feature android.hardware.camera（相机拍照委托）");
+    }
+    if !manifest_hints.is_empty() {
+        println!(
+            "  {} AndroidManifest 可补齐：{}",
+            style("!").yellow(),
+            manifest_hints.join("；")
         );
     }
 }
@@ -561,4 +743,25 @@ fn write_file_if_missing(path: &Path, content: &str) -> Result<()> {
         return Ok(());
     }
     write_file(path, content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_rgpui_theme;
+
+    #[test]
+    fn theme_helper_replaces_existing_application_theme() {
+        let tag = "<application android:label=\"Demo\" android:theme=\"@android:style/Theme.DeviceDefault.NoActionBar\">";
+        let patched = apply_rgpui_theme(tag).expect("应能解析双引号主题");
+        assert!(patched.contains("android:theme=\"@style/RgpuiTheme\""));
+        assert!(!patched.contains("DeviceDefault.NoActionBar"));
+    }
+
+    #[test]
+    fn theme_helper_inserts_theme_when_absent() {
+        let tag = "<application android:label=\"Demo\">";
+        let patched = apply_rgpui_theme(tag).expect("应能插入主题");
+        assert!(patched.contains("android:theme=\"@style/RgpuiTheme\""));
+        assert!(patched.contains("android:label=\"Demo\""));
+    }
 }

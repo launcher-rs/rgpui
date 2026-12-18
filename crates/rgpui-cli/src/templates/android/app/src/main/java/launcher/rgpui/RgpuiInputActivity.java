@@ -34,6 +34,9 @@ public class RgpuiInputActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 冷启动页：主题背景覆盖窗口创建到 onCreate 的空隙，PopupWindow 覆盖 .so
+        // 加载与首帧绘制期；首帧 present 后 native 置位，RgpuiSplash 自动撤掉。
+        RgpuiSplash.show(this);
         // 软键盘显隐没有直接回调；用可见区域高度差估算，回传 Rust 供返回键判断。
         View decor = getWindow().getDecorView();
         keyboardLayoutListener =
@@ -59,6 +62,7 @@ public class RgpuiInputActivity extends NativeActivity {
             decor.getViewTreeObserver().removeOnGlobalLayoutListener(keyboardLayoutListener);
             keyboardLayoutListener = null;
         }
+        RgpuiSplash.hide();
         super.onDestroy();
     }
 

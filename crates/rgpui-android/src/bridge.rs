@@ -50,8 +50,35 @@ static PAUSE_PENDING: AtomicBool = AtomicBool::new(false);
 /// 回前台待处理。
 static RESUME_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// 首帧已渲染（Java 闪屏/宿主可据此撤启动页）。
+/// 首窗就绪（应用视图已挂上；不等于首帧已 present）。
 pub static NATIVE_INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// 首帧已真正 present（Java 启动页据此撤掉，避免亮屏后仍是黑 surface）。
+pub static FIRST_FRAME_PRESENTED: AtomicBool = AtomicBool::new(false);
+
+/// 标记首帧已 present；重复调用只记一次日志。
+pub fn mark_first_frame_presented() {
+    if !FIRST_FRAME_PRESENTED.swap(true, Ordering::AcqRel) {
+        log::info!("首帧已 present，Java 启动页可撤");
+    }
+}
+
+/// Java `RgpuiSplash.show()` 调：新 Activity 的启动页开始显示，重置 present 标记。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_launcher_rgpui_RgpuiSplash_nativeSplashShown(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jobject,
+) {
+    FIRST_FRAME_PRESENTED.store(false, Ordering::Release);
+}
+
+/// Java `RgpuiSplash` 轮询：首帧是否已 present。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_launcher_rgpui_RgpuiSplash_nativeFirstFramePresented(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jobject,
+) -> jni::sys::jboolean {
+    FIRST_FRAME_PRESENTED.load(Ordering::Acquire)
+}
 
 /// `finish_launching` 是否已调（surface 重建后重跑一次初始化回调）。
 static INIT_WINDOW_DONE: AtomicBool = AtomicBool::new(false);

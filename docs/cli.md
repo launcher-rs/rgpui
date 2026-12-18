@@ -90,6 +90,11 @@ rgpui android run                   # build + install + force-stop + am start + 
 rgpui android dev                   # 真机热更新下发（见 §5）
 ```
 
+`rgpui new` 生成的 Android 工程自带冷启动页：`RgpuiTheme` 提供 `windowBackground` 白底，
+`RgpuiSplash` 用 PopupWindow 盖住 NativeActivity 未绘制的 surface，首帧 present 后自动撤下。
+已有工程可用 `rgpui android sync` 同步启动页资源并检查主题；加 `--fix-manifest` 可把旧的
+application 主题自动切到 `@style/RgpuiTheme`。`android init --force` 也会补齐这些框架管理资源。
+
 ### 终端（TUI）后端
 
 ```bash
@@ -265,7 +270,37 @@ rgpui android dev [选项]
   同时校验 `app/build.gradle.kts` 中胶水 Java 所需的 AndroidX 依赖（core / fragment / biometric / media），
   缺失时告警并列出应添加的 `implementation(...)`；新项目模板已内置这些依赖。
   **会覆盖胶水 Java 文件**，不要在这些类里写业务逻辑。
+  框架管理的资源（`styles.xml`、`rgpui_splash_window.xml`、`res/xml/file_paths.xml`）也会同步覆盖，
+  并检查 Manifest 是否声明了 `RgpuiInputActivity`/`RgpuiPathPicker`/`RgpuiPermissionActivity`/
+  `RgpuiPickerActivity`/`FileProvider`，以及 `INTERNET` 权限与相机 feature。
 - **`dev`**：真机热更新（见 §5.2）。
+
+#### debug / release 包名与体积
+
+**包名**：模板 `app/build.gradle.kts` 的 debug buildType 已设 `applicationIdSuffix = ".debug"`，
+所以 debug 包名为 `<applicationId>.debug`、release 为 `<applicationId>`，两者可在同一设备共存，
+不会互相覆盖数据。`android install/run --release` 会读 release 包名（不带后缀），
+debug 读带后缀的包名；`android dev` 的 `--app-id` 要按对应 suffix 传。一般**无需改包名策略**。
+
+**体积**：APK 体积几乎全由 `lib<crate>.so` 决定（原生渲染 + 全部依赖静态链接）。
+debug 的 `.so` 带完整调试符号，release 经优化 + strip 后大幅缩小。实测（rukit-app，arm64-v8a）：
+
+| 模式 | `.so`（strip 后） | APK |
+| --- | --- | --- |
+| debug | 151 MB | 293 MB |
+| release | 28 MB | 31 MB |
+
+release 约缩小 90%。进一步压缩优先级：
+
+1. **发布一律用 `android build/run/install --release`**（单这一项就从 293MB 降到 31MB）。
+2. `.so` 是 uncompressed 存进 APK 以便 mmap 加载，zip 再压缩无效；体积取决于 `.so` 本身。
+3. 应用的 `Cargo.toml` 用 `[profile.release]`：`opt-level = "s"` / `lto = "thin"` /
+   `codegen-units = 1` / `panic = "abort"` / `strip = "symbols"`，可进一步减小。
+4. 多 ABI 会线性增加体积；`abiFilters` 只保留目标架构（模板默认 arm64-v8a）。
+5. `isMinifyEnabled` / `isShrinkResources` 只影响 dex 与资源（几 MB），对 `.so` 无效，收益有限。
+
+> 本机构建 release 若遇 NDK clang 在 thin LTO 下崩溃，用
+> `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` 覆盖即可出包。
 
 ### 4.3 iOS：`ios`
 
@@ -355,7 +390,7 @@ rgpui android dev [--package P] [--app-id ID] [--abi arm64-v8a] [--api 26]
 
 - **依赖外部工具链**：桌面依赖 Rust/MSVC 或 Xcode/clang 或 pkg-config 系统库；Android 还依赖 JDK、SDK、NDK、
   `cargo-ndk`、`llvm-strip`、Gradle、adb。缺任何一项都会在对应步骤失败，先用 `doctor` 排查。
-- **会写文件**：`android init --force` 覆盖框架管理文件；`android sync` 覆盖框架胶水 Java；
+- **会写文件**：`android init --force` 覆盖框架管理文件；`android sync` 覆盖框架胶水 Java 与启动页资源；
   `new` 会创建完整项目目录。执行前确认工作区状态，业务逻辑不要写进 `launcher.rgpui.Rgpui*`。
 - **会拉起外部进程与网络**：`build` 调 `cargo ndk` 与 `gradlew`（可能下载 Gradle 依赖），`install`/`run` 调 adb，
   `dev serve` 在本机监听端口并启动/重启应用进程。

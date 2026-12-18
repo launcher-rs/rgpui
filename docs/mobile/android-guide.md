@@ -336,6 +336,24 @@ Java UI 线程只做“收事件 → 进队列”，渲染线程 draining（双�
 - 主线程规则：`getWindow/setStatusBarColor` 这类 View 操作会跟 UI 线程抢锁，
   高频调用前先做“值未变跳过”缓存（参考 `LAST_CHROME_STYLE` 写法）。
 
+### 10.0 冷启动页（避免黑屏）
+
+`NativeActivity` 把 surface 直接交给原生渲染，窗口创建到首帧 present 之间不会自动显示
+任何内容。CLI 模板与新工程默认内置两级启动页：
+
+1. `RgpuiTheme` 用 `android:windowBackground` 只铺纯白底，覆盖系统建窗阶段；
+2. `RgpuiSplash`（`launcher/rgpui/RgpuiSplash.java`）用独立 `PopupWindow` 盖住 surface，
+   覆盖 `.so` 加载与字体预热期，图标和文字**只在这里画一次**。普通 View 挂 decorView
+   看不见，必须用 PopupWindow。
+
+注意：`windowBackground` 里不要重复画应用图形，否则会先闪一个「只有图标」的页面，
+再出现完整启动页，看起来像两个启动页。白底和 PopupWindow 底色一致，过渡才连贯。
+
+撤页时机是 **`renderer.draw(scene)` 真正 present 之后**：`window.rs` 调
+`bridge::mark_first_frame_presented()` 置 `FIRST_FRAME_PRESENTED`，Java 轮询到并满足
+800ms 最短展示时间才 dismiss。空场景跳过绘制时不会撤，避免露出黑 surface。
+Activity 重建时 Java 调 native `nativeSplashShown()` 重置标记，保证每轮冷启动都重新展示。
+
 ### 10.1 开箱即用的三个调用（M3 前半已落地）
 
 应用层（`target_os = "android"` 门控，桌面端同名调用为空操作）：

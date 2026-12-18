@@ -84,6 +84,9 @@ Dialog::new(cx)
 ## 最佳实践
 
 - **`Dialog` 用 `new(cx)` + `trigger(..)`**，内容用 `content(builder)`（返回 `AnyElement`）。
+  注意当前 `trigger` 渲染路径只保留 `content` / `style` / `props` / `button_props`，
+  `title` / `header` / `footer` / `children` 不会带到弹窗里；需要这些部分时改用
+  `window.open_dialog(cx, |dialog, _, _| dialog.title(..).content(..))`（`WindowExt` trait）。
 - **要确认/取消语义用 `AlertDialog::new(cx).confirm()`** 或设 `DialogButtonProps`。
 - **`on_ok`/`on_cancel` 里的关闭**通常调 `window.remove_window()`。
 - **自定义复杂布局**用 `DialogHeader`/`DialogTitle`/`DialogContent`/`DialogFooter` 拼装。

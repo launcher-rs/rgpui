@@ -794,6 +794,12 @@ mod native {
             };
             let presented = renderer.draw(scene);
             log::info!("draw：present 结果={presented}");
+            if presented {
+                // 只有真正 present 过才撤 Java 启动页；空场景跳过时不能撤，
+                // 否则会露出尚未绘制的黑色 surface。
+                #[cfg(target_os = "android")]
+                crate::bridge::mark_first_frame_presented();
+            }
             self.state.lock().renderer = Some(renderer);
         }
     }
