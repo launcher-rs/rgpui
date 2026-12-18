@@ -22,6 +22,8 @@ pub struct AppShell {
     content: Option<AnyElement>,
     fab: Option<AnyElement>,
     overlays: SmallVec<[AnyElement; 2]>,
+    /// 显式尺寸档位（移动端横屏/分屏强制 Compact 时用）。
+    size_class_override: Option<WindowSizeClass>,
     style: StyleRefinement,
 }
 
@@ -38,6 +40,7 @@ impl AppShell {
             content: None,
             fab: None,
             overlays: SmallVec::new(),
+            size_class_override: None,
             style: StyleRefinement::default(),
         }
     }
@@ -92,6 +95,14 @@ impl AppShell {
         self.overlays.push(overlay.into_any_element());
         self
     }
+
+    /// 显式指定尺寸档位，覆盖按窗口宽度的自动推导。
+    ///
+    /// 移动端横屏/分屏想继续用底部导航时传 `WindowSizeClass::Compact`。
+    pub fn size_class(mut self, class: WindowSizeClass) -> Self {
+        self.size_class_override = Some(class);
+        self
+    }
 }
 
 impl Styled for AppShell {
@@ -115,7 +126,10 @@ fn main_column(top_bar: impl IntoElement, body: impl IntoElement) -> AnyElement 
 
 impl RenderOnce for AppShell {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let class = WindowSizeClass::from_window(window);
+        let class = WindowSizeClass::resolve(
+            self.size_class_override,
+            WindowSizeClass::from_window(window),
+        );
         let id = self.id.clone();
         let selected = self.selected.clone();
         let title = self.title.clone();

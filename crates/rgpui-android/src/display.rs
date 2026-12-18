@@ -4,10 +4,27 @@
 //! 即多个 `AndroidDisplay` 实例。
 
 use rgpui::{Bounds, DisplayId, Pixels, PlatformDisplay, point, px, size};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use uuid::Uuid;
 
 /// Android 基准密度（mdpi，160dpi；`scale = dpi / 160`）。
-const DENSITY_DEFAULT: i32 = 160;
+const DENSITY_DEFAULT: u32 = 160;
+
+/// 密度转缩放（`dpi / 160`）；无效密度回退 mdpi。
+///
+/// 分屏/自由窗口下 Activity 密度会覆盖系统基础密度，必须按 Activity 的值换算。
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn scale_factor_from_density(density: Option<u32>) -> f32 {
+    normalize_density_dpi(density) as f32 / DENSITY_DEFAULT as f32
+}
+
+/// 归一化密度：0 / DENSITY_ANY / DENSITY_NONE 一律回退 mdpi。
+pub(crate) fn normalize_density_dpi(density: Option<u32>) -> u32 {
+    density.filter(|dpi| *dpi > 0).unwrap_or(DENSITY_DEFAULT)
+}
 
 /// 单块逻辑屏（包一层原生窗口引用计数句柄，真机/桩二态）。
 #[derive(Clone, Debug)]
@@ -15,8 +32,8 @@ pub struct AndroidDisplay {
     /// 真机原生窗口（主机桩为空）。
     #[cfg(target_os = "android")]
     window: Option<ndk::native_window::NativeWindow>,
-    /// 相对 160dpi 的缩放（如 2.0 = xhdpi）。
-    scale_factor: f32,
+    /// Activity 密度（dpi）；放 Arc 里让 `PlatformWindow` 的 clone 同步看到变化。
+    density_dpi: Arc<AtomicU32>,
     /// 稳定数字标识（真机取窗口指针，桩取尺寸拼装）。
     id: u64,
     /// 桩显示器物理尺寸（真机实时读窗口）。
@@ -25,16 +42,27 @@ pub struct AndroidDisplay {
 }
 
 impl AndroidDisplay {
-    /// 头模式显示器（主机单测 + 无 surface 时的占位）。
+    /// 头模式显示器（主机单测 + 无 surface 时的占位，默认 xhdpi 320dpi）。
     pub fn headless(width: i32, height: i32) -> Self {
+        Self::headless_with_density(width, height, DENSITY_DEFAULT * 2)
+    }
+
+    /// 指定密度的桩显示器（回归测试分屏密度换算用）。
+    pub fn headless_with_density(width: i32, height: i32, density_dpi: u32) -> Self {
         Self {
             #[cfg(target_os = "android")]
             window: None,
-            scale_factor: 2.0,
+            density_dpi: Arc::new(AtomicU32::new(normalize_density_dpi(Some(density_dpi)))),
             id: ((width as u64) << 32) | (height as u64),
             #[cfg(not(target_os = "android"))]
             stub_size: (width, height),
         }
+    }
+
+    /// 更新 Activity 密度（分屏/自由窗口/字体缩放时同步给所有 clone）。
+    pub fn set_density_dpi(&self, density_dpi: u32) {
+        self.density_dpi
+            .store(normalize_density_dpi(Some(density_dpi)), Ordering::Release);
     }
 
     /// 物理宽（设备像素）。
@@ -69,12 +97,12 @@ impl AndroidDisplay {
 
     /// 显示缩放因子（设备像素 / 逻辑像素）。
     pub fn scale_factor(&self) -> f32 {
-        self.scale_factor
+        self.density_dpi.load(Ordering::Acquire) as f32 / DENSITY_DEFAULT as f32
     }
 
-    /// 近似 плотности（dpi，四舍五入）。
-    pub fn dpi(&self) -> i32 {
-        (self.scale_factor * DENSITY_DEFAULT as f32).round() as i32
+    /// 当前 Activity 密度（dpi）。
+    pub fn dpi(&self) -> u32 {
+        self.density_dpi.load(Ordering::Acquire)
     }
 
     /// 是否有真实原生窗口。
@@ -90,24 +118,17 @@ impl AndroidDisplay {
     }
 }
 
-/// 真机构造（仅 Android）：由原生窗口 + density 建显示器。
+/// 真机构造（仅 Android）：由原生窗口 + Activity 密度建显示器。
 #[cfg(target_os = "android")]
 impl AndroidDisplay {
-    /// 由 `NativeWindow` 与 `AssetManager` 查密度构造（`INIT_WINDOW` 时调用）。
-    pub fn from_activity(
-        window: &ndk::native_window::NativeWindow,
-        asset_manager: &ndk::asset::AssetManager,
-    ) -> Self {
-        let config = ndk::configuration::Configuration::from_asset_manager(asset_manager);
-        let density_dpi = config.density().unwrap_or(DENSITY_DEFAULT as u32) as i32;
-        let density = if density_dpi > 0 {
-            density_dpi
-        } else {
-            DENSITY_DEFAULT
-        };
+    /// 由 `NativeWindow` 与 Activity 当前密度构造（`INIT_WINDOW` 时调用）。
+    ///
+    /// 密度必须由 `AndroidApp::config().density()` 传入——`AssetManager` 是
+    /// Application 级的，分屏/自由窗口下的密度覆盖它读不到。
+    pub fn from_activity(window: &ndk::native_window::NativeWindow, density_dpi: u32) -> Self {
         Self {
             window: Some(window.clone()),
-            scale_factor: density as f32 / DENSITY_DEFAULT as f32,
+            density_dpi: Arc::new(AtomicU32::new(normalize_density_dpi(Some(density_dpi)))),
             id: window.ptr().as_ptr() as u64,
         }
     }
@@ -128,8 +149,8 @@ impl PlatformDisplay for AndroidDisplay {
         Bounds {
             origin: point(px(0.0), px(0.0)),
             size: size(
-                px(self.physical_width() as f32 / self.scale_factor),
-                px(self.physical_height() as f32 / self.scale_factor),
+                px(self.physical_width() as f32 / self.scale_factor()),
+                px(self.physical_height() as f32 / self.scale_factor()),
             ),
         }
     }
@@ -215,5 +236,34 @@ mod tests {
         assert!(!list.is_empty());
         assert_eq!(list.len(), 1);
         assert_eq!(list.primary().expect("主屏").physical_width(), 1080);
+    }
+
+    /// 分屏/自由窗口会覆盖 Activity 密度（如 321dpi），逻辑边界必须按它换算，
+    /// 不能用 Application 资源里的基础密度（420dpi）。
+    #[test]
+    fn activity_density_drives_scale_and_bounds() {
+        let display = AndroidDisplay::headless_with_density(765, 1089, 321);
+        assert!((display.scale_factor() - 2.00625).abs() < 0.00001);
+        assert_eq!(display.dpi(), 321);
+        let bounds = display.bounds();
+        assert!((f32::from(bounds.size.width) - 381.2).abs() < 0.2);
+        assert!((f32::from(bounds.size.height) - 542.8).abs() < 0.2);
+    }
+
+    /// `PlatformWindow` 持有显示器 clone；密度变化必须同步到所有 clone。
+    #[test]
+    fn density_update_reaches_cloned_display() {
+        let display = AndroidDisplay::headless_with_density(765, 1089, 321);
+        let cloned = display.clone();
+        display.set_density_dpi(420);
+        assert!((cloned.scale_factor() - 2.625).abs() < 0.00001);
+        assert_eq!(cloned.dpi(), 420);
+    }
+
+    /// 无效密度（DENSITY_ANY / NONE / 0）回退 160dpi，不能产生除零或巨幅缩放。
+    #[test]
+    fn invalid_density_falls_back_to_mdpi() {
+        assert!((scale_factor_from_density(None) - 1.0).abs() < f32::EPSILON);
+        assert!((scale_factor_from_density(Some(0)) - 1.0).abs() < f32::EPSILON);
     }
 }

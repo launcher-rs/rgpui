@@ -32,7 +32,12 @@ impl Platform for Android {
 
     fn run(&self, opts: &BuildOpts) -> Result<()> {
         let cfg = load_cfg(Some(opts))?;
-        crate::run::run(opts.release, &cfg)
+        run_flow(
+            opts,
+            &cfg,
+            |given| self.build(given),
+            |release, cfg| crate::run::run(release, cfg),
+        )
     }
 
     fn extra_commands(&self) -> Vec<Command> {
@@ -209,6 +214,17 @@ impl Platform for Android {
     }
 }
 
+/// `android run` 的完整流程（可注入步骤便于测试）：先按 opts 构建，再安装启动。
+pub(crate) fn run_flow(
+    opts: &BuildOpts,
+    cfg: &Config,
+    build: impl FnOnce(&BuildOpts) -> Result<()>,
+    launch: impl FnOnce(bool, &Config) -> Result<()>,
+) -> Result<()> {
+    build(opts)?;
+    launch(opts.release, cfg)
+}
+
 /// 把通用 BuildOpts 映射到 Android 配置（abi / strip）。
 fn load_cfg(opts: Option<&BuildOpts>) -> Result<Config> {
     let (mut cfg, _) = crate::config::load(std::path::Path::new("."))
@@ -222,4 +238,50 @@ fn load_cfg(opts: Option<&BuildOpts>) -> Result<Config> {
         }
     }
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::TuiOpts;
+    use std::cell::RefCell;
+
+    /// `run` 必须先按同一个 opts（含 release/features）构建，再安装启动。
+    #[test]
+    fn run_builds_before_install_and_start() {
+        let opts = BuildOpts {
+            release: true,
+            target: Some("arm64-v8a".into()),
+            bin: None,
+            package: None,
+            example: None,
+            features: Some("hot-reload".into()),
+            no_strip: true,
+            tui: TuiOpts::default(),
+        };
+        let cfg = Config::default();
+        let steps = RefCell::new(Vec::new());
+        run_flow(
+            &opts,
+            &cfg,
+            |given| {
+                steps.borrow_mut().push(format!(
+                    "build:{}:{}:{:?}",
+                    given.release,
+                    given.features.as_deref().unwrap_or(""),
+                    given.target.as_deref()
+                ));
+                Ok(())
+            },
+            |release, _| {
+                steps.borrow_mut().push(format!("launch:{release}"));
+                Ok(())
+            },
+        )
+        .expect("run 流程");
+        assert_eq!(
+            steps.into_inner(),
+            ["build:true:hot-reload:Some(\"arm64-v8a\")", "launch:true"]
+        );
+    }
 }

@@ -715,6 +715,23 @@ mod native {
             self.state.lock().renderer.is_some()
         }
 
+        /// 更新缩放因子（Activity 密度在分屏/字体缩放时变化）；返回是否真变了。
+        pub fn set_scale_factor(&self, scale_factor: f32) -> bool {
+            let mut state = self.state.lock();
+            if (state.scale_factor - scale_factor).abs() < 0.0001 {
+                return false;
+            }
+            log::info!(
+                "窗口密度变化：scale {:.4} → {scale_factor:.4}",
+                state.scale_factor
+            );
+            state.scale_factor = scale_factor;
+            // 新缩放下旧缓存的字形/图集尺寸不再匹配，下一帧强制全刷。
+            self.force_render_once
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+
         /// 当前记录的 surface 尺寸（设备像素，看门狗对账用）。
         pub fn surface_size(&self) -> (i32, i32) {
             let state = self.state.lock();

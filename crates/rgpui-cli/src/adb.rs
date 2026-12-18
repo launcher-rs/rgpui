@@ -30,11 +30,23 @@ pub fn find_adb() -> Option<String> {
 }
 
 /// 执行 adb 命令并返回是否成功。adb 找不到时返回 Err。
+///
+/// 失败时把 adb 自己的 stdout/stderr 打出来——`adb install` 的真实原因
+/// （签名冲突、设备离线、USB 安装被拒等）全在子进程输出里，只报布尔值无法诊断。
 pub fn run_adb(args: &[&str]) -> anyhow::Result<bool> {
     let adb = find_adb()
         .ok_or_else(|| anyhow::anyhow!("adb 未找到，请安装 platform-tools 或设置 ANDROID_HOME"))?;
-    let status = Command::new(&adb).args(args).status()?;
-    Ok(status.success())
+    let output = Command::new(&adb).args(args).output()?;
+    if !output.status.success() {
+        eprintln!(
+            "adb {} 失败（{}）：\n{}{}",
+            args.first().copied().unwrap_or("<none>"),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(output.status.success())
 }
 
 /// 执行探测型 adb 命令并捕获 stdout（trim 后）。失败、找不到或超时返回 None。

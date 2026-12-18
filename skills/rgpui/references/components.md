@@ -141,6 +141,13 @@ HEX/RGB 信息条；启动推流取首帧即停流，全程内存不落盘），
 `BottomNav::new(id)`、`items(...)`、`selected(...)`、`on_select(fn(&SharedString, &mut Window, &mut App))`。
 用于移动端主导航（底部标签栏）。
 
+**AppShell**（`app_shell.rs`）：一份目的地数据按窗口档位切底栏 / rail / 抽屉；
+`new(id)`、`destinations(...)`、`selected(...)`、`on_select(...)`、`top_bar(...)`、`title(...)`、
+`content(...)`、`fab(...)`、`overlay(...)`、`size_class(WindowSizeClass)`。
+默认用 `WindowSizeClass::from_window(window)`；`size_class(WindowSizeClass::Compact)` 可显式锁定手机形态
+（Android 横屏/分屏仍保留 `BottomNav`，不切到 `NavRail`）。档位解析见
+`layout/size_class.rs` 的 `WindowSizeClass::resolve(override, actual)`。
+
 **Fab**（`fab.rs`）：`Fab::new(id, icon)`、`label(...)`、`size(FabSize::{Sm,Md,Lg})`、
 `on_click(fn(&ClickEvent, &mut Window, &mut App))`。Material 风格悬浮操作按钮。
 

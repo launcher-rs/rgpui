@@ -348,7 +348,7 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
             android:name="launcher.rgpui.RgpuiInputActivity"
             android:exported="true"
             android:launchMode="singleTask"
-            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|density|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
             android:screenOrientation="unspecified">
             <meta-data
                 android:name="android.app.lib_name"

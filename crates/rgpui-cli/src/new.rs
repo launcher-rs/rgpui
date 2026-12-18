@@ -538,7 +538,7 @@ pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
             android:name="launcher.rgpui.RgpuiInputActivity"
             android:exported="true"
             android:launchMode="singleTask"
-            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|density|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
             android:screenOrientation="unspecified">
             <meta-data
                 android:name="android.app.lib_name"
@@ -677,5 +677,29 @@ mod tests {
             manifest.contains("Theme.DeviceDefault.NoActionBar"),
             "应与 mobile_lab 一致使用非全屏主题"
         );
+    }
+
+    /// 主 Activity 必须自己吃下分屏引起的 smallestScreenSize 变化，
+    /// 否则系统销毁重建 Activity，Rust 原生窗口与页面状态全丢。
+    #[test]
+    fn generated_manifest_keeps_activity_across_multi_window_changes() {
+        let manifest = android_manifest("demo", "Demo");
+        let main = manifest
+            .split("android:name=\"launcher.rgpui.RgpuiInputActivity\"")
+            .nth(1)
+            .expect("主 Activity")
+            .split("/>")
+            .next()
+            .expect("声明结束");
+        let config = main
+            .lines()
+            .find(|line| line.contains("android:configChanges="))
+            .expect("configChanges 属性");
+        for flag in ["smallestScreenSize", "keyboard", "navigation"] {
+            assert!(
+                config.contains(flag),
+                "主 Activity configChanges 缺少 {flag}：{config}"
+            );
+        }
     }
 }

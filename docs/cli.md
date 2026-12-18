@@ -236,8 +236,8 @@ CLI 自己消费的转发选项：
 
 ```bash
 rgpui android doctor
-rgpui android build [--release] [--target <abi>] [--no-strip]
-rgpui android run   [--release] [--target <abi>] [--no-strip]
+rgpui android build [--release] [--target <abi>] [--features <feat>] [--no-strip]
+rgpui android run   [--release] [--target <abi>] [--features <feat>] [--no-strip]
 rgpui android install [--release] [--abi <abi>]
 rgpui android init [--force]
 rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest]

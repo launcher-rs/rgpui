@@ -26,6 +26,7 @@ use std::{
     time::Duration,
 };
 
+use super::display::{normalize_density_dpi, scale_factor_from_density};
 use super::frame_source;
 use super::platform::{AndroidPlatform, SharedPlatform};
 use super::window::{AndroidWindow, LocalAppearance};
@@ -615,11 +616,10 @@ fn attach_native_window(
 ) {
     let (width, height) = (native_window.width(), native_window.height());
     log::info!("InitWindow：{width}×{height}");
-    platform.update_primary_display(&native_window, &app.asset_manager());
-    let scale = platform
-        .primary_display()
-        .map(|display| display.scale_factor())
-        .unwrap_or(2.0);
+    // 分屏/自由窗口的密度覆盖只在 Activity 配置里，`AssetManager` 是 Application 级的。
+    let density = normalize_density_dpi(app.config().density());
+    platform.update_primary_display(&native_window, density);
+    let scale = scale_factor_from_density(Some(density));
     if let Some(existing) = platform.primary_window() {
         let gpu = platform.gpu_context();
         match existing.init_window(native_window, gpu) {
@@ -647,6 +647,30 @@ fn attach_native_window(
             Err(error) => log::error!("开窗失败：{error:#}"),
         }
     }
+    sync_activity_density(app);
+}
+
+/// 把 Activity 当前密度同步到显示器与窗口：分屏/自由窗口会覆盖基础密度，
+/// 不重算逻辑尺寸会让整页 UI 缩小、可点区域错位。
+fn sync_activity_density(app: &AndroidApp) {
+    let Some(platform) = locked_platform() else {
+        return;
+    };
+    let Some(window) = platform.primary_window() else {
+        return;
+    };
+    let density = normalize_density_dpi(app.config().density());
+    if platform.primary_display().map(|display| display.dpi()) != Some(density) {
+        platform.set_primary_density(density);
+    }
+    let scale = scale_factor_from_density(Some(density));
+    if window.set_scale_factor(scale) {
+        log::info!("密度对账：Activity {density}dpi，scale={scale:.4}");
+        window.notify_resize();
+        let rect = app.content_rect();
+        window.update_safe_area_from_content_rect(rect.left, rect.top, rect.right, rect.bottom);
+        frame_source::schedule_frame();
+    }
 }
 
 /// 静默尺寸对账（旋转时 glue 可能零事件）：surface 对象换了走重挂，
@@ -658,6 +682,7 @@ fn watch_window_size(app: &AndroidApp) {
     let Some(window) = platform.primary_window() else {
         return;
     };
+    sync_activity_density(app);
     let Some(native) = app.native_window() else {
         return;
     };
@@ -712,6 +737,8 @@ fn drain_pending_lifecycle(app: &AndroidApp) {
     }
 
     if WINDOW_RESIZED_PENDING.swap(false, Ordering::Relaxed) {
+        // 分屏拖分隔条时尺寸与密度会一起变，尺寸事件里也做一次密度对账。
+        sync_activity_density(app);
         if let Some(platform) = locked_platform() {
             if let Some(window) = platform.primary_window() {
                 window.handle_resize();
@@ -731,6 +758,8 @@ fn drain_pending_lifecycle(app: &AndroidApp) {
     }
 
     if CONFIG_CHANGED_PENDING.swap(false, Ordering::Relaxed) {
+        // 配置变化可能同时改密度（分屏拖拽、字体缩放），立即对账不等下一轮看门狗。
+        sync_activity_density(app);
         if let Some(platform) = locked_platform() {
             platform.notify_keyboard_layout_change();
             if let Some(window) = platform.primary_window() {

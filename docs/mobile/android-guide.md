@@ -112,9 +112,10 @@ fn android_main(app: android_activity::AndroidApp) {
   `android.app.lib_name` 的值必须等于 lib 的 `name`（`hello_mobile`），
   对不上就是启动即崩（`Unable to load native library`）。
 - `android:exported="true"` + `MAIN`/`LAUNCHER`：桌面图标入口，缺一不可。
-- `configChanges="orientation|keyboardHidden|screenSize|...|uiMode"`：
-  旋转/深浅色切换时不重建 Activity，由 Rust 侧 `handle_resize` 处理；
-  不写的话一转屏就重建，原生窗口丢了要走 `TERM/INIT` 全套（M2 才完整支持）。
+- `configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"`：
+  旋转/深浅色/分屏切换时不重建 Activity，由 Rust 侧 `handle_resize` 处理；
+  缺 `smallestScreenSize` / `keyboard` / `navigation` 时进分屏会被系统重建，
+  原生窗口与页面状态全丢。`rgpui android doctor` 会检查主 Activity 声明。
 - `launchMode="singleTask"`：桌面图标二次点击复用实例，不起第二个进程。
 - `minSdk` 不在 manifest 写，在 `app/build.gradle.kts` 的 `minSdk = 26`。
 - 权限按需加（`INTERNET` 等），M1 示例零权限；M3 包生态用到时再加，
@@ -287,6 +288,18 @@ cargo check --target aarch64-linux-android -p hello_mobile
   release + `strip = true` + LTO 后回落到正常量级。
 
 ## 9. 安装运行与日志
+
+CLI 一条命令完成「按 opts 构建 → 安装 → 强制停旧实例 → 启动 → 跟随 logcat」：
+
+```powershell
+rgpui android run                    # debug：cargo ndk build + Gradle + adb install + am start + logcat
+rgpui android run --release          # release 版本，同样自动构建/安装/启动
+rgpui android run --features hot-reload   # 构建参数透传，用于热更新调试
+rgpui android build                  # 只构建，不安装
+rgpui android install                # 只安装已构建的 APK
+```
+
+手动排查时才直接用 adb：
 
 ```powershell
 adb devices                              # 确认真机在线
@@ -484,6 +497,12 @@ dex 报 `Duplicate class`。`rgpui android doctor` 会检查这些依赖并在�
   两者 M2 都有了。
 - 滚动：以平台 `ScrollPhysics` 为准（M3 对齐 `ScrollPhysics::android`），
   应用层不重写摩擦系数；滚动条默认自动隐藏。
+- 分屏密度：逻辑尺寸必须按 **Activity 配置密度** 换算（`AndroidApp::config().density()`），
+  不要用 Application `AssetManager` 的基础密度；分屏/自由窗口会覆盖后者，
+  用错会让 UI 整体缩小。框架已把密度放进共享 `AndroidDisplay`，变化时重发 resize。
+- 横屏布局：`AppShell` 默认按窗口宽度切档，移动端想一直保留底部导航时传
+  `AppShell::size_class(WindowSizeClass::Compact)`；网格可用「可用宽度 / 卡片最小宽度」
+  算列数，注意 `flex_basis` 不含卡片 padding/border，需扣除后再布局。
 
 ## 12. FAQ
 

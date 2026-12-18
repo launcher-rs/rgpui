@@ -51,6 +51,15 @@ impl WindowSizeClass {
         Self::from_size(window.viewport_size())
     }
 
+    /// 显式档位优先于窗口推导（移动端横屏仍保留手机布局时用）。
+    #[must_use]
+    pub const fn resolve(override_class: Option<Self>, actual: Self) -> Self {
+        match override_class {
+            Some(class) => class,
+            None => actual,
+        }
+    }
+
     /// 是否为窄窗口。
     #[must_use]
     pub const fn is_compact(self) -> bool {
@@ -148,6 +157,19 @@ mod tests {
         assert_eq!(
             WindowSizeClass::from_size(expanded),
             WindowSizeClass::Expanded
+        );
+    }
+
+    /// 移动端横屏/分屏可显式锁定 Compact，避免 `AppShell` 按宽度切到 rail。
+    #[test]
+    fn explicit_class_overrides_window_width() {
+        assert_eq!(
+            WindowSizeClass::resolve(Some(WindowSizeClass::Compact), WindowSizeClass::Expanded),
+            WindowSizeClass::Compact
+        );
+        assert_eq!(
+            WindowSizeClass::resolve(None, WindowSizeClass::Medium),
+            WindowSizeClass::Medium
         );
     }
 

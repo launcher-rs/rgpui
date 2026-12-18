@@ -200,15 +200,22 @@ impl AndroidPlatform {
         Ok(window)
     }
 
-    /// 首窗显示器由新原生窗口回填（`INIT_WINDOW` 时调）。
+    /// 首窗显示器由新原生窗口 + Activity 当前密度回填（`INIT_WINDOW` 时调）。
     #[cfg(target_os = "android")]
     pub fn update_primary_display(
         &self,
         native_window: &ndk::native_window::NativeWindow,
-        asset_manager: &ndk::asset::AssetManager,
+        density_dpi: u32,
     ) {
-        let display = AndroidDisplay::from_activity(native_window, asset_manager);
+        let display = AndroidDisplay::from_activity(native_window, density_dpi);
         *self.displays.lock() = DisplayList::single(display);
+    }
+
+    /// 分屏/字体缩放导致 Activity 密度变化时就地更新主屏（保留窗口指针/ID）。
+    pub fn set_primary_density(&self, density_dpi: u32) {
+        if let Some(display) = self.displays.lock().primary() {
+            display.set_density_dpi(density_dpi);
+        }
     }
 
     /// 键盘布局变化通知。
