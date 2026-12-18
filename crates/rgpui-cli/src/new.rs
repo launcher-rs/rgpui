@@ -52,11 +52,11 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
     )?;
     write_file(
         &project_dir.join("android/app/build.gradle.kts"),
-        &app_build_gradle(&package_id, cfg),
+        &app_build_gradle(&package_id, name, cfg),
     )?;
     write_file(
         &project_dir.join("android/app/src/main/AndroidManifest.xml"),
-        &android_manifest(&lib_name, name),
+        &android_manifest(&lib_name),
     )?;
     write_file(
         &project_dir.join("android/app/src/main/res/values/colors.xml"),
@@ -439,7 +439,7 @@ include(":app")
     )
 }
 
-pub(crate) fn app_build_gradle(package_id: &str, cfg: &Config) -> String {
+pub(crate) fn app_build_gradle(package_id: &str, display_name: &str, cfg: &Config) -> String {
     let abis = cfg
         .abis()
         .iter()
@@ -473,6 +473,8 @@ android {{
         targetSdk = {target_sdk}
         versionCode = 1
         versionName = "0.1.0"
+        // 桌面名称走 placeholder：release 用原名，debug 加「Debug」后缀便于区分。
+        manifestPlaceholders["appLabel"] = "{display_name}"
 
         ndk {{
             abiFilters += listOf({abis})
@@ -493,6 +495,7 @@ android {{
     buildTypes {{
         debug {{
             applicationIdSuffix = ".debug"
+            manifestPlaceholders["appLabel"] = "Debug {display_name}"
         }}
         release {{
             signingConfig = signingConfigs.getByName(
@@ -532,7 +535,7 @@ dependencies {{
     )
 }
 
-pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
+pub(crate) fn android_manifest(lib_name: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -545,7 +548,7 @@ pub(crate) fn android_manifest(lib_name: &str, display_name: &str) -> String {
     <!-- 相机委托系统相机拍摄，不声明 CAMERA 权限（见 RgpuiImagePicker）。 -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <application
-        android:label="{display_name}"
+        android:label="${{appLabel}}"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/RgpuiTheme"
@@ -717,7 +720,7 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{FILE_PATHS_XML, STYLES_XML, android_manifest, cargo_toml};
+    use super::{FILE_PATHS_XML, STYLES_XML, android_manifest, app_build_gradle, cargo_toml};
     use crate::config::Config;
 
     #[test]
@@ -733,7 +736,7 @@ mod tests {
 
     #[test]
     fn generated_android_manifest_shows_system_status_bar() {
-        let manifest = android_manifest("demo", "Demo");
+        let manifest = android_manifest("demo");
         assert!(
             !manifest.contains("Fullscreen"),
             "全屏主题会隐藏系统状态栏，生成的项目应显示状态栏"
@@ -756,7 +759,7 @@ mod tests {
     /// 否则 rgpui new 出来的项目运行期会直接失败。
     #[test]
     fn generated_manifest_declares_picker_and_file_provider() {
-        let manifest = android_manifest("demo", "Demo");
+        let manifest = android_manifest("demo");
         for needle in [
             "android.permission.INTERNET",
             "android.hardware.camera",
@@ -777,7 +780,7 @@ mod tests {
     /// 否则系统销毁重建 Activity，Rust 原生窗口与页面状态全丢。
     #[test]
     fn generated_manifest_keeps_activity_across_multi_window_changes() {
-        let manifest = android_manifest("demo", "Demo");
+        let manifest = android_manifest("demo");
         let main = manifest
             .split("android:name=\"launcher.rgpui.RgpuiInputActivity\"")
             .nth(1)
@@ -795,5 +798,29 @@ mod tests {
                 "主 Activity configChanges 缺少 {flag}：{config}"
             );
         }
+    }
+
+    /// debug/release 用同一份 manifest，靠 placeholder 区分桌面名称：
+    /// release 原名、debug 加「Debug」前缀，避免手机上两个包分不清。
+    #[test]
+    fn generated_gradle_distinguishes_debug_display_name() {
+        let manifest = android_manifest("demo");
+        assert!(
+            manifest.contains("android:label=\"${appLabel}\""),
+            "manifest 名称应走 appLabel placeholder，才能按构建类型区分"
+        );
+        let gradle = app_build_gradle("com.example.demo", "Demo", &Config::default());
+        assert!(
+            gradle.contains("manifestPlaceholders[\"appLabel\"] = \"Demo\""),
+            "defaultConfig 应提供 release 原名，找到: {gradle}"
+        );
+        assert!(
+            gradle.contains("manifestPlaceholders[\"appLabel\"] = \"Debug Demo\""),
+            "debug 应加 Debug 前缀以区分，找到: {gradle}"
+        );
+        assert!(
+            gradle.contains("applicationIdSuffix = \".debug\""),
+            "debug 仍应保留包名后缀"
+        );
     }
 }

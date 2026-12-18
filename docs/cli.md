@@ -282,20 +282,33 @@ rgpui android dev [选项]
 不会互相覆盖数据。`android install/run --release` 会读 release 包名（不带后缀），
 debug 读带后缀的包名；`android dev` 的 `--app-id` 要按对应 suffix 传。一般**无需改包名策略**。
 
+**桌面名称**：模板 manifest 用 `android:label="${appLabel}"`，gradle 的 `defaultConfig`
+设为应用本名、debug buildType 覆盖为 `Debug <名称>`。这样同一设备上两个包在桌面/启动器里
+一眼可区分（如 `RUKIT` 与 `Debug RUKIT`），无需改包名。老项目可在 manifest 把硬编码 label
+换成 placeholder，并在 `app/build.gradle.kts` 的两个 buildType 里各设一个 `manifestPlaceholders["appLabel"]`。
+
 **体积**：APK 体积几乎全由 `lib<crate>.so` 决定（原生渲染 + 全部依赖静态链接）。
 debug 的 `.so` 带完整调试符号，release 经优化 + strip 后大幅缩小。实测（rukit-app，arm64-v8a）：
 
-| 模式 | `.so`（strip 后） | APK |
-| --- | --- | --- |
-| debug | 151 MB | 293 MB |
-| release | 28 MB | 31 MB |
+| 模式 | `.so`（strip 后） | APK | `panic` 策略 |
+| --- | --- | --- | --- |
+| debug | 151 MB | 293 MB | unwind |
+| release（abort） | 28 MB | 31 MB | abort |
+| release（unwind） | 151 MB | 154 MB | unwind |
 
-release 约缩小 90%。进一步压缩优先级：
+**务必用 `panic = "unwind"`（默认），不要为了体积改成 `panic = "abort"`**：
+rgpui-android 用 `catch_unwind` 兜底 JNI 层的可恢复 panic（典型：部分 Android 9 设备上
+accesskit `Delegate` 加载失败会 `unwrap()` panic）。`panic=abort` 会让 `catch_unwind` 失效，
+启动阶段直接 SIGABRT；`unwind` 则命中已有降级分支「已降级为无无障碍」，应用照常运行。
+代价是 unwind 表增大 `.so`（本项目实测 +123MB）。若确实需要 abort 的小体积，须先消除
+所有 `catch_unwind` 依赖的第三方 panic 源，否则会在真机崩溃。
 
-1. **发布一律用 `android build/run/install --release`**（单这一项就从 293MB 降到 31MB）。
+进一步压缩优先级：
+
+1. **发布一律用 `android build/run/install --release`**（比 debug 小得多，且保留容错）。
 2. `.so` 是 uncompressed 存进 APK 以便 mmap 加载，zip 再压缩无效；体积取决于 `.so` 本身。
-3. 应用的 `Cargo.toml` 用 `[profile.release]`：`opt-level = "s"` / `lto = "thin"` /
-   `codegen-units = 1` / `panic = "abort"` / `strip = "symbols"`，可进一步减小。
+3. `[profile.release]` 用 `opt-level = "s"` / `lto = "thin"` / `codegen-units = 1` /
+   `strip = "symbols"`；`panic` 保持 `unwind`（见上）。
 4. 多 ABI 会线性增加体积；`abiFilters` 只保留目标架构（模板默认 arm64-v8a）。
 5. `isMinifyEnabled` / `isShrinkResources` 只影响 dex 与资源（几 MB），对 `.so` 无效，收益有限。
 

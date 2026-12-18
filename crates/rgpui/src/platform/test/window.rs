@@ -105,6 +105,7 @@ impl TestWindow {
     }
 
     /// 平台续帧请求次数，供动画帧泵回归断言。
+    #[cfg(test)]
     pub(crate) fn frame_requests(&self) -> usize {
         self.0.lock().frame_requests
     }

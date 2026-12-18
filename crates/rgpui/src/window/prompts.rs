@@ -279,7 +279,7 @@ mod tests {
                     focus: cx.focus_handle(),
                 });
                 PromptOcclusionProbe {
-                    captured: captured.clone(),
+                    captured,
                     renderer: Some(renderer),
                 }
             }

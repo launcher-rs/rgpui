@@ -57,11 +57,11 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/build.gradle.kts"),
-        &app_build_gradle(&package_id, cfg),
+        &app_build_gradle(&package_id, &display_name, cfg),
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/src/main/AndroidManifest.xml"),
-        &android_manifest(&lib_name, &display_name),
+        &android_manifest(&lib_name),
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/src/main/res/values/colors.xml"),
