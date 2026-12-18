@@ -151,12 +151,13 @@ rgpui android build --no-strip          # 跳过 strip
 
 三个步骤：
 
-1. `cargo ndk -t <abi> -P <platform_api> -o android/app/src/main/jniLibs build [--release] -p <name>`
-2. `llvm-strip --strip-debug jniLibs/<abi>/lib<name>.so`（可关）
+1. `cargo ndk -t <abi> -P <platform_api> -o target/android/jniLibs build [--release] -p <name>`（旧项目仍为 `android/app/src/main/jniLibs`）
+2. `llvm-strip --strip-debug target/android/jniLibs/<abi>/lib<name>.so`（可关）
 3. `gradlew -p android assembleDebug`（或 `assembleRelease`）
 
-输出 APK：`android/app/build/outputs/apk/debug/app-debug.apk`（release 为
-`.../release/app-release.apk`）。strip 失败只告警不中断，APK 会偏大。
+输出 APK：`target/android/app/outputs/apk/debug/app-debug.apk`（release 为
+`.../release/app-release.apk`）；旧项目仍输出到 `android/app/build/outputs/apk/...`，
+CLI 会自动识别两种布局。strip 失败只告警不中断，APK 会偏大。
 
 ## 5. `android install` — 安装
 

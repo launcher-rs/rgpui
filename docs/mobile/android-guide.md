@@ -156,8 +156,11 @@ fn android_main(app: android_activity::AndroidApp) {
   Play 要求（每年 8 月会涨，按构建时最新改）。
 - `abiFilters = ["arm64-v8a"]`：真机只打 arm64，包最小；要兼容老 32 位设备
   加 `armeabi-v7a`，要在模拟器跑加 `x86_64`（对应 `cargo ndk -t` 参数，见 §8）。
-- `jniLibs.srcDirs("src/main/jniLibs")`：`cargo ndk -o` 输出目录，AGP 自动打包，
-  不要手抄 `.so`。
+- `jniLibs.srcDirs("../../target/android/jniLibs")`：`cargo ndk -o` 输出目录，AGP 自动打包，
+  不要手抄 `.so`。根 `android/build.gradle.kts` 把 Gradle 构建目录统一到仓库根
+  `target/android/`（APK 在 `target/android/app/outputs/apk/...`），`android/gradle.properties`
+  的 `org.gradle.projectcachedir=../target/android/.gradle` 把项目级 Gradle 缓存也收进 `target/`，
+  与 Rust 的 `target/<triple>` 合并管理，`cargo clean` 可一并清理。
 - `signingConfigs.release` 读 `keystore.properties`（见 §7），文件不存在时
   自动回退 debug 签名，保证 CI 也能出包。
 - `dependencies { ... }`：框架胶水 Java（`Rgpui*.java`）需要的 AndroidX 依赖，
@@ -221,7 +224,7 @@ keytool -genkeypair -v -keystore hello_mobile-release.keystore `
 ```powershell
 cd android
 ./gradlew assembleRelease
-apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
+apksigner verify --print-certs ../target/android/app/outputs/apk/release/app-release.apk
 ```
 
 `assembleRelease` 在没有 `keystore.properties` 时自动用 debug 签名兜底
@@ -250,15 +253,15 @@ cargo install cargo-ndk
 ```powershell
 # Rust .so（debug，真机 arm64；cargo-ndk 4.x 平台 flag 是大写 -P，
 # 小写 -p 会被当成 cargo 包名而报 unknown package）
-cargo ndk -t arm64-v8a -P 31 -o android/app/src/main/jniLibs build -p hello_mobile
+cargo ndk -t arm64-v8a -P 31 -o target/android/jniLibs build -p hello_mobile
 
 # strip debug 符号（debug .so 511 MB → 75 MB，不 strip 的 APK 会超 1 GB）
 $ndk = "$env:LOCALAPPDATA\Android\Sdk\ndk\27.0.12077973"
-& "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe" --strip-debug android/app/src/main/jniLibs/arm64-v8a/libhello_mobile.so
+& "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe" --strip-debug target/android/jniLibs/arm64-v8a/libhello_mobile.so
 
 # 打包 + 安装 + 看日志
 cd android; ./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r ../target/android/app/outputs/apk/debug/app-debug.apk
 adb logcat -s hello_mobile
 ```
 
@@ -283,9 +286,11 @@ cargo check --target aarch64-linux-android -p hello_mobile
   然后 `cargo ndk ... build --release -p hello_mobile` +
   `./gradlew assembleRelease`（`minifyEnabled=false`，Rust 符号不受 R8 影响，
   开了也减不了体积，反而可能误杀 NativeActivity 引用，保持关闭）。
-- 体积预期：debug .so 未 strip 约 511 MB（含 wgpu 全符号），
-  strip 后 ~75 MB，debug APK ~75 MB；仅用于本机调试；
-  release + `strip = true` + LTO 后回落到正常量级。
+- 体积预期：`rgpui android build` 的 debug 默认不生成 DWARF（`CARGO_PROFILE_DEV_DEBUG=0`），
+  target 里的 .so 约为 strip 后的量级（不再出现 GB 级中间文件）；`strip` 后 .so 约几十 MB。
+  需要 ndk-gdb 时在 `rgpui.toml` 设 `[android] debug_symbols = true`，中间文件会明显变大。
+  release + `strip = true` + LTO 后回落到正常量级。构建前 CLI 会清理 `jniLibs/<abi>` 中
+  非目标 `.so`，避免旧布局残留被打进 APK。
 
 ## 9. 安装运行与日志
 
@@ -353,6 +358,17 @@ Java UI 线程只做“收事件 → 进队列”，渲染线程 draining（双�
 `bridge::mark_first_frame_presented()` 置 `FIRST_FRAME_PRESENTED`，Java 轮询到并满足
 800ms 最短展示时间才 dismiss。空场景跳过绘制时不会撤，避免露出黑 surface。
 Activity 重建时 Java 调 native `nativeSplashShown()` 重置标记，保证每轮冷启动都重新展示。
+
+**关闭启动页（可选）**：PopupWindow 的 800ms 最短展示在首帧已就绪时仍会等满，release 下
+会感觉开屏变慢（Flutter 原版就没有这一层）。第 1 级的白底 `windowBackground` 不产生等待、
+始终保留以防黑屏，不受开关影响。关闭第 2 级 PopupWindow 有三种方式（效果相同）：
+
+- 项目 `rgpui.toml`：`[android]` 段写 `splash = false`（推荐，随工程固化）；
+- `rgpui android init --no-splash` / `rgpui android sync --no-splash`：单次覆盖，命令行优先级最高；
+- 关闭胶水已注入 `RgpuiSplash.ENABLED = false`，`show()` 变成空操作，首帧 present 直接呈现。
+
+`rgpui config show` 里的 `android.splash` 显示当前生效值（默认 `true`）。`sync` 会在下次运行时
+按配置/参数重写胶水 Java，因此切换后需重新构建 APK 才会生效。
 
 ### 10.1 开箱即用的三个调用（M3 前半已落地）
 
@@ -561,12 +577,12 @@ dex 报 `Duplicate class`。`rgpui android doctor` 会检查这些依赖并在�
 
 ```powershell
 # 1. 只构建受影响的 .so（示例：x86_64 模拟器）
-cargo ndk -t x86_64 -P 31 -o crates/<app>/android/app/src/main/jniLibs build -p <app>
+cargo ndk -t x86_64 -P 31 -o crates/<app>/target/android/jniLibs build -p <app>
 
 # 2. 增量打包并替换安装
 cd crates/<app>/android
 ./gradlew.bat assembleDebug -Pemulator
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r ../target/android/app/outputs/apk/debug/app-debug.apk
 
 # 3. 只看相关日志
 adb logcat -c
@@ -612,6 +628,50 @@ adb logcat -d | Select-String 'rukit|rgpui|FATAL|panic'
 - 应用自己的 Java/Kotlin 代码（放应用包名下，不要放 `launcher.rgpui`）
 - 应用特有权限、Service/Receiver、第三方 SDK、Manifest 配置
 - Rust 业务代码
+
+### 14.4 给已有代码项目接入 Android（已有工程，非 rgpui new 生成）
+
+`rgpui android init` 不只服务新工程，也能给已有的纯 Rust 项目（如桌面 app）补出 Android
+目标目录。流程和注意点：
+
+1. **在含 `[package]` 的目录运行**：多 crate workspace 就进应用 crate（如 `crates/<app>`），
+   生成 `crates/<app>/android/`；单 crate 项目（即使根 `Cargo.toml` 同时声明 `[workspace]`，
+   如重构后的 rumark）直接在根目录运行，生成 `<root>/android/`。纯 workspace 根没有 package，
+   CLI 会拒绝并提示进到应用 crate。
+2. **生成模板**：`rgpui android init`。应用可定制文件（Gradle/Manifest/图标）只在缺失时创建，
+   框架管理文件（胶水 Java、启动页资源、file_paths）每次覆盖；已有工程建议先看一遍 Manifest。
+3. **Rust 侧就绪体检**：`init` 会打印缺失清单——`[lib] cdylib`、Android 目标依赖、
+   `android_main` 入口。前两项用 `rgpui android init --fix-cargo` 自动补齐（保守追加，不覆盖
+   已有 `[lib]` 的 features、workspace 继承）；第三项必须手工写，因为入口要调用应用自己的初始化。
+4. **写 `android_main`**：新建 `src/lib.rs`，声明与应用入口相同的模块集合，导出入口。模板要点：
+
+   ```rust
+   #[unsafe(no_mangle)]
+   fn android_main(app: android_activity::AndroidApp) {
+       use rgpui::Application;
+       use rgpui_android::bridge::{init_platform, install_panic_hook, shared_platform};
+       android_logger::init_once(android_logger::Config::default().with_tag("myapp"));
+       install_panic_hook();
+       let _platform = init_platform(&app);
+       let Some(shared) = shared_platform() else { return; };
+       Application::with_platform(shared.into_rc()).run(|cx| {
+           // 复用桌面入口的全局初始化，然后打开首个窗口
+           open_main_window(cx);
+       });
+   }
+   ```
+
+   桌面 `main.rs` 与 `lib.rs` 若需共用窗口代码，把「打开主窗口」提到 `lib.rs` 里做成
+   `pub fn`（桌面 `main.rs` 调用它），避免两处重复。参见 rukit-app / rumark 的落地实现。
+5. **构建/安装/运行**：`rgpui android build [--release] [--features ...]` 等照常，仍从含 `[package]` 的目录运行。
+   CLI 在 Android 上始终只构建 `--lib`（NativeActivity 仅加载 cdylib），因此桌面 `main.rs` 的
+   `fn main` 不会与 rgpui-android 的 ASLR 锚点 `main` 冲突，无需给桌面入口加条件编译。
+6. **关闭启动页**（可选）：在 `rgpui.toml` 写 `[android] splash = false`，或 `sync --no-splash`；
+   详见 §10.0。
+
+> 已有工程通常带较重的原生依赖（如 reqwest 的 native-tls、tree-sitter C 源码）。Android 交叉编译
+> 若在这些第三方 crate 上失败，属于应用依赖链问题、不是 rgpui CLI 的问题：按需用 target cfg
+> 收窄依赖或换纯 Rust 实现（如 rustls）后再构建。CLI 的体检只保证 rgpui 侧结构正确。
 
 ## 15. 应用自定义原生扩展
 

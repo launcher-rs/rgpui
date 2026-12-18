@@ -90,10 +90,28 @@ rgpui android run                   # build + install + force-stop + am start + 
 rgpui android dev                   # 真机热更新下发（见 §5）
 ```
 
-`rgpui new` 生成的 Android 工程自带冷启动页：`RgpuiTheme` 提供 `windowBackground` 白底，
-`RgpuiSplash` 用 PopupWindow 盖住 NativeActivity 未绘制的 surface，首帧 present 后自动撤下。
-已有工程可用 `rgpui android sync` 同步启动页资源并检查主题；加 `--fix-manifest` 可把旧的
-application 主题自动切到 `@style/RgpuiTheme`。`android init --force` 也会补齐这些框架管理资源。
+**冷启动页可选（默认开启）**：`RgpuiTheme` 的 `windowBackground` 白底始终保留（覆盖系统建窗
+到首帧之间的空隙、避免黑屏，无额外等待）；图标/文字的 `RgpuiSplash` PopupWindow 最短展示
+800ms，若首帧已就绪仍会等满，release 下会感觉「开屏变慢」。关闭它：
+
+```bash
+# 方式一：写进项目配置，之后所有 init/sync 都生效（推荐）
+#   rgpui.toml  →  [android]  →  splash = false
+# 方式二：单次命令行覆盖（init/sync 均支持）
+rgpui android sync --no-splash
+rgpui android init --no-splash
+```
+
+关闭后 `RgpuiSplash.show()` 变成空操作、首帧直接呈现；`config show` 的 `android.splash`
+可确认当前值。已有工程用 `rgpui android sync` 同步胶水与启动页资源并检查主题；加
+`--fix-manifest` 可把旧的 application 主题自动切到 `@style/RgpuiTheme`。`android init --force`
+也会补齐这些框架管理资源。
+
+**已有代码项目接入**：在含 `[package]` 的目录运行（多 crate workspace 进应用 crate；单 crate 项目
+即使根同时声明 `[workspace]` 也直接在根目录），`android init` 会体检 Rust 侧
+是否具备 `[lib] cdylib`、Android 目标依赖与 `android_main` 入口并给出缺失清单：
+`--fix-cargo` 会保守追加缺失的 `[lib]` 与 Android 目标依赖（不覆盖已有内容）；`android_main`
+需按 docs/mobile/android-guide.md §10 的示例手工接入。`rgpui new` 生成的工程已含入口，无需此步。
 
 ### 终端（TUI）后端
 
@@ -244,18 +262,37 @@ rgpui android doctor
 rgpui android build [--release] [--target <abi>] [--features <feat>] [--no-strip]
 rgpui android run   [--release] [--target <abi>] [--features <feat>] [--no-strip]
 rgpui android install [--release] [--abi <abi>]
-rgpui android init [--force]
-rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest]
+rgpui android init [--force] [--no-splash] [--fix-cargo]
+rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest] [--no-splash]
 rgpui android dev [选项]
 ```
 
 - **`build`** 三步：
-  1. `cargo ndk -t <主 ABI> -P <platform_api> -o android/app/src/main/jniLibs build [--release] -p <crate>`
-  2. `llvm-strip --strip-debug jniLibs/<abi>/lib<crate>.so`（`strip = false` 或 `--no-strip` 时跳过；失败只告警）
+  1. `cargo ndk -t <主 ABI> -P <platform_api> -o target/android/jniLibs build --lib [--release] -p <crate>`
+     （只构建 `--lib`：Android NativeActivity 仅加载 cdylib；已有工程同时有 bin 时，可避开桌面
+     `fn main` 与 rgpui-android ASLR 锚点 `main` 的重复符号冲突；旧布局项目仍沿用
+     `android/app/src/main/jniLibs`）
+  2. `llvm-strip --strip-debug target/android/jniLibs/<abi>/lib<crate>.so`（`strip = false` 或 `--no-strip` 时跳过；失败只告警）
   3. `gradlew -p android assembleDebug`（release 为 `assembleRelease`）
 
-  产物：`android/app/build/outputs/apk/debug/app-debug.apk`（release 为 `.../release/app-release.apk`）。
-  当前目录需有 `Cargo.toml` 与 `android/`。
+  产物：`target/android/app/outputs/apk/debug/app-debug.apk`（release 为 `.../release/app-release.apk`）；
+  旧项目仍为 `android/app/build/outputs/apk/...`，CLI 自动识别两种布局。当前目录需有 `Cargo.toml` 与 `android/`。
+  `rgpui new` / `android init` 生成的 `android/build.gradle.kts` 把 Gradle 构建目录统一到仓库根
+  `target/android/`，`app/build.gradle.kts` 的 `jniLibs` 也指向 `target/android/jniLibs`，
+  `android/gradle.properties` 设 `org.gradle.projectcachedir=../target/android/.gradle`，构建产物全部收进
+  `target/`（与 Rust 的 `target/<triple>` 合并管理，`cargo clean` 可一并清理）。
+
+  **依赖下载加速**：`rgpui new` / `android init` 生成的 `android/settings.gradle.kts` 默认把
+  阿里云镜像放在 `google()` / `mavenCentral()` 之前（Android Gradle 插件、androidx 等），镜像
+  缺失的依赖自动回退官方源；海外网络可在 `android/gradle.properties` 设 `rgpui.cnMirror=false`
+  关闭。生成的 `android/gradle.properties` 含 `android.useAndroidX=true`（AGP 8.x 硬性要求，
+  缺失会在 `checkDebugAarMetadata` 失败）与 `org.gradle.jvmargs=-Xmx2048m`。已有工程若报
+  AndroidX 错误，运行 `rgpui android init --force` 补上该文件。
+  Rust 侧首次交叉编译 tree-sitter / rustls / aws-lc 等原生依赖较慢，属一次性成本，后续增量很快。
+  debug 构建默认设 `CARGO_PROFILE_DEV_DEBUG=0`（不生成最终会被 strip 的 DWARF），避免
+  `target/<triple>/debug/librumark.so` 膨胀到 GB 级并拖慢链接；需要 ndk-gdb 时在
+  `rgpui.toml` 设 `[android] debug_symbols = true`。构建前会自动清理 `jniLibs/<abi>` 中
+  非目标 `.so`，防止旧布局残留（如 rumark 的 `libprintpdf.so`）被 gradle 打进 APK。
 
 - **`install`**：只安装**已存在**的 APK（`adb install -r -d <apk>`），不会自动构建；APK 不存在时报错提示先
   `rgpui android build`。`--abi` 参数当前不参与安装路径选择（安装的是已构建产物）。
@@ -264,7 +301,8 @@ rgpui android dev [选项]
   包名优先从 `android/app/build.gradle.kts` 读取 `applicationId`（debug 追加 `applicationIdSuffix`），
   读不到时回退为「`package_prefix` + crate 名」。
 - **`init`**：给已有 Rust 项目补齐 `android/` 目标目录；应用可定制文件（Gradle、Manifest、资源）只在缺失时创建，
-  `--force` 才允许在 `android/` 已存在时覆盖框架管理文件。
+  `--force` 才允许在 `android/` 已存在时覆盖框架管理文件。还会体检 Rust 侧 Android 就绪度（`[lib]` cdylib /
+  Android 目标依赖 / `android_main`），`--fix-cargo` 保守追加缺失的前两项；`--no-splash` 关闭启动页。
 - **`sync`**：把框架胶水 Java（`android/app/src/main/java/launcher/rgpui/Rgpui*.java`）同步到当前 rgpui 版本，
   并检查 Manifest/Gradle；`--dry-run` 只预览，`--migrate-package` 迁移旧胶水包名，`--fix-manifest` 补齐缺失组件。
   同时校验 `app/build.gradle.kts` 中胶水 Java 所需的 AndroidX 依赖（core / fragment / biometric / media），

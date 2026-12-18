@@ -5,14 +5,17 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::new::{
-    ANDROID_GITIGNORE, COLORS_XML, FILE_PATHS_XML, GLUE_JAVA_FILES, GRADLE_WRAPPER_PROPERTIES,
-    IC_LAUNCHER_FOREGROUND_XML, IC_LAUNCHER_ROUND_XML, IC_LAUNCHER_XML,
+    ANDROID_GITIGNORE, COLORS_XML, FILE_PATHS_XML, GLUE_JAVA_FILES, GRADLE_PROPERTIES,
+    GRADLE_WRAPPER_PROPERTIES, IC_LAUNCHER_FOREGROUND_XML, IC_LAUNCHER_ROUND_XML, IC_LAUNCHER_XML,
     KEYSTORE_PROPERTIES_EXAMPLE, SPLASH_WINDOW_XML, STYLES_XML, android_manifest, app_build_gradle,
     copy_file, root_build_gradle, settings_gradle, template_android_dir, write_file,
 };
 
 /// `rgpui android init` - 给已有项目补齐 Android 目标目录。
-pub fn init(cfg: &Config, force: bool) -> Result<()> {
+///
+/// `splash` 由 `--no-splash` 覆盖 `[android] splash` 配置后传入。
+/// `fix_cargo` 为已有代码项目补 `[lib]` cdylib 与 Android 目标依赖。
+pub fn init(cfg: &Config, force: bool, splash: bool, fix_cargo: bool) -> Result<()> {
     let project_dir = PathBuf::from(".");
     let cargo_toml_path = project_dir.join("Cargo.toml");
     if !cargo_toml_path.exists() {
@@ -24,6 +27,13 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
     if android_dir.exists() && !force {
         anyhow::bail!("android/ 目录已存在；如需覆盖框架管理文件请使用 --force");
     }
+
+    // 已有代码项目：init 只负责 android/ 目录，Rust 侧是否就绪单独体检并提示。
+    // --fix-cargo 会保守追加缺失的 [lib] 与 Android 目标依赖（不覆盖已有内容）。
+    if fix_cargo {
+        fix_cargo_for_android(&project_dir, &lib_name, cfg)?;
+    }
+    report_rust_readiness(&project_dir);
 
     let package_id = format!("{}{}", cfg.package_prefix(), package_name.replace('-', "_"));
     let display_name = display_name(&package_name);
@@ -97,6 +107,11 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
         &project_dir.join("android/gradle/wrapper/gradle-wrapper.properties"),
         GRADLE_WRAPPER_PROPERTIES,
     )?;
+    // gradle.properties：已有工程若缺，AGP 8.x 会在 checkDebugAarMetadata 失败。
+    write_file_if_missing(
+        &project_dir.join("android/gradle.properties"),
+        GRADLE_PROPERTIES,
+    )?;
     write_file_if_missing(&project_dir.join("android/.gitignore"), ANDROID_GITIGNORE)?;
     write_file_if_missing(
         &project_dir.join("android/keystore.properties.example"),
@@ -104,7 +119,7 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
     )?;
 
     copy_gradle_wrapper(&project_dir)?;
-    copy_glue_java(&project_dir, &lib_name, false, false)?;
+    copy_glue_java(&project_dir, &lib_name, false, false, splash)?;
 
     println!("\n{} Android 目标已初始化\n", style("✅").green(),);
     println!("下一步：");
@@ -115,7 +130,9 @@ pub fn init(cfg: &Config, force: bool) -> Result<()> {
 }
 
 /// `rgpui android sync` - 同步框架胶水 Java 与启动页资源。
-pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool) -> Result<()> {
+///
+/// `splash` 由 `--no-splash` 覆盖 `[android] splash` 配置后传入。
+pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool, splash: bool) -> Result<()> {
     let project_dir = PathBuf::from(".");
     let cargo_toml_path = project_dir.join("Cargo.toml");
     if !cargo_toml_path.exists() {
@@ -132,7 +149,7 @@ pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool) -> Result<
         style("🔄").cyan(),
         if dry_run { "（dry-run）" } else { "" }
     );
-    copy_glue_java(&project_dir, &lib_name, dry_run, migrate_package)?;
+    copy_glue_java(&project_dir, &lib_name, dry_run, migrate_package, splash)?;
     sync_framework_resources(&project_dir, dry_run)?;
     check_manifest(&project_dir, &lib_name, dry_run, fix_manifest);
     check_manifest_theme(&project_dir, dry_run, fix_manifest);
@@ -170,6 +187,7 @@ pub(crate) fn copy_glue_java(
     lib_name: &str,
     dry_run: bool,
     migrate_package: bool,
+    splash: bool,
 ) -> Result<()> {
     let template_dir = template_android_dir();
     let java_base = project_dir.join("android/app/src/main/java");
@@ -199,6 +217,14 @@ pub(crate) fn copy_glue_java(
                 anyhow::bail!("模板损坏：RgpuiInputActivity.java 缺少 __RGPUI_LIB_NAME__ 占位符");
             }
             content.replace("__RGPUI_LIB_NAME__", lib_name)
+        } else if rel.ends_with("RgpuiSplash.java") {
+            if !content.contains("__RGPUI_SPLASH_ENABLED__") {
+                anyhow::bail!("模板损坏：RgpuiSplash.java 缺少 __RGPUI_SPLASH_ENABLED__ 占位符");
+            }
+            content.replace(
+                "__RGPUI_SPLASH_ENABLED__",
+                if splash { "true" } else { "false" },
+            )
         } else {
             content
         };
@@ -627,6 +653,30 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
 
 /// 检查 app/build.gradle.kts 的关键配置（cargo-ndk jniLibs、ABI 过滤、namespace）。
 fn check_gradle(project_dir: &Path) {
+    // gradle.properties 缺失会让 AGP 8.x 在 checkDebugAarMetadata 阶段直接失败。
+    if !project_dir.join("android/gradle.properties").exists() {
+        println!(
+            "  {} 缺少 android/gradle.properties（需 android.useAndroidX=true）；请运行 rgpui android init --force 补齐",
+            style("!").yellow()
+        );
+    }
+    let mut warnings = Vec::new();
+    if let Ok(root_gradle) = fs::read_to_string(project_dir.join("android/build.gradle.kts"))
+        && !root_gradle.contains("target/android")
+    {
+        warnings.push(
+            "android/build.gradle.kts 未把 Gradle 构建目录统一到 target/android（新模板用 layout.buildDirectory 重定向，旧项目可手动补或 rgpui android init --force）"
+                .to_string(),
+        );
+    }
+    if let Ok(props) = fs::read_to_string(project_dir.join("android/gradle.properties"))
+        && !props.contains("org.gradle.projectcachedir")
+    {
+        warnings.push(
+            "android/gradle.properties 缺少 org.gradle.projectcachedir=../target/android/.gradle，项目级缓存会留在 android/.gradle"
+                .to_string(),
+        );
+    }
     let gradle = project_dir.join("android/app/build.gradle.kts");
     let Ok(text) = fs::read_to_string(&gradle) else {
         println!(
@@ -635,10 +685,9 @@ fn check_gradle(project_dir: &Path) {
         );
         return;
     };
-    let mut warnings = Vec::new();
-    if !text.contains("src/main/jniLibs") {
+    if !text.contains("src/main/jniLibs") && !text.contains("target/android/jniLibs") {
         warnings.push(
-            "缺少 jniLibs.srcDirs(\"src/main/jniLibs\")，cargo-ndk 输出的 .so 可能不会被打包"
+            "缺少 jniLibs.srcDirs（src/main/jniLibs 或 target/android/jniLibs），cargo-ndk 输出的 .so 可能不会被打包"
                 .to_string(),
         );
     }
@@ -696,6 +745,132 @@ fn check_gradle(project_dir: &Path) {
         );
     }
 }
+/// 已有代码项目最常见的问题：只有 `[[bin]]` 没有 `[lib] cdylib`，cargo-ndk 产不出 .so。
+/// `android init` 会体检这几项并给出可执行建议；不自动改 Cargo.toml（避免破坏 workspace 继承、
+/// features、target 段），而是把需要粘贴的片段打印出来，由开发者按需合并。
+fn report_rust_readiness(project_dir: &Path) {
+    let cargo_path = project_dir.join("Cargo.toml");
+    let Ok(text) = fs::read_to_string(&cargo_path) else {
+        return;
+    };
+    let mut issues: Vec<&str> = Vec::new();
+    if !has_lib_cdylib(&text) {
+        issues.push("缺少 [lib] crate-type 含 cdylib（cargo-ndk 需要它产出 .so）");
+    }
+    if !text.contains("rgpui-android") {
+        issues.push("缺少 Android 目标依赖 rgpui-android");
+    }
+    if !text.contains("android-activity") {
+        issues.push("缺少 Android 目标依赖 android-activity");
+    }
+    if !has_android_main(project_dir) {
+        issues.push("源码中没有 android_main 入口（NativeActivity 需要它）");
+    }
+    if issues.is_empty() {
+        println!("  {} Rust 侧 Android 就绪检查通过", style("✅").green());
+        return;
+    }
+    println!(
+        "\n  {} 已有项目 Rust 侧还需补齐（android/ 已就绪，但 .so 需要这些）：",
+        style("!").yellow()
+    );
+    for issue in &issues {
+        println!("    - {issue}");
+    }
+    println!(
+        "  {} 可运行 `rgpui android init --fix-cargo` 自动补齐 [lib] 与 Android 目标依赖；",
+        style("i").cyan()
+    );
+    println!(
+        "     `android_main` 入口请参考 docs/mobile/android-guide.md 的「已有项目接入」一节。"
+    );
+}
+
+/// 文本级判断 [lib].crate-type 是否含 cdylib（够用且避免引入 toml 编辑依赖）。
+fn has_lib_cdylib(cargo_text: &str) -> bool {
+    let Some(lib_pos) = cargo_text.find("[lib]") else {
+        return false;
+    };
+    let rest = &cargo_text[lib_pos..];
+    // 截到下一个 [section]，只看 [lib] 段落内。
+    let end = rest[5..].find("\n[").map(|p| 5 + p).unwrap_or(rest.len());
+    let section = &rest[..end];
+    section.contains("cdylib")
+}
+
+/// 递归查 src/ 下是否有 android_main。
+fn has_android_main(project_dir: &Path) -> bool {
+    fn walk(dir: &Path, found: &mut bool) {
+        if !dir.is_dir() {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && fs::read_to_string(&path)
+                        .map(|s| s.contains("android_main"))
+                        .unwrap_or(false)
+                {
+                    *found = true;
+                }
+                if *found {
+                    return;
+                }
+            }
+        }
+    }
+    let mut found = false;
+    walk(&project_dir.join("src"), &mut found);
+    found
+}
+
+/// 保守地为已有项目追加 `[lib]` 与 Android 目标依赖；已存在则不改动。
+fn fix_cargo_for_android(project_dir: &Path, lib_name: &str, cfg: &Config) -> Result<()> {
+    let cargo_path = project_dir.join("Cargo.toml");
+    let mut text = fs::read_to_string(&cargo_path).context("读取 Cargo.toml 失败")?;
+    let mut changes = Vec::new();
+
+    if !has_lib_cdylib(&text) {
+        // 已有 [lib] 但缺 cdylib：不擅自改（可能是 rlib 专用），只报告。
+        if text.contains("[lib]") {
+            println!(
+                "  {} 已有 [lib] 但未含 cdylib，请手工把 cdylib 加入 crate-type",
+                style("!").yellow()
+            );
+        } else {
+            let block = format!(
+                "\n[lib]\nname = \"{lib_name}\"\ncrate-type = [\"cdylib\", \"rlib\"]\npath = \"src/lib.rs\"\n"
+            );
+            text.push_str(&block);
+            changes.push("[lib] cdylib");
+        }
+    }
+    if !text.contains("rgpui-android") {
+        let dep = format!(
+            "\n[target.'cfg(target_os = \"android\")'.dependencies]\nrgpui-android = {{ git = \"{}\", branch = \"{}\" }}\nandroid-activity = {{ version = \"0.6\", features = [\"native-activity\"] }}\nandroid_logger = \"0.15\"\nlog = \"0.4\"\n",
+            cfg.git(),
+            cfg.branch()
+        );
+        text.push_str(&dep);
+        changes.push("Android 目标依赖");
+    }
+
+    if changes.is_empty() {
+        println!("  {} Cargo.toml 无需改动", style("=").dim());
+    } else {
+        fs::write(&cargo_path, &text).context("写回 Cargo.toml 失败")?;
+        println!(
+            "  {} 已补齐 {}（请检查路径/features 是否符合项目实际）",
+            style("+").green(),
+            changes.join("、")
+        );
+    }
+    Ok(())
+}
+
 fn read_project_names(cargo_toml_path: &Path) -> Result<(String, String)> {
     let text = fs::read_to_string(cargo_toml_path)?;
     let value: toml::Value = toml::from_str(&text).context("解析 Cargo.toml 失败")?;
@@ -747,7 +922,63 @@ fn write_file_if_missing(path: &Path, content: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_rgpui_theme;
+    use super::{apply_rgpui_theme, copy_glue_java, has_lib_cdylib};
+    use crate::config::Config;
+
+    /// 启动页开关必须真正落到 framework 管理的 RgpuiSplash.java 里：
+    /// 关闭时 ENABLED=false，show() 直接跳过，去掉 800ms 强制停留。
+    #[test]
+    fn splash_token_replaced_in_glue_java() {
+        let dir = std::env::temp_dir().join(format!("rgpui-splash-test-{}", std::process::id()));
+        let java_base = dir.join("android/app/src/main/java");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        copy_glue_java(&dir, "demo", false, false, false).expect("copy glue");
+        let splash = std::fs::read_to_string(java_base.join("launcher/rgpui/RgpuiSplash.java"))
+            .expect("read splash java");
+        assert!(!splash.contains("__RGPUI_SPLASH_ENABLED__"), "占位符未替换");
+        assert!(splash.contains("ENABLED = false"), "应为false: {splash}");
+        assert!(splash.contains("if (!ENABLED)"), "show() 应跳过启动页");
+
+        // 开启时注入 true。
+        copy_glue_java(&dir, "demo", false, false, true).expect("copy glue on");
+        let splash_on = std::fs::read_to_string(java_base.join("launcher/rgpui/RgpuiSplash.java"))
+            .expect("read splash java on");
+        assert!(
+            splash_on.contains("ENABLED = true"),
+            "应为true: {splash_on}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_splash_defaults_on() {
+        assert!(Config::default().splash(), "未配置时默认显示启动页");
+    }
+
+    #[test]
+    fn config_debug_symbols_defaults_off() {
+        assert!(
+            !Config::default().debug_symbols(),
+            "debug 默认不生成 DWARF，避免 .so 膨胀与链接变慢"
+        );
+    }
+
+    /// 已有项目体检：只有 [[bin]] 没有 [lib] cdylib 必须被判为未就绪。
+    #[test]
+    fn lib_cdylib_detection() {
+        assert!(!has_lib_cdylib(
+            "[package]\nname=\"app\"\n[[bin]]\nname=\"app\""
+        ));
+        assert!(has_lib_cdylib(
+            "[lib]\nname=\"app\"\ncrate-type = [\"cdylib\", \"rlib\"]"
+        ));
+        // [lib] 段落之外的 cdylib 字样不应误判。
+        assert!(!has_lib_cdylib(
+            "[package]\nname=\"app\"\n# cdylib 注释\n[dependencies]\nx=\"1\""
+        ));
+    }
 
     #[test]
     fn theme_helper_replaces_existing_application_theme() {

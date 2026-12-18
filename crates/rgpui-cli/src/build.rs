@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use console::style;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -34,6 +35,11 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
         do_strip
     );
 
+    // 清理 jniLibs/<abi> 中上一次构建遗留的 .so。
+    // cargo ndk 只写出目标 lib，旧布局/旧 crate 名留下的 .so 会被 gradle 一起打进 APK
+    // （rumark 曾因此多打包 459MB）， Android NativeActivity 也只会加载目标 lib。
+    let jni_libs = jni_libs_dir();
+
     // Step 1: cargo ndk build
     println!("\n{} Step 1/3: cargo ndk build", style("▸").cyan());
     let mut ndk_args = vec![
@@ -43,12 +49,16 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
         "-P".to_string(),
         platform_api,
         "-o".to_string(),
-        "android/app/src/main/jniLibs".to_string(),
+        jni_libs.clone(),
         "build".to_string(),
     ];
     if release {
         ndk_args.push("--release".to_string());
     }
+    // Android NativeActivity 只加载 lib<name>.so（cdylib），不执行 bin target。
+    // 只构建 --lib：避开桌面 bin 的 `fn main` 与 rgpui-android ASLR 锚点 `main` 的重复符号冲突
+    // （已有 workspace 项目同时带 bin 与 lib 时必现），也省去无用链接。
+    ndk_args.push("--lib".to_string());
     ndk_args.push("-p".to_string());
     ndk_args.push(name);
     if let Some(features) = features {
@@ -56,17 +66,26 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
         ndk_args.push(features.to_string());
     }
 
-    let status = Command::new("cargo")
-        .args(&ndk_args)
+    let mut cmd = Command::new("cargo");
+    cmd.args(&ndk_args);
+    if !release && !cfg.debug_symbols() {
+        // debug 的 DWARF 最终会被 strip 掉；不生成能让 target 里的 .so 小一个数量级，
+        // 链接也明显更快。需要 ndk-gdb 时在 rgpui.toml 设 debug_symbols = true。
+        cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
+    }
+    let status = cmd
         .status()
         .context("cargo ndk 启动失败，请确认 cargo-ndk 已安装 (cargo install cargo-ndk)")?;
     if !status.success() {
         anyhow::bail!("cargo ndk build 失败");
     }
+    // cargo ndk 也可能顺带写入依赖的 .so（如 printpdf / rust-fontconfig），
+    // 清理必须放在 cargo ndk 之后、gradle 打包之前。
+    clean_stale_libs(&jni_libs, &abi, &format!("lib{lib_name}.so"));
 
     // Step 2: strip debug symbols
     println!("\n{} Step 2/3: strip debug symbols", style("▸").cyan());
-    let so_path = format!("android/app/src/main/jniLibs/{}/lib{}.so", abi, lib_name);
+    let so_path = format!("{}/{}/lib{}.so", jni_libs, abi, lib_name);
 
     if !do_strip {
         println!("  {} strip 已按配置关闭", style("→").dim());
@@ -118,12 +137,8 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
         anyhow::bail!("gradlew {} 失败", gradle_task);
     }
 
-    let apk_path = if release {
-        "android/app/build/outputs/apk/release/app-release.apk"
-    } else {
-        "android/app/build/outputs/apk/debug/app-debug.apk"
-    };
-    let apk_size = std::fs::metadata(apk_path)
+    let apk_path = crate::install::apk_path(release);
+    let apk_size = std::fs::metadata(&apk_path)
         .map(|m| format!("{:.1} MB", m.len() as f64 / 1_048_576.0))
         .unwrap_or_else(|_| "unknown".into());
 
@@ -135,6 +150,41 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
     );
 
     Ok(())
+}
+
+/// jniLibs 输出目录：项目把 Android 构建产物统一到 target 时（app/build.gradle.kts 引用
+/// `target/android/jniLibs`），cargo-ndk 也直接写入 target；旧项目仍沿用源码树目录。
+fn jni_libs_dir() -> String {
+    let gradle = fs::read_to_string("android/app/build.gradle.kts").unwrap_or_default();
+    if gradle.contains("target/android/jniLibs") {
+        "target/android/jniLibs".into()
+    } else {
+        "android/app/src/main/jniLibs".into()
+    }
+}
+
+/// 删除 jniLibs/<abi> 中除目标 lib 之外的 .so（仅限本 CLI 管理的构建输出目录）。
+fn clean_stale_libs(jni_libs: &str, abi: &str, target_lib: &str) {
+    let dir = Path::new(jni_libs).join(abi);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.extension().and_then(|e| e.to_str()) == Some("so") && name != target_lib {
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            match fs::remove_file(&path) {
+                Ok(()) => println!(
+                    "  {} 清理过期 .so: {} ({:.1} MB)",
+                    style("→").dim(),
+                    name,
+                    size as f64 / 1_048_576.0
+                ),
+                Err(err) => println!("  {} 无法清理 {}: {}", style("⚠").yellow(), name, err),
+            }
+        }
+    }
 }
 
 fn extract_crate_name(cargo_toml: &str) -> Option<String> {

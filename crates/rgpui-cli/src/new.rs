@@ -91,7 +91,14 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         &project_dir.join("android/gradle/wrapper/gradle-wrapper.properties"),
         GRADLE_WRAPPER_PROPERTIES,
     )?;
+    // gradle.properties 必不能少：缺 android.useAndroidX 时 AGP 8.x 会直接
+    // `checkDebugAarMetadata` 失败；JVM 参数也在这里统一给。
+    write_file(
+        &project_dir.join("android/gradle.properties"),
+        GRADLE_PROPERTIES,
+    )?;
     write_file(&project_dir.join("android/.gitignore"), ANDROID_GITIGNORE)?;
+    write_file(&project_dir.join(".gitignore"), PROJECT_GITIGNORE)?;
     write_file(
         &project_dir.join("android/keystore.properties.example"),
         KEYSTORE_PROPERTIES_EXAMPLE,
@@ -112,6 +119,8 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
             target_sdk: Some(cfg.target_sdk()),
             platform_api: Some(cfg.platform_api()),
             strip: Some(cfg.strip()),
+            splash: Some(cfg.splash()),
+            debug_symbols: Some(cfg.debug_symbols()),
         },
         scene: crate::config::SceneConfig {
             bin_path: cfg.scene_bin_path().map(str::to_owned),
@@ -149,7 +158,7 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         &project_dir.join("android/gradle/wrapper/gradle-wrapper.jar"),
     )?;
     // 框架胶水 Java（含输入法、通知、权限、选择器等）
-    crate::android::copy_glue_java(&project_dir, &lib_name, false, false)?;
+    crate::android::copy_glue_java(&project_dir, &lib_name, false, false, cfg.splash())?;
 
     // 防错校验
     validate_project(&project_dir, name, &lib_name, &package_id, cfg)?;
@@ -203,10 +212,7 @@ fn validate_project(
     // 1. lib_name 必须一致
     let cargo = fs::read_to_string(dir.join("Cargo.toml"))?;
     if !cargo.contains(&format!("name = \"{}\"", lib_name)) {
-        errors.push(format!(
-            "Cargo.toml [lib] name '{}' 与 lib_name '{}' 不匹配",
-            lib_name, lib_name
-        ));
+        errors.push(format!("Cargo.toml [lib] 缺少 name = \"{}\"", lib_name));
     }
 
     // 2. AndroidManifest lib_name 必须一致，且 Activity 必须是输入法子类
@@ -284,6 +290,9 @@ fn cargo_toml(name: &str, cfg: &Config) -> String {
     let git = cfg.git();
     let branch = cfg.branch();
     let edition = cfg.edition();
+    // Cargo 的 [lib] 目标名不能带连字符：`demo-app` 的 cdylib 必须是 libdemo_app.so，
+    // AndroidManifest 的 lib_name 与 RgpuiInputActivity 的 loadLibrary 都按这个口径。
+    let lib_name = name.replace('-', "_");
     format!(
         r#"[package]
 name = "{name}"
@@ -292,7 +301,7 @@ edition = "{edition}"
 publish = false
 
 [lib]
-name = "{name}"
+name = "{lib_name}"
 crate-type = ["cdylib", "staticlib", "rlib"]
 path = "src/lib.rs"
 
@@ -412,6 +421,13 @@ pub(crate) fn root_build_gradle() -> String {
     r#"plugins {
     id("com.android.application") version "8.5.2" apply false
 }
+
+// 构建产物统一放到仓库根 target/android（与 Rust 的 target/ 合并管理，cargo clean 可一并清理）：
+// 根工程 → target/android/root，app → target/android/app（APK 在 app/outputs/apk/...）。
+allprojects {
+    val moduleDir = if (path == ":") "root" else name
+    layout.buildDirectory.set(rootDir.resolve("../target/android/$moduleDir"))
+}
 "#
     .to_string()
 }
@@ -420,6 +436,13 @@ pub(crate) fn settings_gradle(name: &str) -> String {
     format!(
         r#"pluginManagement {{
     repositories {{
+        // 国内镜像优先（可在 gradle.properties 设 rgpui.cnMirror=false 关闭），
+        // 依赖下载慢多为访问 google()/mavenCentral() 太慢；镜像缺失的依赖会自动回退官方源。
+        if (providers.gradleProperty("rgpui.cnMirror").orNull != "false") {{
+            maven {{ url = uri("https://maven.aliyun.com/repository/google") }}
+            maven {{ url = uri("https://maven.aliyun.com/repository/gradle-plugin") }}
+            maven {{ url = uri("https://maven.aliyun.com/repository/public") }}
+        }}
         google()
         mavenCentral()
         gradlePluginPortal()
@@ -427,7 +450,12 @@ pub(crate) fn settings_gradle(name: &str) -> String {
 }}
 
 dependencyResolutionManagement {{
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
     repositories {{
+        if (providers.gradleProperty("rgpui.cnMirror").orNull != "false") {{
+            maven {{ url = uri("https://maven.aliyun.com/repository/google") }}
+            maven {{ url = uri("https://maven.aliyun.com/repository/public") }}
+        }}
         google()
         mavenCentral()
     }}
@@ -508,7 +536,8 @@ android {{
 
     sourceSets {{
         getByName("main") {{
-            jniLibs.srcDirs("src/main/jniLibs")
+            // cargo-ndk 输出的 .so 也统一放在仓库根 target/android 下。
+            jniLibs.srcDirs("../../target/android/jniLibs")
         }}
     }}
 }}
@@ -661,6 +690,19 @@ pub(crate) const IC_LAUNCHER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"
 
 pub(crate) const IC_LAUNCHER_ROUND_XML: &str = IC_LAUNCHER_XML;
 
+/// Gradle 全局属性：useAndroidX 是 AGP 8.x 硬性要求（缺失则 checkDebugAarMetadata 失败），
+/// JVM 堆给足避免大工程 dex/LTO 阶段 OOM。依赖下载源由 settings.gradle.kts 的镜像处理。
+pub(crate) const GRADLE_PROPERTIES: &str = r#"# 由 rgpui CLI 生成
+# AGP 8.x 强制要求：胶水 Java 依赖 androidx.core/fragment/biometric/media。
+android.useAndroidX=true
+android.enableJetifier=true
+# 大工程 dex / 资源合并较吃内存，默认 2G。
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+org.gradle.parallel=true
+# 项目级 Gradle 缓存也统一放到仓库根 target/android，避免 android/.gradle 残留。
+org.gradle.projectcachedir=../target/android/.gradle
+"#;
+
 pub(crate) const GRADLE_WRAPPER_PROPERTIES: &str = r#"distributionBase=GRADLE_USER_HOME
 distributionPath=wrapper/dists
 distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
@@ -670,13 +712,18 @@ zipStoreBase=GRADLE_USER_HOME
 zipStorePath=wrapper/dists
 "#;
 
-pub(crate) const ANDROID_GITIGNORE: &str = r#"app/src/main/jniLibs/
+pub(crate) const ANDROID_GITIGNORE: &str = r#"# 构建产物统一在仓库根 target/（由根 .gitignore 忽略）；以下为旧布局兼容项。
+app/src/main/jniLibs/
 *.keystore
 keystore.properties
 local.properties
 .gradle/
 build/
 app/build/
+"#;
+
+/// 新项目根目录 .gitignore：构建产物全部落在仓库根 target/。
+pub(crate) const PROJECT_GITIGNORE: &str = r#"/target/
 "#;
 
 pub(crate) const KEYSTORE_PROPERTIES_EXAMPLE: &str = r#"storeFile=your-keystore.jks
@@ -720,8 +767,61 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{FILE_PATHS_XML, STYLES_XML, android_manifest, app_build_gradle, cargo_toml};
+    use super::{
+        FILE_PATHS_XML, GRADLE_PROPERTIES, PROJECT_GITIGNORE, STYLES_XML, android_manifest,
+        app_build_gradle, cargo_toml, root_build_gradle, settings_gradle,
+    };
     use crate::config::Config;
+
+    /// Android 构建产物统一到仓库根 target/android，与 Rust 的 target/ 合并管理。
+    #[test]
+    fn generated_gradle_builds_into_target() {
+        let root = root_build_gradle();
+        assert!(
+            root.contains("layout.buildDirectory.set") && root.contains("../target/android/"),
+            "根 build.gradle.kts 应把 Gradle 构建目录重定向到 target/android"
+        );
+        assert!(
+            GRADLE_PROPERTIES.contains("org.gradle.projectcachedir=../target/android/.gradle"),
+            "项目级 Gradle 缓存也应放到 target/android"
+        );
+        let app = app_build_gradle("com.example.demo", "Demo", &Config::default());
+        assert!(
+            app.contains("target/android/jniLibs"),
+            "cargo-ndk 产出的 .so 应指向 target/android/jniLibs"
+        );
+        assert!(
+            PROJECT_GITIGNORE.contains("/target/"),
+            "新项目根 .gitignore 应忽略 target/"
+        );
+    }
+
+    /// AGP 8.x 缺 android.useAndroidX 会 checkDebugAarMetadata 失败，模板必须自带。
+    #[test]
+    fn generated_gradle_properties_enables_androidx() {
+        assert!(
+            GRADLE_PROPERTIES.contains("android.useAndroidX=true"),
+            "gradle.properties 必须启用 AndroidX"
+        );
+        assert!(
+            GRADLE_PROPERTIES.contains("org.gradle.jvmargs"),
+            "应给出 JVM 堆参数避免大工程 OOM"
+        );
+    }
+
+    /// settings.gradle.kts 默认走国内镜像加速依赖下载，且可关闭。
+    #[test]
+    fn generated_settings_include_mirrors_with_switch() {
+        let settings = settings_gradle("demo");
+        assert!(
+            settings.contains("maven.aliyun.com"),
+            "应内置国内镜像源加速依赖下载"
+        );
+        assert!(
+            settings.contains("rgpui.cnMirror") && settings.contains("google()"),
+            "镜像应可关闭且保留官方源兜底"
+        );
+    }
 
     #[test]
     fn generated_manifest_does_not_depend_on_ios_placeholder() {
@@ -753,6 +853,17 @@ mod tests {
             STYLES_XML.contains("android:windowBackground"),
             "启动主题必须设 windowBackground，避免冷启动黑屏"
         );
+    }
+
+    /// 带连字符的包名：Cargo [lib] 目标名必须转成下划线，与 Android lib_name 对齐。
+    #[test]
+    fn generated_cargo_lib_name_normalizes_hyphens() {
+        let manifest = cargo_toml("demo-app", &Config::default());
+        assert!(
+            manifest.contains("[lib]\nname = \"demo_app\""),
+            "带连字符的包名应生成下划线 lib name"
+        );
+        assert!(manifest.contains("name = \"demo-app\""));
     }
 
     /// 图片选择/相机与系统分享依赖的组件、权限、FileProvider 路径必须随模板生成，

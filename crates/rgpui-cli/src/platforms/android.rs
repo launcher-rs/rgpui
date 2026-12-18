@@ -126,9 +126,17 @@ impl Platform for Android {
                         .long("force")
                         .help("覆盖框架管理文件")
                         .action(clap::ArgAction::SetTrue),
+                )
+                .arg(no_splash_arg())
+                .arg(
+                    Arg::new("fix-cargo")
+                        .long("fix-cargo")
+                        .help("已有代码项目：补齐 [lib] cdylib 与 Android 目标依赖")
+                        .action(clap::ArgAction::SetTrue),
                 ),
             Command::new("sync")
                 .about("同步框架胶水 Java 文件")
+                .arg(no_splash_arg())
                 .arg(
                     Arg::new("dry-run")
                         .long("dry-run")
@@ -152,6 +160,15 @@ impl Platform for Android {
 
     fn handle_extra(&self, name: &str, matches: &ArgMatches) -> Result<()> {
         let (cfg, _) = crate::config::load(std::path::Path::new("."))?;
+        // 启动页开关：配置是基线，--no-splash 进一步强制关闭。
+        // 只有 init/sync 定义了该 flag，其他子命令用 try_get_one 避免 panic。
+        let no_splash = matches
+            .try_get_one::<bool>("no-splash")
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or(false);
+        let splash = cfg.splash() && !no_splash;
         match name {
             "dev" => {
                 let default_abi = cfg.primary_abi();
@@ -203,15 +220,30 @@ impl Platform for Android {
                 }
                 crate::install::run(release)
             }
-            "init" => crate::android::init(&cfg, matches.get_flag("force")),
+            "init" => crate::android::init(
+                &cfg,
+                matches.get_flag("force"),
+                splash,
+                matches.get_flag("fix-cargo"),
+            ),
             "sync" => crate::android::sync(
                 matches.get_flag("dry-run"),
                 matches.get_flag("migrate-package"),
                 matches.get_flag("fix-manifest"),
+                splash,
             ),
             other => anyhow::bail!("android 不认识子命令 {other}"),
         }
     }
+}
+
+/// `--no-splash`：关闭冷启动页（图标/文字 PopupWindow）。默认沿用 rgpui.toml 的
+/// `[android] splash`（未配置则开启）。白色 windowBackground 始终保留以防黑屏。
+fn no_splash_arg() -> Arg {
+    Arg::new("no-splash")
+        .long("no-splash")
+        .help("关闭冷启动页（启动更快；仍保留白色窗口底色防黑屏）")
+        .action(clap::ArgAction::SetTrue)
 }
 
 /// `android run` 的完整流程（可注入步骤便于测试）：先按 opts 构建，再安装启动。
@@ -245,6 +277,21 @@ mod tests {
     use super::*;
     use crate::platform::TuiOpts;
     use std::cell::RefCell;
+
+    /// `--no-splash` 必须挂在 init 与 sync 上，让冷启动页可关闭。
+    #[test]
+    fn init_and_sync_expose_no_splash_flag() {
+        let android = Android;
+        for cmd in android.extra_commands() {
+            let id = cmd.get_name();
+            if id == "init" || id == "sync" {
+                assert!(
+                    cmd.get_arguments().any(|a| a.get_id() == "no-splash"),
+                    "{id} 缺少 --no-splash"
+                );
+            }
+        }
+    }
 
     /// `run` 必须先按同一个 opts（含 release/features）构建，再安装启动。
     #[test]

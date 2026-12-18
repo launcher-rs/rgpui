@@ -21,12 +21,25 @@ pub fn run(release: bool) -> Result<()> {
 }
 
 /// 根据 release 标志推导 APK 输出路径。
+///
+/// 优先使用仓库根 `target/android/app/...`（项目把 Gradle 构建目录统一到 target 时），
+/// 否则回退到 Gradle 默认的 `android/app/build/...`。
 pub fn apk_path(release: bool) -> String {
-    if release {
-        "android/app/build/outputs/apk/release/app-release.apk".into()
-    } else {
-        "android/app/build/outputs/apk/debug/app-debug.apk".into()
-    }
+    let candidates = apk_candidates(release);
+    candidates
+        .iter()
+        .find(|path| std::path::Path::new(path).exists())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone())
+}
+
+/// APK 候选路径：统一布局优先，旧布局兜底。
+fn apk_candidates(release: bool) -> [String; 2] {
+    let build_type = if release { "release" } else { "debug" };
+    [
+        format!("target/android/app/outputs/apk/{build_type}/app-{build_type}.apk"),
+        format!("android/app/build/outputs/apk/{build_type}/app-{build_type}.apk"),
+    ]
 }
 
 /// 从 `android/app/build.gradle.kts` 读取真实包名（applicationId + 调试后缀）。
@@ -124,5 +137,28 @@ mod tests {
             Some(".debug")
         );
         assert_eq!(extract_gradle_string(gradle, "nonexistent"), None);
+    }
+
+    /// 统一到 target/android 的布局优先，旧 android/app/build 布局兜底。
+    #[test]
+    fn apk_candidates_prefer_target_layout() {
+        let debug = apk_candidates(false);
+        assert_eq!(
+            debug[0],
+            "target/android/app/outputs/apk/debug/app-debug.apk"
+        );
+        assert_eq!(
+            debug[1],
+            "android/app/build/outputs/apk/debug/app-debug.apk"
+        );
+        let release = apk_candidates(true);
+        assert_eq!(
+            release[0],
+            "target/android/app/outputs/apk/release/app-release.apk"
+        );
+        assert_eq!(
+            release[1],
+            "android/app/build/outputs/apk/release/app-release.apk"
+        );
     }
 }

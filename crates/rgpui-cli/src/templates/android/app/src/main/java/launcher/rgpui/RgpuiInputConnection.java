@@ -40,6 +40,30 @@ public class RgpuiInputConnection extends BaseInputConnection {
         return Math.max(0, Math.min(value, length));
     }
 
+    /**
+     * 光标位于块首（偏移 0）时的退格哨兵。
+     *
+     * <p>原生 {@code deleteSurroundingText} 在选区为 0..0 时算出的删除范围为空，
+     * Rust 侧输入处理器收不到任何回调，块首降级/合并、空块删除等块级退格语义
+     * 会被吞掉。这里改发 ASCII 退格控制字符，由 Rust 侧
+     * {@code Block::replace_text_in_range} 转交块级退格处理。
+     */
+    private static final String BLOCK_START_BACKSPACE = "\u0008";
+
+    /**
+     * 光标在块首且不在组合态时，把退格转发成哨兵字符；返回是否已接管。
+     */
+    private static boolean forwardBlockStartBackspace() {
+        // 未组合态时 native 快照推来的 marked 可能是 0..0（而非 -1），
+        // 因此以「marked 区间为空」判断不在组合态，避免块首退格永远不触发。
+        boolean notComposing = sMarkedStart < 0 || sMarkedEnd <= sMarkedStart;
+        if (sSelectionStart == 0 && sSelectionEnd == 0 && notComposing) {
+            nativeCommitText(BLOCK_START_BACKSPACE);
+            return true;
+        }
+        return false;
+    }
+
     @Override
     public boolean commitText(CharSequence text, int newCursorPosition) {
         nativeCommitText(text.toString());
@@ -60,6 +84,10 @@ public class RgpuiInputConnection extends BaseInputConnection {
 
     @Override
     public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+        // 块首退格：原生路径删除范围为空，改发哨兵交给块级退格处理。
+        if (beforeLength > 0 && afterLength == 0 && forwardBlockStartBackspace()) {
+            return true;
+        }
         nativeDeleteSurroundingText(beforeLength, afterLength);
         return true;
     }
@@ -68,9 +96,12 @@ public class RgpuiInputConnection extends BaseInputConnection {
     public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
         // core 按 UTF-16 单元处理删除；这里先把 code point 数换算成 UTF-16 数，
         // 否则删 emoji 等增补字符时会少删一半代理对。
-        nativeDeleteSurroundingText(
-                utf16Before(sSelectionStart, beforeLength),
-                utf16After(sSelectionEnd, afterLength));
+        int before = utf16Before(sSelectionStart, beforeLength);
+        int after = utf16After(sSelectionEnd, afterLength);
+        if (before > 0 && after == 0 && forwardBlockStartBackspace()) {
+            return true;
+        }
+        nativeDeleteSurroundingText(before, after);
         return true;
     }
 
@@ -107,6 +138,13 @@ public class RgpuiInputConnection extends BaseInputConnection {
 
     @Override
     public boolean sendKeyEvent(KeyEvent event) {
+        // 部分输入法把退格/回车走 sendKeyEvent：块首退格同样转成哨兵，
+        // 否则 native 侧会按删除范围为空静默丢弃。
+        if (event.getKeyCode() == KeyEvent.KEYCODE_DEL
+                && event.getAction() == KeyEvent.ACTION_DOWN
+                && forwardBlockStartBackspace()) {
+            return true;
+        }
         nativeSendKeyEvent(event.getKeyCode(), event.getAction());
         return true;
     }

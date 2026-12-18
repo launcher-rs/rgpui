@@ -27,6 +27,8 @@ import android.widget.TextView;
  */
 public final class RgpuiSplash {
     private static final String TAG = "RgpuiSplash";
+    /** 由 rgpui.toml 的 [android] splash 注入；false 时 show() 直接跳过，启动更快。 */
+    private static final boolean ENABLED = __RGPUI_SPLASH_ENABLED__;
     private static final long POLL_MS = 50L;
     private static final long MIN_SHOW_MS = 800L;
 
@@ -36,8 +38,11 @@ public final class RgpuiSplash {
 
     private RgpuiSplash() {}
 
-    /** 显示启动页；可重复调用，先撤旧页再显示新页。 */
+    /** 显示启动页；splash 关闭时为空操作，首帧直接呈现。 */
     public static void show(Activity activity) {
+        if (!ENABLED) {
+            return;
+        }
         hide();
         try {
             nativeSplashShown();

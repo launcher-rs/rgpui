@@ -56,6 +56,17 @@ pub struct AndroidConfig {
     pub platform_api: Option<u32>,
     /// 是否在打包前 strip .so（减小 APK 体积）。
     pub strip: Option<bool>,
+    /// 是否显示冷启动页（图标/文字 PopupWindow，最短展示 800ms）。
+    ///
+    /// 关闭后首帧直接呈现、启动更快（对齐 Flutter 原版无启动页的体验）。
+    /// 注意：白色 windowBackground 始终保留，它只是冷启动期间的窗口底色，
+    /// 用于避免黑屏，与「启动页面」不是一回事，不受此项控制。
+    pub splash: Option<bool>,
+    /// debug 构建是否生成 DWARF 调试符号。
+    ///
+    /// 默认关闭：Android NativeActivity 的 .so 最终会被 strip，保留调试信息只会让
+    /// target 目录膨胀数倍且拖慢链接；需要 ndk-gdb 调试时可设为 true。
+    pub debug_symbols: Option<bool>,
 }
 
 /// `[scene]` 段：`rgpui scene` 把参数转发给「应用自己的 scene bin」。
@@ -139,6 +150,17 @@ impl Config {
         self.android.strip.unwrap_or(true)
     }
 
+    /// 是否显示冷启动页（图标/文字 PopupWindow）。默认开启，保持既有体验。
+    /// 关闭后首帧直接呈现、启动更快；白色 windowBackground 仍保留以防黑屏。
+    pub fn splash(&self) -> bool {
+        self.android.splash.unwrap_or(true)
+    }
+
+    /// debug 构建是否保留 DWARF 调试符号（默认关闭，显著减小 .so 与链接耗时）。
+    pub fn debug_symbols(&self) -> bool {
+        self.android.debug_symbols.unwrap_or(false)
+    }
+
     /// 场景工具可执行文件（命令行 --exe > 项目配置 > 全局配置）。
     pub fn scene_bin_path(&self) -> Option<&str> {
         self.scene.bin_path.as_deref()
@@ -157,7 +179,7 @@ impl Config {
     /// 展示生效配置（`config show` 子命令）。
     pub fn print_effective(&self, sources: &[(&'static str, bool)]) {
         println!("{}", style("生效配置：").bold().cyan());
-        let rows: [(&str, String); 17] = [
+        let rows: [(&str, String); 19] = [
             ("project.git", self.git().to_string()),
             ("project.branch", self.branch().to_string()),
             ("project.package_prefix", self.package_prefix().to_string()),
@@ -168,6 +190,8 @@ impl Config {
             ("android.target_sdk", self.target_sdk().to_string()),
             ("android.platform_api", self.platform_api().to_string()),
             ("android.strip", self.strip().to_string()),
+            ("android.splash", self.splash().to_string()),
+            ("android.debug_symbols", self.debug_symbols().to_string()),
             (
                 "scene.bin_path",
                 self.scene_bin_path()
@@ -229,6 +253,8 @@ impl Config {
         merge_opt!(self.android.target_sdk, other.android.target_sdk);
         merge_opt!(self.android.platform_api, other.android.platform_api);
         merge_opt!(self.android.strip, other.android.strip);
+        merge_opt!(self.android.splash, other.android.splash);
+        merge_opt!(self.android.debug_symbols, other.android.debug_symbols);
         merge_opt!(self.scene.bin_path, other.scene.bin_path);
         merge_opt!(self.scene.package, other.scene.package);
         merge_opt!(self.scene.bin, other.scene.bin);
@@ -303,6 +329,11 @@ target_sdk = 34
 platform_api = 31
 # 打包前 strip .so（显著减小 APK 体积）
 strip = true
+# 冷启动页（图标/文字 + 最短 800ms）；设为 false 则首帧直接呈现、启动更快。
+# 白色 windowBackground 始终保留以避免冷启动黑屏，与本项无关。
+splash = true
+# debug 构建是否生成 DWARF 调试符号（默认 false：.so 最终会被 strip，保留只会拖慢链接并膨胀 target）
+debug_symbols = false
 
 [scene]
 # `rgpui scene` 转发到的场景工具。不填 bin_path 时用 cargo run：
