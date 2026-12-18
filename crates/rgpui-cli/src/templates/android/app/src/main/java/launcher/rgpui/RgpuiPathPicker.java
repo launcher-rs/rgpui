@@ -74,6 +74,38 @@ public final class RgpuiPathPicker extends Activity {
         return result[0];
     }
 
+    /** 查询 SAF 文档的真实显示名（用户在系统另存框里输入的名字）。 */
+    public static String displayName(Activity activity, String uriString) {
+        try {
+            Uri uri = Uri.parse(uriString);
+            Cursor cursor = activity.getContentResolver().query(
+                    uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (cursor != null) {
+                try {
+                    int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (index >= 0 && cursor.moveToFirst()) {
+                        String name = cursor.getString(index);
+                        if (name != null && !name.isEmpty()) return name;
+                    }
+                } finally {
+                    cursor.close();
+                }
+            }
+        } catch (Exception ignored) {
+            // provider 不支持 DISPLAY_NAME 时从 URI 末段兜底。
+        }
+        String last = Uri.parse(uriString).getLastPathSegment();
+        if (last == null || last.isEmpty()) return null;
+        try {
+            String decoded = java.net.URLDecoder.decode(last, "UTF-8");
+            int cut = Math.max(decoded.lastIndexOf(':'), decoded.lastIndexOf('/'));
+            String name = decoded.substring(cut + 1);
+            return name.isEmpty() ? null : name;
+        } catch (Exception ignored) {
+            return last;
+        }
+    }
+
     private static String[] open(Activity activity, boolean multiple, boolean directory, boolean create, String suggestedName, String mimeType) throws Exception {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             throw new IllegalStateException("File prompts must run on a worker thread");

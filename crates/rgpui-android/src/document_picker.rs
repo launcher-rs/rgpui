@@ -149,6 +149,8 @@ fn create_save_target(
             let temp_path = create_temp_export_path(&safe)?;
             let commit_uri = uri.clone();
             let commit_path = temp_path.clone();
+            // 用户在系统另存框里改过的名字才是文档真实文件名；拿不到时回退建议名。
+            let display_name = query_display_name(&uri).unwrap_or_else(|| safe.clone());
             Ok(Some(
                 rgpui::SavePath::with_commit(temp_path, move || {
                     write_uri(&commit_uri, &commit_path).map_err(anyhow::Error::msg)?;
@@ -156,7 +158,8 @@ fn create_save_target(
                     Ok(())
                 })
                 // 把 SAF URI 带回调用方：保存成功后记住该位置，后续保存直接写回。
-                .with_target(uri),
+                .with_target(uri)
+                .with_display_name(display_name),
             ))
         }
         Ok(None) => Ok(None),
@@ -166,6 +169,37 @@ fn create_save_target(
                 .map(|path| Some(rgpui::SavePath::local(path)))
         }
     }
+}
+
+/// 通过 ContentResolver 查询 SAF 文档显示名；provider 不支持时由 Java 侧从 URI 兜底。
+#[cfg(target_os = "android")]
+fn query_display_name(uri: &str) -> Option<String> {
+    use jni::objects::JValue;
+
+    super::bridge::with_env(|env| {
+        let activity = super::bridge::activity(env)?;
+        let class = super::bridge::find_app_class(env, "launcher.rgpui.RgpuiPathPicker")?;
+        let uri_j = env.new_string(uri).map_err(|e| e.to_string())?;
+        let result = env
+            .call_static_method(
+                &class,
+                jni::jni_str!("displayName"),
+                jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(&activity), JValue::Object(&uri_j)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| {
+                env.exception_describe();
+                env.exception_clear();
+                e.to_string()
+            })?;
+        if result.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(super::bridge::get_string(env, &result)))
+    })
+    .ok()
+    .flatten()
 }
 
 #[cfg(target_os = "android")]

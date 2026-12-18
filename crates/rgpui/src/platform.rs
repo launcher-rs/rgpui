@@ -2933,6 +2933,8 @@ pub struct SavePath {
     path: PathBuf,
     commit: Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>>,
     target: Option<String>,
+    /// 平台目标最终采用的显示名（例如 Android SAF 另存框里用户改过的文件名）。
+    display_name: Option<String>,
 }
 
 impl SavePath {
@@ -2942,6 +2944,7 @@ impl SavePath {
             path,
             commit: None,
             target: None,
+            display_name: None,
         }
     }
 
@@ -2954,6 +2957,7 @@ impl SavePath {
             path,
             commit: Some(Box::new(commit)),
             target: None,
+            display_name: None,
         }
     }
 
@@ -2967,6 +2971,17 @@ impl SavePath {
     /// 平台目标标识：SAF 保存目标为 `content://` URI，普通路径目标为 `None`。
     pub fn target(&self) -> Option<&str> {
         self.target.as_deref()
+    }
+
+    /// 记录平台目标最终使用的显示名（用户可能在系统另存框里改掉了建议名）。
+    pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
+        self.display_name = Some(name.into());
+        self
+    }
+
+    /// 平台目标的显示名；未记录时调用方应回退到 `path()` 的文件名。
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
     }
 
     /// 调用方应写入的路径。
@@ -3005,6 +3020,7 @@ impl std::fmt::Debug for SavePath {
             .field("path", &self.path)
             .field("needs_commit", &self.commit.is_some())
             .field("target", &self.target)
+            .field("display_name", &self.display_name)
             .finish()
     }
 }
