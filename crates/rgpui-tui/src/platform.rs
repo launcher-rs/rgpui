@@ -343,6 +343,14 @@ fn write_input_disable_commands(
     )?;
     if alternate {
         crossterm::queue!(out, crossterm::terminal::LeaveAlternateScreen)?;
+    } else {
+        // 主屏模式退出时清掉整屏 TUI 并回到左上角：否则应用结束后画面残留在
+        // 终端里，shell 提示符会直接叠在最后一帧上（备用屏由 Leave 自动恢复原屏）。
+        crossterm::queue!(
+            out,
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+            crossterm::cursor::MoveTo(0, 0)
+        )?;
     }
     Ok(())
 }
@@ -1257,6 +1265,9 @@ mod tests {
             let show = disabled.find("\x1b[?25h").unwrap();
             let focus_off = disabled.find("\x1b[?1004l").unwrap();
             assert!(show < focus_off);
+            // 主屏退出必须清屏并把光标移回左上角，避免残影与 shell 提示符重叠。
+            assert!(disabled.contains("\x1b[2J"), "主屏退出必须清屏");
+            assert!(disabled.contains("\x1b[1;1H"), "主屏退出必须光标归位");
         }
     }
 
@@ -1402,6 +1413,11 @@ mod tests {
         {
             assert!(String::from_utf8_lossy(&enabled).contains("\x1b[?1049h"));
             assert!(String::from_utf8_lossy(&disabled).contains("\x1b[?1049l"));
+            // 备用屏离开时会恢复原主屏，不能再清屏。
+            assert!(
+                !String::from_utf8_lossy(&disabled).contains("\x1b[2J"),
+                "备用屏退出不应清掉恢复后的主屏"
+            );
         }
     }
 
