@@ -1,6 +1,6 @@
 # rgpui CLI 使用指南
 
-> 面向使用者与 CI：`rgpui-cli` 是 rgpui 的独立开发工具，负责环境体检、项目生成、桌面/Android 构建运行、
+> 面向使用者与 CI：`rgpui-cli` 是 rgpui 的独立开发工具，负责环境体检、项目生成、桌面/Web-WASM/Android 构建运行、
 > 终端（TUI）示例运行、热更新补丁服务和「无头场景自检」入口。源码在 [`crates/rgpui-cli/`](../crates/rgpui-cli/)。
 >
 > 相关文档：Android 细节见 [`docs/mobile/cli-guide.md`](mobile/cli-guide.md)；热更新实现蓝图见
@@ -45,11 +45,12 @@ rgpui
 ├── config show | init               查看生效配置 / 生成默认 rgpui.toml
 ├── dev <子命令>                     桌面热更新与底层诊断（见 §5）
 ├── scene [选项] [--] [参数...]       无头场景自检入口（转发给应用的 scene bin）
-└── <platform>                       android | ios | windows | linux | macos | tui
+└── <platform>                       android | ios | windows | linux | macos | web | tui
     ├── doctor                       检查该平台环境（省略子命令时默认执行 doctor）
     ├── build [通用参数]             构建
     ├── run [通用参数]               构建并运行
     ├── android 额外提供 dev / install / init / sync
+    ├── web 走 trunk，产物在 dist/；run 先 build 再 trunk serve
     └── tui 额外提供 examples / example / mode，run 支持 TUI 输出开关
 ```
 
@@ -57,7 +58,8 @@ rgpui
 
 | 参数 | 含义 |
 |------|------|
-| `--release` | release 模式（桌面透传 `cargo build --release`；Android 走 `assembleRelease`） |
+| `--release` | release 模式（桌面透传 `cargo build --release`；Android 走 `assembleRelease`；Web 透传 `trunk build --release`） |
+| `--profile <NAME>` | 任意 Cargo profile 名（桌面透传 `cargo build --profile`；Android 透传 `cargo ndk --profile`；Web 透传 `trunk build --cargo-profile`）。优先于 `--release` 与 `[android] profile` |
 | `--target <T>` | 桌面为目标 triple；Android 解释为 ABI（覆盖 `rgpui.toml` 的 `android.abis`） |
 | `--bin <BIN>` | 指定二进制名（桌面多 bin 时用；Android 当前忽略） |
 | `--no-strip` | Android 跳过 `llvm-strip`；其它平台忽略 |
@@ -113,6 +115,22 @@ rgpui android init --no-splash
 `--fix-cargo` 会保守追加缺失的 `[lib]` 与 Android 目标依赖（不覆盖已有内容）；`android_main`
 需按 docs/mobile/android-guide.md §10 的示例手工接入。`rgpui new` 生成的工程已含入口，无需此步。
 
+### Web / WASM
+
+```bash
+rgpui web doctor                    # wasm target / trunk / index.html / lib-bin 同名检查
+rgpui web build --release           # trunk build --release，产物在 dist/
+rgpui web build --profile size      # 任意自定义 Cargo profile（trunk --cargo-profile）
+rgpui web run                       # 先 build，再 trunk serve 本地预览
+```
+
+`rgpui new` 生成的项目已自带 `index.html` / `trunk.toml` 与 wasm 入口，可直接跑上面的命令。
+已有工程根目录需有 `index.html` 且包含 `<link data-trunk rel="rust" ... />`；构建由 trunk 驱动，
+CLI 不直接调 `cargo build`。若 `[package].name` 与 `[lib].name`（或 bin 名）相同，trunk 会报
+`found more than one target artifact`；`rgpui web doctor` 会提前提示，把 `[lib].name` 改成
+`<包名>_lib` 即可（`rgpui new` 生成的工程默认已这样命名）。桌面入口按 `[lib].name` 引用 crate，
+不能写带连字符的 package 名。
+
 ### 终端（TUI）后端
 
 ```bash
@@ -157,6 +175,7 @@ rgpui android doctor                # 等价写法
 | `linux` | Rust target `x86_64-unknown-linux-gnu`、`cc`、`pkg-config`、系统库 `fontconfig`、`xkbcommon` |
 | `macos` | Rust target `aarch64-apple-darwin`、Xcode Command Line Tools、`clang` |
 | `ios` | Rust target `aarch64-apple-ios`、`xcodebuild`（仅检查，构建/运行未接入） |
+| `web` | Rust target `wasm32-unknown-unknown`、`trunk`、`index.html` 的 `data-trunk rel="rust"` 声明、`[lib].name` 与 bin 名冲突检测 |
 | `tui` | stdout 是否为交互式 TTY、`TERM` / `TERM_PROGRAM` / `WT_SESSION`、按 `RGPUI_TUI_MODE` 与终端环境探测的输出模式、`RGPUI_TUI_CELL` 格式、`RGPUI_TUI_FONT` 文件是否存在 |
 
 注意：
@@ -176,8 +195,10 @@ rgpui new my_app --package-prefix com.mycompany. --branch main
 - `<name>` 只允许小写字母、数字、`_`、`-`；目标目录已存在则拒绝覆盖。
 - `--package-prefix` 覆盖 `applicationId` 前缀（默认 `com.example.`）；`--branch` 覆盖依赖的 rgpui git 分支
   （默认值见 `config.rs`，当前为 `feat/1.9.0`）。
-- 生成 `Cargo.toml`、`src/lib.rs`（共享 UI + `android_main` 入口）、`src/main.rs`（桌面入口）、
-  完整 `android/` 宿主（Gradle、Manifest、资源、`gradlew`、框架胶水 Java）以及 `rgpui.toml`（固化本次生效配置）。
+- 生成 `Cargo.toml`、`src/lib.rs`（共享 UI + `android_main` 入口）、`src/main.rs`（桌面 / Web 入口）、
+  `index.html` + `trunk.toml`（Web/WASM 入口）、完整 `android/` 宿主（Gradle、Manifest、资源、
+  `gradlew`、框架胶水 Java）以及 `rgpui.toml`（固化本次生效配置）。
+  `[lib].name` 默认为 `<包名>_lib`，桌面 / Web 入口按该 crate 名引用，避免 trunk 同名 artifact 冲突。
 - 生成后会做不变量校验：`lib_name` 与 Manifest 一致、`namespace == applicationId`、`minSdk >= 26`、
   `abiFilters` 含主 ABI、使用 `RgpuiInputActivity` 等；校验失败会列出问题并报错。
 
@@ -213,6 +234,7 @@ compile_sdk = 34       # gradle compileSdk
 target_sdk = 34        # gradle targetSdk
 platform_api = 31      # cargo-ndk 的 -P 参数
 strip = true           # 打包前 llvm-strip --strip-debug
+# profile = "size"     # cargo 构建档位名（任意自定义 profile）；CLI --profile 优先
 
 [scene]
 # bin_path 优先，填了就直接执行该可执行文件；否则用 cargo run -p <package> --bin <bin>
@@ -364,7 +386,26 @@ accesskit `Delegate` 加载失败会 `unwrap()` panic）。`panic=abort` 会让 
 `rgpui ios doctor` 可检查 `aarch64-apple-ios` target 与 `xcodebuild`；`rgpui ios build` / `rgpui ios run`
 当前直接报错「尚未接入 CLI」（结构预留，见 `docs/mobile/ios-guide.md`）。
 
-### 4.4 TUI：`tui`
+### 4.4 Web/WASM：`web`
+
+```bash
+rgpui web doctor
+rgpui web build [--release] [--profile <NAME>] [--features <feat>]
+rgpui web run   [--release] [--profile <NAME>] [--features <feat>]
+```
+
+- **`doctor`**：检查 `wasm32-unknown-unknown` target、`trunk`、`index.html` 中的
+  `<link data-trunk rel="rust" ... />`，以及 `[lib].name` 与 bin 名是否相同；同名会让 trunk
+  报「found more than one target artifact」，需把 lib 名改成与 bin 不同的名字。
+- **`build`**：`trunk build [--release | --cargo-profile <NAME>] [--features <feat>]`，产物在 `dist/`。
+  `--profile` 与 `--release` 互斥，前者优先（与 Android / 桌面一致）。
+- **`run`**：先执行 `build`，再 `trunk serve` 启动本地预览（阻塞到 Ctrl+C）。
+  trunk 自身的 serve 参数（如 `--port`）目前需直接调用 `trunk serve` 传入。
+
+Web 后端限制（剪贴板、文件对话框、原生菜单、tree-sitter 等）见
+[`docs/web-dom-backend-usage.md`](web-dom-backend-usage.md) 与 AGENTS.md 的 Web/WASM 小节。
+
+### 4.5 TUI：`tui`
 
 ```bash
 rgpui tui doctor
@@ -435,7 +476,7 @@ rgpui android dev [--package P] [--app-id ID] [--abi arm64-v8a] [--api 26]
 
 **好处**
 
-- 一站式：环境体检、项目生成、桌面/Android 构建运行、TUI 示例运行、配置管理、热更新、无头自检收在一个二进制里，
+- 一站式：环境体检、项目生成、桌面/Web-WASM/Android 构建运行、TUI 示例运行、配置管理、热更新、无头自检收在一个二进制里，
   不必记一堆分散脚本与 `cargo ndk` / `gradlew` / `adb` 参数。
 - 不侵入应用：CLI 是独立 crate，不进入应用依赖图、不增加运行时开销；不用就不装。
 - 平台可扩展：平台能力抽象为 `Platform` trait + `platforms/mod.rs` 注册表，新增平台只加模块和注册一行。
@@ -446,7 +487,7 @@ rgpui android dev [--package P] [--app-id ID] [--abi arm64-v8a] [--api 26]
 **代价与风险**
 
 - **依赖外部工具链**：桌面依赖 Rust/MSVC 或 Xcode/clang 或 pkg-config 系统库；Android 还依赖 JDK、SDK、NDK、
-  `cargo-ndk`、`llvm-strip`、Gradle、adb。缺任何一项都会在对应步骤失败，先用 `doctor` 排查。
+  `cargo-ndk`、`llvm-strip`、Gradle、adb；Web 依赖 `wasm32-unknown-unknown` 与 `trunk`。缺任何一项都会在对应步骤失败，先用 `doctor` 排查。
 - **会写文件**：`android init --force` 覆盖框架管理文件；`android sync` 覆盖框架胶水 Java 与启动页资源；
   `new` 会创建完整项目目录。执行前确认工作区状态，业务逻辑不要写进 `launcher.rgpui.Rgpui*`。
 - **会拉起外部进程与网络**：`build` 调 `cargo ndk` 与 `gradlew`（可能下载 Gradle 依赖），`install`/`run` 调 adb，

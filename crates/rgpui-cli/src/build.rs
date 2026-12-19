@@ -46,11 +46,9 @@ pub fn run(
     features: Option<&str>,
     profile: Option<&str>,
 ) -> Result<()> {
-    // 找到项目名（当前目录的 Cargo.toml 中的 name）
-    let manifest = std::fs::read_to_string("Cargo.toml")
-        .context("当前目录找不到 Cargo.toml，请在 rgpui 项目根目录运行")?;
-    let name = extract_crate_name(&manifest).context("Cargo.toml 中找不到 [package] name")?;
-    let lib_name = name.replace('-', "_");
+    // 与 `android init/sync` 共用同一套命名：优先取 [lib].name，缺省才是包名下划线化。
+    // 两者不一致时（例如为 trunk 区分 lib/bin 而改名），.so 路径必须以真实 lib 名为准。
+    let (name, lib_name) = crate::android::read_project_names(std::path::Path::new("Cargo.toml"))?;
     let abi = cfg.primary_abi();
     let platform_api = cfg.platform_api().to_string();
     let do_strip = cfg.strip();
@@ -233,17 +231,6 @@ fn clean_stale_libs(jni_libs: &str, abi: &str, target_lib: &str) {
             }
         }
     }
-}
-
-fn extract_crate_name(cargo_toml: &str) -> Option<String> {
-    for line in cargo_toml.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("name") && trimmed.contains('=') {
-            let val = trimmed.split('=').nth(1)?.trim().trim_matches('"');
-            return Some(val.to_string());
-        }
-    }
-    None
 }
 
 fn find_llvm_strip() -> Option<String> {

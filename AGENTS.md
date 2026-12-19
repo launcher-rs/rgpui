@@ -121,6 +121,8 @@ Windows 本地 `cargo check` 不编译 macOS / Linux 的 `cfg` 代码，靠 CI �
 
 nightly + `wasm32-unknown-unknown` + `rust-src` + `trunk`；Web 示例是独立子 crate（含 `trunk.toml`、`.cargo/config.toml`、`rust-toolchain.toml`），入口 `#![cfg_attr(target_family = "wasm", no_main)]` + `#[wasm_bindgen(start)]` 调 `rgpui_platform::web_init()`。限制：剪贴板 None、文件对话框/托盘/原生菜单不可用、tree-sitter 不可用、图标 CDN 下载；原生文本走 `dom-backend` + `set_dom_layer_enabled(true)`（见 `docs/web-dom-backend-usage.md`）。
 
+CLI 入口：`rgpui web doctor / build / run`，`--release` / `--profile <NAME>` / `--features` 映射到 trunk（`--cargo-profile`），产物在 `dist/`。**`[lib].name` 必须与 bin 名不同**，否则 trunk 报 `found more than one target artifact`；`rgpui new` 默认生成 `<包名>_lib`，桌面 / Web 入口也按这个 crate 名引用（带连字符的 package 名不是合法 Rust 路径），并生成 `index.html` + `trunk.toml`，新增 Web 文件必须同步进 `new.rs` 模板。已有项目改名时须同步 Android `.so` 名、`AndroidManifest.xml` 的 `android.app.lib_name` 与 Java `loadLibrary`——CLI 读 `[lib].name`，不在文件名上猜。
+
 ### 编码技能
 
 `skills/rgpui/SKILL.md` 是路由表（指向 `references/*.md`），仓库根 `skills/` 不是 CLI 扫描路径，本仓以 Qoder 插件暴露（`.qoder-plugin/plugin.json`）。自检 `qodercli plugins validate .`，安装 `qodercli plugins install <仓库路径> --scope user`（改技能后重跑同一命令刷新）；项目级发现可建联接 `.qoder\skills` → `skills`（但 `.gitignore` 忽略 `.qoder/`，要团队共享需豁免）。frontmatter 的 `description` 要覆盖全部任务面，路由表「何时加载」写具体类型名/命令；手动入口 `/rgpui`。

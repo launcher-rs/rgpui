@@ -21,7 +21,10 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
     }
 
     let package_id = format!("{}{}", cfg.package_prefix(), name.replace('-', "_"));
-    let lib_name = name.replace('-', "_");
+    // lib 名与 bin 名错开：trunk 按 target.name 选 wasm artifact，同名会在
+    // `trunk build` 时报「found more than one target artifact」。Android 的
+    // .so 名、Manifest lib_name、Java loadLibrary 都统一读这个字段。
+    let lib_name = format!("{}_lib", name.replace('-', "_"));
 
     println!("{} 创建项目 {} ...", style("📦").cyan(), style(name).bold());
 
@@ -41,7 +44,9 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
     // 生成所有文件
     write_file(&project_dir.join("Cargo.toml"), &cargo_toml(name, cfg))?;
     write_file(&project_dir.join("src/lib.rs"), &lib_rs(name, &lib_name))?;
-    write_file(&project_dir.join("src/main.rs"), &main_rs(name))?;
+    write_file(&project_dir.join("src/main.rs"), &main_rs(&lib_name))?;
+    write_file(&project_dir.join("index.html"), &index_html(name))?;
+    write_file(&project_dir.join("trunk.toml"), TRUNK_TOML)?;
     write_file(
         &project_dir.join("android/build.gradle.kts"),
         &root_build_gradle(),
@@ -203,17 +208,22 @@ pub(crate) fn is_valid_crate_name(name: &str) -> bool {
 /// 校验关键不变量
 fn validate_project(
     dir: &Path,
-    _name: &str,
+    name: &str,
     lib_name: &str,
     package_id: &str,
     cfg: &Config,
 ) -> Result<()> {
     let mut errors = Vec::new();
 
-    // 1. lib_name 必须一致
+    // 1. lib_name 必须一致，且不能与 bin 名撞车（trunk 无法区分同名 wasm artifact）
     let cargo = fs::read_to_string(dir.join("Cargo.toml"))?;
     if !cargo.contains(&format!("name = \"{}\"", lib_name)) {
         errors.push(format!("Cargo.toml [lib] 缺少 name = \"{}\"", lib_name));
+    }
+    if lib_name == name.replace('-', "_") {
+        errors.push(format!(
+            "[lib].name 不能与 bin 名 `{name}` 相同，否则 trunk build 无法区分产物"
+        ));
     }
 
     // 2. AndroidManifest lib_name 必须一致，且 Activity 必须是输入法子类
@@ -291,11 +301,15 @@ fn cargo_toml(name: &str, cfg: &Config) -> String {
     let git = cfg.git();
     let branch = cfg.branch();
     let edition = cfg.edition();
-    // Cargo 的 [lib] 目标名不能带连字符：`demo-app` 的 cdylib 必须是 libdemo_app.so，
+    // Cargo 的 [lib] 目标名不能带连字符，且必须与 bin 名错开（trunk 按 target.name
+    // 区分 wasm artifact）：`demo-app` 的 cdylib 是 libdemo_app_lib.so。
     // AndroidManifest 的 lib_name 与 RgpuiInputActivity 的 loadLibrary 都按这个口径。
-    let lib_name = name.replace('-', "_");
+    let lib_name = format!("{}_lib", name.replace('-', "_"));
     format!(
-        r#"[package]
+        r#"# 独立工程：即使生成在另一个 workspace 目录内也不被外层 Cargo.toml 接管。
+[workspace]
+
+[package]
 name = "{name}"
 version = "0.1.0"
 edition = "{edition}"
@@ -341,7 +355,7 @@ fn lib_rs(name: &str, lib_name: &str) -> String {
 //!
 //! 桌面 / Android / iOS 共用同一套视图代码，平台差异收敛在入口函数。
 
-use rgpui::{{App, Context, Window, div, prelude::*, px, rgb}};
+use rgpui::{{App, Context, Window, div, prelude::*, rgb}};
 
 /// 应用主视图。
 pub struct AppView;
@@ -407,16 +421,57 @@ pub extern "C" fn rgpui_ios_register_app() {{
     )
 }
 
-fn main_rs(name: &str) -> String {
+/// 桌面 / Web 共用入口：wasm 下走 rgpui-platform 的 WebPlatform 并初始化 panic hook。
+fn main_rs(lib_name: &str) -> String {
     format!(
-        r#"//! 桌面入口。
+        r#"//! 桌面 / Web 入口。
 
 fn main() {{
-    {name}::open_main_window(&mut rgpui::App::default());
+    #[cfg(target_family = "wasm")]
+    rgpui_platform::web_init();
+
+    rgpui_platform::application().run(|cx: &mut rgpui::App| {{
+        {lib_name}::open_main_window(cx);
+    }});
 }}
 "#
     )
 }
+
+/// trunk 从 index.html 的 data-bin 选 bin target；lib 名刻意与 bin 错开（见 cargo_toml）。
+fn index_html(name: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1.0, user-scalable=0" />
+        <title>{name}</title>
+        <link data-trunk rel="rust" data-bin="{name}" data-bindgen-target="web" data-wasm-opt="0" />
+        <style>
+            html, body {{ margin: 0; height: 100%; }}
+            canvas {{ display: block; width: 100%; height: 100%; touch-action: none; outline: none; }}
+        </style>
+    </head>
+    <body></body>
+</html>
+"#
+    )
+}
+
+const TRUNK_TOML: &str = r#"[build]
+target = "index.html"
+
+[watch]
+watch = ["src", "index.html", "Cargo.toml"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+open = false
+# WebGPU / SharedArrayBuffer 所需的跨源隔离响应头
+headers = { "Cross-Origin-Embedder-Policy" = "require-corp", "Cross-Origin-Opener-Policy" = "same-origin" }
+"#;
 
 pub(crate) fn root_build_gradle() -> String {
     r#"plugins {
@@ -772,8 +827,9 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        FILE_PATHS_XML, GRADLE_PROPERTIES, PROJECT_GITIGNORE, STYLES_XML, android_manifest,
-        app_build_gradle, cargo_toml, root_build_gradle, settings_gradle,
+        FILE_PATHS_XML, GRADLE_PROPERTIES, PROJECT_GITIGNORE, STYLES_XML, TRUNK_TOML,
+        android_manifest, app_build_gradle, cargo_toml, index_html, main_rs, root_build_gradle,
+        settings_gradle,
     };
     use crate::config::Config;
 
@@ -859,15 +915,65 @@ mod tests {
         );
     }
 
-    /// 带连字符的包名：Cargo [lib] 目标名必须转成下划线，与 Android lib_name 对齐。
+    /// 带连字符的包名：Cargo [lib] 目标名转成下划线并加 `_lib` 后缀，
+    /// 既与 Android lib_name 对齐，也避开 trunk 的 lib/bin 同名 artifact 冲突。
     #[test]
     fn generated_cargo_lib_name_normalizes_hyphens() {
         let manifest = cargo_toml("demo-app", &Config::default());
         assert!(
-            manifest.contains("[lib]\nname = \"demo_app\""),
-            "带连字符的包名应生成下划线 lib name"
+            manifest.contains("[lib]\nname = \"demo_app_lib\""),
+            "带连字符的包名应生成下划线 + _lib 的 lib name"
         );
         assert!(manifest.contains("name = \"demo-app\""));
+        assert!(
+            !manifest.contains("[lib]\nname = \"demo_app\""),
+            "lib 名不能与 bin 名一致，否则 trunk build 找不到唯一 wasm artifact"
+        );
+        assert!(
+            manifest.starts_with("# 独立工程") && manifest.contains("[workspace]\n"),
+            "生成工程必须自带 [workspace]，否则放进别的 workspace 目录后 cargo metadata 会失败"
+        );
+    }
+
+    /// 桌面 / Web 入口必须引用 Rust crate 名（下划线 + _lib），不能用带连字符的 package 名。
+    #[test]
+    fn generated_main_rs_references_lib_crate() {
+        let main = main_rs("demo_app_lib");
+        assert!(
+            main.contains("demo_app_lib::open_main_window"),
+            "入口应按 Cargo [lib].name 引用 crate"
+        );
+        assert!(
+            !main.contains("demo-app::"),
+            "带连字符的 package 名不是合法 Rust crate 路径"
+        );
+        assert!(
+            main.contains("rgpui_platform::web_init()")
+                && main.contains("rgpui_platform::application()"),
+            "wasm 分支必须初始化 Web 平台，否则 trunk 构建出的页面跑不起来"
+        );
+        assert!(
+            main.contains("rgpui_platform::application().run"),
+            "桌面与 Web 应共用平台入口，App::default() 在当前 rgpui 已不存在"
+        );
+        assert!(
+            !main.contains("App::default()"),
+            "生成工程不能再引用已删除的 App::default()"
+        );
+    }
+
+    /// 生成工程自带 trunk 入口，rgpui web doctor/build 开箱可用。
+    #[test]
+    fn generated_index_html_points_to_bin_target() {
+        let html = index_html("demo-app");
+        assert!(
+            html.contains("data-trunk rel=\"rust\"") && html.contains("data-bin=\"demo-app\""),
+            "index.html 应通过 data-bin 指向 bin target（lib 名已刻意错开）"
+        );
+        assert!(
+            TRUNK_TOML.contains("Cross-Origin-Embedder-Policy"),
+            "trunk serve 需带跨源隔离头，否则 WebGPU/SharedArrayBuffer 不可用"
+        );
     }
 
     /// 图片选择/相机与系统分享依赖的组件、权限、FileProvider 路径必须随模板生成，

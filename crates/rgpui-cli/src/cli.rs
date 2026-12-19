@@ -12,7 +12,7 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
         .long_about(
             "一站式工具：\n  \
               · 公共命令：doctor（全平台环境检查）/ new / config\n  \
-              · 平台命令：android / ios / windows / linux / macos / tui（doctor / build / run 等）\n  \
+              · 平台命令：android / ios / windows / linux / macos / web / tui（doctor / build / run 等）\n  \
               · 热更新：dev serve / patch / symbols ...\n  \
               · 无头自检：scene（转发到应用的场景工具，出 PNG / 元素树 / 时间线）",
         )

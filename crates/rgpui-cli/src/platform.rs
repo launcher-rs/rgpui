@@ -127,7 +127,10 @@ pub mod desktop {
     pub fn cargo_build(platform: &str, opts: &BuildOpts) -> Result<()> {
         let mut cmd = Command::new("cargo");
         cmd.arg("build");
-        if opts.release {
+        if let Some(profile) = &opts.profile {
+            // 任意自定义档（含显式 release/dev）：与 --release 互斥，避免 clap 误用。
+            cmd.args(["--profile", profile]);
+        } else if opts.release {
             cmd.arg("--release");
         }
         if let Some(bin) = &opts.bin {
@@ -144,7 +147,16 @@ pub mod desktop {
             "{} 构建 {} 平台{} ...",
             style("🔨").cyan(),
             style(platform).bold(),
-            if opts.release { " (release)" } else { "" }
+            opts.profile
+                .as_deref()
+                .map(|p| format!(" (profile={p})"))
+                .unwrap_or_else(|| {
+                    if opts.release {
+                        " (release)".to_string()
+                    } else {
+                        String::new()
+                    }
+                })
         );
         let status = cmd.status().context("cargo build 启动失败")?;
         if !status.success() {
@@ -158,7 +170,11 @@ pub mod desktop {
     pub fn cargo_run(platform: &str, opts: &BuildOpts) -> Result<()> {
         cargo_build(platform, opts)?;
         let bin = resolve_bin(opts.bin.as_deref())?;
-        let profile = if opts.release { "release" } else { "debug" };
+        // 自定义 profile 的产物目录名就是 profile 名（含 release/debug）。
+        let profile =
+            opts.profile
+                .as_deref()
+                .unwrap_or(if opts.release { "release" } else { "debug" });
         let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
         let mut exe = std::path::PathBuf::from(&target_dir);
         if let Some(t) = &opts.target {
