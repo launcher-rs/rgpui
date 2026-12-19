@@ -107,7 +107,7 @@ impl RelPath {
     }
 
     fn new_unchecked(s: &str) -> &Self {
-        // Safety: `RelPath` is a transparent wrapper around `str`.
+        // SAFETY: `RelPath` 是 `#[repr(transparent)]` 包装 `str` 的 DST，指针布局与元数据相同。
         unsafe { &*(s as *const str as *const Self) }
     }
 
@@ -396,6 +396,8 @@ impl<'a> From<&'a RelPath> for Cow<'a, RelPath> {
 impl From<&RelPath> for Arc<RelPath> {
     fn from(rel_path: &RelPath) -> Self {
         let bytes: Arc<str> = Arc::from(&rel_path.0);
+        // SAFETY: `RelPath` 与 `str` 布局一致，`Arc<str>` 与 `Arc<RelPath>` 胖指针布局相同；
+        // `into_raw` 转移的所有权在这里原样交回，引用计数不变。
         unsafe { Arc::from_raw(Arc::into_raw(bytes) as *const RelPath) }
     }
 }

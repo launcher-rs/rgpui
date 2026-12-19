@@ -154,6 +154,13 @@ fn single_edge(edge: Anchor) -> Option<Anchor> {
     (edge.bits().count_ones() == 1).then_some(edge)
 }
 
+/// `WM_NORMAL_HINTS` 的 min/max size 用 device pixels，而窗口参数用逻辑像素。
+/// 漏掉换算时 2x 缩放下 400×300 的最小尺寸会被写成 200×150。
+fn size_hint_pixels(size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
+    let size = size.to_device_pixels(scale_factor);
+    (i32::from(size.width), i32::from(size.height))
+}
+
 /// 算出 EWMH `_NET_WM_STRUT_PARTIAL` 的 12 个值，顺序为 left、right、top、bottom、
 /// left_start_y、left_end_y、right_start_y、right_end_y、top_start_x、top_end_x、
 /// bottom_start_x、bottom_end_x，全部物理像素。
@@ -500,6 +507,7 @@ impl rwh::HasWindowHandle for RawWindow {
         };
         let mut handle = rwh::XcbWindowHandle::new(non_zero);
         handle.visual_id = NonZeroU32::new(self.visual_id);
+        // SAFETY: `window_id` 来自 `RawWindow` 持有的 X11 窗口，借用只在本次调用期间。
         Ok(unsafe { rwh::WindowHandle::borrow_raw(handle.into()) })
     }
 }
@@ -510,6 +518,7 @@ impl rwh::HasDisplayHandle for RawWindow {
             return Err(rwh::HandleError::Unavailable);
         };
         let handle = rwh::XcbDisplayHandle::new(Some(non_zero), self.screen_id as i32);
+        // SAFETY: `connection` 指针来自 `RawWindow` 持有的有效 XCB 连接，借用只在本次调用期间。
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(handle.into()) })
     }
 }
@@ -520,6 +529,7 @@ impl rwh::HasWindowHandle for X11Window {
             return Err(rwh::HandleError::Unavailable);
         };
         let handle = rwh::XcbWindowHandle::new(non_zero);
+        // SAFETY: `x_window` 是 `X11Window` 持有的有效 X11 窗口 id，借用只在本次调用期间。
         Ok(unsafe { rwh::WindowHandle::borrow_raw(handle.into()) })
     }
 }
@@ -537,6 +547,7 @@ impl rwh::HasDisplayHandle for X11Window {
             u64::from(state.display.id()) as i32
         };
         let handle = rwh::XcbDisplayHandle::new(Some(non_zero), screen_id);
+        // SAFETY: `xcb` 由 `self.0` 以 `Rc` 持有，连接在 `&self` 借用期间有效。
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(handle.into()) })
     }
 }
@@ -984,7 +995,13 @@ impl X11WindowState {
                     transparent: needs_alpha,
                     preferred_present_mode: None,
                 };
-                WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+                WgpuRenderer::new_with_gpu_selection(
+                    gpu_context,
+                    &raw_window,
+                    config,
+                    compositor_gpu,
+                    &crate::linux::gpu_selection(),
+                )?
             };
 
             renderer.set_subpixel_layout(is_bgr);
@@ -995,15 +1012,13 @@ impl X11WindowState {
             let mut size_hints = WmSizeHints::new();
             if params.is_resizable {
                 if let Some(size) = params.window_min_size {
-                    size_hints.min_size =
-                        Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
+                    size_hints.min_size = Some(size_hint_pixels(size, scale_factor));
                 }
                 size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
             } else {
                 // is_resizable:false：min=max=初始尺寸，让窗口管理器真正禁止缩放，
                 // 而不只是 Motif functions 位（很多 WM 不理那个位）
-                let size = params.bounds.size;
-                let wh = (f32::from(size.width) as i32, f32::from(size.height) as i32);
+                let wh = size_hint_pixels(params.bounds.size, scale_factor);
                 size_hints.min_size = Some(wh);
                 size_hints.max_size = Some(wh);
             }
@@ -1953,7 +1968,22 @@ impl PlatformWindow for X11Window {
         )
         .log_err();
 
-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+        // 一次性消费宿主/外部传来的 activation token：按 XDG activation 的 X11
+        // 互操作约定，startup ID 里的 `_TIME[timestamp]` 要作为 `_NET_ACTIVE_WINDOW`
+        // 的事件时间戳，窗管据此放行原本会被焦点窃取防护拦下的激活。没有 token
+        // 或 token 不带该后缀时回退到 CURRENT_TIME（原有行为）。
+        let timestamp = {
+            let state = self.0.state.borrow();
+            state
+                .client
+                .get_client()
+                .and_then(|client| {
+                    let mut client = client.0.borrow_mut();
+                    super::consume_activation_token(&mut client.common)
+                })
+                .unwrap_or(xproto::Time::CURRENT_TIME.into())
+        };
+        let data = [1, timestamp, 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
             self.0.x_window,
@@ -2376,6 +2406,16 @@ impl PlatformWindow for X11Window {
         inner.renderer.sprite_atlas().clone()
     }
 
+    fn with_render_device(
+        &self,
+        callback: &mut dyn FnMut(&mut dyn std::any::Any),
+    ) -> anyhow::Result<()> {
+        let inner = self.0.state.borrow();
+        let mut handle = inner.renderer.borrowed_render_device()?;
+        callback(&mut handle as &mut dyn std::any::Any);
+        Ok(())
+    }
+
     /// 把当前帧的场景离屏渲染并回读像素（仅测试用途，不呈现）。
     ///
     /// 与屏幕共用同一套 wgpu 编码路径，尺寸取窗口当前的 surface 配置；窗口必须已经映射
@@ -2615,6 +2655,17 @@ mod tests {
 
     fn size(width: u32, height: u32) -> Size<u32> {
         Size { width, height }
+    }
+
+    #[test]
+    fn size_hints_use_device_pixels() {
+        let logical = Size {
+            width: px(400.),
+            height: px(300.),
+        };
+        assert_eq!(size_hint_pixels(logical, 1.), (400, 300));
+        assert_eq!(size_hint_pixels(logical, 1.5), (600, 450));
+        assert_eq!(size_hint_pixels(logical, 2.), (800, 600));
     }
 
     #[test]

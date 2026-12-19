@@ -17,6 +17,9 @@ path = "src/rgpui_windows.rs"
 default = ["rgpui/default"]
 test-support = ["rgpui/test-support"]
 screen-capture = ["rgpui/screen-capture", "scap"]
+# 依赖 WARP / 物理 GPU 的单测。默认不编译：无 GPU 环境直接跑测试不会得到
+# 「跳过却报 pass」的假绿（见 TODO S10 / 收据口径）。CI 的 Windows job 显式启用。
+gpu-tests = []
 
 [dependencies]
 rgpui.workspace = true

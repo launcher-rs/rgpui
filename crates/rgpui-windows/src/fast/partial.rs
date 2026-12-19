@@ -949,7 +949,7 @@ pub(crate) struct Partial {
 
 impl Partial {
     /// 测试基座：无视环境变量强制开启，供像素对拍使用。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gpu-tests"))]
     pub(crate) fn forced_on() -> Partial {
         Partial {
             on: true,
@@ -1230,6 +1230,7 @@ mod tests {
     }
 
     /// 假的绘制器：记录 prepare / begin / draw 的调用次数。
+    #[cfg(feature = "gpu-tests")]
     #[derive(Default)]
     struct CountingDrawer {
         prepares: usize,
@@ -1237,6 +1238,7 @@ mod tests {
         draws: usize,
     }
 
+    #[cfg(feature = "gpu-tests")]
     impl Drawer for CountingDrawer {
         fn clear(&self) -> [f32; 4] {
             [0.0; 4]
@@ -1260,38 +1262,17 @@ mod tests {
         }
     }
 
+    /// 需要 `ID3D11DeviceContext1` 的 WARP 设备：设备创建与跳过观测统一走 `gpu_test_support`。
+    #[cfg(feature = "gpu-tests")]
     fn warp_device() -> Option<(ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1)> {
-        use windows::Win32::{
-            Foundation::HMODULE,
-            Graphics::{
-                Direct3D::D3D_DRIVER_TYPE_WARP,
-                Direct3D11::{
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
-                },
-            },
-        };
-        let mut device = None;
-        let mut context = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }
-        .ok()?;
-        let device = device?;
-        let context = context?;
+        let (device, context) = crate::gpu_test_support::warp_device_or_skip(
+            "canvas_control_flow_whole_change_and_no_change",
+        )?;
         let context1 = context.cast::<ID3D11DeviceContext1>().ok()?;
         Some((device, context, context1))
     }
 
+    #[cfg(feature = "gpu-tests")]
     #[test]
     fn canvas_control_flow_whole_change_and_no_change() {
         let Some((device, context, context1)) = warp_device() else {

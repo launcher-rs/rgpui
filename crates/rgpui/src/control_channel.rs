@@ -177,6 +177,9 @@ fn generate_key() -> String {
     )
 }
 
+/// 主线程待处理请求队列上限；满了之后连接侧阻塞等待，形成背压。
+const MAX_PENDING_REQUESTS: usize = 256;
+
 /// 一条待主线程处理的 JSON-RPC 请求。
 pub(crate) struct RpcJob {
     request: Value,
@@ -194,7 +197,8 @@ pub(crate) struct RpcDispatcher {
 
 impl RpcDispatcher {
     pub(crate) fn new(cx: &mut App) -> Self {
-        let (requests, jobs) = async_channel::unbounded::<RpcJob>();
+        // 有界队列：主线程消费不过来时连接侧等待形成背压，避免无限堆积请求。
+        let (requests, jobs) = async_channel::bounded::<RpcJob>(MAX_PENDING_REQUESTS);
         let pump = cx.spawn(async move |cx| {
             while let Ok(job) = jobs.recv().await {
                 // 动作派发必须在主线程：`update` 会借用 App 并刷新副作用。
@@ -245,7 +249,19 @@ async fn accept_loop(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        let (stream, _peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // 连接在 accept 前被对端中止等瞬时错误：继续监听，不让监听循环永久退出。
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if active.load(Ordering::Relaxed) >= max_connections {
             // 超限：直接丢弃，避免外部脚本把连接池占满。
             drop(stream);
@@ -302,11 +318,19 @@ async fn serve_connection(
 }
 
 /// 校验请求携带的密钥（请求顶层 `key` 字段）。
+///
+/// 逐字节异或累加比较，不因前缀不匹配提前返回，避免时序侧信道。
 fn authorized(request: &Value, key: &str) -> bool {
-    request
-        .get("key")
-        .and_then(Value::as_str)
-        .is_some_and(|candidate| candidate == key)
+    let Some(candidate) = request.get("key").and_then(Value::as_str) else {
+        return false;
+    };
+    let candidate = candidate.as_bytes();
+    let expected = key.as_bytes();
+    let mut diff = candidate.len() ^ expected.len();
+    for (left, right) in candidate.iter().zip(expected) {
+        diff |= usize::from(left ^ right);
+    }
+    diff == 0
 }
 
 /// 一条 JSON-RPC 方法执行的错误。
@@ -388,6 +412,24 @@ fn dispatch_method(cx: &mut App, method: &str, params: &Value) -> Result<Value, 
         }
         "command.dispatch" => {
             let id = command_id_param(params)?;
+            // 远程派发遵守命令的暴露级别：默认 Hidden 的命令不对外部进程开放。
+            if let Some(descriptor) = CommandRegistry::global().get(id) {
+                match descriptor.remote_exposure() {
+                    crate::RemoteExposure::Hidden => {
+                        return Err(RpcError::failed(format!(
+                            "派发 `{id}` 失败：命令未对外开放远程调用"
+                        )));
+                    }
+                    crate::RemoteExposure::Confirm
+                        if params.get("confirm") != Some(&Value::Bool(true)) =>
+                    {
+                        return Err(RpcError::failed(format!(
+                            "派发 `{id}` 失败：命令需要显式确认（params.confirm=true）"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
             let arguments = match params.get("params") {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(value.clone()),
@@ -449,6 +491,7 @@ fn descriptor_json(descriptor: &CommandDescriptor) -> Value {
             .map(|keystroke| keystroke.to_string())
             .collect::<Vec<_>>(),
         "keytip": descriptor.keytip().map(|keytip| keytip.to_string()),
+        "remoteExposure": descriptor.remote_exposure().as_str(),
     })
 }
 
@@ -477,9 +520,24 @@ mod tests {
             .with_category("控制通道")
             .with_description("打开一个文件")
             .with_keystrokes(["ctrl-o"])
+            .with_remote_exposure(crate::RemoteExposure::Allowed)
+    }
+
+    /// 默认暴露级别（Hidden）的命令。
+    fn channel_hidden_command() -> CommandDescriptor {
+        CommandDescriptor::new("rgpui_channel_test::Hidden", "通道隐藏").with_category("控制通道")
+    }
+
+    /// 需显式确认的命令。
+    fn channel_confirm_command() -> CommandDescriptor {
+        CommandDescriptor::new("rgpui_channel_test::Confirm", "通道确认")
+            .with_category("控制通道")
+            .with_remote_exposure(crate::RemoteExposure::Confirm)
     }
 
     register_command!(channel_demo_command);
+    register_command!(channel_hidden_command);
+    register_command!(channel_confirm_command);
 
     /// 构造一条带 id 的请求。
     fn request(method: &str, params: Value) -> Value {
@@ -531,6 +589,65 @@ mod tests {
         assert_eq!(open["label"], "通道打开");
         assert_eq!(open["category"], "控制通道");
         assert_eq!(open["keystrokes"][0], "ctrl-o");
+        assert_eq!(open["remoteExposure"], "allowed");
+    }
+
+    #[rgpui::test]
+    fn dispatch_rejects_hidden_command(cx: &mut TestAppContext) {
+        let response = cx.update(|cx| {
+            handle_request(
+                cx,
+                &request(
+                    "command.dispatch",
+                    json!({ "id": "rgpui_channel_test::Hidden" }),
+                ),
+            )
+        });
+        let response = response.expect("应有回复");
+        assert_eq!(response["error"]["code"], -32000);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("未对外开放远程调用"))
+        );
+    }
+
+    #[rgpui::test]
+    fn dispatch_confirm_command_requires_confirm_flag(cx: &mut TestAppContext) {
+        let refused = cx.update(|cx| {
+            handle_request(
+                cx,
+                &request(
+                    "command.dispatch",
+                    json!({ "id": "rgpui_channel_test::Confirm" }),
+                ),
+            )
+        });
+        let refused = refused.expect("应有回复");
+        assert_eq!(refused["error"]["code"], -32000);
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("需要显式确认"))
+        );
+
+        // 带 confirm=true 后放行到实际派发（演示命令没有对应动作，报派发失败）。
+        let confirmed = cx.update(|cx| {
+            handle_request(
+                cx,
+                &request(
+                    "command.dispatch",
+                    json!({ "id": "rgpui_channel_test::Confirm", "confirm": true }),
+                ),
+            )
+        });
+        let confirmed = confirmed.expect("应有回复");
+        assert_eq!(confirmed["error"]["code"], -32000);
+        assert!(
+            confirmed["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("派发 `rgpui_channel_test::Confirm` 失败"))
+        );
     }
 
     #[rgpui::test]

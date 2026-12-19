@@ -4,7 +4,8 @@
 # scap —— 屏幕捕获 crate 名（`zed-scap`）；ags —— AMD GPU Services（`amd_ags_x64.dll`）；
 # lod —— DirectX `MaxLOD`（细节层次）；tme —— Win32 `TME_LEAVE`（`TRACKMOUSEEVENT`）；
 # ptd —— Win32 结构体字段；nd —— 3d 示例闭包变量；ba / daa —— 十六进制提交哈希片段；
-# numer —— mach `timebase_info.numer`（Apple API 字段）；sur —— macOS "Big Sur" 版本名。
+# numer —— mach `timebase_info.numer`（Apple API 字段）；sur —— macOS "Big Sur" 版本名；
+# ratatui —— Rust TUI 库名（`ratatui` crate，rgpui-tui 的参考实现），不是 "Ratatouille"。
 [files]
 extend-exclude = ["temp/*", "target/*"]
 
@@ -19,3 +20,4 @@ ba = "ba"
 daa = "daa"
 numer = "numer"
 sur = "sur"
+ratatui = "ratatui"

@@ -20,8 +20,9 @@ pub(crate) struct WebWindowCallbacks {
     pub(crate) request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     pub(crate) input: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     /// DOM 事件委托回调：由 DOM 层点击（key 链）触发，绕过坐标命中。
-    pub(crate) dom_event:
-        Option<Box<dyn FnMut(Vec<DomNodeKey>, PlatformInput) -> DispatchEventResult>>,
+    pub(crate) dom_event: Option<
+        Box<dyn FnMut(Vec<DomNodeKey>, PlatformInput, Point<Pixels>) -> DispatchEventResult>,
+    >,
     /// DOM 原生滚动同步回调：可滚动容器的 `scroll` 事件后回传 (key 链, scrollLeft, scrollTop)。
     #[cfg(feature = "dom-backend")]
     pub(crate) dom_scroll: Option<Box<dyn FnMut(Vec<DomNodeKey>, f64, f64)>>,
@@ -65,6 +66,9 @@ pub(crate) struct WebWindowInner {
     pub(crate) last_physical_size: Cell<(u32, u32)>,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
+    /// 最近一次算出的输入法锚点（视口坐标 x, y, 行高）：光标元素因闪烁消失时复用它，
+    /// 避免候选框跟着闪烁在「光标处」和「输入框起点」之间来回跳。
+    pub(crate) ime_anchor: Cell<Option<(f32, f32, f32)>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
     /// DOM 层后端（懒初始化，首次 dom_tree_update 时挂载覆盖层宿主）。
@@ -202,6 +206,7 @@ impl WebWindow {
             last_physical_size: Cell::new((0, 0)),
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
+            ime_anchor: Cell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
             dom_backend: RefCell::new(None),
@@ -244,26 +249,39 @@ impl WebWindow {
             let dpr = inner.browser_window.device_pixel_ratio();
             let dpr_f32 = dpr as f32;
 
-            let (physical_width, physical_height, logical_width, logical_height) =
-                if inner.has_device_pixel_support {
-                    let size: web_sys::ResizeObserverSize = entry
-                        .device_pixel_content_box_size()
-                        .get(0)
-                        .unchecked_into();
-                    let pw = size.inline_size() as u32;
-                    let ph = size.block_size() as u32;
-                    let lw = pw as f64 / dpr;
-                    let lh = ph as f64 / dpr;
-                    (pw, ph, lw as f32, lh as f32)
+            // contentRect 始终是 CSS 像素，是逻辑尺寸唯一可信的来源。
+            // 注意：Chrome 设备模拟器会提高 devicePixelRatio，却不会同步放大
+            // devicePixelContentBoxSize（它仍返回 CSS 尺寸）。若直接拿后者除以 DPR，
+            // 逻辑视口会被缩小 DPR 倍，表现为内容只占屏幕左上角一小块、字体放大、
+            // 状态栏跑到页面中部。
+            let rect = entry.content_rect();
+            let css_width = rect.width() as f32;
+            let css_height = rect.height() as f32;
+            let expected_physical = (
+                (css_width as f64 * dpr).round() as u32,
+                (css_height as f64 * dpr).round() as u32,
+            );
+
+            let (physical_width, physical_height) = if inner.has_device_pixel_support {
+                let size: web_sys::ResizeObserverSize = entry
+                    .device_pixel_content_box_size()
+                    .get(0)
+                    .unchecked_into();
+                let pw = size.inline_size() as u32;
+                let ph = size.block_size() as u32;
+                // 只有 devicePixelContentBoxSize 确实约等于 CSS×DPR 时才采信它
+                // （真实高 DPI 屏幕上它给出精确整数物理像素）；否则回退到 CSS×DPR。
+                let close = |v: u32, e: u32| v.abs_diff(e) <= 1;
+                if close(pw, expected_physical.0) && close(ph, expected_physical.1) {
+                    (pw, ph)
                 } else {
-                    // Safari 回退：使用 contentRect（始终是 CSS 像素）。
-                    let rect = entry.content_rect();
-                    let lw = rect.width() as f32;
-                    let lh = rect.height() as f32;
-                    let pw = (lw as f64 * dpr).round() as u32;
-                    let ph = (lh as f64 * dpr).round() as u32;
-                    (pw, ph, lw, lh)
-                };
+                    expected_physical
+                }
+            } else {
+                expected_physical
+            };
+            // 逻辑尺寸恒等于 CSS 像素，不随 DPR 缩放。
+            let (logical_width, logical_height) = (css_width, css_height);
 
             let scale_changed = inner.notify_scale.replace(false);
             let prev = inner.last_physical_size.get();
@@ -548,6 +566,7 @@ impl raw_window_handle::HasWindowHandle for WebWindow {
         let canvas_ref: &JsValue = self.inner.canvas.as_ref();
         let obj = std::ptr::NonNull::from(canvas_ref).cast::<std::ffi::c_void>();
         let handle = raw_window_handle::WebCanvasWindowHandle::new(obj);
+        // SAFETY: `obj` 指向 `self` 持有的 canvas JsValue，在 `&self` 借用期间有效。
         Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(handle.into()) })
     }
 }
@@ -701,7 +720,9 @@ impl PlatformWindow for WebWindow {
 
     fn on_dom_event(
         &self,
-        callback: Box<dyn FnMut(Vec<DomNodeKey>, PlatformInput) -> DispatchEventResult>,
+        callback: Box<
+            dyn FnMut(Vec<DomNodeKey>, PlatformInput, Point<Pixels>) -> DispatchEventResult,
+        >,
     ) {
         self.inner.callbacks.borrow_mut().dom_event = Some(callback);
     }
@@ -782,8 +803,8 @@ impl PlatformWindow for WebWindow {
             let new_backend = WebDomBackend::attach_default();
             new_backend.set_dom_event_handler(Box::new({
                 let this = std::rc::Rc::clone(&self.inner);
-                move |keys, event| {
-                    this.dispatch_dom_event(keys, event);
+                move |keys, event, offset_x, offset_y| {
+                    this.dispatch_dom_event(keys, event, offset_x, offset_y);
                 }
             }));
             #[cfg(feature = "dom-backend")]
@@ -798,6 +819,11 @@ impl PlatformWindow for WebWindow {
         if let Some(backend) = backend.as_mut() {
             backend.update(tree);
         }
+        // DOM 已落地，此刻文本与插入点都有了真实字形位置：先把光标摆到字形上，
+        // 再用它把隐藏的 IME input 移过去。浏览器只按这个 input 的位置摆放候选词
+        // 窗口，等 composition 事件来了再移就已经晚了一拍（候选框留在旧位置）。
+        self.inner.sync_dom_caret();
+        self.inner.sync_ime_position();
     }
 
     fn draw(&self, scene: &Scene) {
@@ -842,7 +868,17 @@ impl PlatformWindow for WebWindow {
         Some(self.inner.state.borrow().renderer.gpu_specs())
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    /// 把隐藏的 IME input 移到插入点，让中文等输入法的候选窗口跟随光标出现。
+    /// `bounds` 是画布内的逻辑像素坐标，加上画布在视口中的偏移即为 CSS 坐标。
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        let rect = self.inner.canvas.get_bounding_client_rect();
+        let x = rect.left() as f32 + f32::from(bounds.origin.x);
+        let y =
+            rect.top() as f32 + f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.0;
+        let style = self.inner.input_element.style();
+        let _ = style.set_property("left", &format!("{x}px"));
+        let _ = style.set_property("top", &format!("{y}px"));
+    }
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}
 

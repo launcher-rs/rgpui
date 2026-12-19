@@ -27,6 +27,34 @@ use crate::SharedString;
 use crate::collections::HashMap;
 use std::sync::OnceLock;
 
+/// 命令对远程调用面（MCP `tools/list` / `tools/call`、控制通道 `command.dispatch`）
+/// 的暴露级别。
+///
+/// 默认 [`Hidden`](RemoteExposure::Hidden)：命令只在本进程 UI 内可触发，外部进程与
+/// AI 客户端既看不到也调不到。需要被自动化 / MCP 调用的命令必须显式声明，
+/// 避免注册表里的任意命令（含破坏性操作）被远程直接触发。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteExposure {
+    /// 不暴露：不出现在 MCP 工具列表，远程派发一律拒绝。
+    #[default]
+    Hidden,
+    /// 暴露但需要显式确认：远程请求必须带 `confirm: true`，否则拒绝派发。
+    Confirm,
+    /// 直接允许远程派发。
+    Allowed,
+}
+
+impl RemoteExposure {
+    /// 序列化到控制通道 JSON 时使用的名称。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Confirm => "confirm",
+            Self::Allowed => "allowed",
+        }
+    }
+}
+
 /// 命令的 UI 元数据。
 ///
 /// 与同名动作配合，驱动命令面板、功能区、菜单、快捷键提示与命令搜索。
@@ -39,6 +67,7 @@ pub struct CommandDescriptor {
     description: Option<SharedString>,
     default_keystrokes: Vec<SharedString>,
     keytip: Option<SharedString>,
+    remote_exposure: RemoteExposure,
 }
 
 impl CommandDescriptor {
@@ -51,6 +80,7 @@ impl CommandDescriptor {
             description: None,
             default_keystrokes: Vec::new(),
             keytip: None,
+            remote_exposure: RemoteExposure::Hidden,
         }
     }
 
@@ -89,6 +119,18 @@ impl CommandDescriptor {
     pub fn with_keytip(mut self, keytip: impl Into<SharedString>) -> Self {
         self.keytip = Some(keytip.into());
         self
+    }
+
+    /// 设置命令对远程调用面（MCP / 控制通道）的暴露级别，默认
+    /// [`RemoteExposure::Hidden`]。
+    pub fn with_remote_exposure(mut self, exposure: RemoteExposure) -> Self {
+        self.remote_exposure = exposure;
+        self
+    }
+
+    /// 命令对远程调用面的暴露级别。
+    pub fn remote_exposure(&self) -> RemoteExposure {
+        self.remote_exposure
     }
 
     /// 命令 id（与动作名称一致）。

@@ -100,6 +100,34 @@ const GLOBAL_HOTKEY_LOCK_COMBINATIONS: [u16; 7] = [
     GLOBAL_HOTKEY_LOCK_MODIFIERS,
 ];
 
+/// 从外部一次性 activation token 里解析 X11 事件时间戳。
+///
+/// 按 XDG activation 的 X11 互操作约定，token 就是 startup sequence ID，格式为
+/// `[unique]_TIME[timestamp]`；其中 `_TIME` 后的十进制数是触发启动的输入事件时间戳，
+/// 窗管（mutter / KWin）用它做焦点窃取防护判定：`_NET_ACTIVE_WINDOW` 的 `data.l[1]`
+/// 带这个时间戳才放行激活，否则按「非用户发起」处理。
+///
+/// 没有 `_TIME[timestamp]` 后缀时（例如 Wayland 侧生成的纯 token 直接透传过来）返回
+/// `None`，调用方回退到 `CurrentTime`——这是原有行为，不因新 token 而丢失。
+/// 解析失败一律视为「无时间戳」，不能让一个畸形 token 阻断窗口激活。
+pub(crate) fn activation_token_timestamp(token: &str) -> Option<u32> {
+    let (_, suffix) = token.rsplit_once("_TIME")?;
+    // 规范里时间戳紧跟 `_TIME`，直到串尾；中间夹非数字说明不是合法的 startup ID。
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u32>().ok()
+}
+
+/// 取出并消费 `LinuxCommon` 里的一次性 activation token，返回可用于
+/// `_NET_ACTIVE_WINDOW` 的时间戳。取走即失效：同一个 token 只会作用于一帧激活。
+///
+/// 接收 `&mut LinuxCommon` 而非 client 句柄，便于脱离 X11 连接做纯逻辑单测。
+pub(crate) fn consume_activation_token(common: &mut crate::linux::LinuxCommon) -> Option<u32> {
+    let token = common.pending_activation_token.take()?;
+    activation_token_timestamp(&token)
+}
+
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
     refresh_state: Option<RefreshState>,
@@ -374,6 +402,44 @@ impl X11Client {
                 anyhow!("Failed to initialize event loop handling of wake events: {err:?}")
             })?;
 
+        // 热更新补丁装载后由 devserver 回调线程投递 `()`，主线程强制所有可见窗口重绘。
+        if let Some(force_redraw_source) = common.take_force_redraw_source() {
+            handle
+                .insert_source(force_redraw_source, |event, _, client: &mut X11Client| {
+                    if let calloop::channel::Event::Msg(()) = event {
+                        let state = client.0.borrow();
+                        log::info!(
+                            "热更新强制重绘：共 {} 个窗口，映射状态 {:?}",
+                            state.windows.len(),
+                            state
+                                .windows
+                                .values()
+                                .map(|w| w.is_mapped)
+                                .collect::<Vec<_>>()
+                        );
+                        // 不过滤 is_mapped：X 窗口已映射但 MapNotify 可能被 XIM 过滤 /
+                        // 在事件循环接管前就送达，内部标志会停在 false；强制重绘对
+                        // 未映射窗口也是无害的空操作，宁可多刷一次也不能漏掉真窗口。
+                        let windows: Vec<_> = state
+                            .windows
+                            .values()
+                            .map(|window| window.window.clone())
+                            .collect();
+                        drop(state);
+                        log::info!("热更新强制重绘：刷新 {} 个窗口", windows.len());
+                        for window in windows {
+                            window.refresh(RequestFrameOptions {
+                                require_presentation: true,
+                                force_render: true,
+                            });
+                        }
+                    }
+                })
+                .map_err(|err| {
+                    anyhow!("Failed to initialize event loop handling of force redraw: {err:?}")
+                })?;
+        }
+
         if let Some(tray_event_source) = common.take_tray_event_source() {
             handle
                 .insert_source(TrayEventSource::new(tray_event_source), {
@@ -507,7 +573,8 @@ impl X11Client {
             None
         };
 
-        // 安全性：如果 xcb::Connection 始终返回有效的 fd，则这是安全的
+        // SAFETY: `xcb_connection` 是 `Rc` 持有的有效连接，`FdWrapper` 约定传入连接持有
+        // 有效 fd，且 `Rc` 保证连接比 wrapper 存活更久。
         let fd = unsafe { FdWrapper::new(Rc::clone(&xcb_connection)) };
 
         handle
@@ -1625,6 +1692,18 @@ impl LinuxClient for X11Client {
         Box::new(state.keyboard_layout.clone())
     }
 
+    fn is_wayland(&self) -> bool {
+        false
+    }
+
+    fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        false
+    }
+
+    fn set_next_activation_token(&self, token: String) {
+        self.0.borrow_mut().common.pending_activation_token = Some(token);
+    }
+
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         let state = self.0.borrow();
         let setup = state.xcb_connection.setup();
@@ -1904,8 +1983,20 @@ impl LinuxClient for X11Client {
             .filter(|window| state.windows.contains_key(window))
             .or_else(|| state.windows.keys().next().copied())
         else {
+            // 没有可激活的窗口时保留 token，交给下一次激活消费。
             return;
         };
+
+        // 一次性消费外部 activation token 的 `_TIME[timestamp]`（与 X11Window::activate
+        // 同一口径）。确认有窗口后才取，避免无窗口时白白丢掉 token。这里需要短暂
+        // borrow_mut，先放掉读借用；下面重新 borrow 拿连接与 atoms。
+        let timestamp = {
+            drop(state);
+            let mut client = self.0.borrow_mut();
+            consume_activation_token(&mut client.common)
+                .unwrap_or(xproto::Time::CURRENT_TIME.into())
+        };
+        let state = self.0.borrow();
 
         // 与 X11Window::activate 同一套：`hide()` 撤下的窗口 WM_STATE 变成 Withdrawn，
         // 窗管会忽略单发的 _NET_ACTIVE_WINDOW，所以先 map 回来（已可见时是空操作）。
@@ -1916,7 +2007,7 @@ impl LinuxClient for X11Client {
         .log_err();
 
         let root = state.xcb_connection.setup().roots[state.x_root_index].root;
-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+        let data = [1, timestamp, 0, 0, 0];
         let message =
             xproto::ClientMessageEvent::new(32, x_window, state.atoms._NET_ACTIVE_WINDOW, data);
         check_reply(
@@ -3481,5 +3572,48 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    /// startup ID 的 `_TIME[timestamp]` 后缀能解析出窗管做焦点判定要的时间戳。
+    #[test]
+    fn activation_token_timestamp_parses_time_suffix() {
+        assert_eq!(
+            activation_token_timestamp("7abc123_TIME1234567890"),
+            Some(1_234_567_890)
+        );
+        assert_eq!(activation_token_timestamp("_TIME42"), Some(42));
+        // u32 上限之外的数字解析失败，调用方回退到 CURRENT_TIME。
+        assert_eq!(activation_token_timestamp("x_TIME4294967296"), None);
+    }
+
+    /// 没有 `_TIME` 后缀或后缀畸形时按「无时间戳」处理，不能让畸形 token 阻断激活。
+    #[test]
+    fn activation_token_timestamp_rejects_malformed() {
+        // 纯 Wayland 风格 token（无时间戳）：
+        assert_eq!(activation_token_timestamp("some-wayland-token"), None);
+        // 空后缀、混入非数字、时间戳在串首都不是合法的 startup ID：
+        assert_eq!(activation_token_timestamp("abc_TIME"), None);
+        assert_eq!(activation_token_timestamp("abc_TIME12x"), None);
+        assert_eq!(activation_token_timestamp("TIME99"), None);
+        assert_eq!(activation_token_timestamp(""), None);
+    }
+
+    /// 外部 token 一次性消费：第一次取出时间戳并清空，第二次为空。
+    /// 借用模式对齐 tray.rs 的 `activation_token_is_scoped_to_the_tray_callback`。
+    #[test]
+    fn activation_token_is_consumed_once_by_x11_activate() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let (common, _main_receiver, _power_receiver) = LinuxCommon::new(event_loop.get_signal());
+        let common = Rc::new(RefCell::new(common));
+
+        common.borrow_mut().pending_activation_token = Some("launch_TIME7788".into());
+        {
+            let mut common = common.borrow_mut();
+            assert_eq!(consume_activation_token(&mut common), Some(7788));
+            assert_eq!(consume_activation_token(&mut common), None);
+        }
+        assert!(common.borrow().pending_activation_token.is_none());
     }
 }

@@ -22,7 +22,6 @@ use crate::{
 use anyhow::{Context as _, anyhow};
 use core::fmt;
 use derive_more::{Add, Deref, FromStr, Sub};
-use itertools::Itertools;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
@@ -97,7 +96,11 @@ impl TextSystem {
                 font("Cantarell"),    // Gnome
                 font("Noto Sans"),    // KDE
                 font("DejaVu Sans"),
-                font("Arial"), // macOS, Windows
+                font("Arial"),            // macOS, Windows
+                font("DroidSansMono"),    // Android 系统等宽字体
+                font("Roboto"),           // Android 系统无衬线字体
+                font("Noto Sans CJK"),    // Android 中文字体
+                font("Noto Sans CJK SC"), // Android 简体中文
             ],
         }
     }
@@ -159,11 +162,9 @@ impl TextSystem {
 
     /// 解析指定的字体，如果字体加载失败则回退到默认字体栈。
     ///
-    /// # Panics
-    ///
-    /// 如果字体和所有回退字体都无法解析，则会 panic。
-    // 环境/配置错误：字体与所有回退字体都解析不了（公开 API 已在 # Panics 中声明）
-    #[allow(clippy::panic)]
+    /// 字体与所有回退字体都无法解析时，回退到缓存中任一已成功加载的字体；
+    /// 若平台上连一个字体都加载不了，才记录警告并使用 `FontId(0)` 兜底，
+    /// 避免单个字体缺失导致整个应用崩溃（Android 代码块曾真实复现）。
     pub fn resolve_font(&self, font: &Font) -> FontId {
         if let Ok(font_id) = self.font_id(font) {
             return font_id;
@@ -173,15 +174,25 @@ impl TextSystem {
                 return font_id;
             }
         }
+        // 兜底：任一已成功解析的字体都优于崩溃（如 Android 只加载了系统字体时）。
+        let cached = self
+            .font_ids_by_font
+            .read()
+            .values()
+            .find_map(|result| result.as_ref().ok().copied());
+        if let Some(font_id) = cached {
+            log::warn!(
+                "字体 '{}' 及全部回退均不可用，使用已缓存字体 {font_id:?}",
+                font.family
+            );
+            return font_id;
+        }
 
-        panic!(
-            "failed to resolve font '{}' or any of the fallbacks: {}",
-            font.family,
-            self.fallback_font_stack
-                .iter()
-                .map(|fallback| &fallback.family)
-                .join(", ")
+        log::warn!(
+            "字体 '{}' 及全部回退均不可用，且平台无任何已加载字体；使用 FontId(0)",
+            font.family
         );
+        FontId(0)
     }
 
     /// 获取指定字体和字号的边界框。
@@ -1239,5 +1250,99 @@ pub fn font_name_with_fallbacks_shared<'a>(
         ".ZedSans" | "Zed Plex Sans" => const { &SharedString::new_static("IBM Plex Sans") },
         ".ZedMono" | "Zed Plex Mono" => const { &SharedString::new_static("Lilex") },
         _ => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoopTextSystem, TextRenderingMode};
+
+    /// 只解析指定字体族、其余一律失败的平台文本系统测试替身。
+    ///
+    /// 用于模拟 Android 等平台「请求字体 + 所有 fallback 都不存在」的真实场景，
+    /// 其余方法委托给 [`NoopTextSystem`] 保持默认行为。
+    struct OnlyFontTextSystem {
+        inner: NoopTextSystem,
+        known: SharedString,
+    }
+
+    impl OnlyFontTextSystem {
+        fn new(known: &str) -> Self {
+            Self {
+                inner: NoopTextSystem::new(),
+                known: SharedString::from(known),
+            }
+        }
+    }
+
+    impl PlatformTextSystem for OnlyFontTextSystem {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.inner.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            vec![self.known.to_string()]
+        }
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            if descriptor.family == self.known {
+                Ok(FontId(7))
+            } else {
+                Err(anyhow!("字体族不存在: {}", descriptor.family))
+            }
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            self.inner.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            self.inner.glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.inner.layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn test_resolve_font_falls_back_when_all_missing() {
+        // 平台只认识 Roboto，请求不存在的等宽字体时不应崩溃，应回退到可用字体。
+        let ts = TextSystem::new(Arc::new(OnlyFontTextSystem::new("Roboto")));
+        let id = ts.resolve_font(&font("DejaVu Sans Mono"));
+        assert_eq!(id, FontId(7), "所有字体缺失时应回退到平台唯一可用字体");
+    }
+
+    #[test]
+    fn test_fallback_stack_contains_android_fonts() {
+        // Android 平台实际加载的是 DroidSansMono/Roboto 等，fallback 栈必须覆盖它们，
+        // 否则代码块请求等宽字体时会一路落空（真机已复现崩溃）。
+        let ts = TextSystem::new(Arc::new(OnlyFontTextSystem::new("Roboto")));
+        let names = ts.all_font_names();
+        for expected in ["DroidSansMono", "Roboto", "Noto Sans CJK"] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "fallback 栈应包含 Android 字体 {expected}，实际: {names:?}"
+            );
+        }
     }
 }

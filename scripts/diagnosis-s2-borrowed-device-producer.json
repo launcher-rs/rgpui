@@ -1,0 +1,55 @@
+{
+  "case_id": "s2-borrowed-device-producer-2026-12-14",
+  "source_hash": "23d130fecab72f55ec8a575dd6e4a20b14eec17d13ba0cc99fcfdd3ce5cc9a45",
+  "anchor": {
+    "path": "crates/rgpui-windows/src/shared_texture_producer.rs",
+    "symbol": "SharedTextureVideoProducer / SurfaceProducer impl（改动前只有独立设备 + 共享句柄一条路）",
+    "note": "整文件 sha256；HEAD 值如上，工作区修复后为 26634d9b878cee7de25aa9888a5a569bdfc2a3ccbbabf5136678837d0e8e57e2。辅助锚点 core producer.rs：HEAD cc36479fcb7fec38f1079af5c72c30ba78454acdffbb64cdf4291175bf9bb82c → 工作区 9956d90b4a5cef9468cb70782d8065e1bb6a43e1b10192557b4f2fd806be58bc。"
+  },
+  "facts": [
+    {
+      "observation": "改动前 SurfaceProducer 只有 next_frame(&mut self) -> Option<SurfaceSource>，没有接收平台渲染设备的入口",
+      "evidence": "crates/rgpui/src/elements/surface/producer.rs HEAD 版本第 9-17 行；source_hash 23d130fe 对应的 Windows 生产者只能自己建设备"
+    },
+    {
+      "observation": "Window::with_render_device 在 paint 阶段借出 &mut dyn Any，Windows 的 WindowsRenderDevice 可 downcast 出 D3D11 device 与即时 context；不认识的类型/设备忙返回可恢复 Err",
+      "evidence": "crates/rgpui/src/window.rs:5420；crates/rgpui-windows/src/window.rs:1186-1197；crates/rgpui-windows/src/render_device.rs:14-19"
+    },
+    {
+      "observation": "SharedTextureVideoProducer 用独立 WARP 设备建 MISC_SHARED 纹理，GetSharedHandle 导出后由渲染器 OpenSharedResource；同设备写后必须 Flush 才能跨设备读到",
+      "evidence": "crates/rgpui-windows/src/shared_texture_producer.rs 改动前模块文档与 next_frame / write_frame；docs/TODO.md S3 中 Flush 修复记录"
+    },
+    {
+      "observation": "C18 渲染侧已支持 SharedTextureFrame::new_local_texture 标志并跳过 OpenSharedResource，但改动前没有任何生产者产出带该标志的帧",
+      "evidence": "crates/rgpui-windows/src/directx_renderer.rs:570-580 if frame.is_local_texture() 分支；scripts/diagnosis-same-device-texture-fastpath.json"
+    }
+  ],
+  "inferences": [
+    {
+      "judgment": "接 S2 生产者侧必须在 paint 期借设备回调里建纹理，因此 producer seam 需要一个带 &mut dyn Any 设备参数的入口；用默认方法退回 next_frame 可保持已有生产者零改动",
+      "from_facts": [0, 1],
+      "confidence": "high"
+    },
+    {
+      "judgment": "local 帧携带的是裸 IUnknown 指针，渲染侧无法鉴别有效性；生产者必须持有纹理 COM 引用到采样结束。3 槽轮转 + 渲染器每次导入即 clone 强引用满足该契约",
+      "from_facts": [2, 3],
+      "confidence": "high"
+    },
+    {
+      "judgment": "同一设备同一即时上下文里 Copy 与后续 draw_surfaces 命令有序，借用设备路径无需 legacy 的 Flush 与 fence；换设备时若继续用旧指针会把跨设备纹理误标 local，必须按设备原始指针整批重建",
+      "from_facts": [2, 3],
+      "confidence": "high"
+    }
+  ],
+  "falsifier": "若借用设备产出的帧不带 local 标志、指针为空，或读回像素是黑/白/全 0，则『借到的窗口设备真的产出了可用纹理』被推翻。若传入错误 downcast 类型仍产出帧，或换设备后指针未变/读回为 0，则安全降级与重建结论被推翻。若 legacy shared_texture_surface_imports_and_draws / cross_device_readback_sees_producer_pixels 失败，则本次改动破坏向后兼容。",
+  "reproduction": "1) cargo test -p rgpui-windows --lib --offline borrowed_device_producer -- --nocapture：两条 WARP 测试验证 local 标志、真实像素、错误类型降级与换设备重建；2) cargo test -p rgpui-windows --lib --offline borrowed_device_producer_frame_draws_through_local_fastpath -- --nocapture：端到端验证 producer 的 local 帧能被 draw_surfaces 采样；3) cargo test -p rgpui-windows --lib --offline shared_texture_surface_imports_and_draws cross_device_readback_sees_producer_pixels 验证 legacy 路径仍通过；4) cargo run -p showcase --bin media_gallery -- video_texture_borrowed 在界面观察滚动彩条，暂停按钮验证节拍；对照 video_texture 走独立设备 + 共享句柄。",
+  "status": "fixed",
+  "_status_values": ["open", "fixed", "wontfix"],
+  "verify": {
+    "_note": "第 4 步 verify：case_gone 与 audit_rule_cleared 分开判，前者不得计入修复通过",
+    "audit_rule_cleared": true,
+    "case_gone": false,
+    "reanchored": true,
+    "evidence": "锚点文件仍在且合法改写：shared_texture_producer.rs 修复后 sha256=26634d9b878cee7de25aa9888a5a569bdfc2a3ccbbabf5136678837d0e8e57e2，含 BorrowedTextureVideoProducer 与 next_frame_with_device；core producer.rs 修复后 sha256=9956d90b4a5cef9468cb70782d8065e1bb6a43e1b10192557b4f2fd806be58bc，含默认方法。正向：borrowed_device_producer_emits_local_texture_with_real_pixels 1 passed（WARP 真执行，读回橙色 BGRA (50,150,245,255)，local 标志与非空指针断言通过，next_frame()/错误 downcast 均返回 None）；borrowed_device_producer_rebuilds_when_device_changes 1 passed（换设备后纹理指针变化、device_ptr 更新，从产出帧 local 指针读回同一橙色）。中间反证：第一版换设备用例误读槽 0 得到 (0,0,0,0) 而 FAILED，说明第 2 帧写的是轮转后的槽 1；改为从产出帧指针读回后通过，反而验证了帧指针指向刚写的纹理。端到端：borrowed_device_producer_frame_draws_through_local_fastpath 1 passed（WARP 真执行，producer 产出的 local 帧经 draw_surfaces 读回非清屏黑）；反证逻辑是把该帧误标 legacy 则会走 OpenSharedResource 导入失败读回黑，测试必然失败。向后兼容：shared_texture_surface_imports_and_draws 1 passed。agent-audit 扫描 5 个改动文件 error 0 / warn 0。"
+  }
+}

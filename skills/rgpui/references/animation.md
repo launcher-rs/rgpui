@@ -27,6 +27,13 @@
 
 **自动遵守系统「减少动态效果」**：`cx.reduce_motion()` 为真时动画立即到终点。
 
+**帧泵**：`AnimationElement::request_layout` 未结束时调用
+`Window::request_animation_frame()`；它除了登记下一帧回调，还会调用
+`PlatformWindow::request_frame()` 请求平台再交付一帧。Android 的按需帧源据此
+调用 `frame_source::schedule_frame()` 投一发 `AChoreographer` vsync 回调，
+因此元素动画（抛硬币、转盘、Spinner 等）不依赖输入事件也能持续出帧。
+重播动画用新的 `ElementId`，例如 `ElementId::named_usize("coin-flip", epoch)`。
+
 `AnimationElement<E>`（`:118`）：`map_element(f)`（`:137`）。
 
 ```rust
@@ -150,6 +157,8 @@ Transition::new(Duration::from_millis(200))
 ## 最佳实践
 
 - **动画默认尊重减少动态效果**（`reduce_motion`）：无需手动判断。
+- **小游戏 / 持续动画**：用 `with_animation` 即可；Android 按需帧源已接上平台续帧，
+  不需要自行起线程或 `sleep` 驱动进度。
 - **简单过渡用 `Transition`**，循环/多段用 `Animation` + `with_animation(s)`。
 - **物理回弹**用 `ScrollPhysics`，滚动容器内建越界回弹见 `scroll.md`。
 - **手势用手势检测器状态机**（自行喂鼠标事件），或用 `mouse_gestures` 之外的

@@ -5,6 +5,16 @@
 // 测试代码由根目录 `clippy.toml` 的 `allow-*-in-tests` 放行。
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+// `rgpui-ios` 是独立占位的 0.0.1 crate，尚未开发/真机验证，也不参与其他 crate 的依赖解析。
+// iOS 目标一旦走这里就明确失败，避免用户误以为平台门面已支持 iOS。
+#[cfg(target_os = "ios")]
+compile_error!(
+    "rgpui-platform 尚未支持 iOS；rgpui-ios 仅为占位 crate，不被平台门面引用。请暂勿在 iOS 目标构建。"
+);
+
+pub mod mobile;
+
+pub use mobile::{DEFAULT_PLATFORM, TargetPlatform, target_platform};
 pub use rgpui::Platform;
 
 use std::rc::Rc;
@@ -19,9 +29,37 @@ pub fn application() -> rgpui::Application {
     rgpui::Application::with_platform(current_platform(false))
 }
 
+/// 返回一个 GUI 应用程序实例，并按 [`rgpui::GpuSelection`] 在建平台前选卡。
+///
+/// 策略只在支持精确设备身份的平台（当前为 Windows）生效；其余平台忽略策略、
+/// 走默认设备。设备在建平台时就确定，所以策略必须在这里注入，晚于此时无效。
+pub fn application_with_gpu_selection(selection: rgpui::GpuSelection) -> rgpui::Application {
+    rgpui::Application::with_platform(current_platform_with_gpu_selection(false, selection))
+}
+
 /// 返回一个无头（headless）模式的应用程序实例。
 pub fn headless() -> rgpui::Application {
     rgpui::Application::with_platform(current_platform(true))
+}
+
+/// 无头模式版本的选择性入口（无头平台通常不建渲染设备，策略一般无效果）。
+pub fn headless_with_gpu_selection(selection: rgpui::GpuSelection) -> rgpui::Application {
+    rgpui::Application::with_platform(current_platform_with_gpu_selection(true, selection))
+}
+
+/// 重新导出终端平台后端 `rgpui-tui`（需开启 `tui` feature）。
+#[cfg(feature = "tui")]
+pub use rgpui_tui as tui;
+#[cfg(feature = "tui")]
+pub use rgpui_tui::{RenderMode, detected_render_mode, tui_platform, tui_platform_with_size};
+
+/// 返回一个 TUI（终端）应用程序实例（需开启 `tui` feature）。
+///
+/// 与 [`application`] 返回同一个 [`rgpui::Application`]，仅注入的平台实现不同；
+/// TUI 是运行时的输出模式，不按 `target_os` 替换默认平台。
+#[cfg(feature = "tui")]
+pub fn tui_application() -> rgpui::Application {
+    rgpui::Application::with_platform(tui_platform())
 }
 
 /// 与 `application` 不同，此函数返回一个单线程的 Web 应用程序。
@@ -47,28 +85,47 @@ pub fn web_init() {
 // 所以以 panic 作为契约（携带底层错误的 Debug 输出），就近放行。
 #[allow(clippy::expect_used)]
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
+    current_platform_with_gpu_selection(headless, rgpui::GpuSelection::Default)
+}
+
+/// 与 [`current_platform`] 相同，但按 `selection` 在建平台前选物理 GPU。
+///
+/// 只有 Windows 平台消费该策略（它用 DXGI LUID 精确选卡）；其他平台的设备
+/// 身份为 `Unknown`，一律忽略策略走默认降级。
+#[allow(clippy::expect_used)]
+pub fn current_platform_with_gpu_selection(
+    headless: bool,
+    selection: rgpui::GpuSelection,
+) -> Rc<dyn Platform> {
     #[cfg(target_os = "macos")]
     {
+        let _ = &selection; // macOS 暂无稳定设备身份，策略在此无效果。
         Rc::new(rgpui_macos::MacPlatform::new(headless))
     }
 
     #[cfg(target_os = "windows")]
     {
         Rc::new(
-            rgpui_windows::WindowsPlatform::new(headless)
+            rgpui_windows::WindowsPlatform::new_with_selection(headless, &selection)
                 .expect("failed to initialize Windows platform"),
         )
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
-        rgpui_linux::current_platform(headless)
+        rgpui_linux::current_platform_with_gpu_selection(headless, selection)
     }
 
     #[cfg(target_family = "wasm")]
     {
-        let _ = headless;
+        let _ = (headless, &selection);
         Rc::new(rgpui_web::WebPlatform::new(true))
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = &selection;
+        rgpui_android::current_platform(headless)
     }
 }
 

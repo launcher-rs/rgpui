@@ -257,6 +257,7 @@ impl RenderOnce for Backstage {
 
         div()
             .id("backstage")
+            .occlude()
             .absolute()
             .top_0()
             .left_0()
@@ -307,9 +308,11 @@ mod tests {
     // 注：不能 `use super::*`——本模块的 glob 会把 `crate::test` 带进来遮蔽内置 `#[test]`。
     use super::{Backstage, BackstageState, BackstageTab};
     use crate::{
-        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-        Window, div,
+        AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, Modifiers,
+        ParentElement as _, Render, Styled as _, Window, div,
     };
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     /// 供渲染测试用的最小视图外壳。
     struct Probe {
@@ -369,5 +372,78 @@ mod tests {
         cx.update(|window, cx| {
             _ = window.draw(cx);
         });
+    }
+
+    /// 打开后的 Backstage 覆盖整窗，必须拦住下层元素的鼠标事件（含捕获阶段监听），
+    /// 否则下层编辑器会先抢焦点/阻止默认行为，导致设置页等输入框点不进去、选不中。
+    struct OcclusionProbe {
+        state: Entity<BackstageState>,
+        captured: Rc<Cell<usize>>,
+        clicked: Rc<Cell<usize>>,
+    }
+
+    impl Render for OcclusionProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let captured = self.captured.clone();
+            let clicked = self.clicked.clone();
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("underlay")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .capture_any_mouse_down(move |_, _, _| captured.set(captured.get() + 1)),
+                )
+                .child(Backstage::new(
+                    &self.state,
+                    vec![
+                        BackstageTab::new("new", "新建").content(move |_window, _cx| {
+                            let clicked = clicked.clone();
+                            div()
+                                .id("backstage-content")
+                                .debug_selector(|| "backstage-content".into())
+                                .size_full()
+                                .on_mouse_down(crate::MouseButton::Left, move |_, _, _| {
+                                    clicked.set(clicked.get() + 1)
+                                })
+                                .into_any_element()
+                        }),
+                    ],
+                ))
+        }
+    }
+
+    #[rgpui::test]
+    fn open_backstage_blocks_mouse_from_underlying_view(cx: &mut crate::TestAppContext) {
+        let captured = Rc::new(Cell::new(0));
+        let clicked = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_window, cx| OcclusionProbe {
+            state: cx.new(|cx| BackstageState::new(cx)),
+            captured: captured.clone(),
+            clicked: clicked.clone(),
+        });
+        let state = view.read_with(cx, |probe, _| probe.state.clone());
+        state.update(cx, |state, cx| {
+            state.open(cx);
+            state.set_active(0, cx);
+        });
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+
+        let content = cx
+            .debug_bounds("backstage-content")
+            .expect("Backstage 内容区域应有边界");
+        cx.simulate_click(content.center(), Modifiers::default());
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+
+        assert_eq!(clicked.get(), 1, "Backstage 自身内容应收到点击");
+        assert_eq!(captured.get(), 0, "下层元素的捕获监听不应收到点击");
     }
 }

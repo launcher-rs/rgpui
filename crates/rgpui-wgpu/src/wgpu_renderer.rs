@@ -26,9 +26,38 @@ struct GlobalParams {
 /// 深度缓冲 anti-overdraw 用的深度纹理格式（与深度态一致）。
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// 外部 surface（RGBA 同设备纹理）实例，与 `shaders.wgsl` 的 `SurfaceRgba` 对齐。
+///
+/// 仅 Linux 的 surface 快路径（S2/S3）使用；其他平台保留定义以备后续接通，
+/// 故在非 Linux 上豁免 dead_code——避免 `-D warnings` 把平台专属代码判为错误。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct GpuSurfaceRgba {
+    order: u32,
+    pad: u32,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: Bounds<ScaledPixels>,
+}
+
 struct DepthTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+/// 增量呈现的常驻累积纹理及 blit 资源。
+///
+/// 颜色跨帧 `Load` 保留，因此交换链是几缓冲都无所谓——呈现目标每帧都从这张纹理
+/// 全量 blit，实际缓冲年龄恒为 1，绕开了 wgpu 抽象层拿不到真实 buffer age 的限制。
+struct AccumulationTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// 逐像素复制累积纹理到交换链帧的管线。
+    blit_pipeline: wgpu::RenderPipeline,
+    /// 绑定累积纹理的 bind group（纹理 view 随尺寸变化重建）。
+    blit_bind_group: wgpu::BindGroup,
+    /// 上一帧是否成功写入了完整画面；为 false 时本帧必须全量重画。
+    valid: bool,
 }
 
 #[repr(C)]
@@ -85,6 +114,11 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
+    /// 同设备外部纹理（S2/S3 快路径，RGBA）。
+    /// 管线在所有平台创建（shader 与布局的平台无关），但只在 Linux surface
+    /// 快路径中采样；非 Linux 豁免 dead_code 以通过 `-D warnings`。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    surfaces: wgpu::RenderPipeline,
 }
 
 struct WgpuBindGroupLayouts {
@@ -130,6 +164,7 @@ pub struct WgpuRenderer {
     is_bgr: bool,
     dual_source_blending: bool,
     adapter_info: wgpu::AdapterInfo,
+    device_id: rgpui::GpuDeviceId,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
@@ -140,6 +175,13 @@ pub struct WgpuRenderer {
     needs_redraw: bool,
     /// anti-overdraw 深度纹理（尺寸随视口变化重建，见 `ensure_depth_texture`）。
     depth_texture: Option<DepthTexture>,
+    /// 增量呈现的常驻累积纹理。仅当 `incremental_present` 为真时创建。
+    accumulation: Option<AccumulationTarget>,
+    /// 是否启用增量呈现。由环境变量 `RGPUI_INCREMENTAL_PRESENT=1` 控制，默认关闭：
+    /// 生产提交路径默认保持原样，只有显式开启才走累积纹理 + blit。
+    incremental_present: bool,
+    /// 已跳过的 Linux dmabuf surface 批次数（可观测降级计数，S3③）。
+    skipped_dmabuf_surface_batches: u64,
 }
 
 impl WgpuRenderer {
@@ -174,6 +216,27 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        Self::new_with_gpu_selection(
+            gpu_context,
+            window,
+            config,
+            compositor_gpu,
+            &rgpui::GpuSelection::Default,
+        )
+    }
+
+    /// 与 [`Self::new`] 相同，但按建窗前选卡策略选择适配器（TODO S5）。
+    #[cfg(not(target_family = "wasm"))]
+    pub fn new_with_gpu_selection<W>(
+        gpu_context: GpuContext,
+        window: &W,
+        config: WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        gpu_selection: &rgpui::GpuSelection,
+    ) -> anyhow::Result<Self>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
@@ -193,9 +256,8 @@ impl WgpuRenderer {
             .map(|ctx| ctx.instance.clone())
             .unwrap_or_else(|| WgpuContext::instance(Box::new(window.clone())));
 
-        // Safety: The caller guarantees that the window handle is valid for the
-        // lifetime of this renderer. In practice, the RawWindow struct is created
-        // from the native window handles and the surface is dropped before the window.
+        // SAFETY: 调用方保证窗口句柄在本渲染器存活期间有效；实际使用中 `RawWindow`
+        // 由原生窗口句柄创建，且 surface 先于窗口释放。
         let surface = unsafe {
             instance
                 .create_surface_unsafe(target)
@@ -208,7 +270,12 @@ impl WgpuRenderer {
                 context.check_compatible_with_surface(&surface)?;
                 context
             }
-            None => ctx_ref.insert(WgpuContext::new(instance, &surface, compositor_gpu)?),
+            None => ctx_ref.insert(WgpuContext::new_with_selection(
+                instance,
+                &surface,
+                compositor_gpu,
+                gpu_selection,
+            )?),
         };
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
@@ -283,7 +350,7 @@ impl WgpuRenderer {
                 .iter()
                 .find(|f| available.contains(f))
                 .copied()
-                .or_else(|| available.iter().find(|f| !f.is_srgb()).copied())
+                .or_else(|| available.iter().find(|f| !f.has_srgb_suffix()).copied())
                 .or_else(|| available.first().copied())
         };
 
@@ -462,7 +529,9 @@ impl WgpuRenderer {
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let last_error_clone = Arc::clone(&last_error);
         device.on_uncaptured_error(Arc::new(move |error| {
-            let mut guard = last_error_clone.lock().unwrap();
+            let mut guard = last_error_clone
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             *guard = Some(error.to_string());
         }));
 
@@ -492,6 +561,7 @@ impl WgpuRenderer {
             is_bgr: false,
             dual_source_blending,
             adapter_info,
+            device_id: context.device_id(),
             transparent_alpha_mode,
             opaque_alpha_mode,
             max_texture_size,
@@ -501,6 +571,10 @@ impl WgpuRenderer {
             surface_configured: true,
             needs_redraw: false,
             depth_texture: None,
+            accumulation: None,
+            skipped_dmabuf_surface_batches: 0,
+            incremental_present: std::env::var_os("RGPUI_INCREMENTAL_PRESENT")
+                .is_some_and(|value| value == "1"),
         })
     }
 
@@ -852,6 +926,20 @@ impl WgpuRenderer {
             &layouts.globals,
             &layouts.instances_with_texture,
             wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            Some(non_quad_depth_stencil.clone()),
+            &shader_module,
+        );
+
+        // 同设备外部纹理（S2/S3 快路径）：RGBA 直通采样，复用 instances_with_texture 布局。
+        let surfaces = create_pipeline(
+            "surfaces_rgba",
+            "vs_surface_rgba",
+            "fs_surface_rgba",
+            &layouts.globals,
+            &layouts.instances_with_texture,
+            wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target)],
             1,
             Some(non_quad_depth_stencil),
@@ -867,6 +955,7 @@ impl WgpuRenderer {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         }
     }
 
@@ -956,6 +1045,7 @@ impl WgpuRenderer {
 
     pub fn gpu_specs(&self) -> GpuSpecs {
         GpuSpecs {
+            device_id: self.device_id,
             is_software_emulated: self.adapter_info.device_type == wgpu::DeviceType::Cpu,
             device_name: self.adapter_info.name.clone(),
             driver_name: self.adapter_info.driver.clone(),
@@ -963,8 +1053,30 @@ impl WgpuRenderer {
         }
     }
 
+    /// 借出窗口当前使用的 wgpu 设备与队列，供外部渲染器复用同一 GPU 设备建纹理。
+    ///
+    /// 设备/队列以 `Arc` 克隆导出；设备已丢失或尚未初始化时返回可恢复错误，不 panic。
+    pub fn borrowed_render_device(&self) -> anyhow::Result<crate::WgpuRenderDevice> {
+        if self.device_lost() {
+            anyhow::bail!("wgpu 渲染设备已丢失");
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("wgpu 渲染设备尚未初始化"))?;
+        Ok(crate::WgpuRenderDevice {
+            device: resources.device.clone(),
+            queue: resources.queue.clone(),
+        })
+    }
+
     pub fn max_texture_size(&self) -> u32 {
         self.max_texture_size
+    }
+
+    /// 已跳过的 Linux dmabuf surface 批次数（可观测降级计数，S3③）。
+    pub fn skipped_dmabuf_surface_batches(&self) -> u64 {
+        self.skipped_dmabuf_surface_batches
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
@@ -976,7 +1088,11 @@ impl WgpuRenderer {
             return false;
         }
 
-        let last_error = self.last_error.lock().unwrap().take();
+        let last_error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         if let Some(error) = last_error {
             self.failed_frame_count += 1;
             log::error!(
@@ -1029,7 +1145,10 @@ impl WgpuRenderer {
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
-                *self.last_error.lock().unwrap() =
+                *self
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
                     Some("Surface texture validation error".to_string());
                 return false;
             }
@@ -1040,7 +1159,19 @@ impl WgpuRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let submitted = self.render_scene_to_view(scene, &frame_view);
+        // 增量呈现是 opt-in（默认关闭），且只在场景没有动画时启用：动画直接改精灵
+        // 矩阵/alpha、不写脏区，若只重画脏区动画会卡住。其余情况一律走原全量路径，
+        // 保证默认行为零回归。
+        let use_incremental = self.incremental_present && !scene.is_animating();
+        let submitted = if use_incremental {
+            self.draw_incremental(scene, &frame.texture)
+        } else {
+            // 走全量路径时让累积纹理失效，避免下次切回增量时用到陈旧内容。
+            if let Some(accumulation) = &mut self.accumulation {
+                accumulation.valid = false;
+            }
+            self.render_scene_to_view(scene, &frame_view)
+        };
         drop(frame_view);
         if submitted {
             // 必须显式 present：wgpu 30 起，未 present 就 drop 的交换链帧会触发
@@ -1053,12 +1184,234 @@ impl WgpuRenderer {
         true
     }
 
+    /// 增量呈现一帧：把场景按脏区重画到常驻累积纹理，再逐像素 blit 到交换链帧。
+    ///
+    /// 与直接局部提交到交换链不同，累积纹理的年龄恒为 1（内容始终由本渲染器跨帧
+    /// 维护），因此不需要交换链的 buffer age——后者在 wgpu 抽象层拿不到。代价是每帧
+    /// 多一道全屏 blit，但场景本身只需重画脏区。
+    fn draw_incremental(&mut self, scene: &Scene, frame_texture: &wgpu::Texture) -> bool {
+        self.ensure_accumulation();
+
+        // 首帧、尺寸变化或上一帧走过全量路径：整帧重建累积纹理。
+        let needs_full = !self
+            .accumulation
+            .as_ref()
+            .is_some_and(|accumulation| accumulation.valid);
+        if needs_full {
+            let view = self.accumulation.as_ref().unwrap().view.clone();
+            if !self.render_scene_to_view(scene, &view) {
+                return false;
+            }
+        } else {
+            // 按脏区逐块增量重画。每个矩形一次 render pass（颜色 Load + scissor），
+            // 深度在各自脏区内重建，保证 anti-overdraw 与全量一致。
+            for rect in Self::damage_rects(
+                scene.damage(),
+                self.surface_config.width,
+                self.surface_config.height,
+            ) {
+                let view = self.accumulation.as_ref().unwrap().view.clone();
+                if !self.render_scene_to_view_in(scene, &view, Some(rect)) {
+                    self.accumulation.as_mut().unwrap().valid = false;
+                    return false;
+                }
+            }
+        }
+        self.accumulation.as_mut().unwrap().valid = true;
+
+        // 把累积纹理逐像素复制到交换链帧。
+        self.blit_accumulation(frame_texture)
+    }
+
+    /// 把场景脏区（缩放物理像素）转成裁剪到视口内的 wgpu scissor 矩形。
+    fn damage_rects(damage: &rgpui::DamageRegion, width: u32, height: u32) -> Vec<wgpu::Rect<u32>> {
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let mut rects = Vec::with_capacity(damage.rect_count());
+        for rect in damage.iter() {
+            let x0 = rect.x0().max(0) as u32;
+            let y0 = rect.y0().max(0) as u32;
+            let x1 = (rect.x1().max(0) as u32).min(width);
+            let y1 = (rect.y1().max(0) as u32).min(height);
+            if x1 > x0 && y1 > y0 {
+                rects.push(wgpu::Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                });
+            }
+        }
+        rects
+    }
+
+    /// 确保累积纹理尺寸与交换链一致；尺寸变化或设备恢复后重建。
+    fn ensure_accumulation(&mut self) {
+        let width = self.surface_config.width;
+        let height = self.surface_config.height;
+        let size_matches = self.accumulation.as_ref().is_some_and(|target| {
+            target.texture.width() == width && target.texture.height() == height
+        });
+        if size_matches {
+            return;
+        }
+
+        let resources = self.resources();
+        let device = &resources.device;
+        let format = self.surface_config.format;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("accumulation_texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // blit 管线：全屏三角形 + textureLoad，独立 bind group（只绑定累积纹理）。
+        let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit_bind_group_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit_bind_group"),
+            layout: &blit_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit_shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("blit.wgsl"))),
+        });
+        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit_pipeline_layout"),
+            bind_group_layouts: &[Some(&blit_layout)],
+            immediate_size: 0,
+        });
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit_pipeline"),
+            layout: Some(&blit_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &blit_shader,
+                entry_point: Some("vs_blit"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_shader,
+                entry_point: Some("fs_blit"),
+                // 累积纹理里已是按 surface alpha 约定混合好的最终颜色，直接覆盖写入，
+                // 不做二次混合。
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        self.accumulation = Some(AccumulationTarget {
+            texture,
+            view,
+            blit_pipeline,
+            blit_bind_group,
+            valid: false,
+        });
+    }
+
+    /// 把累积纹理逐像素 blit 到交换链帧并提交。
+    fn blit_accumulation(&self, frame_texture: &wgpu::Texture) -> bool {
+        let frame_view = frame_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.blit_accumulation_to_view(&frame_view)
+    }
+
+    /// 把累积纹理 blit 到给定视图并提交。呈现路径与无头 oracle 共用这一条编码。
+    fn blit_accumulation_to_view(&self, target_view: &wgpu::TextureView) -> bool {
+        let Some(accumulation) = &self.accumulation else {
+            return false;
+        };
+        let resources = self.resources();
+        let mut encoder =
+            resources
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("accumulation_blit_encoder"),
+                });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("accumulation_blit_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // 累积纹理覆盖整个视口，Clear 只作兜底。
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&accumulation.blit_pipeline);
+            pass.set_bind_group(0, &accumulation.blit_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        resources.queue.submit(std::iter::once(encoder.finish()));
+        true
+    }
+
     /// 把场景编码进给定目标纹理视图并提交，**不**呈现。
     ///
     /// 屏幕帧与离屏回读共用这一条路径：全局参数、中间纹理、实例缓冲的溢出重试必须完全
     /// 一致，否则「截出来的图」和「屏上看到的」会对不上。返回 `false` 表示实例缓冲已经
     /// 长到上限、这一帧被放弃。
     fn render_scene_to_view(&mut self, scene: &Scene, target_view: &wgpu::TextureView) -> bool {
+        self.render_scene_to_view_in(scene, target_view, None)
+    }
+
+    /// 带可选局部区域的场景编码。
+    ///
+    /// `Some(region)` 时颜色附件 `Load` 保留上一帧、深度附件 `Clear` 重建，并用 scissor
+    /// 把写入限制在给定矩形内——这是增量重画：脏区外的颜色原样保留，脏区内按本帧的
+    /// quad 排序重建深度（**不能** Load 旧深度：anti-overdraw 深度依赖当帧 quad 数量与
+    /// 顺序，两帧 quad 数不同时旧深度会让新图元被误剔除）。
+    /// `None` 时走原来的整帧 `Clear`，与既有行为完全一致。
+    fn render_scene_to_view_in(
+        &mut self,
+        scene: &Scene,
+        target_view: &wgpu::TextureView,
+        region: Option<wgpu::Rect<u32>>,
+    ) -> bool {
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,
             grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
@@ -1120,18 +1473,25 @@ impl WgpuRenderer {
                     });
 
             {
+                let is_partial = region.is_some();
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("main_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: target_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            // 增量重画保留上一帧颜色，只在 scissor 区域写入本帧。
+                            load: if is_partial {
+                                wgpu::LoadOp::Load
+                            } else {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            },
                             store: wgpu::StoreOp::Store,
                         },
                         depth_slice: None,
                     })],
-                    // 深度从 0 开始（「越大越近」），帧末丢弃不必存回。
+                    // 深度从 0 开始（「越大越近」），帧末丢弃不必存回。增量重画也在
+                    // 脏区内清空重建：深度值依赖当帧 quad 排序，不能跨帧 Load。
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &depth_view,
                         depth_ops: Some(wgpu::Operations {
@@ -1142,6 +1502,10 @@ impl WgpuRenderer {
                     }),
                     ..Default::default()
                 });
+
+                if let Some(rect) = region {
+                    pass.set_scissor_rect(rect.x, rect.y, rect.w, rect.h);
+                }
 
                 // 不透明通道：从前往后画不透明矩形并写深度，非候选实例在
                 // 顶点着色器里退化为退化三角形。
@@ -1216,11 +1580,11 @@ impl WgpuRenderer {
                                     &mut instance_offset,
                                     &mut pass,
                                 ),
-                            PrimitiveBatch::Surfaces(_surfaces) => {
-                                // Surfaces are macOS-only for video playback
-                                // Not implemented for Linux/wgpu
-                                true
-                            }
+                            PrimitiveBatch::Surfaces(range) => self.draw_surfaces(
+                                &scene.surfaces[range],
+                                &mut instance_offset,
+                                &mut pass,
+                            ),
                         };
                         if !ok {
                             overflow = true;
@@ -1257,8 +1621,8 @@ impl WgpuRenderer {
     /// 的纹理，随后把这张纹理拷进 `MAP_READ` 缓冲并等待 GPU 完成。
     ///
     /// 注意：这是**活窗口**路径，本机只做过编译验证。它要求 GPU 队列能在调用者阻塞期间
-    /// 退休提交，而主线程阻塞时交换链帧通常要等事件循环释放，所以同步调用可能等不到完成
-    /// （边界与实测记录见 `docs/linux-platform-audit.md` §2.6 末）；要稳定出图请用无头渲染器。
+    /// 退休提交，而主线程阻塞时交换链帧通常要等事件循环释放，所以同步调用可能等不到完成；
+    /// 要稳定出图请用无头渲染器。
     pub fn render_scene_to_pixels(&mut self, scene: &Scene) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         if !self.surface_configured {
             anyhow::bail!("surface 未配置，无法离屏渲染");
@@ -1309,6 +1673,7 @@ impl WgpuRenderer {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         if !self.render_scene_to_view(scene, &target_view) {
@@ -1316,7 +1681,23 @@ impl WgpuRenderer {
         }
         drop(target_view);
 
-        // 回读每行按 COPY_BYTES_PER_ROW_ALIGNMENT 对齐，尾部填充字节要跳过
+        let pixels = self.read_texture_pixels(&device, &queue, &target, width, height, format)?;
+        Ok((width, height, pixels))
+    }
+
+    /// 把一张 `RENDER_ATTACHMENT | COPY_SRC` 纹理回读成直序 RGBA8 像素。
+    ///
+    /// 整帧截图与增量 oracle 共用这一条回读路径，保证两者的字节口径一致；
+    /// 每行按 `COPY_BYTES_PER_ROW_ALIGNMENT` 对齐，尾部填充字节跳过。
+    fn read_texture_pixels(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> anyhow::Result<Vec<u8>> {
         let bytes_per_row = width as usize * 4;
         let aligned_bytes_per_row =
             (bytes_per_row as u64).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
@@ -1370,7 +1751,11 @@ impl WgpuRenderer {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     if std::time::Instant::now() >= deadline {
-                        let last_error = self.last_error.lock().unwrap().clone();
+                        let last_error = self
+                            .last_error
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .clone();
                         anyhow::bail!(
                             "等待回读超时（适配器 {:?} {:?}），GPU 错误: {last_error:?}",
                             self.adapter_info.name,
@@ -1406,6 +1791,268 @@ impl WgpuRenderer {
         drop(mapped);
         readback.unmap();
 
+        Ok(pixels)
+    }
+
+    /// 增量重画正确性 oracle：先在目标纹理上整帧画 `previous`（Clear + Store 深度），
+    /// 再只提交 `current` 的脏区（Load + scissor），最后回读。
+    ///
+    /// 与 `render_scene_to_pixels_at(current)` 的全量结果逐像素比对，若相等则说明
+    /// 「只重画脏区」没有丢失任何像素。这是 GPU 局部提交落地前最关键的一致性验证。
+    pub fn render_delta_to_pixels(
+        &mut self,
+        previous: &Scene,
+        current: &Scene,
+        dirty: wgpu::Rect<u32>,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+        self.update_drawable_size(size);
+        let width = self.surface_config.width;
+        let height = self.surface_config.height;
+        let format = self.surface_config.format;
+        if width == 0 || height == 0 {
+            anyhow::bail!("渲染目标尺寸为 0，无法回读像素");
+        }
+
+        self.atlas.before_frame();
+        let (device, queue) = {
+            let resources = self.resources();
+            (resources.device.clone(), resources.queue.clone())
+        };
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("delta_oracle_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+
+        // 第一遍：整帧画基准场景。
+        {
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            if !self.render_scene_to_view(previous, &view) {
+                anyhow::bail!("基准场景渲染被放弃（实例缓冲已达上限）");
+            }
+        }
+        // 第二遍：只在脏区画本帧，颜色基于第一遍 Load，深度在脏区内重建。
+        {
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            if !self.render_scene_to_view_in(current, &view, Some(dirty)) {
+                anyhow::bail!("增量场景渲染被放弃（实例缓冲已达上限）");
+            }
+        }
+
+        let pixels = self.read_texture_pixels(&device, &queue, &target, width, height, format)?;
+        Ok((width, height, pixels))
+    }
+
+    /// 累积重画 oracle：在一张常驻纹理上按顺序重画多帧，模拟生产累积纹理的跨帧行为。
+    ///
+    /// `frames` 每项为 `(场景, 脏区)`：第 0 帧整帧画（忽略脏区），后续帧只提交脏区，
+    /// 颜色从上一帧保留、深度在脏区内重建。每帧画完立即回读，返回逐帧像素序列，
+    /// 供与「逐帧全量渲染」的结果逐像素比对——验证跨帧累积既不丢像素、也不留残影。
+    ///
+    /// 这是生产累积纹理（颜色 `Load` + scissor）核心机制的纯 GPU 验证；全部在离屏
+    /// 纹理上完成，不依赖真实窗口呈现。
+    pub fn render_accumulated_to_pixels(
+        &mut self,
+        frames: &[(&Scene, wgpu::Rect<u32>)],
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.update_drawable_size(size);
+        let width = self.surface_config.width;
+        let height = self.surface_config.height;
+        let format = self.surface_config.format;
+        if width == 0 || height == 0 {
+            anyhow::bail!("渲染目标尺寸为 0，无法回读像素");
+        }
+
+        self.atlas.before_frame();
+        let (device, queue) = {
+            let resources = self.resources();
+            (resources.device.clone(), resources.queue.clone())
+        };
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("accumulated_oracle_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut frames_pixels = Vec::with_capacity(frames.len());
+        for (index, (scene, dirty)) in frames.iter().enumerate() {
+            let submitted = if index == 0 {
+                self.render_scene_to_view(scene, &view)
+            } else {
+                self.render_scene_to_view_in(scene, &view, Some(*dirty))
+            };
+            if !submitted {
+                anyhow::bail!("第 {index} 帧渲染被放弃（实例缓冲已达上限）");
+            }
+            frames_pixels
+                .push(self.read_texture_pixels(&device, &queue, &target, width, height, format)?);
+        }
+        Ok(frames_pixels)
+    }
+
+    /// 窗口 resize oracle：与 `render_accumulated_to_pixels` 不同，这里逐帧可带
+    /// 不同尺寸，精确模拟生产 `draw_incremental` 中 `ensure_accumulation` 的
+    /// 尺寸回退——尺寸变化时重建累积纹理并整帧重画，尺寸不变才按脏区增量。
+    /// 每帧回读，供与「逐帧全量」比对，验证 resize 后既不缺块也不错位。
+    pub fn render_resize_to_pixels(
+        &mut self,
+        frames: &[(&Scene, Size<DevicePixels>, wgpu::Rect<u32>)],
+    ) -> anyhow::Result<Vec<(u32, u32, Vec<u8>)>> {
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut target: Option<wgpu::Texture> = None;
+        let mut result = Vec::with_capacity(frames.len());
+
+        for (scene, size, dirty) in frames {
+            self.update_drawable_size(*size);
+            let width = self.surface_config.width;
+            let height = self.surface_config.height;
+            let format = self.surface_config.format;
+            if width == 0 || height == 0 {
+                anyhow::bail!("渲染目标尺寸为 0，无法回读像素");
+            }
+
+            // 尺寸变化或首帧：重建离屏目标，等价于生产 ensure_accumulation
+            // 发现尺寸不匹配 → 新纹理 valid=false → 本帧走全量重画。
+            let size_matches = target
+                .as_ref()
+                .is_some_and(|t| t.width() == width && t.height() == height);
+            if !size_matches {
+                target = Some(
+                    self.resources()
+                        .device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("resize_oracle_target"),
+                            size: wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                            texture_binding_view_dimension: None,
+                        }),
+                );
+            }
+            let view = target
+                .as_ref()
+                .unwrap()
+                .create_view(&wgpu::TextureViewDescriptor::default());
+
+            self.atlas.before_frame();
+            let submitted = if size_matches {
+                self.render_scene_to_view_in(scene, &view, Some(*dirty))
+            } else {
+                self.render_scene_to_view(scene, &view)
+            };
+            if !submitted {
+                anyhow::bail!("第 {} 帧渲染被放弃", result.len());
+            }
+
+            let (device, queue) = {
+                let resources = self.resources();
+                (resources.device.clone(), resources.queue.clone())
+            };
+            let pixels = self.read_texture_pixels(
+                &device,
+                &queue,
+                target.as_ref().unwrap(),
+                width,
+                height,
+                format,
+            )?;
+            result.push((width, height, pixels));
+        }
+        Ok(result)
+    }
+
+    /// blit 链路 oracle：整帧画到累积纹理 → 经 blit 管线复制到目标纹理 → 回读。
+    ///
+    /// 与直接整帧画到目标纹理的结果逐像素比对，验证增量呈现最后一道 blit 既不改色、
+    /// 也不翻转/错位。这是生产 `draw_incremental` 末尾 blit 步骤的无头等价验证。
+    pub fn render_blit_to_pixels(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+        self.update_drawable_size(size);
+        let width = self.surface_config.width;
+        let height = self.surface_config.height;
+        let format = self.surface_config.format;
+        if width == 0 || height == 0 {
+            anyhow::bail!("渲染目标尺寸为 0，无法回读像素");
+        }
+
+        self.atlas.before_frame();
+        // 建好累积纹理并整帧写入（首帧语义）。
+        self.ensure_accumulation();
+        self.accumulation.as_mut().unwrap().valid = false;
+        {
+            let view = self.accumulation.as_ref().unwrap().view.clone();
+            if !self.render_scene_to_view(scene, &view) {
+                anyhow::bail!("累积纹理渲染被放弃");
+            }
+        }
+
+        let (device, queue) = {
+            let resources = self.resources();
+            (resources.device.clone(), resources.queue.clone())
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("blit_oracle_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        if !self.blit_accumulation_to_view(&view) {
+            anyhow::bail!("blit 未完成");
+        }
+        let pixels = self.read_texture_pixels(&device, &queue, &target, width, height, format)?;
         Ok((width, height, pixels))
     }
 
@@ -1415,6 +2062,7 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(quads) };
         self.draw_instances(
             data,
@@ -1434,6 +2082,7 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(quads) };
         self.draw_instances(
             data,
@@ -1463,6 +2112,7 @@ impl WgpuRenderer {
                 format: DEPTH_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.depth_texture = Some(DepthTexture {
@@ -1478,6 +2128,7 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(shadows) };
         self.draw_instances(
             data,
@@ -1494,6 +2145,7 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(underlines) };
         self.draw_instances(
             data,
@@ -1515,6 +2167,7 @@ impl WgpuRenderer {
         let Some(tex_info) = self.atlas.get_texture_info(texture_id) else {
             return true;
         };
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(sprites) };
         self.draw_instances_with_texture(
             data,
@@ -1537,6 +2190,7 @@ impl WgpuRenderer {
         let Some(tex_info) = self.atlas.get_texture_info(texture_id) else {
             return true;
         };
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(sprites) };
         let resources = self.resources();
         let pipeline = resources
@@ -1565,6 +2219,7 @@ impl WgpuRenderer {
         let Some(tex_info) = self.atlas.get_texture_info(texture_id) else {
             return true;
         };
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
         let data = unsafe { Self::instance_bytes(sprites) };
         self.draw_instances_with_texture(
             data,
@@ -1651,7 +2306,119 @@ impl WgpuRenderer {
         true
     }
 
+    /// 绘制外部 surface（S2/S3）。
+    ///
+    /// - Linux `WgpuTexture`：同设备纹理直接采样（S2 快路径）。
+    /// - Linux `DmaBuf`：通过 Vulkan HAL 导入为纹理后采样（S3 零拷贝）；不支持的
+    ///   格式/后端/修饰符可观测降级跳过，不 panic。
+    ///
+    /// `instance_offset` / `pass` 只在 Linux 快路径分支用到；非 Linux 上函数体
+    /// 只跳过 surface，豁免 unused_variables 以通过 `-D warnings`。
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn draw_surfaces(
+        &mut self,
+        surfaces: &[rgpui::PaintSurface],
+        instance_offset: &mut u64,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> bool {
+        for surface in surfaces {
+            #[cfg(target_os = "linux")]
+            {
+                match &surface.source {
+                    rgpui::SurfaceSource::WgpuTexture(frame) => {
+                        let Some(texture) = frame
+                            .texture
+                            .clone()
+                            .downcast::<wgpu::Texture>()
+                            .ok()
+                            .map(|arc| (*arc).clone())
+                        else {
+                            log::warn!("WgpuTexture 帧句柄类型不是 wgpu::Texture，已跳过");
+                            continue;
+                        };
+                        if !self.draw_surface_texture(&texture, surface, instance_offset, pass) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    rgpui::SurfaceSource::DmaBuf(frame) => {
+                        let imported = {
+                            let device = &self.resources().device;
+                            crate::dmabuf_import::import_dmabuf_texture(device, frame)
+                        };
+                        match imported {
+                            Ok(texture) => {
+                                if !self.draw_surface_texture(
+                                    &texture,
+                                    surface,
+                                    instance_offset,
+                                    pass,
+                                ) {
+                                    return false;
+                                }
+                            }
+                            Err(err) => {
+                                self.skipped_dmabuf_surface_batches += 1;
+                                static WARNED: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
+                                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                    log::warn!(
+                                        "Linux dma-buf 导入失败，已降级跳过（可观测，不 panic）: {err}"
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // 其他来源（当前后端未接通）安全跳过。
+            #[cfg(not(target_os = "linux"))]
+            let _ = surface;
+        }
+        true
+    }
+
+    /// 把一张已就绪的 RGBA 纹理按 surface bounds 画出来（Linux surface 快路径共用）。
+    #[cfg(target_os = "linux")]
+    fn draw_surface_texture(
+        &mut self,
+        texture: &wgpu::Texture,
+        surface: &rgpui::PaintSurface,
+        instance_offset: &mut u64,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> bool {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("external_surface_view"),
+            ..Default::default()
+        });
+        let instance = GpuSurfaceRgba {
+            order: 0,
+            pad: 0,
+            bounds: surface.bounds,
+            content_mask: surface.content_mask.bounds,
+        };
+        // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
+        let data = unsafe { Self::instance_bytes(std::slice::from_ref(&instance)) };
+        self.draw_instances_with_texture(
+            data,
+            1,
+            &view,
+            &self.resources().pipelines.surfaces,
+            instance_offset,
+            pass,
+        )
+    }
+
+    /// 将实例切片视为原始字节切片；调用方只把结果拷贝进 GPU 缓冲。
+    ///
+    /// # Safety
+    /// 调用方不得依赖返回字节中结构体填充字节的具体值。
     unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
+        // SAFETY: `instances` 是有效切片，`size_of_val` 给出的字节范围不超出其分配；
+        // 返回切片的生命周期与输入相同，且调用方只做内存拷贝。
         unsafe {
             std::slice::from_raw_parts(
                 instances.as_ptr() as *const u8,
@@ -1680,6 +2447,7 @@ impl WgpuRenderer {
         }
 
         let Some((paint_offset, paint_size)) = self
+            // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
             .write_to_instance_buffer(instance_offset, unsafe {
                 Self::instance_bytes(&paint_data)
             })
@@ -1687,6 +2455,7 @@ impl WgpuRenderer {
             return false;
         };
         let Some((curve_offset, curve_size)) = self
+            // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
             .write_to_instance_buffer(instance_offset, unsafe {
                 Self::instance_bytes(&curve_data)
             })
@@ -1694,6 +2463,7 @@ impl WgpuRenderer {
             return false;
         };
         let Some((tile_offset, tile_size)) = self
+            // SAFETY: 实例切片来自 `#[repr(C)]` 的 GPU 结构，只按字节拷贝进实例缓冲。
             .write_to_instance_buffer(instance_offset, unsafe { Self::instance_bytes(&tile_data) })
         else {
             return false;
@@ -1929,6 +2699,8 @@ fn create_surface(
     instance: &wgpu::Instance,
     raw_window_handle: raw_window_handle::RawWindowHandle,
 ) -> anyhow::Result<wgpu::Surface<'static>> {
+    // SAFETY: `raw_window_handle` 由调用方传入并保证在 surface 生命周期内有效，
+    // 与 `create_surface_unsafe` 的前置条件一致。
     unsafe {
         instance
             .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -1974,5 +2746,108 @@ impl RenderingParameters {
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
         }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use rgpui::{
+        Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, Scene, Size, SurfaceSource,
+        WgpuTextureFrame, point, size,
+    };
+
+    /// S2/S3（Linux wgpu 同设备快路径）：同设备 RGBA 纹理经 PaintSurface 采样后应原样出现在画面里。
+    ///
+    /// 若渲染器仍走旧的“Surfaces 全部跳过”分支，读回会是全透明/背景色而不是红色，本测试会失败。
+    #[test]
+    fn same_device_wgpu_texture_surface_renders_red_pixels() {
+        let mut renderer = match WgpuRenderer::new_headless(
+            size(DevicePixels(4), DevicePixels(4)),
+            true,
+        ) {
+            Ok(r) => r,
+            Err(error) => {
+                eprintln!(
+                    "[gpu-test] SKIP same_device_wgpu_texture_surface_renders_red_pixels: 无可用离屏 GPU 渲染器: {error:#}"
+                );
+                return;
+            }
+        };
+
+        let (device, queue) = {
+            let resources = renderer.resources();
+            (resources.device.clone(), resources.queue.clone())
+        };
+
+        // 2x2 纯红 RGBA8 纹理（同设备创建，模拟 S2 借设备生产者）。
+        let tex_size = wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_surface_rgba"),
+            size: tex_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let red = [255u8, 0, 0, 255];
+        let mut pixels = Vec::new();
+        for _ in 0..4 {
+            pixels.extend_from_slice(&red);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(2),
+            },
+            tex_size,
+        );
+
+        let frame = WgpuTextureFrame::new(
+            Arc::new(texture),
+            Size::new(DevicePixels(2), DevicePixels(2)),
+        );
+        let mut scene = Scene::default();
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: Size {
+                width: ScaledPixels(4.0),
+                height: ScaledPixels(4.0),
+            },
+        };
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            source: SurfaceSource::WgpuTexture(frame),
+        });
+
+        let (w, h, rgba) = renderer
+            .render_scene_to_pixels_at(&scene, size(DevicePixels(4), DevicePixels(4)))
+            .expect("render should succeed");
+        assert_eq!((w, h), (4, 4));
+        // 取中心像素；允许少量舍入余量。
+        let idx = ((2 * w + 2) * 4) as usize;
+        let p = &rgba[idx..idx + 4];
+        assert!(
+            p[0] > 200 && p[1] < 40 && p[2] < 40 && p[3] > 200,
+            "同设备 surface 应被采样为红色；若得到非红色说明 surface 仍被跳过或采样错误: {:?}",
+            p
+        );
     }
 }

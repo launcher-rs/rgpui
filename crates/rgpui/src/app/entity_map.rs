@@ -5,7 +5,7 @@ use crate::collections::FxHashSet;
 #[cfg(any(test, feature = "leak-detection"))]
 use crate::collections::HashMap;
 use crate::util::atomic_incr_if_not_zero;
-use crate::{App, AppContext, GpuiBorrow, VisualContext, Window, seal::Sealed};
+use crate::{App, AppContext, RgpuiBorrow, VisualContext, Window, seal::Sealed};
 use anyhow::{Context as _, Result};
 use derive_more::{Deref, DerefMut};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
@@ -582,7 +582,7 @@ impl<T: 'static> Entity<T> {
 
     /// 使用给定函数更新此句柄引用的实体。
     #[inline]
-    pub fn as_mut<'a, C: AppContext>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
+    pub fn as_mut<'a, C: AppContext>(&self, cx: &'a mut C) -> RgpuiBorrow<'a, T> {
         cx.as_mut(self)
     }
 

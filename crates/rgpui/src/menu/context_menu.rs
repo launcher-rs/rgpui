@@ -202,6 +202,10 @@ impl<E: ParentElement + Styled + IntoElement + 'static> Element for ContextMenu<
                             deferred(
                                 anchored().child(
                                     div()
+                                        // 全窗透明层必须遮挡：否则下层视图的
+                                        // capture 监听会先收到点击并抢焦点/拦截
+                                        // 默认行为，菜单打开时下层页面仍被唤起。
+                                        .occlude()
                                         .w(window.bounds().size.width)
                                         .h(window.bounds().size.height)
                                         .on_scroll_wheel(|_, _, cx| {
@@ -456,5 +460,87 @@ mod tests {
         cx.update(|window, cx| {
             assert_eq!(window.focused(cx).as_ref(), Some(&content_focus));
         });
+    }
+
+    struct OcclusionProbe {
+        captured: Rc<Cell<usize>>,
+    }
+
+    impl Render for OcclusionProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let captured = self.captured.clone();
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("underlay")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .capture_any_mouse_down(move |_, _, _| captured.set(captured.get() + 1)),
+                )
+                .child(
+                    div()
+                        .id("trigger")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(80.))
+                        .context_menu(|menu, _, _| menu.menu("Close", Box::new(RemoveTab))),
+                )
+        }
+    }
+
+    /// 菜单打开后的全窗透明层必须遮挡：下层视图不应再收到任何鼠标事件。
+    #[rgpui::test]
+    fn overlay_blocks_underlying_view(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            super::super::popup_menu::init(cx);
+        });
+
+        let captured = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view({
+            let captured = captured.clone();
+            move |_window, _cx| OcclusionProbe { captured }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+
+        // 右键触发器打开菜单。
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position: point(px(40.), px(40.)),
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+
+        // 打开菜单时的右键可能已触发下层 capture（触发元素自身不遮挡）。
+        // 只比较后续左键点击是否穿透到下层。
+        let captured_before = captured.get();
+
+        // 点击菜单外的区域：被全窗透明层拦住，下层视图的 capture 监听不应触发。
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(320.), px(320.)),
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            captured.get(),
+            captured_before,
+            "上下文菜单打开时下层视图不应再收到鼠标按下"
+        );
     }
 }

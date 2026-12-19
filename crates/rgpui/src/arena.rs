@@ -31,6 +31,8 @@ struct ArenaElement {
 impl Drop for ArenaElement {
     #[inline(always)]
     fn drop(&mut self) {
+        // SAFETY: `value` 指向由本 arena 分配并写入的 `T`，`drop` 是同一 `T` 的
+        // `drop_in_place` 实例；`clear` / `Drop` 保证元素先于 chunk 析构，且每个元素只析构一次。
         unsafe { (self.drop)(self.value) };
     }
 }
@@ -43,6 +45,8 @@ struct Chunk {
 
 impl Drop for Chunk {
     fn drop(&mut self) {
+        // SAFETY: `start` 来自 `Chunk::new` 的 `alloc(layout)`，`end` 是其末尾后一字节，
+        // 两者在同一分配内；`chunk_size` 与分配时的 layout 大小一致，可原样重建 layout 并释放。
         unsafe {
             let chunk_size = self.end.offset_from_unsigned(self.start);
             // SAFETY：这在分配期间已成功。
@@ -59,10 +63,12 @@ impl Chunk {
             alloc::Layout::from_size_align(chunk_size.get(), 1),
             "Arena：chunk_size 超出 Layout 可表达范围",
         );
+        // SAFETY: `layout` 由 `NonZeroUsize` 构造，大小非零、对齐为 1，满足 `alloc` 的前置条件。
         let start = unsafe { alloc::alloc(layout) };
         if start.is_null() {
             handle_alloc_error(layout);
         }
+        // SAFETY: `start` 指向 `chunk_size` 字节的分配，`add` 到末尾后一字节仍在同一分配内。
         let end = unsafe { start.add(chunk_size.get()) };
         Self {
             start,
@@ -72,11 +78,15 @@ impl Chunk {
     }
 
     fn allocate(&mut self, layout: alloc::Layout) -> Option<NonNull<u8>> {
-        let aligned = unsafe { self.offset.add(self.offset.align_offset(layout.align())) };
-        let next = unsafe { aligned.add(layout.size()) };
+        // 全程用整数地址做边界检查，避免剩余空间不足时构造越界指针（UB）。
+        let base = self.offset.addr();
+        let aligned_addr = base.checked_add(self.offset.align_offset(layout.align()))?;
+        let next_addr = aligned_addr.checked_add(layout.size())?;
 
-        if next <= self.end {
-            self.offset = next;
+        if next_addr <= self.end.addr() {
+            // 仍落在本 chunk 分配内，用 with_addr 保留原指针的 provenance。
+            let aligned = self.offset.with_addr(aligned_addr);
+            self.offset = self.offset.with_addr(next_addr);
             NonNull::new(aligned)
         } else {
             None
@@ -99,6 +109,10 @@ pub struct Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
+        // 析构阶段必须立刻释放元素：`clear` 在 `scope_depth > 0` 时会延迟清理，
+        // 而字段随后按声明顺序析构（`chunks` 先于 `elements`），
+        // 会让元素的析构函数访问已释放的 chunk 内存。
+        self.scope_depth = 0;
         self.clear();
     }
 }
@@ -158,10 +172,13 @@ impl Arena {
         where
             F: FnOnce() -> T,
         {
+            // SAFETY: `ptr` 指向按 `Layout::new::<T>()` 对齐且足够大的 arena 空间，
+            // 调用方保证只写入一次，`f()` 的返回值即 `T`。
             unsafe { ptr::write(ptr, f()) };
         }
 
         unsafe fn drop<T>(ptr: *mut u8) {
+            // SAFETY: `ptr` 指向已由 `inner_writer` 初始化的 `T`，且每个分配只注册一次析构。
             unsafe { std::ptr::drop_in_place(ptr.cast::<T>()) };
         }
 
@@ -191,6 +208,7 @@ impl Arena {
             }
         };
 
+        // SAFETY: `ptr` 来自刚按 `Layout::new::<T>()` 分配的 arena 空间，尚未初始化，写入一次。
         unsafe { inner_writer(ptr.cast(), f) };
         self.elements.push(ArenaElement {
             value: ptr,
@@ -233,6 +251,7 @@ impl<T: ?Sized> Deref for ArenaBox<T> {
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
         self.validate();
+        // SAFETY: `validate` 确认 arena 尚未清空；`ptr` 指向 arena 中已初始化且未被释放的 `T`。
         unsafe { &*self.ptr }
     }
 }
@@ -241,6 +260,8 @@ impl<T: ?Sized> DerefMut for ArenaBox<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.validate();
+        // SAFETY: `validate` 确认 arena 尚未清空；`&mut self` 保证对该 `ArenaBox` 的唯一访问，
+        // `ptr` 指向 arena 中已初始化且未被释放的 `T`。
         unsafe { &mut *self.ptr }
     }
 }
@@ -327,5 +348,24 @@ mod tests {
 
         arena.clear();
         let _read_value = *value;
+    }
+
+    #[test]
+    fn test_arena_drop_drops_elements_inside_scope() {
+        let dropped = Rc::new(Cell::new(false));
+        struct DropGuard(Rc<Cell<bool>>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        {
+            let mut arena = Arena::new(64);
+            arena.begin_scope();
+            arena.alloc(|| DropGuard(dropped.clone()));
+            // 作用域未退出时丢弃 Arena：元素仍须在 chunk 释放前完成析构。
+        }
+        assert!(dropped.get());
     }
 }

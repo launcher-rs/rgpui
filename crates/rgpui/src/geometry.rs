@@ -1727,6 +1727,20 @@ impl Bounds<DevicePixels> {
 /// assert_eq!(edges.bottom, 30.0);
 /// assert_eq!(edges.left, 40.0);
 /// ```
+/// 窗口安全区内边距（逻辑像素），用于避开状态栏/导航栏/刘海等系统遮挡。
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct SafeAreaInsets {
+    /// 顶部安全边距。
+    pub top: Pixels,
+    /// 底部安全边距。
+    pub bottom: Pixels,
+    /// 左侧安全边距。
+    pub left: Pixels,
+    /// 右侧安全边距。
+    pub right: Pixels,
+}
+
+/// 表示盒模型四条边的值（上、右、下、左）。
 #[derive(Refineable, Clone, Default, Debug, Eq, PartialEq)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]

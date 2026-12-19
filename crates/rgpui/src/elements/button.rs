@@ -492,6 +492,8 @@ impl RenderOnce for Button {
             _ => self.size,
         };
         let has_content = self.icon.is_some() || self.label.is_some() || !self.children.is_empty();
+        // 图标按钮（无文字、无自定义子元素）：移动端连宽度也要顶到最小点击目标。
+        let icon_only = self.label.is_none() && self.children.is_empty();
 
         let focus_handle = window
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
@@ -574,6 +576,16 @@ impl RenderOnce for Button {
                             .px_3()
                             .when(self.compact, |this| this.min_w_8().px_2()),
                     }
+                }
+            })
+            // 移动端：触摸命中区不小于 44pt（HIG / Material 下限），
+            // 图标按钮连宽度一起顶住，否则小图标按钮几乎点不中。
+            .when(crate::mobile::IS_MOBILE, |this| {
+                let this = this.min_h(crate::mobile::min_tap_target());
+                if icon_only {
+                    this.min_w(crate::mobile::min_tap_target())
+                } else {
+                    this
                 }
             })
             .when(self.border_corners.top_left, |this| {
@@ -1258,6 +1270,48 @@ mod tests {
         // 加载中按钮不可点击
         let loading = Button::new("test").loading(true).on_click(|_, _, _| {});
         assert!(!loading.clickable());
+    }
+
+    /// 带点击处理的按钮必须向无障碍暴露 `Click` 动作。
+    ///
+    /// 移动端（TalkBack）与桌面屏幕阅读器都靠这个动作「双击激活」按钮；
+    /// 缺了它节点只能被朗读、按不动，等于无障碍不可用。
+    #[rgpui::test]
+    fn button_exposes_a11y_click_action(cx: &mut crate::TestAppContext) {
+        use crate::Render;
+
+        struct Probe;
+
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                Button::new("a11y-click-probe")
+                    .label("保存")
+                    .on_click(|_, _, _| {})
+            }
+        }
+
+        cx.update(crate::theme::init);
+        let (_handle, mut cx) = cx.add_window_view(|_, _| Probe);
+        cx.update(|window, cx| {
+            window.force_a11y_active_for_test();
+            let _ = window.draw(cx);
+        });
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("无障碍树未捕获");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("树 JSON 必可解析");
+        let nodes = tree["nodes"].as_object().expect("nodes 必为对象");
+        let node = nodes
+            .values()
+            .find(|node| node["aria"]["role"] == "Button")
+            .expect("按钮必须以 Button 角色出现在无障碍树里");
+        let actions = node["aria"]["on_action"]
+            .as_array()
+            .expect("可点击节点必须声明动作");
+        assert!(
+            actions.iter().any(|action| action == "Click"),
+            "按钮必须暴露 Click 动作（TalkBack 双击激活依赖它），实际：{actions:?}"
+        );
     }
 
     /// 测试按钮变体方法

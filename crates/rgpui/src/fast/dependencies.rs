@@ -72,7 +72,10 @@ impl DependencyRecorder {
         self.globals.push((global_type, read));
     }
 
-    /// 记录一次实体外共享状态读取。
+    /// 记录一次实体外共享状态读取，打上“本帧值”。
+    ///
+    /// 嵌套视图重建时读到的滚动/列表状态同样经此入口并入父记录器，因此
+    /// 父视图快照持有的是本帧读到的版本号，而不是缓存帧的旧值。
     pub(crate) fn record_state(&mut self, version: &StateVersion) {
         self.states.push((version.clone(), version.get()));
     }
@@ -413,6 +416,53 @@ mod tests {
         let c_reads = states.iter().filter(|(id, _)| *id == c.id()).count();
         assert_eq!(a_reads, 2, "同状态不同版本号的读取都应保留");
         assert_eq!(c_reads, 2, "同状态不同版本号的读取都应保留");
+    }
+
+    /// 嵌套视图重建时读取的滚动/列表状态取“本帧值”（对齐上游 splice 里
+    /// “gap 中的读取是本帧的”口径）：状态递增后父视图连同嵌套视图一起重建，
+    /// 子视图在本帧读到的版本号并入父快照，此后状态不变即保持新鲜、再变才过期。
+    ///
+    /// P2a 保守重建下父视图每帧用新记录器，因此快照里只有本帧值；这也是
+    /// 无 splice 时达成同一正确性口径的方式。
+    #[test]
+    fn nested_rebuild_state_read_keeps_this_frames_version() {
+        let version = StateVersion::default();
+        let no_entities = |_: EntityId| None;
+        let no_globals = |_: TypeId| None;
+
+        // 帧 1：父视图读到 V0，快照新鲜。
+        let mut recorder = DependencyRecorder::new();
+        recorder.record_state(&version);
+        let snapshot = recorder.finish();
+        assert!(!snapshot.is_stale(&no_entities, &no_globals));
+
+        // 帧 2：滚动把状态推到 V1，旧快照过期 → 父视图必须重建。
+        version.bump();
+        assert!(snapshot.is_stale(&no_entities, &no_globals));
+
+        // 重建用新记录器；嵌套视图读到 V1（本帧值），并入父快照。
+        let mut parent_recorder = DependencyRecorder::new();
+        let mut child_recorder = DependencyRecorder::new();
+        child_recorder.record_state(&version);
+        let this_frame = version.get();
+        parent_recorder.absorb_shared(&child_recorder.finish());
+        let rebuilt = parent_recorder.finish();
+
+        let reads = rebuilt.state_reads();
+        assert_eq!(
+            reads.len(),
+            1,
+            "P2a 重建后父快照只应含本帧读取，不残留上帧版本号"
+        );
+        assert_eq!(
+            reads[0].1, this_frame,
+            "嵌套视图重建读到的本帧版本号必须并入父快照"
+        );
+        assert!(!rebuilt.is_stale(&no_entities, &no_globals));
+
+        // 帧 3：状态再次递增，重建后的快照才过期。
+        version.bump();
+        assert!(rebuilt.is_stale(&no_entities, &no_globals));
     }
 
     /// 同一全局以不同方式读取（值读取 / 存在性检查）视为不同依赖：

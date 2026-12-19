@@ -9,7 +9,7 @@ use super::highlight::{HighlightTheme, HighlightThemeStyle};
 use super::color::{
     try_parse_background, try_parse_background_clamped, try_parse_color, try_parse_theme_color,
 };
-use super::{Colorize, Theme, ThemeColor, ThemeMode, ThemeToken, ThemeTokens};
+use super::{Colorize, StyleFamily, Theme, ThemeColor, ThemeMode, ThemeToken, ThemeTokens};
 
 /// 内部不变量：结果为 `Err` 说明前提被破坏（序列化自生成的 schema 不应失败），必须立刻暴露。
 ///
@@ -82,6 +82,9 @@ pub struct ThemeConfig {
     /// 在主题中设置阴影，例如输入框和按钮，默认为 true。
     #[serde(rename = "shadow")]
     pub shadow: Option<bool>,
+    /// 视觉风格族：`material` / `cupertino`；缺省按平台（iOS / macOS 用 Cupertino）。
+    #[serde(default)]
+    pub style_family: Option<StyleFamily>,
 
     /// 主题的颜色。
     pub colors: ThemeConfigColors,
@@ -946,6 +949,9 @@ impl Theme {
         }
         if let Some(shadow) = config.shadow {
             self.shadow = shadow;
+        }
+        if let Some(family) = config.style_family {
+            self.style_family = family;
         }
 
         self.tokens = self.colors.apply_config(&config, &default_colors);

@@ -143,6 +143,8 @@ impl MetalRenderer {
     /// Metal 没有软件模拟器，driver 字段用固定标识（无 wgpu 那样的驱动字符串）。
     pub fn gpu_specs(&self) -> rgpui::GpuSpecs {
         rgpui::GpuSpecs {
+            // Metal 侧稳定设备身份（GPU registry ID）尚未接入 TODO S5，保持 Unknown。
+            device_id: Default::default(),
             is_software_emulated: false,
             device_name: self.device.name().to_owned(),
             driver_name: "Metal".to_owned(),
@@ -1397,35 +1399,40 @@ impl MetalRenderer {
         );
 
         for surface in surfaces {
+            // 只处理 macOS 原生 CoreVideo 帧；wgpu 同设备纹理等其它来源走各自
+            // 后端，Metal 路径无条件跳过，避免不可反驳绑定随枚举扩张而编译失败。
+            let rgpui::SurfaceSource::CoreVideo(image_buffer) = &surface.source else {
+                continue;
+            };
             let texture_size = size(
-                DevicePixels::from(surface.image_buffer.get_width() as i32),
-                DevicePixels::from(surface.image_buffer.get_height() as i32),
+                DevicePixels::from(image_buffer.get_width() as i32),
+                DevicePixels::from(image_buffer.get_height() as i32),
             );
 
             assert_eq!(
-                surface.image_buffer.get_pixel_format(),
+                image_buffer.get_pixel_format(),
                 kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             );
 
             let y_texture = self
                 .core_video_texture_cache
                 .create_texture_from_image(
-                    &surface.image_buffer.as_image_buffer(),
+                    &image_buffer.as_image_buffer(),
                     None,
                     MTLPixelFormat::R8Unorm,
-                    surface.image_buffer.get_width_of_plane(0),
-                    surface.image_buffer.get_height_of_plane(0),
+                    image_buffer.get_width_of_plane(0),
+                    image_buffer.get_height_of_plane(0),
                     0,
                 )
                 .unwrap();
             let cb_cr_texture = self
                 .core_video_texture_cache
                 .create_texture_from_image(
-                    &surface.image_buffer.as_image_buffer(),
+                    &image_buffer.as_image_buffer(),
                     None,
                     MTLPixelFormat::RG8Unorm,
-                    surface.image_buffer.get_width_of_plane(1),
-                    surface.image_buffer.get_height_of_plane(1),
+                    image_buffer.get_width_of_plane(1),
+                    image_buffer.get_height_of_plane(1),
                     1,
                 )
                 .unwrap();

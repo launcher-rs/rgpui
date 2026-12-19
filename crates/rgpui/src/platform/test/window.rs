@@ -37,6 +37,8 @@ pub(crate) struct TestWindowState {
     input_handler: Option<PlatformInputHandler>,
     is_fullscreen: bool,
     appearance: WindowAppearance,
+    /// 平台 `request_frame` 调用次数，验证元素动画确实向平台续帧。
+    frame_requests: usize,
     /// 最近若干帧交付的 DOM 树，供测试断言 DOM 层的输出（只保留末尾几帧）。
     #[cfg(all(feature = "dom-backend", test))]
     pub(crate) dom_trees: Vec<crate::dom::DomTree>,
@@ -96,9 +98,16 @@ impl TestWindow {
             input_handler: None,
             is_fullscreen: false,
             appearance: WindowAppearance::Light,
+            frame_requests: 0,
             #[cfg(all(feature = "dom-backend", test))]
             dom_trees: Vec::new(),
         })))
+    }
+
+    /// 平台续帧请求次数，供动画帧泵回归断言。
+    #[cfg(test)]
+    pub(crate) fn frame_requests(&self) -> usize {
+        self.0.lock().frame_requests
     }
 
     /// 最近一帧交付的 DOM 树（仅当测试里手动启用了 `window.dom_builder`）。
@@ -299,6 +308,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().is_fullscreen
     }
 
+    fn request_frame(&self) {
+        self.0.lock().frame_requests += 1;
+    }
+
     fn on_request_frame(&self, _callback: Box<dyn FnMut(RequestFrameOptions)>) {}
 
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
@@ -367,6 +380,16 @@ impl PlatformWindow for TestWindow {
 
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         Some(self)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn release_headless_renderer(&mut self) {
+        let mut state = self.0.lock();
+        // take 出来再显式释放：之后本窗口再 render_to_image 会拿到可恢复错误，
+        // 而不是在已释放的 GPU 资源上继续绘制。
+        if let Some(mut renderer) = state.renderer.take() {
+            renderer.destroy_gpu_context();
+        }
     }
 
     #[cfg(target_os = "windows")]

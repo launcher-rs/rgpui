@@ -33,6 +33,7 @@ cargo run -p showcase --bin <gallery>
 | crate | 说明 | 运行 |
 |-------|------|------|
 | `view_example` | 视图 / 布局（单 bin） | `cargo run -p view_example` |
+| `hot_reload` | 热更新原型（需 `hot-reload` feature，仅调试构建生效） | `cargo run -p hot_reload --features hot-reload` |
 | `screen_capture` | 屏幕捕获 | `cargo run -p screen_capture` |
 | `desktop_pet` | 桌面宠物（托盘、单实例） | `cargo run -p desktop_pet` |
 | `desktop_pet_3d` | 3D 桌面宠物（需 `rgpui-3d`） | `cargo run -p desktop_pet_3d` |

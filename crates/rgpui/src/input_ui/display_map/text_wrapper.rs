@@ -1,5 +1,6 @@
 use crate::Half;
 use std::ops::Range;
+use std::rc::Rc;
 
 use crate::sum_tree::{Bias, Dimensions, SumTree};
 use crate::{
@@ -10,6 +11,7 @@ use ropey::Rope;
 use smallvec::SmallVec;
 
 use super::super::Point as TreeSitterPoint;
+use super::super::long_line::LongLineIndex;
 use super::super::{LastLayout, RopeExt, WhitespaceIndicators};
 
 /// 控制软换行续行如何缩进。
@@ -588,6 +590,18 @@ impl WrapDisplayPoint {
     }
 }
 
+/// 长行横向窗口：整行索引 + 已塑形的列范围 `[start_col, end_col)`。
+///
+/// `wrapped_lines[0]` 只包含该窗口的子串；窗口外部分由 [`LongLineIndex`] 的
+/// cell 宽度换算，不进入 shaper。
+#[derive(Clone)]
+pub(crate) struct LongLineWindow {
+    /// 整行等宽网格索引。
+    pub(crate) index: Rc<LongLineIndex>,
+    /// 已塑形窗口的起始列。
+    pub(crate) start_col: usize,
+}
+
 /// 一条带软换行行的布局信息。
 pub(crate) struct LineLayout {
     /// 该行的总字节长度。
@@ -603,6 +617,8 @@ pub(crate) struct LineLayout {
     pub(crate) whitespace_indicators: Option<WhitespaceIndicators>,
     /// 空白指示符：(行索引, x 位置, 是否制表符)
     pub(crate) whitespace_chars: Vec<(usize, Pixels, bool)>,
+    /// 长行横向窗口；`None` 表示普通行（整行已塑形）。
+    long_line: Option<LongLineWindow>,
 }
 
 impl LineLayout {
@@ -615,7 +631,45 @@ impl LineLayout {
             wrap_indent: px(0.),
             whitespace_chars: Vec::new(),
             whitespace_indicators: None,
+            long_line: None,
         }
+    }
+
+    /// 创建长行横向窗口布局：只持有一个已塑形窗口子串，长度/宽度取整行索引。
+    pub(crate) fn long_line(
+        index: Rc<LongLineIndex>,
+        start_col: usize,
+        shaped: ShapedLine,
+        whitespace_indicators: Option<WhitespaceIndicators>,
+    ) -> Self {
+        let mut layout = Self::new();
+        layout.len = index.byte_len();
+        layout.longest_width = index.total_width();
+        layout.wrapped_lines.push(shaped);
+        layout.whitespace_indicators = whitespace_indicators;
+        layout.long_line = Some(LongLineWindow { index, start_col });
+        layout.rebuild_whitespace_chars();
+        layout
+    }
+
+    /// 是否为长行横向窗口布局。
+    pub(crate) fn is_long_line(&self) -> bool {
+        self.long_line.is_some()
+    }
+
+    /// 长行窗口起始列（普通行返回 `None`；测试与诊断用）。
+    #[cfg(test)]
+    pub(crate) fn long_line_start_col(&self) -> Option<usize> {
+        self.long_line.as_ref().map(|window| window.start_col)
+    }
+
+    /// 长行窗口起始 x（普通行恒为 0）。
+    #[inline]
+    fn window_offset_x(&self) -> Pixels {
+        self.long_line
+            .as_ref()
+            .map(|window| window.index.x_for_col(window.start_col))
+            .unwrap_or(px(0.))
     }
 
     /// 设置续行保留的左偏移。
@@ -656,18 +710,25 @@ impl LineLayout {
     /// 设置空白指示符。
     pub(crate) fn with_whitespaces(mut self, indicators: Option<WhitespaceIndicators>) -> Self {
         self.whitespace_indicators = indicators;
-        let Some(indicators) = self.whitespace_indicators.as_ref() else {
-            return self;
-        };
+        self.rebuild_whitespace_chars();
+        self
+    }
 
+    /// 按当前已塑形文本重建空白指示符位置（长行窗口需加窗口起始 x）。
+    fn rebuild_whitespace_chars(&mut self) {
+        self.whitespace_chars.clear();
+        let Some(indicators) = self.whitespace_indicators.as_ref() else {
+            return;
+        };
         let space_indicator_offset = indicators.space.width().half();
+        let base_x = self.window_offset_x();
 
         for (line_index, wrapped_line) in self.wrapped_lines.iter().enumerate() {
             for (relative_offset, c) in wrapped_line.text.char_indices() {
                 if matches!(c, ' ' | '\t') {
                     let is_tab = c == '\t';
-                    let start_x = wrapped_line.x_for_index(relative_offset);
-                    let end_x = wrapped_line.x_for_index(relative_offset + c.len_utf8());
+                    let start_x = base_x + wrapped_line.x_for_index(relative_offset);
+                    let end_x = base_x + wrapped_line.x_for_index(relative_offset + c.len_utf8());
                     // 将指示符居中在字符的实际空间中
                     let x_position = if c == ' ' {
                         (start_x + end_x).half() - space_indicator_offset
@@ -679,7 +740,6 @@ impl LineLayout {
                 }
             }
         }
-        self
     }
 
     /// 获取行布局的长度（字节数）。
@@ -700,6 +760,12 @@ impl LineLayout {
         last_layout: &LastLayout,
         line_end_affinity: bool,
     ) -> Option<Point<Pixels>> {
+        if let Some(window) = &self.long_line {
+            // 长行：窗口外部分也按 cell 宽度定位，光标不会因未塑形而丢失。
+            let col = window.index.col_for_byte(offset);
+            let x = window.index.x_for_col(col) + last_layout.alignment_offset(self.longest_width);
+            return Some(point(x, px(0.)));
+        }
         let mut acc_len = 0;
         let mut offset_y = px(0.);
 
@@ -736,6 +802,11 @@ impl LineLayout {
 
     /// 获取此布局中给定 x 的最近索引。
     pub(crate) fn closest_index_for_x(&self, x: Pixels, last_layout: &LastLayout) -> usize {
+        if let Some(window) = &self.long_line {
+            let x_offset = last_layout.alignment_offset(self.longest_width);
+            let col = window.index.col_for_x(x - x_offset);
+            return window.index.byte_for_col(col);
+        }
         let mut acc_len = 0;
         let x_offset = last_layout.alignment_offset(self.longest_width);
         let x = x - x_offset;
@@ -768,6 +839,12 @@ impl LineLayout {
         pos: Point<Pixels>,
         last_layout: &LastLayout,
     ) -> Option<usize> {
+        if self.long_line.is_some() {
+            if pos.y < px(0.) || pos.y >= last_layout.line_height {
+                return None;
+            }
+            return Some(self.closest_index_for_x(pos.x, last_layout));
+        }
         let mut offset = 0;
         let mut line_top = px(0.);
         let x_offset = last_layout.alignment_offset(self.longest_width);
@@ -797,6 +874,9 @@ impl LineLayout {
         pos: Point<Pixels>,
         last_layout: &LastLayout,
     ) -> Option<usize> {
+        if self.long_line.is_some() {
+            return self.closest_index_for_position(pos, last_layout);
+        }
         let mut offset = 0;
         let mut line_top = px(0.);
         let x_offset = last_layout.alignment_offset(self.longest_width);
@@ -816,6 +896,9 @@ impl LineLayout {
 
     /// 获取行布局的尺寸。
     pub(crate) fn size(&self, line_height: Pixels) -> Size<Pixels> {
+        if self.long_line.is_some() {
+            return size(self.longest_width, self.wrapped_lines.len() * line_height);
+        }
         let width = self
             .wrapped_lines
             .iter()
@@ -836,9 +919,10 @@ impl LineLayout {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let window_offset_x = self.window_offset_x();
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
             _ = line.paint(
-                pos + point(self.line_indent(ix), ix * line_height),
+                pos + point(self.line_indent(ix) + window_offset_x, ix * line_height),
                 line_height,
                 text_align,
                 align_width,
@@ -876,9 +960,10 @@ impl LineLayout {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let window_offset_x = self.window_offset_x();
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
             let _ = line.paint_background(
-                pos + point(self.line_indent(ix), ix * line_height),
+                pos + point(self.line_indent(ix) + window_offset_x, ix * line_height),
                 line_height,
                 text_align,
                 align_width,

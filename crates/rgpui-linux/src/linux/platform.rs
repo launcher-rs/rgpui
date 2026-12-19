@@ -33,10 +33,10 @@ use futures::channel::mpsc;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use parking_lot::Mutex;
 use rgpui::{
-    Action, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, DisplayId,
-    FocusedWindowInfo, ForegroundExecutor, Keymap, Keystroke, Menu, MenuItem, NetworkStatus,
-    OsInfo, OwnedMenu, PathPromptOptions, PermissionStatus, PermissionType, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    Action, AnyWindowHandle, BackgroundExecutor, BatteryStatus, ClipboardItem, CursorStyle,
+    DisplayId, FocusedWindowInfo, ForegroundExecutor, Keymap, Keystroke, Menu, MenuItem,
+    NetworkStatus, OsInfo, OwnedMenu, PathPromptOptions, PermissionStatus, PermissionType,
+    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
     PlatformWindow, Result, RunnableVariant, SystemPowerEvent, Task, ThermalState,
     WindowAppearance, WindowButtonLayout, WindowParams,
 };
@@ -91,6 +91,20 @@ pub(crate) trait LinuxClient {
             .ok();
         sources_rx
     }
+
+    fn is_wayland(&self) -> bool {
+        false
+    }
+
+    fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        false
+    }
+
+    fn set_keyboard_shortcuts_inhibited(&self, _inhibited: bool) -> bool {
+        false
+    }
+
+    fn set_next_activation_token(&self, _token: String) {}
 
     fn open_window(
         &self,
@@ -184,6 +198,9 @@ pub(crate) struct LinuxCommon {
     /// 当前托盘回调携带的激活令牌；Wayland 窗口取走后立即失效。
     #[cfg(any(feature = "wayland", feature = "x11"))]
     pub(crate) tray_activation_token: Option<String>,
+    /// 下一次窗口激活要消费的外部 activation token（一次性）。
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    pub(crate) pending_activation_token: Option<String>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<dyn PlatformTextSystem>,
@@ -211,6 +228,14 @@ pub(crate) struct LinuxCommon {
     /// 托盘事件接收端，交由平台客户端注册进事件循环
     #[cfg(any(feature = "wayland", feature = "x11"))]
     tray_event_source: Option<calloop::channel::Channel<TrayEvent>>,
+    /// 热更新补丁装载后的强制重绘接收端，由 X11 / Wayland 客户端注册进事件循环。
+    ///
+    /// devserver 回调线程拿不到 `&mut App`，只能投递一个轻量事件给主线程；
+    /// 主循环收到后对所有窗口调用平台窗口的 `request_frame(force_render: true)`。
+    /// 发送端由 `set_redraw_hook` 的闭包持有，不需要放进本结构。
+    force_redraw_source: Option<calloop::channel::Channel<()>>,
+    /// 建窗前的选卡策略（TODO S5）。窗口创建时把它传给 wgpu 适配器选择。
+    pub(crate) gpu_selection: rgpui::GpuSelection,
 }
 
 impl LinuxCommon {
@@ -221,8 +246,39 @@ impl LinuxCommon {
         PriorityQueueCalloopReceiver<RunnableVariant>,
         calloop::channel::Channel<SystemPowerEvent>,
     ) {
+        Self::new_with_gpu_selection(signal, rgpui::GpuSelection::Default)
+    }
+
+    pub fn new_with_gpu_selection(
+        signal: LoopSignal,
+        gpu_selection: rgpui::GpuSelection,
+    ) -> (
+        Self,
+        PriorityQueueCalloopReceiver<RunnableVariant>,
+        calloop::channel::Channel<SystemPowerEvent>,
+    ) {
         let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
         let (power_sender, power_receiver) = calloop::channel::channel();
+        let (force_redraw_sender, force_redraw_source) = calloop::channel::channel::<()>();
+
+        // 热更新补丁在 devserver 的回调线程上装载，那里拿不到 `&mut App`。
+        // 只投递一个 `()`：主线程事件循环收到后强制所有窗口重绘一帧。
+        // debug 限定，同 Windows / Android：release 下 connect() 本来就是空实现。
+        #[cfg(debug_assertions)]
+        {
+            let sender = std::sync::Mutex::new(force_redraw_sender);
+            rgpui::hot_reload::set_redraw_hook(move || {
+                if let Ok(sender) = sender.lock() {
+                    // 接收端已随平台销毁时投递会失败；此时应用也在退出，忽略即可。
+                    if sender.send(()).is_ok() {
+                        log::info!("热补丁重绘钩子：已投递强制重绘事件");
+                    }
+                }
+            });
+        }
+        #[cfg(not(debug_assertions))]
+        drop(force_redraw_sender);
+
         #[cfg(any(feature = "wayland", feature = "x11"))]
         let (tray_events, tray_event_source) = calloop::channel::channel();
 
@@ -240,6 +296,8 @@ impl LinuxCommon {
         let common = LinuxCommon {
             #[cfg(any(feature = "wayland", feature = "x11"))]
             tray_activation_token: None,
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            pending_activation_token: None,
             background_executor,
             foreground_executor: ForegroundExecutor::new(dispatcher),
             text_system,
@@ -260,6 +318,8 @@ impl LinuxCommon {
             tray_events,
             #[cfg(any(feature = "wayland", feature = "x11"))]
             tray_event_source: Some(tray_event_source),
+            force_redraw_source: Some(force_redraw_source),
+            gpu_selection,
         };
 
         (common, main_receiver, power_receiver)
@@ -317,6 +377,11 @@ impl LinuxCommon {
         &mut self,
     ) -> Option<calloop::channel::Channel<TrayEvent>> {
         self.tray_event_source.take()
+    }
+
+    /// 取走热更新重绘事件接收端（只有真实窗口后端会注册）。
+    pub(crate) fn take_force_redraw_source(&mut self) -> Option<calloop::channel::Channel<()>> {
+        self.force_redraw_source.take()
     }
 
     /// 惰性创建托盘共享状态，并在后台执行器上启动 DBus 服务
@@ -604,6 +669,10 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         self.inner.displays()
     }
 
+    fn available_gpus(&self) -> Vec<rgpui::GpuDeviceInfo> {
+        rgpui_wgpu::enumerate_gpus()
+    }
+
     #[cfg(feature = "screen-capture")]
     fn is_screen_capture_supported(&self) -> bool {
         self.inner.is_screen_capture_supported()
@@ -636,6 +705,14 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         self.inner.open_uri(url);
     }
 
+    /// 触发振动（桌面端无操作）。
+    fn vibrate(&self, _duration_ms: u64) {}
+
+    /// 读取电池状态（桌面端恒为未知）。
+    fn battery_status(&self) -> BatteryStatus {
+        BatteryStatus::unknown()
+    }
+
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
         let urls = startup_urls();
         self.inner
@@ -656,7 +733,7 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<rgpui::PickedPath>>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
@@ -707,7 +784,9 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                     Err(ashpd::Error::Response(_)) => Ok(None),
                     Err(e) => Err(e.into()),
                 };
-                let _ = done_tx.send(result);
+                let _ = done_tx.send(result.map(|opt| {
+                    opt.map(|ps| ps.into_iter().map(rgpui::PickedPath::local).collect())
+                }));
             })
             .detach();
         done_rx
@@ -717,7 +796,7 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<rgpui::SavePath>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
@@ -768,7 +847,7 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                         Err(ashpd::Error::Response(_)) => Ok(None),
                         Err(e) => Err(e.into()),
                     };
-                    let _ = done_tx.send(result);
+                    let _ = done_tx.send(result.map(|opt| opt.map(rgpui::SavePath::local)));
                 }
             })
             .detach();
@@ -800,6 +879,42 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                     .log_err();
             })
             .detach();
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.background_executor()
+            .spawn(async move {
+                tx.send(rgpui::local_list_directory(&path)).ok();
+            })
+            .detach();
+        rx
+    }
+
+    fn read_file(&self, path: &Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.background_executor()
+            .spawn(async move {
+                tx.send(rgpui::local_read_file(&path)).ok();
+            })
+            .detach();
+        rx
+    }
+
+    fn write_file(&self, path: &Path, contents: Vec<u8>) -> oneshot::Receiver<anyhow::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.background_executor()
+            .spawn(async move {
+                tx.send(rgpui::local_write_file(&path, &contents)).ok();
+            })
+            .detach();
+        rx
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
@@ -1053,6 +1168,22 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
     /// 请求权限：Linux 没有系统授权弹窗，改为输出当前会话下可操作的引导
     fn request_permission(&self, kind: PermissionType) {
         LinuxPermissions::request_permission(kind);
+    }
+
+    fn is_wayland(&self) -> bool {
+        self.inner.is_wayland()
+    }
+
+    fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        self.inner.keyboard_shortcuts_inhibit_available()
+    }
+
+    fn set_keyboard_shortcuts_inhibited(&self, inhibited: bool) -> bool {
+        self.inner.set_keyboard_shortcuts_inhibited(inhibited)
+    }
+
+    fn set_next_activation_token(&self, token: String) {
+        self.inner.set_next_activation_token(token);
     }
 
     fn set_auto_launch(&self, app_id: &str, enabled: bool) -> Result<()> {

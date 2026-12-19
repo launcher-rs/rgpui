@@ -129,14 +129,16 @@ pub async fn extract_seekable_zip<R: AsyncRead + AsyncSeek + Unpin>(
                 .await
                 .with_context(|| format!("extracting into file {path:?}"))?;
 
-            if let Some(perms) = entry.unix_permissions()
-                && perms != 0o000
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let permissions = std::fs::Permissions::from_mode(u32::from(perms));
-                file.set_permissions(permissions)
-                    .await
-                    .with_context(|| format!("setting permissions for file {path:?}"))?;
+            if let Some(perms) = entry.unix_permissions() {
+                // 只保留权限位，剥离 setuid/setgid/sticky，避免解压外部归档时带入提权位。
+                let mode = u32::from(perms) & 0o777;
+                if mode != 0 {
+                    use std::os::unix::fs::PermissionsExt;
+                    let permissions = std::fs::Permissions::from_mode(mode);
+                    file.set_permissions(permissions)
+                        .await
+                        .with_context(|| format!("setting permissions for file {path:?}"))?;
+                }
             }
         }
     }
@@ -318,6 +320,34 @@ mod tests {
                 extracted_perms, original_perms,
                 "Expected default set of permissions for unzipped file without keep_file_permissions"
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_extract_zip_strips_special_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        smol::block_on(async {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut writer = ZipFileWriter::new(&mut buf);
+                let builder = ZipEntryBuilder::new("tool".into(), async_zip::Compression::Stored)
+                    .unix_permissions(0o4755);
+                writer
+                    .write_entry_whole(builder, b"#!/bin/sh\necho hi\n")
+                    .await
+                    .unwrap();
+                writer.close().await.unwrap();
+            }
+            buf.set_position(0);
+
+            let dir = tempfile::tempdir().unwrap();
+            extract_zip(dir.path(), buf).await.unwrap();
+
+            let extracted = dir.path().join("tool");
+            let mode = std::fs::metadata(&extracted).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o755, "setuid/setgid/sticky 位必须被剥离");
         });
     }
 

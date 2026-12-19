@@ -1,0 +1,55 @@
+{
+  "case_id": "c8-headless-gpu-context-release-2026-12-13",
+  "source_hash": "fa59bb47fdf8b92edf3004f378c62f6bdd5c20e4b835e3b53724f64bde713393",
+  "anchor": {
+    "path": "crates/rgpui/src/platform.rs",
+    "symbol": "trait PlatformHeadlessRenderer（三方法版本）",
+    "note": "sha256 取该 trait 从文档注释到闭合大括号的源码原文（767 字节）；行号仅辅助，以 hash 为准。修复后 trait 会新增 release 方法，需 reanchored。"
+  },
+  "facts": [
+    {
+      "observation": "PlatformHeadlessRenderer trait 只有 render_scene_to_image / render_scene / sprite_atlas 三个方法，无任何显式释放资源的方法。",
+      "evidence": "crates/rgpui/src/platform.rs:1563-1581 的 trait 定义；grep 'fn ' 于该块得到 3 条。"
+    },
+    {
+      "observation": "WgpuHeadlessRenderer 是仓库内唯一的 PlatformHeadlessRenderer 实现；其 impl 块也未调用 WgpuRenderer::destroy()。",
+      "evidence": "grep 'impl PlatformHeadlessRenderer for' 全仓只命中 crates/rgpui-wgpu/src/wgpu_headless.rs:48；该 impl 块无 destroy 调用。"
+    },
+    {
+      "observation": "WgpuRenderer::destroy() 已存在，语义为 self.resources.take()（释放 device/queue/pipelines 等）。",
+      "evidence": "crates/rgpui-wgpu/src/wgpu_renderer.rs:2382-2387 方法体。"
+    },
+    {
+      "observation": "rgpui-tooling 截图链路把 renderer 通过 take() 交给 HeadlessAppContext 的工厂闭包，run() 返回时 cx drop → app.shutdown() → windows.clear() → TestWindowState drop → renderer 字段 drop，全程没有显式释放调用点。",
+      "evidence": "crates/rgpui-tooling/src/lib.rs:1026-1041 建 renderer 与工厂；crates/rgpui/src/app/headless_app_context.rs:192-197 Drop；crates/rgpui/src/app.rs:1096 windows.clear()。"
+    },
+    {
+      "observation": "WgpuAtlasState 持有 device/queue 的 Arc clone；WgpuRenderer::destroy() 只 take self.resources，does not touch self.atlas 内的 Arc。",
+      "evidence": "crates/rgpui-wgpu/src/wgpu_atlas.rs:32-35 字段与 64-68 from_context；crates/rgpui-wgpu/src/wgpu_renderer.rs:137-139 resources/atlas 两字段。"
+    }
+  ],
+  "inferences": [
+    {
+      "judgment": "headless 进程退出前，GPU context（device/queue）只靠作用域结束的隐式 drop 释放，没有可观测、可断言的主动释放时点；这与 A2『失败不得伪装成通过』口径不一致——无设备/驱动残留时无法证明已释放。",
+      "from_facts": [0, 1, 3],
+      "confidence": "high"
+    },
+    {
+      "judgment": "仅调用 WgpuRenderer::destroy() 不足以释放全部 device/queue 强引用：图集仍持有一份 Arc，需在 destroy 路径上同时清理图集缓存。",
+      "from_facts": [2, 4],
+      "confidence": "medium"
+    }
+  ],
+  "falsifier": "若修复后对截图链路的 renderer 显式调用释放方法，断言『释放后再次 render_scene_to_image 返回可恢复错误而不再是已释放资源上的操作 / 且释放调用被 trace 锚点记录』不成立（例如释放方法从未被调用、或 WgpuRenderer::destroy 未被触发），则根因判断被推翻。",
+  "reproduction": "环境：Windows x86_64-msvc + WARP（或 Linux lavapipe）。命令：cargo run -p rgpui-tooling --bin scene_tool_demo -- --scene hello --snap out.png --tree out.json --trace out.jsonl；修复前 out.jsonl 无任何 gpu_context 相关锚点，且代码中不存在对 renderer 的显式释放调用。",
+  "status": "fixed",
+  "_status_values": ["open", "fixed", "wontfix"],
+  "verify": {
+    "_note": "第 4 步 verify 结果：case_gone 与 audit_rule_cleared 分开判，前者不得计入修复通过",
+    "audit_rule_cleared": true,
+    "case_gone": false,
+    "reanchored": true,
+    "evidence": "原 trait 锚点仍在（同路径同符号），source_hash 从 fa59bb47… 合法改写为 ff7ae34f…（新增 destroy_gpu_context 方法，块内已确认包含该方法名），非 case_gone。复现命令：cargo run -p rgpui-tooling --bin scene_tool_demo --offline -- --scene hello --snap /tmp/c8-out.png --tree /tmp/c8-out.json --trace /tmp/c8-out.jsonl；输出的 trace 第 3 行为 {\"kind\":\"gpu_context_released\",\"detail\":{\"released\":true}}，第 2 行 capture 仍正常。单测 cargo test -p rgpui-wgpu --lib --features test-support destroy_gpu_context：1 passed（WARP 真正执行，非 skip）。falsifier 的两条判据均成立：释放后渲染返回可恢复错误（断言 message 含「已释放」），释放锚点被 trace 记录。",
+    "reanchored_source_hash": "ff7ae34f52a2616a956f2667034463967bb42dd604c071ccab0f0cd32eb42375"
+  }
+}

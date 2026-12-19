@@ -337,6 +337,7 @@ impl Render for ImageViewer {
 
         div()
             .id("image-viewer-overlay")
+            .occlude()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .absolute()

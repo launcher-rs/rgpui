@@ -858,33 +858,32 @@ impl PopupMenu {
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
         match self.selected_index {
-            Some(index) => {
-                let item = self.menu_items.get(index);
-                match item {
-                    Some(PopupMenuItem::Item {
-                        handler, action, ..
-                    }) => {
-                        if let Some(handler) = handler {
-                            handler(&ClickEvent::default(), window, cx);
-                        } else if let Some(action) = action.as_deref() {
+            Some(index) => match self.menu_items.get(index) {
+                Some(PopupMenuItem::Item {
+                    handler, action, ..
+                })
+                | Some(PopupMenuItem::ElementItem {
+                    handler, action, ..
+                }) => {
+                    if let Some(handler) = handler {
+                        // 回调先执行，保留 action/事件从菜单焦点路径冒泡的能力。
+                        // 若回调改变了焦点（例如同步打开 dialog 抢走焦点），
+                        // 随后关闭菜单时就不能再恢复到打开菜单前的句柄，
+                        // 否则 dialog 刚拿到的焦点被覆盖，表现为「右键菜单项不起作用」，
+                        // 用户不得不手动 window.defer 绕过。
+                        let focus_before = window.focused(cx);
+                        handler(&ClickEvent::default(), window, cx);
+                        let focus_moved = window.focused(cx) != focus_before;
+                        self.dismiss_inner(window, cx, !focus_moved);
+                    } else {
+                        if let Some(action) = action.as_deref() {
                             self.dispatch_confirm_action(action, window, cx);
                         }
-
-                        self.dismiss(&Cancel, window, cx)
+                        self.dismiss(&Cancel, window, cx);
                     }
-                    Some(PopupMenuItem::ElementItem {
-                        handler, action, ..
-                    }) => {
-                        if let Some(handler) = handler {
-                            handler(&ClickEvent::default(), window, cx);
-                        } else if let Some(action) = action.as_deref() {
-                            self.dispatch_confirm_action(action, window, cx);
-                        }
-                        self.dismiss(&Cancel, window, cx)
-                    }
-                    _ => {}
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -1050,19 +1049,28 @@ impl PopupMenu {
     }
 
     fn dismiss(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_inner(window, cx, true);
+    }
+
+    /// 关闭菜单。`restore_focus` 为假时只发出关闭事件、不恢复焦点，
+    /// 用于菜单项回调已经把焦点交给 dialog 等新焦点的场景。
+    fn dismiss_inner(&mut self, window: &mut Window, cx: &mut Context<Self>, restore_focus: bool) {
         if self.active_submenu().is_some() {
             return;
         }
 
         cx.emit(DismissEvent);
 
-        // 聚焦回之前的焦点句柄
-        if let Some(handle) = self
-            .previous_focus_handle
-            .as_ref()
-            .or(self.action_context.as_ref())
-        {
-            window.focus(handle, cx);
+        // 聚焦回之前的焦点句柄。若回调已经转移了焦点则跳过，
+        // 避免覆盖 dialog 刚拿到的焦点。
+        if restore_focus {
+            if let Some(handle) = self
+                .previous_focus_handle
+                .as_ref()
+                .or(self.action_context.as_ref())
+            {
+                window.focus(handle, cx);
+            }
         }
 
         let Some(parent_menu) = self.parent_menu.clone() else {
@@ -1520,6 +1528,94 @@ mod tests {
             assert_eq!(menu.read(cx).min_width, Some(rgpui::px(300.)));
             assert_eq!(menu.read(cx).max_width, Some(rgpui::px(300.)));
         });
+    }
+
+    /// 菜单项回调转移焦点后，关闭菜单不应覆盖新焦点。
+    ///
+    /// 回归测试：此前 handler 里同步打开 dialog 抢到焦点后，dismiss 又把焦点
+    /// 恢复到打开菜单前的句柄，导致 dialog 表现为「不起作用」，用户不得不
+    /// 手动 window.defer。这里用回调聚焦新句柄模拟 dialog 抢焦点。
+    #[rgpui::test]
+    fn menu_item_focus_transfer_is_not_overwritten(cx: &mut rgpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Host {
+            menu: Entity<PopupMenu>,
+            dialog_focus: FocusHandle,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let focus = self.dialog_focus.clone();
+                div()
+                    .size_full()
+                    .child(self.menu.clone())
+                    .child(div().id("dialog").track_focus(&focus))
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_global(rgpui::Theme::default());
+            super::super::init(cx);
+        });
+
+        let slot: Rc<RefCell<Option<(Entity<PopupMenu>, FocusHandle)>>> =
+            Rc::new(RefCell::new(None));
+        let slot_for_host = slot.clone();
+
+        let window = cx.open_window(
+            rgpui::size(rgpui::px(200.), rgpui::px(200.)),
+            move |window, cx| {
+                // 触发菜单前的焦点。
+                let trigger_focus = cx.focus_handle();
+                trigger_focus.focus(window, cx);
+                // 模拟 dialog 的焦点句柄。
+                let dialog_focus = cx.focus_handle();
+
+                let dialog_focus_for_item = dialog_focus.clone();
+                let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+                    menu.item(PopupMenuItem::new("Run").on_click(move |_, window, cx| {
+                        // 模拟 dialog 打开时抢走焦点。
+                        dialog_focus_for_item.focus(window, cx);
+                    }))
+                });
+                menu.update(cx, |menu, cx| {
+                    menu.set_previous_focus(Some(trigger_focus), cx);
+                });
+                *slot_for_host.borrow_mut() = Some((menu.clone(), dialog_focus.clone()));
+                Host { menu, dialog_focus }
+            },
+        );
+        cx.run_until_parked();
+
+        let (menu, dialog_focus) = slot.borrow().clone().expect("菜单实体应已创建");
+        // 让菜单自身成为当前焦点，模拟菜单已打开。
+        window
+            .update(cx, |_, window, cx| {
+                menu.update(cx, |menu, cx| {
+                    menu.focus_handle.focus(window, cx);
+                    menu.selected_index = Some(0);
+                    cx.notify();
+                });
+            })
+            .expect("窗口应仍存活");
+        window
+            .update(cx, |_, window, cx| {
+                menu.update(cx, |menu, cx| {
+                    menu.confirm(&Confirm { secondary: false }, window, cx);
+                });
+            })
+            .expect("窗口应仍存活");
+
+        window
+            .update(cx, |_, window, cx| {
+                assert_eq!(
+                    window.focused(cx).as_ref(),
+                    Some(&dialog_focus),
+                    "回调转移焦点后，关闭菜单不应把焦点恢复到打开菜单前的句柄"
+                );
+            })
+            .expect("窗口应仍存活");
     }
 
     /// 危险样式默认关闭，`danger(true)` 仅标准项生效。

@@ -170,6 +170,7 @@ impl RenderOnce for BottomSheet {
 
         deferred(
             div()
+                .occlude()
                 .absolute()
                 .inset_0()
                 .flex()

@@ -33,6 +33,8 @@ impl AttachmentItem {
 /// 文件卡片（单个附件展示 + 移除按钮）。
 #[derive(IntoElement)]
 pub struct FileCard {
+    /// 元素 ID 前缀（同页多实例时避免按钮 ID 冲突）。
+    id: SharedString,
     /// 附件。
     item: AttachmentItem,
     /// 移除回调。
@@ -45,10 +47,17 @@ impl FileCard {
     /// 创建文件卡片。
     pub fn new(item: AttachmentItem) -> Self {
         Self {
+            id: "file-card".into(),
             item,
             on_remove: None,
             style: StyleRefinement::default(),
         }
+    }
+
+    /// 设置元素 ID 前缀（同页存在多个文件卡片时应保证唯一）。
+    pub fn id(mut self, id: impl Into<SharedString>) -> Self {
+        self.id = id.into();
+        self
     }
 
     /// 设置移除回调。
@@ -100,7 +109,7 @@ impl RenderOnce for FileCard {
             )
             .when_some(self.on_remove, |this, cb| {
                 this.child(
-                    Button::new("file-card-remove")
+                    Button::new(SharedString::from(format!("{}-remove", self.id)))
                         .ghost()
                         .small()
                         .icon(IconName::Close)
@@ -147,7 +156,8 @@ impl RenderOnce for Attachments {
         let on_remove = self.on_remove;
         div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
             self.items.into_iter().enumerate().map(|(ix, item)| {
-                let mut card = FileCard::new(item);
+                let mut card =
+                    FileCard::new(item).id(SharedString::from(format!("attachment-{ix}")));
                 if let Some(ref cb) = on_remove {
                     let cb = cb.clone();
                     card = card.on_remove(move |window, cx| cb(ix, window, cx));

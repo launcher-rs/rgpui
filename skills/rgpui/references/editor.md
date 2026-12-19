@@ -54,6 +54,10 @@ Editor::new(&editor)
 | `set_font_size(Option<Pixels>, cx)` / `font_size()` | `:355` / `:350` | 字号 |
 | `outline() -> &[DocumentSymbol]` | `:363` | 大纲缓存 |
 | `goto_symbol(&DocumentSymbol, cx)` | `:368` | 跳符号 |
+| `syntax_styles(range, cx) -> Vec<(Range<usize>, HighlightStyle)>` | | 按字节范围只读高亮样式 |
+| `fold_candidates_version(cx) -> u64` | | 折叠候选版本号（缓存失效判断） |
+| `apply_edits(&[(Range<usize>, String)], window, cx)` | | 程序化批量编辑（一次撤销单元，可离屏） |
+| `undo_edit(window, cx)` / `redo_edit(window, cx)` | | 公开撤销/重做（可离屏） |
 | `set_vim_enabled(bool, cx)` / `vim_enabled(cx)` / `vim_mode(cx)` | `:218`/`:234`/`:239` | Vim |
 | `set_rulers(Vec<usize>, cx)` / `set_ruler_color` | `:179` / `:186` | 标尺 |
 | `set_gutter_style(GutterStyle, cx)` / `gutter_style(cx)` | `:194` / `:202` | 行号沟槽样式 |
@@ -83,7 +87,9 @@ Editor::new(&editor)
 - **多光标**（`editor/multicursor.rs`）：`has_multiple_cursors()`（`:24`）、
   `extra_selections()`（`:29`）、`clear_extra_cursors(cx)`（`:34`）；
   action `AddCursorAbove`/`AddCursorBelow`。
-- **自动闭合**：`auto_close.rs`；`InputState::auto_close_pairs(bool)`（`state.rs:758`）。
+- **自动闭合**：`auto_close.rs`；`InputState::auto_close_pairs(bool)` 开关；
+  `surround_selection(bool)` / `set_surround_selection(enabled, cx)` / `surround_selection_enabled()`
+  控制输入开括号时是否环绕选区；`auto_close_pair_at(offset, ch) -> bool` 在任意偏移检查配对规则。
 - **括号匹配**：`bracket_match.rs`；`bracket_match(bool)`（`:772`）。
 - **当前行**：`current_line.rs`；`current_line_highlight(bool)`（`:810`）。
 
@@ -94,6 +100,7 @@ Editor::new(&editor)
 | 方法 | 位置 |
 |------|------|
 | `set_completion_provider(...)` | `:215` |
+| `set_completion_insert_handler(Option<CompletionInsertHandler>, cx)` | | 宿主自行展开补全插入（单次撤销单元由宿主负责） |
 | `set_diagnostics_provider(...)` | `:309` |
 | `set_hover_provider(...)` | `:323` |
 | `set_formatting_provider(...)` / `set_rename_provider(...)` | `:337` / `:683` |
@@ -109,7 +116,13 @@ Editor::new(&editor)
 | `completion_menu_active()` / `select_next_completion(cx)` / `select_previous_completion(cx)` | `:970`/`:975`/`:985` |
 | `diagnostics() -> &[DiagnosticEntry]` | `:838` |
 | `request_diagnostics(window, cx)` | `:995` |
-| `request_hover(offset, window, cx)` / `dismiss_hover(cx)` / `hover_state()` | `:1084`/`:1121`/`:843` |
+| `request_hover(offset, window, cx)` / `dismiss_hover(cx)` / `hover_state()` | | `HoverProvider::immediate()` 可跳过延时；`HoverResponse.summary/link/immediate` 供宿主立即渲染 |
+| `set_hover_enabled(bool, cx)` / `hover_enabled()` | | 宿主工具提示总开关（默认开）；关后 `request_hover` 为 no-op 且立即收起已有提示，切换只做局部失效不整窗重绘 |
+
+悬停工具提示由宿主渲染：注入 `HoverProvider` 后在合适时机调 `request_hover`，
+每帧从 `hover_state()` 读状态画浮层。宿主可用 `set_hover_enabled(false, cx)` 一键关闭
+（如接到设置面板的 `Switch`）——关闭只 `cx.notify()` 做局部失效，按下与释放开关都不会
+触发整窗重绘；在途请求会被作废，不会在关闭后重新点亮。
 
 **位置编码必须照抄服务器的协商结果。** LSP 的 `Position.character` 单位由服务器
 `initialize` 结果里的 `capabilities.position_encoding` 决定（缺省 **UTF-16 码元**），
@@ -149,12 +162,28 @@ editor.update(cx, |state, cx| state.set_position_encoding(encoding, cx));
   `CodeLensOverlay::new(&Entity<EditorState>)`（`:199`）+ `on_lens(...)`（`:207`）。
   类型 `CodeLens/CodeLensOverlay/CodeLensProvider/ResolvedCodeLens`（`mod.rs:36`）。
 
-## 粘性顶栏
+## 长行性能
 
-`editor/sticky_scroll.rs`（`impl EditorState`）：`sticky_stack(cx)`（`:28`）、
-`set_sticky_scroll(bool, cx)`（`:47`）、`sticky_scroll_enabled()`（`:53`）、
-`set_sticky_position(StickyPosition, cx)`（`:59`）、`sticky_position()`（`:65`）。
-`StickyPosition`（`mod.rs:45`）。
+`input_ui/long_line.rs`：无软换行、左对齐、等宽网格校验通过的足够长行（`MIN_LONG_LINE_BYTES = 512`）
+只塑形可见横向窗口，窗口外部分按 cell 宽度换算。`LongLineIndex` 提供列 ↔ 字节 ↔ x 索引；
+`LongLineCache` 挂在 `InputState` 上，按行文本容量（4MiB）淘汰最久未用条目、内容指纹校验跨帧/编辑复用。
+tab、控制字符、宽字符、组合字符、RTL/双向控制、比例字体（`detect_monospace_cell` 探针不等宽）、
+软换行、短行一律回退完整塑形。光标/命中测试/滚动宽度都走索引，光标滚出窗口时 `prepaint` 同帧重算窗口。
+
+## 粘性顶栏与固定行
+
+`editor/sticky_scroll.rs`（`impl EditorState`）：`sticky_stack(cx)`（`:114`）、
+`sticky_stack_for_offset(offset)` / `sticky_line_at(offset) -> Option<usize>`、
+`set_sticky_scroll(bool, cx)`（`:145`）、`sticky_scroll_enabled()`（`:151`）、
+`set_sticky_position(StickyPosition, cx)`（`:157`）、`sticky_position()`（`:163`）。
+`StickyPosition`（`mod.rs:51`）。
+
+- **固定行 sticky scroll**：`StickyLineProvider` trait（`:34`，`fn sticky_lines(&self, text, top_row) -> Vec<usize>`，
+  也支持 `Fn(&Rope, usize) -> Vec<usize>` 闭包），经 `set_sticky_line_provider(Option<Rc<dyn ...>>, cx)`（`:168`）
+  注入；`sticky_lines(cx)`（`:178`）按当前视口顶部行取结果并过滤越界行（开关关闭或无提供者返回空）；
+  `goto_sticky_line(row, cx)`（`:198`）把光标移到该行行首并滚动可见。
+  `Editor` 在编辑区顶部用绝对定位浮层逐行绘制这些固定行（按 `syntax_styles` 着色，空行也占位），
+  点击浮层行即跳转；有固定行时顶栏不再显示光标大纲面包屑，无固定行回退原面包屑。
 
 ## 多语言高亮
 
@@ -175,14 +204,23 @@ editor.update(cx, |state, cx| state.set_position_encoding(encoding, cx));
 `set_gutter_column_enabled(bool, cx)`（`:97`）、`gutter_column_enabled(cx)`（`:105`）、
 `gutter_providers(cx)`（`:111`）。
 
-## Minimap/Vim/标尺
+## Minimap/Vim/标尺/搜索
 
 - **Minimap**（`editor/minimap.rs`）：`set_minimap_enabled(bool, cx)`（`:118`）、
   `minimap_enabled()`（`:124`）。
+- **搜索匹配器**（`editor/search.rs`）：`SearchMatch`/`SearchMatcher`/`FnSearchMatcher`；
+  `EditorState::set_search_matcher`/`set_search_matches`/`search_matches`/
+  `refresh_search_matches`/`replace_search_match`（匹配结果高亮与 minimap 共用同一份）。
 - **Vim**（`editor/vim.rs`，三态）：`VimMode::{Normal, Insert, Visual}`（`:43`，
   默认 Normal）；`VimKey`（`mod.rs:46`）；`EditorState::set_vim_enabled` 等。
 - **标尺 + 括号彩虹**：标尺在 `input_ui/indent.rs`；括号彩虹在 `editor/bracket_match.rs`；
   `EditorState::set_rulers`/`set_ruler_color`/`set_bracket_rainbow_enabled`。
+- **缩进引导线**（`input_ui/indent.rs`，`InputState`）：`indent_guides(bool)`/`set_indent_guides(bool, window, cx)`
+  开关（多行生效）；`indent_guide_width(Option<Pixels>)`/`set_indent_guide_width` 每个缩进级别宽度
+  （`None` 回退到 tab 宽度）；`indent_guide_line_width`/`set_indent_guide_line_width` 线宽（`None` 默认 1px）；
+  `indent_guide_offset`/`set_indent_guide_offset` 水平位置偏移；`set_indent_guide_color`/
+  `set_indent_guide_active_color` 普通/当前块颜色。空白行与折行延续、当前块加强由
+  `collect_indent_guides` 计算。
 
 ## 扩展与 on_edit
 

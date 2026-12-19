@@ -238,7 +238,8 @@ impl Render for NotificationPage {
             )
             .child(
                 div()
-                    .w(px(520.0))
+                    .w_full()
+                    .max_w(px(520.0))
                     .h(px(220.0))
                     .rounded(px(8.0))
                     .border_1()
@@ -312,7 +313,8 @@ impl Render for ConfigPage {
         let status = self.status.clone();
         let demo = v_flex()
             .gap(px(12.0))
-            .w(px(420.0))
+            .w_full()
+            .max_w(px(420.0))
             .child(Input::new(&self.input))
             .child(
                 Switch::new("docs-feature-compact")
@@ -434,7 +436,7 @@ impl Render for CommandPage {
                 .description("在亮色与暗色之间切换")
                 .shortcut("Cmd-Shift-L"),
         ];
-        let mut list = v_flex().gap(px(4.0)).w(px(460.0));
+        let mut list = v_flex().gap(px(4.0)).w_full().max_w(px(460.0));
         for command in commands {
             list = list.child(
                 h_flex()
@@ -506,7 +508,8 @@ impl Render for GesturePage {
                 div()
                     .id("docs-gesture-area")
                     .h(px(160.0))
-                    .w(px(460.0))
+                    .w_full()
+                    .max_w(px(460.0))
                     .flex()
                     .items_center()
                     .justify_center()

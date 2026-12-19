@@ -243,6 +243,10 @@ impl Radio {
             .gap_x_2()
             .text_color(cx.theme().foreground)
             .items_start()
+            // 移动端：整行撑到最小点击目标并居中（与 `Checkbox` 一致）。
+            .when(crate::mobile::IS_MOBILE, |this| {
+                this.min_h(crate::mobile::min_tap_target()).items_center()
+            })
             .line_height(relative(1.))
             .rounded(cx.theme().radius * 0.5)
             .when_some(tooltip, |this, tooltip| {

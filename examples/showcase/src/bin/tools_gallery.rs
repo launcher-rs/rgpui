@@ -495,6 +495,9 @@ mod editor {
                     },
                     HoverContent::Text("演示悬停：假 provider".to_string()),
                 ],
+                summary: None,
+                link: None,
+                immediate: false,
             })))
         }
     }
@@ -1010,6 +1013,7 @@ mod editor {
             let minimap_on = self
                 .editor
                 .read_with(cx, |state, _| state.minimap_enabled());
+            let hover_on = self.editor.read_with(cx, |state, _| state.hover_enabled());
             let vim_on = self.editor.read_with(cx, |state, cx| state.vim_enabled(cx));
             let demo = cx.entity();
             // 自动补全开关（开后键入单词字符即弹补全，空格/换行自动收起）。
@@ -1129,6 +1133,19 @@ mod editor {
                                     demo.update(cx, |this, cx| {
                                         this.editor.update(cx, |state, cx| {
                                             state.set_minimap_enabled(checked, cx);
+                                        });
+                                    });
+                                })
+                        })
+                        .child({
+                            let demo = demo.clone();
+                            Switch::new("hover-enabled")
+                                .checked(hover_on)
+                                .label("悬停工具提示")
+                                .on_change(move |checked, _, cx| {
+                                    demo.update(cx, |this, cx| {
+                                        this.editor.update(cx, |state, cx| {
+                                            state.set_hover_enabled(checked, cx);
                                         });
                                     });
                                 })

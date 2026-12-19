@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     num::NonZeroIsize,
     path::PathBuf,
@@ -83,6 +84,10 @@ pub struct WindowsWindowState {
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
+    /// 是否已调用 TrackMouseEvent 请求 WM_MOUSELEAVE。与 hovered 分开维护：
+    /// 指针在客户区/非客户区之间移动时 Windows 会发 WM_MOUSELEAVE，此时应重新
+    /// 跟踪而不是判定为真正离开窗口（见 handle_mouse_leave_msg）。
+    pub mouse_tracking: Cell<bool>,
     /// 最近一次真实鼠标位置（逻辑像素），用于过滤窗口重绘时系统合成的移动消息。
     pub(crate) mouse_position: Cell<Point<Pixels>>,
     pub direct_manipulation: DirectManipulationHandler,
@@ -122,6 +127,10 @@ pub(crate) struct WindowsWindowInner {
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) client_decorations: bool,
+    /// 自绘标题栏（appears_transparent / titlebar: None）。为 true 时需在
+    /// WM_GETOBJECT 对 OBJID_TITLEBAR 返回 E_NOINTERFACE，避免 UIA 树里出现
+    /// 离屏的原生 TitleBar 子树。
+    pub(crate) hide_title_bar: bool,
     pub(crate) is_movable: bool,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) validation_number: usize,
@@ -196,6 +205,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
+            mouse_tracking: Cell::new(false),
             mouse_position: Cell::new(Point::default()),
             renderer: RefCell::new(renderer),
             force_render_after_recovery: Cell::new(false),
@@ -297,6 +307,7 @@ impl WindowsWindowInner {
             state,
             handle: context.handle,
             client_decorations: context.client_decorations,
+            hide_title_bar: context.hide_title_bar,
             is_movable: context.is_movable,
             executor: context.executor.clone(),
             validation_number: context.validation_number,
@@ -986,6 +997,29 @@ impl PlatformWindow for WindowsWindow {
         self.0.activate_window();
     }
 
+    fn request_attention(&self) {
+        if self.is_active() {
+            return;
+        }
+
+        // FlashWindowEx 闪烁任务栏按钮与标题栏；仅闪一次，避免一直打扰用户。
+        // 必须从 UI 线程调用，交给窗口自己的 executor。
+        let hwnd = self.0.hwnd;
+        self.0
+            .executor
+            .spawn(async move {
+                let info = FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd,
+                    dwFlags: FLASHW_ALL,
+                    uCount: 1,
+                    dwTimeout: 0,
+                };
+                unsafe { FlashWindowEx(&info).ok().log_err() };
+            })
+            .detach();
+    }
+
     fn is_active(&self) -> bool {
         self.0.hwnd == unsafe { GetActiveWindow() }
     }
@@ -1147,6 +1181,19 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+    }
+
+    fn with_render_device(&self, callback: &mut dyn FnMut(&mut dyn Any)) -> Result<()> {
+        // 绘制阶段渲染器可能已被 borrow（例如回调里再次触发借出），用 try_borrow
+        // 把「设备忙」转成可恢复错误，而不是 panic。
+        let renderer = self
+            .state
+            .renderer
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("D3D11 渲染设备当前忙"))?;
+        let mut handle = renderer.borrowed_render_device()?;
+        callback(&mut handle as &mut dyn Any);
+        Ok(())
     }
 
     #[cfg(feature = "test-support")]
@@ -1561,26 +1608,68 @@ type Color = (u8, u8, u8, u8);
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct WindowBorderOffset {
-    pub(crate) width_offset: Cell<i32>,
-    pub(crate) height_offset: Cell<i32>,
+    pub(crate) left: Cell<i32>,
+    pub(crate) top: Cell<i32>,
+    pub(crate) right: Cell<i32>,
+    pub(crate) bottom: Cell<i32>,
 }
 
 impl WindowBorderOffset {
+    pub(crate) fn width(&self) -> i32 {
+        self.left.get() + self.right.get()
+    }
+
+    pub(crate) fn height(&self) -> i32 {
+        self.top.get() + self.bottom.get()
+    }
+
     pub(crate) fn update(&self, hwnd: HWND) -> anyhow::Result<()> {
         let window_rect = unsafe {
             let mut rect = std::mem::zeroed();
-            GetWindowRect(hwnd, &mut rect)?;
+            GetWindowRect(hwnd, &mut rect).context("failed to get window rect")?;
             rect
         };
         let client_rect = unsafe {
             let mut rect = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rect)?;
+            GetClientRect(hwnd, &mut rect).context("failed to get client rect")?;
             rect
         };
-        self.width_offset
-            .set((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left));
-        self.height_offset
-            .set((window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top));
+
+        // 对称拆分只在拿不到真实 client origin 时使用。系统标题栏、自定义标题栏
+        // 和 DWM 扩展边框的上下厚度并不相等，对半分会带来约 4–12px 的定位偏差。
+        let symmetric = || {
+            let width =
+                (window_rect.right - window_rect.left) - (client_rect.right - client_rect.left);
+            let height =
+                (window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top);
+            let left = width / 2;
+            let top = height / 2;
+            (left, top, width - left, height - top)
+        };
+
+        let client_origin = unsafe {
+            let mut point = POINT::default();
+            ClientToScreen(hwnd, &mut point).as_bool().then_some(point)
+        };
+        let (left, top, right, bottom) = match client_origin {
+            Some(origin) => {
+                let left = origin.x - window_rect.left;
+                let top = origin.y - window_rect.top;
+                let right = window_rect.right - (origin.x + client_rect.right);
+                let bottom = window_rect.bottom - (origin.y + client_rect.bottom);
+                if left < 0 || top < 0 || right < 0 || bottom < 0 {
+                    symmetric()
+                } else {
+                    (left, top, right, bottom)
+                }
+            }
+            None => symmetric(),
+        };
+
+        self.left.set(left);
+        self.top.set(top);
+        self.right.set(right);
+        self.bottom.set(bottom);
         Ok(())
     }
 }
@@ -1715,14 +1804,10 @@ fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBor
         right: bounds.right().0,
         bottom: bounds.bottom().0,
     };
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
-    rect.left -= left_offset;
-    rect.top -= top_offset;
-    rect.right += right_offset;
-    rect.bottom += bottom_offset;
+    rect.left -= border_offset.left.get();
+    rect.top -= border_offset.top.get();
+    rect.right += border_offset.right.get();
+    rect.bottom += border_offset.bottom.get();
     rect
 }
 
@@ -1731,14 +1816,10 @@ fn calculate_client_rect(
     border_offset: &WindowBorderOffset,
     scale_factor: f32,
 ) -> Bounds<Pixels> {
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
-    let left = rect.left + left_offset;
-    let top = rect.top + top_offset;
-    let right = rect.right - right_offset;
-    let bottom = rect.bottom - bottom_offset;
+    let left = rect.left + border_offset.left.get();
+    let top = rect.top + border_offset.top.get();
+    let right = rect.right - border_offset.right.get();
+    let bottom = rect.bottom - border_offset.bottom.get();
     let physical_size = size(DevicePixels(right - left), DevicePixels(bottom - top));
     Bounds {
         origin: logical_point(left as f32, top as f32, scale_factor),
@@ -1865,9 +1946,9 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
-    use rgpui::{DevicePixels, MouseButton, point};
-    use std::time::Duration;
+    use super::{ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect};
+    use rgpui::{Bounds, DevicePixels, MouseButton, point, size};
+    use std::{cell::Cell, time::Duration};
 
     #[test]
     fn test_double_click_interval() {
@@ -1916,5 +1997,44 @@ mod tests {
             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
             1
         );
+    }
+
+    fn asymmetric_border_offset() -> WindowBorderOffset {
+        WindowBorderOffset {
+            left: Cell::new(8),
+            top: Cell::new(31),
+            right: Cell::new(1),
+            bottom: Cell::new(9),
+        }
+    }
+
+    #[test]
+    fn test_calculate_window_rect_uses_asymmetric_frame_offsets() {
+        let bounds = Bounds {
+            origin: point(DevicePixels(100), DevicePixels(200)),
+            size: size(DevicePixels(700), DevicePixels(400)),
+        };
+        let rect = calculate_window_rect(bounds, &asymmetric_border_offset());
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (92, 169, 801, 609)
+        );
+    }
+
+    #[test]
+    fn test_calculate_client_rect_uses_asymmetric_frame_offsets() {
+        let offset = asymmetric_border_offset();
+        let window_rect = calculate_window_rect(
+            Bounds {
+                origin: point(DevicePixels(100), DevicePixels(200)),
+                size: size(DevicePixels(700), DevicePixels(400)),
+            },
+            &offset,
+        );
+        let bounds = calculate_client_rect(window_rect, &offset, 1.);
+        assert_eq!(bounds.origin.x.as_f32(), 100.);
+        assert_eq!(bounds.origin.y.as_f32(), 200.);
+        assert_eq!(bounds.size.width.as_f32(), 700.);
+        assert_eq!(bounds.size.height.as_f32(), 400.);
     }
 }

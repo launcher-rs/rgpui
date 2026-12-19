@@ -4,8 +4,12 @@ resolver = "3"
 members = [
     "crates/rgpui",
     "crates/rgpui-3d",
+    "crates/rgpui-android",
     "crates/rgpui-character",
+    "crates/rgpui-cli",
     "crates/rgpui-dom",
+    # 占位 crate：仅在仓库内保留结构，不作为其他 crate 的依赖。
+    "crates/rgpui-ios",
     "crates/rgpui-linux",
     "crates/rgpui-macos",
     "crates/rgpui-macros",
@@ -13,10 +17,13 @@ members = [
     "crates/rgpui-platform",
     "crates/rgpui-term",
     "crates/rgpui-tooling",
+    "crates/rgpui-tui",
     "crates/rgpui-web",
     "crates/rgpui-wgpu",
     "crates/rgpui-windows",
     # examples（显式列出：image_showcase 仅保留共享资产，不是 crate）
+    "examples/hello_mobile",
+    "examples/mobile_lab",
     "examples/desktop_pet",
     "examples/desktop_pet_3d",
     "examples/rgpui_story",
@@ -32,24 +39,26 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "1.8.6"
+version = "1.9.0"
 
 # ==================== 工作区依赖 ====================
 [workspace.dependencies]
 # ---- 内部 crates ----
-rgpui-macros = { path = "crates/rgpui-macros" ,version = "1.8.6"}
-rgpui = { path = "crates/rgpui", default-features = false ,version = "1.8.6"}
-rgpui-wgpu = { path = "crates/rgpui-wgpu",version = "1.8.6" }
-rgpui-linux = { path = "crates/rgpui-linux", default-features = false,version = "1.8.6" }
-rgpui-windows = { path = "crates/rgpui-windows", default-features = false ,version = "1.8.6"}
-rgpui-macos = { path = "crates/rgpui-macos", default-features = false ,version = "1.8.6"}
-rgpui-web = { path = "crates/rgpui-web", default-features = false, version = "1.8.6" }
-rgpui-platform = { path = "crates/rgpui-platform", default-features = false,version = "1.8.6" }
-rgpui-dom = { path = "crates/rgpui-dom", version = "1.8.6" }
-rgpui-character = {path = "crates/rgpui-character",version = "1.8.6"}
-rgpui-3d = {path = "crates/rgpui-3d",version = "1.8.6"}
-rgpui-term = {path = "crates/rgpui-term", version = "1.8.6"}
-rgpui-markdown = {path = "crates/rgpui-markdown", version = "1.8.6"}
+rgpui-macros = { path = "crates/rgpui-macros" ,version = "1.9.0"}
+rgpui = { path = "crates/rgpui", default-features = false ,version = "1.9.0"}
+rgpui-wgpu = { path = "crates/rgpui-wgpu",version = "1.9.0" }
+rgpui-linux = { path = "crates/rgpui-linux", default-features = false,version = "1.9.0" }
+rgpui-windows = { path = "crates/rgpui-windows", default-features = false ,version = "1.9.0"}
+rgpui-macos = { path = "crates/rgpui-macos", default-features = false ,version = "1.9.0"}
+rgpui-web = { path = "crates/rgpui-web", default-features = false, version = "1.9.0" }
+rgpui-platform = { path = "crates/rgpui-platform", default-features = false,version = "1.9.0" }
+rgpui-dom = { path = "crates/rgpui-dom", version = "1.9.0" }
+rgpui-android = { path = "crates/rgpui-android", default-features = false, version = "1.9.0" }
+rgpui-character = {path = "crates/rgpui-character",version = "1.9.0"}
+rgpui-3d = {path = "crates/rgpui-3d",version = "1.9.0"}
+rgpui-term = {path = "crates/rgpui-term", version = "1.9.0"}
+rgpui-tui = { path = "crates/rgpui-tui", version = "1.9.0" }
+rgpui-markdown = {path = "crates/rgpui-markdown", version = "1.9.0"}
 
 
 # ---- 辅助功能（AccessKit） ----
@@ -352,7 +361,7 @@ ashpd = { version = "0.14.3", default-features = false, features = [
 
 # ---- GPU 渲染 ----
 # WebGPU 实现
-wgpu = { version = "30.0.2" }
+wgpu = { version = "31.0.1" }
 
 # ---- 版本语义 ----
 # 语义化版本
@@ -427,6 +436,24 @@ windows-registry = "0.5"
 # 高性能多生产者多消费者通道
 crossbeam-channel = "0.5.17"
 
+# ---- 终端（TUI）平台后端 ----
+# 终端事件、尺寸与图形协议
+crossterm = { version = "0.28", features = ["event-stream"] }
+# Kitty graphics protocol 客户端
+kitty-graphics-protocol = "0.1"
+# base64 编码（iTerm2 OSC 1337 内联图像）
+base64 = "0.22"
+# PNG 编码（iTerm2 OSC 1337 内联图像）
+png = "0.18"
+# Sixel 量化与编码
+icy_sixel = "0.7"
+# 轮廓字形栅格化
+ab_glyph = "0.2"
+# TTF 字体元数据解析
+ttf-parser = "0.25"
+# 终端字符显示宽度
+unicode-width = "0.2"
+
 [workspace.dependencies.windows]
 version = "0.62"
 # 体积裁剪说明：只保留代码实际引用的命名空间（见各平台 crate 的 `use windows::`）。
@@ -446,6 +473,8 @@ features = [
     "Win32_Globalization",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    # D3D12 fence 跨 API 同步：测试侧建共享 fence、渲染侧 D3D11 等待（见 TODO S3①）。
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_DirectWrite",
@@ -462,6 +491,7 @@ features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -557,6 +587,14 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# 框架级热更新专用 profile（配合 `dx serve --hot-patch --profile rgpui-hot`）：
+# 继承 dev 的 debug_assertions（subsecond 只在调试构建下换入补丁），关掉完整
+# 调试信息以加快链接、开启增量编译以缩短补丁构建时间。普通构建不受影响。
+[profile.rgpui-hot]
+inherits = "dev"
+debug = 0
+incremental = true
 
 
 

@@ -161,14 +161,19 @@ impl SingleInstance {
 
         let mutex_name = to_wide(&format!("Global\\{}", app_id));
         // 命名对象是否已存在只能靠 GetLastError 判断，先清掉同线程残留的错误码
+        // SAFETY: `SetLastError` 只设置当前线程的错误码，无前置条件。
         unsafe { SetLastError(ERROR_SUCCESS) };
+        // SAFETY: `mutex_name` 是 NUL 结尾的 UTF-16 字符串，`PCWSTR` 指向它在调用期间有效；
+        // 返回的句柄在成功时由本结构体持有并在 `Drop` 中关闭。
         let handle = unsafe { CreateMutexW(None, true, PCWSTR::from_raw(mutex_name.as_ptr())) };
 
         let Ok(mutex) = handle else {
             return Err(AlreadyRunning);
         };
 
+        // SAFETY: `GetLastError` 读取当前线程错误码，无前置条件。
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: `mutex` 是刚由 `CreateMutexW` 返回且尚未关闭的拥有句柄，这里只关闭一次。
             unsafe {
                 let _ = CloseHandle(mutex);
             }
@@ -179,6 +184,8 @@ impl SingleInstance {
         let mut event = None;
         let mut thread = None;
         let event_name = to_wide(&format!("Global\\{}.activate", app_id));
+        // SAFETY: `event_name` 是 NUL 结尾的 UTF-16 字符串，`PCWSTR` 指向它在调用期间有效；
+        // 成功返回的事件句柄由 `WindowsSingleInstance` 持有，并在 `Drop` 中 `join` 之后关闭。
         if let Ok(handle) =
             unsafe { CreateEventW(None, false, false, PCWSTR::from_raw(event_name.as_ptr())) }
         {
@@ -194,6 +201,8 @@ impl SingleInstance {
                     let event =
                         windows::Win32::Foundation::HANDLE(event_value as *mut core::ffi::c_void);
                     loop {
+                        // SAFETY: `event` 是创建线程传入的进程内有效事件句柄，
+                        // 关闭发生在 `Drop` 中 `join` 本线程之后，等待期间不会失效。
                         let wait = unsafe { WaitForSingleObject(event, INFINITE) };
                         if wait != WAIT_OBJECT_0 {
                             break;
@@ -324,6 +333,8 @@ impl Drop for SingleInstance {
 
             if let Some(inner) = self.inner.take() {
                 if let Some(event) = inner.event {
+                    // SAFETY: `event` 仍是 `inner` 持有的有效事件句柄，尚未关闭；
+                    // 用于唤醒等待线程，使其检查停止位后退出。
                     unsafe {
                         let _ = SetEvent(event);
                     }
@@ -331,6 +342,8 @@ impl Drop for SingleInstance {
                 if let Some(thread) = inner.thread {
                     let _ = thread.join();
                 }
+                // SAFETY: `event` / `mutex` 分别是 `CreateEventW` / `CreateMutexW` 返回的
+                // 拥有句柄，此时等待线程已 `join`，各关闭一次且不再使用。
                 unsafe {
                     if let Some(event) = inner.event {
                         let _ = CloseHandle(event);
@@ -385,6 +398,8 @@ pub fn send_activate_to_existing(app_id: &str) -> Result<(), io::Error> {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            // SAFETY: `event_name` 是 NUL 结尾的 UTF-16 字符串，`PCWSTR` 在调用期间有效；
+            // 成功返回的句柄由本函数拥有，使用后立即关闭。
             let event = unsafe {
                 OpenEventW(
                     EVENT_MODIFY_STATE,
@@ -394,7 +409,9 @@ pub fn send_activate_to_existing(app_id: &str) -> Result<(), io::Error> {
             };
             match event {
                 Ok(event) => {
+                    // SAFETY: `event` 是刚打开的、具 `EVENT_MODIFY_STATE` 权限的有效句柄。
                     let result = unsafe { SetEvent(event) };
+                    // SAFETY: `event` 由 `OpenEventW` 返回且尚未关闭，这里关闭一次。
                     unsafe {
                         let _ = CloseHandle(event);
                     }

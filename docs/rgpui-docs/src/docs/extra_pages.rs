@@ -95,7 +95,8 @@ impl Render for ProgressPage {
             _ => (AnimatedProgressVariant::Destructive, 0.35),
         };
         let demo = v_flex()
-            .w(px(420.0))
+            .w_full()
+            .max_w(px(420.0))
             .gap(px(14.0))
             .child(
                 AnimatedProgress::new(ElementId::Name("docs-progress".into()))

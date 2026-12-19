@@ -311,6 +311,13 @@ pub trait SheetDelegate: Sized + 'static {
         column_label(col).into()
     }
 
+    /// 列头排序标记：`(优先级, 是否升序)`，优先级从 1 开始；`None` 表示未排序。
+    ///
+    /// 控件只负责在列头右侧画出箭头与多关键字序号，排序本身仍由应用层完成。
+    fn sort_indicator(&self, _col: usize, _cx: &App) -> Option<(usize, bool)> {
+        None
+    }
+
     /// 行头标签，默认 `1`、`2`、…。
     fn row_label(&self, row: usize, _cx: &App) -> SharedString {
         (row + 1).to_string().into()
@@ -1089,6 +1096,21 @@ impl<D: SheetDelegate> SheetGridState<D> {
                 .bg(theme.table_active)
                 .text_color(theme.table_active_border);
         }
+        if let Some((priority, ascending)) = self.delegate.sort_indicator(col, cx) {
+            let marker = if priority > 1 {
+                format!("{}{}", if ascending { "↑" } else { "↓" }, priority)
+            } else {
+                (if ascending { "↑" } else { "↓" }).to_string()
+            };
+            header = header.child(
+                div()
+                    .absolute()
+                    .right(px(10.0))
+                    .text_size(px(10.0))
+                    .text_color(crate::rgb(0x4f46e5))
+                    .child(marker),
+            );
+        }
         header
             .child(label)
             .child(self.render_col_resize_handle(col, cx))
@@ -1358,7 +1380,8 @@ impl<D: SheetDelegate> SheetGridState<D> {
         let selection = self.selection;
         let selected = selection.contains(cell);
         let is_active = selection.cursor == cell;
-        let is_fill_corner = selection.max() == cell && !is_active;
+        // 右下角始终显示填充柄（含单格选区与正向拖选），对齐 Excel/WPS。
+        let is_fill_corner = selection.max() == cell;
         let active_bg = theme.table_active;
         let active_border = theme.table_active_border;
         let hover_bg = theme.table_hover;
@@ -1468,15 +1491,20 @@ impl<D: SheetDelegate> SheetGridState<D> {
                     div()
                         .id(format!("sheet-fill:{}:{}", cell.row, cell.col))
                         .absolute()
-                        .right(px(-3.0))
-                        .bottom(px(-3.0))
-                        .size(px(6.0))
+                        // 收在单元格内：父节点 `overflow_hidden` 会把负偏移的
+                        // 手柄裁掉，导致看不见也点不中。
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .size(px(8.0))
                         .bg(active_border)
                         .border_1()
                         .border_color(surface)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |state, _event, window, cx| {
+                                // 截断冒泡：否则父单元格也会处理按下，重置选区并
+                                // 进入拖选，填充变成扩展选区。
+                                cx.stop_propagation();
                                 state.on_fill_handle_down(window, cx);
                             }),
                         ),

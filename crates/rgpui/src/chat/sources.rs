@@ -33,6 +33,8 @@ impl SourceItem {
 /// 来源引用列表。
 #[derive(IntoElement)]
 pub struct Sources {
+    /// 元素 ID 前缀（同页多实例时避免 ID 冲突）。
+    id: SharedString,
     /// 来源列表。
     items: Vec<SourceItem>,
     /// 点击回调（下标）。
@@ -45,10 +47,17 @@ impl Sources {
     /// 创建来源引用列表。
     pub fn new(items: Vec<SourceItem>) -> Self {
         Self {
+            id: "sources".into(),
             items,
             on_open: None,
             style: StyleRefinement::default(),
         }
+    }
+
+    /// 设置元素 ID 前缀（同页存在多个来源列表时应保证唯一）。
+    pub fn id(mut self, id: impl Into<SharedString>) -> Self {
+        self.id = id.into();
+        self
     }
 
     /// 设置点击回调。
@@ -82,8 +91,9 @@ impl RenderOnce for Sources {
             .gap(px(6.0))
             .children(self.items.into_iter().enumerate().map(|(ix, item)| {
                 let on_open = on_open.clone();
+                let id = self.id.clone();
                 div()
-                    .id(SharedString::from(format!("source-{ix}")))
+                    .id(SharedString::from(format!("{id}-{ix}")))
                     .flex()
                     .flex_row()
                     .items_center()

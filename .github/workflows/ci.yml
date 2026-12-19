@@ -82,10 +82,9 @@ jobs:
         # `--all-targets` 覆盖 lib / bins / examples / tests / benches：`--lib --bins`
         # 看不见 `#[cfg(test)]` 代码与库内 examples（第十七批前 rgpui-dom 的
         # redundant_clone 与 rgpui-3d examples 就是这么漏掉的）。
+        # clippy 本身会完整跑一遍类型检查，默认 feature 下 `cargo check --workspace`
+        # 与之重复，已删除；不同 feature 组合仍由下方显式 check 覆盖。
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: cargo check
-        run: cargo check --workspace
 
       # 说明：`--examples` 只覆盖 4 个 rgpui-3d 示例目标，已被上面的 clippy
       # `--all-targets` 覆盖；旧的 `working-directory: examples` 步骤是 examples
@@ -97,31 +96,36 @@ jobs:
         # input-latency/editor/inspector）默认不参与 workspace check，这里显式全开。
         run: cargo check -p showcase --all-features
 
-      - name: cargo check (feature combos)
+      - name: cargo clippy (feature combos)
+        # 用 clippy 而非 check：默认 feature 的 clippy 看不见 `#[cfg(feature = "editor")]`
+        # 下的代码（1.9.0 gaps 那批 1000+ 行编辑器代码就曾因此漏过 lint，`editor`
+        # 模块仅此步覆盖）。clippy 已包含类型检查，无需再单独 check。
         # 纯 Rust 组合三平台都跑；需要系统库的 webview 只在 Linux 跑
         #（macOS/Windows 的 webview 依赖各平台 SDK，不在 CI 里装）。
         # 注意别加 scap/screen-capture：需要平台屏幕捕获后端，CI 容器不具备，
         # 该 feature 由本地验证覆盖（见 AGENTS.md「跨平台注意」）。
         # 合并为一条：避免 rgpui 以两套 feature 集合各编译一次（依赖相同，
         # 只有 rgpui 自身指纹不同）。各 feature 仍全部覆盖。
-        run: cargo check -p rgpui --features editor,tokio,charts,effects,qr-code,dom-backend,tree-sitter,tree-sitter-json,tree-sitter-toml,ribbon,viewport,reqwest,tls,tree-sitter-javascript,tree-sitter-typescript,tree-sitter-python,tree-sitter-bash,tree-sitter-go,tree-sitter-c,tree-sitter-cpp,tree-sitter-c-sharp,tree-sitter-java,tree-sitter-ruby,tree-sitter-php,tree-sitter-css,tree-sitter-html,tree-sitter-yaml
+        run: cargo clippy -p rgpui --all-targets --offline --features editor,tokio,charts,effects,qr-code,dom-backend,tree-sitter,tree-sitter-json,tree-sitter-toml,ribbon,viewport,reqwest,tls,tree-sitter-javascript,tree-sitter-typescript,tree-sitter-python,tree-sitter-bash,tree-sitter-go,tree-sitter-c,tree-sitter-cpp,tree-sitter-c-sharp,tree-sitter-java,tree-sitter-ruby,tree-sitter-php,tree-sitter-css,tree-sitter-html,tree-sitter-yaml -- -D warnings
 
-      - name: cargo check (webview)
+      - name: cargo clippy (webview)
         if: runner.os == 'Linux'
         # webview example 的 wry / rgpui-webview 已设为可选 feature，默认
         # workspace check 不再编它，这里显式开启覆盖 example 本身。
-        # `cargo check -p webview_example --features webview` 已把 rgpui 以
-        # webview feature 编译，单独的 `cargo check -p rgpui --features webview` 冗余。
-        run: |
-          cargo check -p webview_example --features webview
-          cargo clippy -p webview_example --features webview -- -D warnings
+        # clippy 已包含类型检查，无需再单独跑 `cargo check`。
+        run: cargo clippy -p webview_example --features webview -- -D warnings
 
       # `cargo test -p rgpui-dom` 是 `cargo test --workspace` 的真子集，已删除。
 
+      - name: cargo test (Windows, gpu-tests)
+        if: runner.os == 'Windows'
+        # Windows runner 自带 WARP，依赖 GPU 的单测真跑（可观测跳过分支不会触发）。
+        # 示例 bin 的测试仍由本命令正常执行。
+        run: cargo test --workspace --features rgpui-windows/gpu-tests
+
       - name: cargo test
-        # 示例 bin 已在清单里对无真实测试的目标设 `test = false`，这里只为
-        # 5 个含 #[cfg(test)] 的 bin 生成测试程序，不再为 70+ 个空 harness
-        # 逐个编译链接。这 5 个 bin 的测试仍由本命令正常执行。
+        if: runner.os != 'Windows'
+        # 非 Windows 不编译 GPU 测试：无 GPU 环境不该得到「跳过却报 pass」的假绿。
         run: cargo test --workspace
 
   # Web/WASM 独立 job：rgpui-web 是 `#![cfg(target_family = "wasm")]`，
@@ -143,6 +147,120 @@ jobs:
 
       - name: cargo check (rgpui-web, wasm)
         run: cargo check -p rgpui-web --target wasm32-unknown-unknown
+
+  # Android 编译与打包在同一条链路完成：`cargo ndk build` 已覆盖
+  # `cargo check -p rgpui-android/hello_mobile --target aarch64-linux-android`
+  # 的类型检查；移动 crate 的主机单测已包含在 check job 的
+  # `cargo test --workspace` 里，不再单独跑一份。
+  # 打包步骤见 docs/mobile/android-guide.md §8。
+  android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
+        # 与 check job 同一套镜像/超时加固：azure.archive.ubuntu.com 在托管 runner 上
+        # 经常不可达，裸 `apt-get update` 会无限重试到 job 超时。
+        run: |
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            echo "http://archive.ubuntu.com/ubuntu/" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+          printf 'Acquire::ForceIPv4 "true";\nAcquire::http::Timeout "30";\nAcquire::Retries "5";\n' | sudo tee /etc/apt/apt.conf.d/99-github-runner >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            clang \
+            libfontconfig1-dev
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Set up Android SDK + NDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          # action 默认含已废弃的 "tools" 包，sdkmanager 会失败，只装 platform-tools。
+          packages: platform-tools
+
+      - name: Resolve NDK path
+        run: echo "ANDROID_NDK_HOME=$ANDROID_NDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        # 缓存 Gradle 发行版与依赖，减少每次构建对 Maven Central 的请求量。
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Rust shared library via cargo-ndk
+        # cargo-ndk 4.x 平台 flag 是大写 -P（小写会被当包名）。
+        run: >
+          cargo ndk -t arm64-v8a -P 31
+          -o examples/hello_mobile/android/app/src/main/jniLibs
+          build -p hello_mobile
+
+      - name: Strip debug symbols
+        # 未 strip 的 debug .so 约 500MB，strip 后 ~75MB（见 android-guide §8）。
+        run: |
+          strip_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          "$strip_bin" --strip-debug examples/hello_mobile/android/app/src/main/jniLibs/arm64-v8a/libhello_mobile.so
+
+      - name: Assemble debug APK
+        working-directory: examples/hello_mobile/android
+        # Maven Central 偶发 429 Too Many Requests，导致 :classpath 解析失败。
+        # Gradle 不会自动重试配置期的依赖解析，这里做三次退避重试；每次失败的
+        # 下载会留在缓存里，重试通常能接着往下走。
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew assembleDebug --no-daemon; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              break
+            fi
+            echo "Gradle 依赖解析失败（第 $attempt 次），60 秒后重试"
+            sleep 60
+          done
+          exit 1
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hello-mobile-debug.apk
+          path: examples/hello_mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
+
+  # iOS 结构桩尚无真机验证，也未开发实现，暂停用交叉编译检测。
+  # 待有 iOS 设备、实现落地后再恢复本 job 与 rgpui-ios 的版本迭代。
+  # mobile-ios:
+  #   runs-on: macos-latest
+  #
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #
+  #     - uses: dtolnay/rust-toolchain@stable
+  #       with:
+  #         targets: aarch64-apple-ios
+  #
+  #     - uses: Swatinem/rust-cache@v2
+  #
+  #     - name: cargo check (ios lib)
+  #       run: cargo check -p rgpui-ios --target aarch64-apple-ios
+  #
+  #     - name: cargo check (example ios)
+  #       run: cargo check -p hello_mobile --target aarch64-apple-ios
 
   # 平台无关的卫生检查，只跑一次（ubuntu），不进三平台矩阵。
   hygiene:
@@ -166,7 +284,7 @@ jobs:
         # rgpui-linux 的 Rust 2024 edition 语法在 stable rustfmt 下解析会失败，逐 crate 检查并跳过它。
         # fmt 与平台无关，只需在这里跑一次（原三平台矩阵里各跑一遍属冗余）。
         run: |
-          for crate in rgpui rgpui-3d rgpui-character rgpui-dom rgpui-macros rgpui-markdown rgpui-platform rgpui-term rgpui-web rgpui-wgpu rgpui-windows showcase; do
+          for crate in rgpui rgpui-3d rgpui-android rgpui-character rgpui-cli rgpui-dom rgpui-ios rgpui-macros rgpui-markdown rgpui-platform rgpui-term rgpui-tooling rgpui-web rgpui-wgpu rgpui-windows showcase; do
             cargo fmt -p "$crate" -- --check
           done
 
@@ -179,4 +297,24 @@ jobs:
         # 加 Platform/PlatformWindow 方法必须同时有真实调用点，
         # 否则就是"实现了没人调"。存量例外见同目录 allowlist。
         run: python3 .github/scripts/check_platform_calls.py
+
+      - name: Emit verification receipt
+        # 结构化收据：git head / rustc / lock hash / 逐项门禁状态 / unsafe+FFI+asm 计数。
+        # --strict 让 failed / degraded 都不能冒充通过（命令退出 0 也不够）。
+        # 只跑 quick（fmt + agent-audit + guards）：这些平台无关、无需系统库。
+        # full profile 的 clippy --workspace 需要 webview/gtk 等系统库，由上方 check
+        # job 的三平台矩阵覆盖，hygiene 不重复（那里没装这些依赖）。
+        run: |
+          python3 scripts/verify-receipt.py selftest
+          python3 scripts/verify-receipt.py emit --profile quick --strict --out receipt.json
+
+      - name: Upload verification receipt
+        # 供 PR 的 base 侧下载后做回归对比（verify-receipt.py compare --base <base> --head receipt.json）。
+        # 不直接在这里做跨 event 的 base/head 对比：CI 事件里没有稳定的 base 收据来源，硬接会脆。
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-receipt
+          path: receipt.json
+          retention-days: 14
+          if-no-files-found: error
 
