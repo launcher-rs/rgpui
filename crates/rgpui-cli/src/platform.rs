@@ -56,6 +56,8 @@ pub struct BuildOpts {
     pub example: Option<String>,
     /// 传给 cargo 的 features（如 `hot-reload`，多个用逗号分隔）。
     pub features: Option<String>,
+    /// 是否禁用 cargo 默认 features（纯 TUI 构建需要）。
+    pub no_default_features: bool,
     /// cargo profile 名（自定义档如 `size`；优先于 --release 与项目配置）。
     pub profile: Option<String>,
     /// 是否跳过 strip（仅 Android 有意义）。
@@ -137,6 +139,9 @@ pub mod desktop {
         }
         if let Some(bin) = &opts.bin {
             cmd.args(["--bin", bin]);
+        }
+        if opts.no_default_features {
+            cmd.arg("--no-default-features");
         }
         if let Some(features) = &opts.features {
             cmd.args(["--features", features]);

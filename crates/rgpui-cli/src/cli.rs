@@ -125,6 +125,12 @@ fn build_command(name: &'static str, platform: &str) -> Command {
                 .long("features")
                 .value_name("FEAT")
                 .help("cargo features，多个用逗号分隔（如 hot-reload）"),
+        )
+        .arg(
+            Arg::new("no-default-features")
+                .long("no-default-features")
+                .help("禁用 cargo 默认 features")
+                .action(ArgAction::SetTrue),
         );
 
     // TUI 不是交叉编译目标，build/run 直接转发给 cargo，因此支持 --package / --example；
@@ -210,6 +216,7 @@ fn opts_from(matches: &ArgMatches) -> BuildOpts {
         package: opt_str("package"),
         example: opt_str("example"),
         features: opt_str("features"),
+        no_default_features: matches.get_flag("no-default-features"),
         profile: opt_str("profile"),
         no_strip: matches
             .try_get_one::<bool>("no-strip")

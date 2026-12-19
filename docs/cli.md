@@ -64,6 +64,7 @@ rgpui
 | `--bin <BIN>` | 指定二进制名（桌面多 bin 时用；Android 当前忽略） |
 | `--no-strip` | Android 跳过 `llvm-strip`；其它平台忽略 |
 | `--package <PKG>` / `--example <NAME>` | 仅 `tui`：转发给 `cargo`，用于工作区多包与 `rgpui-tui` 示例 |
+| `--no-default-features` | 转发 `cargo --no-default-features`；纯 TUI 构建用它裁掉 GUI 默认特性 |
 
 ## 2. 快速上手
 
@@ -410,9 +411,9 @@ Web 后端限制（剪贴板、文件对话框、原生菜单、tree-sitter 等�
 ```bash
 rgpui tui doctor
 rgpui tui build [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
-                [--features <feat>] [--target-dir <dir>]
+                [--features <feat>] [--no-default-features] [--target-dir <dir>]
 rgpui tui run   [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
-                [--features <feat>] [--target-dir <dir>]
+                [--features <feat>] [--no-default-features] [--target-dir <dir>]
                 [--mode kitty|hybrid|iterm2|sixel|text|ansi] [--cell WxH]
                 [--alternate] [--font <ttf>] [--auto-quit-ms <ms>]
 rgpui tui examples
@@ -423,7 +424,8 @@ rgpui tui mode
 - **`doctor`**：检查终端能力并给出探测到的输出模式；管道 / 重定向 / CI 下 stdout 不是 TTY 会标为失败项，
   但不影响在非 TTY 环境运行（后端会跳过 raw mode 并照常输出画面）。
 - **`run`**：`cargo run` 转发；`--package` / `--example` 直接运行工作区包或示例，`--bin` 指定二进制，
-  `--features` 透传给 cargo。默认把 cargo target 目录隔离到 `target/tui`（与桌面 `target/debug`
+  `--features` 透传给 cargo；`--no-default-features` 用于构建不拉 GUI 默认特性的纯终端版。
+  默认把 cargo target 目录隔离到 `target/tui`（与桌面 `target/debug`
   分开，避免互相覆盖产物和 feature 切换触发整轮重编）；可用 `--target-dir <dir>` 显式指定，或预先
   设置 `CARGO_TARGET_DIR`（例如 `target` 复用桌面目录）。
   同时注入 `RGPUI_BACKEND=tui`，并在给出对应开关时设置 `RGPUI_TUI_MODE` / `RGPUI_TUI_CELL` /

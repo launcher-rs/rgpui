@@ -14,23 +14,33 @@ workspace = true
 path = "src/rgpui_platform.rs"
 
 [features]
+# 桌面后端默认开启以保持既有行为；TUI-only 构建用
+# `--no-default-features --features tui`，不会拉起任何 GUI / GPU 平台依赖。
+default = ["desktop", "font-kit", "web-bundled-fonts", "svg-raster-images"]
+desktop = [
+    "dep:rgpui-macos",
+    "dep:rgpui-windows",
+    "dep:rgpui-linux",
+    "rgpui/wayland",
+    "rgpui/x11",
+    "rgpui/windows-manifest",
+]
+multithreaded = ["rgpui-web/multithreaded"]
 # macOS 后端没有 font-kit 时会静默退化成 NoopTextSystem —— 窗口能开但所有文字为空，
 # 而默认日志级别看不到那条 warn。这里默认开启，保证只依赖 rgpui-platform 的下游
 # 在 macOS 上也能正常渲染文字；该 feature 只在 macOS 目标上转发给 rgpui-macos。
-default = ["font-kit", "web-bundled-fonts", "svg-raster-images"]
-multithreaded = ["rgpui-web/multithreaded"]
-font-kit = ["rgpui-macos/font-kit"]
+font-kit = ["desktop", "rgpui-macos/font-kit"]
 # Browser apps can opt out when they register their own font set.
 web-bundled-fonts = ["rgpui-web/bundled-fonts"]
 # Preserve the core crate's default SVG behavior for apps using the platform facade.
 svg-raster-images = ["rgpui/svg-raster-images"]
 # test-support 要把各平台 crate 一起带上：平台侧的 render_to_image 等窗口方法
 # 挂在各自 crate 的同名 feature 上，只转发 rgpui/test-support 会让「核心要、平台没编进来」
-test-support = ["rgpui/test-support", "rgpui-macos/test-support", "rgpui-windows/test-support", "rgpui-linux/test-support"]
-screen-capture = ["rgpui/screen-capture", "rgpui-macos/screen-capture", "rgpui-windows/screen-capture", "rgpui-linux/screen-capture"]
-runtime_shaders = ["rgpui-macos/runtime_shaders"]
-wayland = ["rgpui-linux/wayland"]
-x11 = ["rgpui-linux/x11"]
+test-support = ["desktop", "rgpui/test-support", "rgpui-macos/test-support", "rgpui-windows/test-support", "rgpui-linux/test-support"]
+screen-capture = ["desktop", "rgpui/screen-capture", "rgpui-macos/screen-capture", "rgpui-windows/screen-capture", "rgpui-linux/screen-capture"]
+runtime_shaders = ["desktop", "rgpui-macos/runtime_shaders"]
+wayland = ["desktop", "rgpui-linux/wayland"]
+x11 = ["desktop", "rgpui-linux/x11"]
 # 终端（TUI）后端：跨 OS 但仅在显式开启时编入，避免默认构建拉起终端依赖。
 tui = ["dep:rgpui-tui"]
 
@@ -39,11 +49,10 @@ rgpui.workspace = true
 rgpui-tui = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rgpui-macos.workspace = true
+rgpui-macos = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-rgpui-windows.workspace = true
-rgpui = { workspace = true, features = ["windows-manifest"] }
+rgpui-windows = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # 必须显式开启 rgpui-linux 的窗口后端：workspace 依赖声明了 default-features = false，
@@ -55,8 +64,7 @@ rgpui = { workspace = true, features = ["windows-manifest"] }
 # 上目前只是转发标记，不能真正裁剪后端（关掉 x11 仍会编进来）。这是为杜绝静默
 # Headless 做的中央修复，刻意保留。
 # 要真正按部署场景裁剪需要同时改这里和 feature 默认值，并逐一验证组合。
-rgpui-linux = { workspace = true, features = ["wayland", "x11"] }
-rgpui = { workspace = true, features = ["wayland", "x11"] }
+rgpui-linux = { workspace = true, features = ["wayland", "x11"], optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 rgpui-web = { workspace = true, default-features = false }

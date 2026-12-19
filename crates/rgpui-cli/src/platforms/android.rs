@@ -372,6 +372,7 @@ mod tests {
             package: None,
             example: None,
             features: Some("hot-reload".into()),
+            no_default_features: false,
             no_strip: true,
             tui: TuiOpts::default(),
         };

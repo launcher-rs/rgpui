@@ -215,6 +215,9 @@ fn target_args(opts: &BuildOpts) -> Vec<String> {
     if let Some(bin) = &opts.bin {
         args.extend(["--bin".to_string(), bin.clone()]);
     }
+    if opts.no_default_features {
+        args.push("--no-default-features".to_string());
+    }
     if let Some(features) = &opts.features {
         args.extend(["--features".to_string(), features.clone()]);
     }
@@ -532,6 +535,20 @@ mod tests {
         assert_eq!(
             target_args(&opts),
             vec!["--release", "--bin", "rumark", "--features", "tui"]
+        );
+    }
+
+    /// `--no-default-features` 必须透传，纯 TUI 构建靠它裁掉 GUI 依赖。
+    #[test]
+    fn target_args_forwards_no_default_features() {
+        let opts = BuildOpts {
+            no_default_features: true,
+            features: Some("tui".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            target_args(&opts),
+            vec!["--no-default-features", "--features", "tui"]
         );
     }
 

@@ -17,14 +17,17 @@ pub mod mobile;
 pub use mobile::{DEFAULT_PLATFORM, TargetPlatform, target_platform};
 pub use rgpui::Platform;
 
+#[cfg(any(feature = "desktop", target_family = "wasm", target_os = "android"))]
 use std::rc::Rc;
 
 /// 返回当前平台的后台执行器。
+#[cfg(any(feature = "desktop", target_family = "wasm", target_os = "android"))]
 pub fn background_executor() -> rgpui::BackgroundExecutor {
     current_platform(true).background_executor()
 }
 
 /// 返回一个 GUI 应用程序实例。
+#[cfg(any(feature = "desktop", target_family = "wasm", target_os = "android"))]
 pub fn application() -> rgpui::Application {
     rgpui::Application::with_platform(current_platform(false))
 }
@@ -33,16 +36,19 @@ pub fn application() -> rgpui::Application {
 ///
 /// 策略只在支持精确设备身份的平台（当前为 Windows）生效；其余平台忽略策略、
 /// 走默认设备。设备在建平台时就确定，所以策略必须在这里注入，晚于此时无效。
+#[cfg(any(feature = "desktop", target_family = "wasm", target_os = "android"))]
 pub fn application_with_gpu_selection(selection: rgpui::GpuSelection) -> rgpui::Application {
     rgpui::Application::with_platform(current_platform_with_gpu_selection(false, selection))
 }
 
 /// 返回一个无头（headless）模式的应用程序实例。
+#[cfg(any(feature = "desktop", target_family = "wasm", target_os = "android"))]
 pub fn headless() -> rgpui::Application {
     rgpui::Application::with_platform(current_platform(true))
 }
 
 /// 无头模式版本的选择性入口（无头平台通常不建渲染设备，策略一般无效果）。
+#[cfg(any(feature = "desktop", target_family = "wasm", target_os = "android"))]
 pub fn headless_with_gpu_selection(selection: rgpui::GpuSelection) -> rgpui::Application {
     rgpui::Application::with_platform(current_platform_with_gpu_selection(true, selection))
 }
@@ -84,6 +90,7 @@ pub fn web_init() {
 // 实现；改成 `Result` 会把同一份错误处理压到每个示例/应用的 `main` 上，
 // 所以以 panic 作为契约（携带底层错误的 Debug 输出），就近放行。
 #[allow(clippy::expect_used)]
+#[cfg(any(feature = "desktop", target_family = "wasm", target_os = "android"))]
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     current_platform_with_gpu_selection(headless, rgpui::GpuSelection::Default)
 }
@@ -93,6 +100,7 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
 /// 只有 Windows 平台消费该策略（它用 DXGI LUID 精确选卡）；其他平台的设备
 /// 身份为 `Unknown`，一律忽略策略走默认降级。
 #[allow(clippy::expect_used)]
+#[cfg(any(feature = "desktop", target_family = "wasm", target_os = "android"))]
 pub fn current_platform_with_gpu_selection(
     headless: bool,
     selection: rgpui::GpuSelection,
@@ -130,7 +138,10 @@ pub fn current_platform_with_gpu_selection(
 }
 
 /// 返回当前平台的新 [`HeadlessRenderer`] 实例（如果可用）。
-#[cfg(feature = "test-support")]
+#[cfg(all(
+    feature = "test-support",
+    any(feature = "desktop", target_family = "wasm", target_os = "android")
+))]
 pub fn current_headless_renderer() -> Option<Box<dyn rgpui::PlatformHeadlessRenderer>> {
     #[cfg(target_os = "macos")]
     {
@@ -150,7 +161,7 @@ pub fn current_headless_renderer() -> Option<Box<dyn rgpui::PlatformHeadlessRend
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "desktop", target_os = "macos"))]
 mod tests {
     use super::*;
     use rgpui::{AppContext, Empty, VisualTestAppContext};
