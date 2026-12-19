@@ -2322,7 +2322,8 @@ impl WgpuRenderer {
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
         for surface in surfaces {
-            #[cfg(target_os = "linux")]
+            // Linux 与 Android 都用 wgpu + 同设备 RGBA 纹理上传，共享 surface 采样路径。
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 match &surface.source {
                     rgpui::SurfaceSource::WgpuTexture(frame) => {
@@ -2341,6 +2342,8 @@ impl WgpuRenderer {
                         }
                         continue;
                     }
+                    // dma-buf 是 Linux 专有句柄（Android 的 SurfaceSource 无此变体）。
+                    #[cfg(target_os = "linux")]
                     rgpui::SurfaceSource::DmaBuf(frame) => {
                         let imported = {
                             let device = &self.resources().device;
@@ -2375,14 +2378,14 @@ impl WgpuRenderer {
             }
 
             // 其他来源（当前后端未接通）安全跳过。
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let _ = surface;
         }
         true
     }
 
-    /// 把一张已就绪的 RGBA 纹理按 surface bounds 画出来（Linux surface 快路径共用）。
-    #[cfg(target_os = "linux")]
+    /// 把一张已就绪的 RGBA 纹理按 surface bounds 画出来（Linux/Android surface 快路径共用）。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn draw_surface_texture(
         &mut self,
         texture: &wgpu::Texture,
