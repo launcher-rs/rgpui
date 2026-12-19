@@ -117,6 +117,10 @@ fn android_main(app: android_activity::AndroidApp) {
   缺 `smallestScreenSize` / `keyboard` / `navigation` 时进分屏会被系统重建，
   原生窗口与页面状态全丢。`rgpui android doctor` 会检查主 Activity 声明。
 - `launchMode="singleTask"`：桌面图标二次点击复用实例，不起第二个进程。
+- **单原生窗口语义**：Android 后端只有一个原生窗口，`Platform::open_window` 每次
+  只是把同一主窗再包一层；应用层不要重复 `cx.open_window` 来开「第二个编辑器」，
+  应在原窗口内切换文档/页面。好消息是 `App::active_window()` 在平台不上报活动
+  窗口时会回退到最近创建/激活的存活窗口，菜单动作与焦点不会因返回 `None` 失效。
 - `minSdk` 不在 manifest 写，在 `app/build.gradle.kts` 的 `minSdk = 26`。
 - 权限按需加（`INTERNET` 等），M1 示例零权限；M3 包生态用到时再加，
   加一个权限就要在文档里写清用途（上架审核要求）。
@@ -564,6 +568,30 @@ HTTP 客户端或 LLM 远程调用，必须在 `AndroidManifest.xml` 加
 `androidx.biometric:biometric:1.1.0` / `androidx.media:media:1.7.0`，并用
 `resolutionStrategy.force` 把 `kotlin-stdlib-jdk7/jdk8` 统一到 1.8.22，否则
 dex 报 `Duplicate class`。`rgpui android doctor` 会检查这些依赖并在缺失时告警。
+
+### 10.4 退出应用（`cx.quit()` / 菜单退出 / 关闭最后窗口）
+
+- **`cx.quit()` 在 Android 上就是退出应用**：框架先置退出标记让 `run_event_loop`
+  退出，再经 `rgpui_android::bridge::finish_activity()` 调模板 Activity 的
+  `exitApp()`（UI 线程 `finishAndRemoveTask()`），最后在主循环退出后触发
+  `on_quit` → `App::shutdown`。应用层直接调 `cx.quit()` 即可，不需要自己写 JNI。
+- **为什么必须 finish Activity**：`launchMode="singleTask"` 下按 Home 只是切后台；
+  只跳出 native 循环不会销毁 Activity，用户再点桌面图标仍复用旧实例、停在上次
+  页面、状态也不会重置。主动 `cx.quit()` 会把它从最近任务移除，下次打开是全新
+  会话。老工程自定义 Activity 若没有 `exitApp()`，框架会回退直接调
+  `Activity.finishAndRemoveTask()`（建议补上 `exitApp()` 保证切 UI 线程执行）。
+- **退出确认放在应用层**：`App::quit()` 是同步请求，没有内置「有未保存修改先询问」；
+  需要确认框的应用在菜单/返回键处理里先弹自己的确认，用户选「放弃并关闭 / 保存并
+  关闭」后再调 `cx.quit()`。
+- **在回调里调 `cx.quit()` 是安全的**：动作处理、窗口更新、`on_close` 回调中调用
+  不会再触发 `RefCell already borrowed`——框架把真正的 `App::shutdown` 推迟到
+  主循环退出后、无 `App` 借用时执行。
+- **自定义 JNI 调用**：`rgpui_android::jni` 重导出了框架使用的 `jni` crate（版本
+  自动对齐），应用侧无需在 `Cargo.toml` 另加依赖；调应用私有类仍须走
+  `Activity.getClassLoader().loadClass()`。
+- **关闭最后一个窗口**：Android 默认 `QuitMode::LastWindowClosed`，关掉最后一个
+  窗口会触发 `cx.quit()` 并结束 Activity；需要后台驻留（托盘/服务型应用）时再设
+  `cx.set_keep_alive_without_windows(true)`。
 
 ## 11. 移动端 UI 约束（cookbook，写应用前读一遍）
 

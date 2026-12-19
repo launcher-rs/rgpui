@@ -42,6 +42,11 @@ pub mod aslr_anchor;
 
 pub use dispatcher::AndroidDispatcher;
 pub use display::AndroidDisplay;
+/// 重导出框架使用的 `jni` crate：应用侧调 Activity / 平台方法时经
+/// `rgpui_android::jni::{jni_str, jni_sig}` 引用即可，无需另加依赖、版本自动对齐。
+/// JNI 只在 Android 目标编译，主机测试无此重导出。
+#[cfg(target_os = "android")]
+pub use jni;
 pub use platform::{AndroidPlatform, SharedPlatform};
 pub use window::{AndroidPlatformWindow, AndroidWindow, SafeAreaInsets};
 

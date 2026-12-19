@@ -125,7 +125,9 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
             platform_api: Some(cfg.platform_api()),
             strip: Some(cfg.strip()),
             splash: Some(cfg.splash()),
-            profile: cfg.profile().map(str::to_owned),
+            // 新项目默认用 size 档：模板 Cargo.toml 自带 [profile.size]，
+            // `rgpui android build` 开箱即按体积优先的 release 档打包。
+            profile: Some(cfg.profile().unwrap_or("size").to_owned()),
             debug_symbols: Some(cfg.debug_symbols()),
         },
         scene: crate::config::SceneConfig {
@@ -333,6 +335,18 @@ log = "0.4"
 rgpui-android = {{ git = "{git}", branch = "{branch}" }}
 android-activity = {{ version = "0.6", features = ["native-activity"] }}
 android_logger = "0.15"
+
+# 装机包体积优先：LTO + 单 codegen unit + strip。
+# 新项目 rgpui.toml 默认 `[android] profile = "size"`，`rgpui android build` 直接走 size 档。
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.size]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
 "#
     )
 }
@@ -361,7 +375,7 @@ use rgpui::{{App, Context, Window, div, prelude::*, rgb}};
 pub struct AppView;
 
 impl Render for AppView {{
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {{
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {{
         div()
             .flex()
             .flex_col()
@@ -373,6 +387,12 @@ impl Render for AppView {{
             .text_color(rgb(0xffffff))
             .child(div().text_3xl().child("{display_name}"))
             .child(div().text_lg().child("Hello from rgpui!"))
+            // 退出入口示例：桌面结束应用，Android 经框架结束 Activity 并移出最近任务。
+            .child(
+                rgpui::Button::new("quit")
+                    .label("退出应用")
+                    .on_click(|_, _, cx| cx.quit()),
+            )
     }}
 }}
 
@@ -828,8 +848,8 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
 mod tests {
     use super::{
         FILE_PATHS_XML, GRADLE_PROPERTIES, PROJECT_GITIGNORE, STYLES_XML, TRUNK_TOML,
-        android_manifest, app_build_gradle, cargo_toml, index_html, main_rs, root_build_gradle,
-        settings_gradle,
+        android_manifest, app_build_gradle, cargo_toml, index_html, lib_rs, main_rs,
+        root_build_gradle, settings_gradle,
     };
     use crate::config::Config;
 
@@ -880,6 +900,31 @@ mod tests {
         assert!(
             settings.contains("rgpui.cnMirror") && settings.contains("google()"),
             "镜像应可关闭且保留官方源兜底"
+        );
+    }
+
+    /// 新项目模板自带 release/size profile，避免装机包停留在默认 release
+    /// （无 LTO、16 codegen units、不 strip）导致 APK 偏大。
+    #[test]
+    fn generated_cargo_has_release_and_size_profiles() {
+        let manifest = cargo_toml("demo", &Config::default());
+        assert!(
+            manifest.contains("[profile.release]") && manifest.contains("[profile.size]"),
+            "模板应带 release 与 size 两档 profile"
+        );
+        assert!(
+            manifest.contains("inherits = \"release\"") && manifest.contains("strip = true"),
+            "size 档应继承 release 且 release 开启 strip"
+        );
+    }
+
+    /// 模板自带可见退出入口，Android 上走框架的 finish Activity 路径。
+    #[test]
+    fn generated_lib_has_quit_action() {
+        let lib = lib_rs("demo", "demo_lib");
+        assert!(
+            lib.contains("cx.quit()") && lib.contains("Button::new(\"quit\")"),
+            "模板应展示一个调用 cx.quit() 的退出按钮"
         );
     }
 

@@ -16,7 +16,7 @@ use android_activity::{AndroidApp, MainEvent, PollEvent};
 use jni::JavaVM;
 use jni::objects::{JObject, JString, JValue};
 use parking_lot::RwLock;
-use rgpui::{Platform, WindowAppearance};
+use rgpui::WindowAppearance;
 use std::{
     ffi::c_void,
     sync::{
@@ -479,6 +479,41 @@ pub fn hide_keyboard_android() {
     }
 }
 
+/// 结束当前 Activity 并从最近任务移除（`Platform::quit` 在 Android 上的收尾）。
+///
+/// `run_event_loop` 只跳出 native 事件循环，不会销毁 `LAUNCHER` Activity；
+/// `launchMode="singleTask"` 下用户再点桌面图标会复用旧实例、停在旧页面。
+/// 优先调模板 Activity 的 `exitApp()`（内部切 UI 线程 `finishAndRemoveTask()`），
+/// 旧项目没有该方法时兜底直接调 Activity 继承的 `finishAndRemoveTask()`。
+pub fn finish_activity() -> Result<(), String> {
+    with_env(|env| {
+        let activity = activity(env)?;
+        match env.call_method(
+            &activity,
+            jni::jni_str!("exitApp"),
+            jni::jni_sig!("()V"),
+            &[],
+        ) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                log::warn!("Activity.exitApp 不可用（{error}），回退 finishAndRemoveTask");
+                env.exception_clear();
+            }
+        }
+        env.call_method(
+            &activity,
+            jni::jni_str!("finishAndRemoveTask"),
+            jni::jni_sig!("()V"),
+            &[],
+        )
+        .map_err(|error| {
+            env.exception_clear();
+            format!("finishAndRemoveTask 失败：{error}")
+        })?;
+        Ok(())
+    })
+}
+
 /// 软键盘高度回传（Java `RgpuiInputActivity` 的 layout 回调；UI 线程轻活）。
 ///
 /// 只写原子量 + 唤醒主循环，不拿窗口锁、不等 native，避免 UI 线程 ANR。
@@ -898,7 +933,8 @@ fn handle_main_event(event: MainEvent<'_>) {
         MainEvent::Destroy => {
             log::info!("lifecycle：Destroy");
             if let Some(platform) = locked_platform() {
-                platform.quit();
+                // 系统已销毁 Activity，只让主循环退出，不再重复 finish。
+                platform.quit_from_destroy();
             }
         }
         _ => {}

@@ -142,6 +142,21 @@ public class RgpuiInputActivity extends NativeActivity {
                 });
     }
 
+    /**
+     * 退出应用：结束当前 Activity 并从最近任务移除。
+     *
+     * <p>Rust 侧 `cx.quit()`（菜单退出 / 关闭最后一个窗口）由框架经 JNI 调用本方法
+     * （`rgpui_android::bridge::finish_activity`），在 UI 线程执行。
+     * `launchMode="singleTask"` 下只退出事件循环不会销毁 Activity，用户再点桌面图标
+     * 仍会回到旧实例和旧页面，所以退出必须走这里。
+     */
+    public void exitApp() {
+        runOnUiThread(
+                () -> {
+                    finishAndRemoveTask();
+                });
+    }
+
     private static native void nativeBatteryChanged(int level, int scale, int status);
 
     /** 软键盘高度（逻辑 dp，0 表示收起）。 */

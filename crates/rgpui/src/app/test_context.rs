@@ -1158,6 +1158,59 @@ mod tests {
         assert_eq!(paths, selected);
     }
 
+    /// 平台不上报活动窗口（Android 单窗）时，回退到最近创建的存活窗口。
+    #[rgpui::test]
+    async fn active_window_falls_back_when_platform_reports_none(cx: &mut TestAppContext) {
+        use crate::{Context, Render, Window, WindowOptions, div, prelude::*};
+
+        struct View;
+
+        impl Render for View {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let first = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| View))
+                .unwrap()
+        });
+        let second = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| View))
+                .unwrap()
+        });
+        assert_ne!(first.window_id(), second.window_id());
+
+        // 模拟 Android：平台恒返回 None。
+        cx.test_platform.set_active_window(None);
+        cx.update(|cx| {
+            assert_eq!(
+                cx.active_window().map(|handle| handle.window_id()),
+                Some(second.window_id()),
+                "应回退到最近创建的窗口"
+            );
+        });
+
+        // 回退窗口关闭后不再返回已失效句柄。
+        let second_id = second.window_id();
+        cx.update(|cx| {
+            cx.update_window(second.into(), |_, window, _| {
+                window.remove_window();
+            })
+            .ok();
+            let _ = second_id;
+        });
+        cx.test_platform.set_active_window(None);
+        cx.update(|cx| {
+            let active = cx.active_window().map(|handle| handle.window_id());
+            assert_ne!(active, Some(second_id), "已关闭窗口不应再作为回退");
+        });
+    }
+
     #[rgpui::test]
     async fn test_simulate_path_prompt_cancellation(cx: &mut TestAppContext) {
         let receiver = cx.update(|cx| {

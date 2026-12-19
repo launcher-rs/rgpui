@@ -808,6 +808,8 @@ pub struct App {
     pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
+    /// 平台不上报活动窗口时的回退（Android 单窗恒返回 None）：最近创建/激活的窗口。
+    active_window_fallback: Cell<Option<WindowId>>,
     pub(crate) focus_handles: Arc<FocusMap>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
@@ -959,6 +961,7 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
+                active_window_fallback: Cell::new(None),
                 focus_handles: Arc::new(RwLock::new(SlotMap::with_key())),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 keyboard_layout,
@@ -1095,6 +1098,7 @@ impl App {
 
         self.windows.clear();
         self.window_handles.clear();
+        self.active_window_fallback.set(None);
         self.flush_effects();
         self.quitting = true;
 
@@ -1380,8 +1384,28 @@ impl App {
     }
 
     /// 返回当前在平台级别获得焦点的窗口的句柄（如果存在）。
+    ///
+    /// 平台不上报活动窗口（Android 单窗恒为 None）时，回退到最近创建/激活且
+    /// 仍存活的窗口，避免依赖 `active_window()` 的动作、焦点与状态查询静默失效
+    /// 或落到旧窗口上。
     pub fn active_window(&self) -> Option<AnyWindowHandle> {
-        self.platform.active_window()
+        self.platform.active_window().or_else(|| {
+            self.active_window_fallback
+                .get()
+                .and_then(|id| self.window_handles.get(&id).copied())
+        })
+    }
+
+    /// 记录最近创建/激活的窗口，供平台不上报活动窗口时回退。
+    pub(crate) fn note_window_active(&mut self, id: WindowId) {
+        self.active_window_fallback.set(Some(id));
+    }
+
+    /// 窗口关闭后清掉回退指向（若指向的是该窗口）。
+    fn forget_window_active(&mut self, id: WindowId) {
+        if self.active_window_fallback.get() == Some(id) {
+            self.active_window_fallback.set(None);
+        }
     }
 
     /// 使用给定选项和给定函数返回的根视图打开一个新窗口。
@@ -1424,6 +1448,7 @@ impl App {
                     clear.clear(cx);
 
                     cx.window_handles.insert(id, window.handle);
+                    cx.note_window_active(id);
                     invariant(cx.windows.get_mut(id), "window id must be registered")
                         .replace(Box::new(window));
                     Ok(handle)
@@ -2003,6 +2028,7 @@ impl App {
                 if window.removed {
                     cx.window_handles.remove(&id);
                     cx.windows.remove(id);
+                    cx.forget_window_active(id);
                     if let Some(tracked) = cx.tracked_entities.remove(&id) {
                         for entity_id in tracked {
                             if let Some(windows) =

@@ -40,8 +40,8 @@ pub struct AndroidPlatform {
     finish_launching: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 首窗就绪回调（应用挂视图用，调一次）。
     on_init_window: parking_lot::Mutex<Option<Box<dyn FnOnce(Arc<AndroidWindow>) + Send>>>,
-    /// 退出回调。
-    quit_callback: parking_lot::Mutex<Option<Box<dyn FnMut() -> bool + Send>>>,
+    /// 退出回调（主循环退出后由 `fire_quit_callback` 触发，`App::shutdown`）。
+    quit_callback: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// 重开回调。
     reopen_callback: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// 链接打开回调。
@@ -54,6 +54,8 @@ pub struct AndroidPlatform {
     headless: bool,
     /// 退出标记（主循环轮询）。
     should_quit: std::sync::atomic::AtomicBool,
+    /// 主循环退出后是否请求结束 Activity（主动退出置位；系统 Destroy 不置位）。
+    finish_activity_on_exit: std::sync::atomic::AtomicBool,
     /// GPU 后端偏好。
     preferred_backend: parking_lot::Mutex<AndroidBackend>,
 }
@@ -86,6 +88,7 @@ impl AndroidPlatform {
             is_active: std::sync::atomic::AtomicBool::new(false),
             headless,
             should_quit: std::sync::atomic::AtomicBool::new(false),
+            finish_activity_on_exit: std::sync::atomic::AtomicBool::new(false),
             preferred_backend: parking_lot::Mutex::new(AndroidBackend::Vulkan),
         };
         #[cfg(target_os = "android")]
@@ -116,12 +119,29 @@ impl AndroidPlatform {
     }
 
     /// 要求退出（主循环下轮收）。
+    ///
+    /// 只置标记、不在此处调用 `on_quit` 回调：`cx.quit()` 常发生在 `App` 借用中
+    /// （动作处理、关窗、最后一窗自动退出），同步进 `App::shutdown` 会触发
+    /// `RefCell already borrowed` panic。回调改在主循环退出后的 [`Self::run`] 触发。
     pub fn quit_platform(&self) {
-        let mut slot = self.quit_callback.lock();
-        let can_quit = slot.as_mut().map_or(true, |callback| callback());
-        if can_quit {
-            self.should_quit
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.finish_activity_on_exit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.should_quit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 系统已销毁 Activity（`MainEvent::Destroy`）：只让主循环退出，不再重复 finish。
+    pub fn quit_from_destroy(&self) {
+        self.should_quit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 主循环退出后触发 `on_quit` 回调（`App::shutdown`）；此刻无 `App` 借用。
+    #[cfg(any(target_os = "android", test))]
+    fn fire_quit_callback(&self) {
+        let callback = self.quit_callback.lock().take();
+        if let Some(mut callback) = callback {
+            callback();
         }
     }
 
@@ -674,6 +694,17 @@ impl Platform for AndroidPlatform {
             *self.finish_launching.lock() = Some(send_callback);
             if let Some(app) = super::bridge::android_app() {
                 super::bridge::run_event_loop(&app);
+                // 主动退出：结束 Activity 并从最近任务移除。`run_event_loop` 只是
+                // 跳出循环，`singleTask` 下旧实例仍会被桌面图标复用、停在旧页面。
+                if self
+                    .finish_activity_on_exit
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    && let Err(error) = super::bridge::finish_activity()
+                {
+                    log::error!("结束 Activity 失败：{error}");
+                }
+                // 主循环退出后 App 未被借用，此时才安全触发 `on_quit`（shutdown）。
+                self.fire_quit_callback();
                 return;
             }
             // 无 AndroidApp（单测）：直接调回调即返。
@@ -930,16 +961,9 @@ impl Platform for AndroidPlatform {
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
-        let mut callback = callback;
-        let wrapper: Box<dyn FnMut() -> bool> = Box::new(move || {
-            callback();
-            true
-        });
         // SAFETY：恒主线程，转 Send 存槽。
         *self.quit_callback.lock() = Some(unsafe {
-            std::mem::transmute::<Box<dyn FnMut() -> bool>, Box<dyn FnMut() -> bool + Send>>(
-                wrapper,
-            )
+            std::mem::transmute::<Box<dyn FnMut()>, Box<dyn FnMut() + Send>>(callback)
         });
     }
 
@@ -1112,5 +1136,34 @@ mod tests {
         assert_eq!(battery, rgpui::BatteryStatus::unknown());
         assert_eq!(battery.level_percent, None);
         assert!(!battery.charging);
+    }
+
+    /// 退出请求只置标记，不在调用点同步触发 on_quit（否则 App 借用中会重入 panic）；
+    /// 回调延迟到主循环退出后由 `fire_quit_callback` 触发；系统 Destroy 不再请求 finish。
+    #[test]
+    fn quit_defers_on_quit_callback_until_after_loop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let platform = AndroidPlatform::new(true);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in_callback = Arc::clone(&calls);
+        platform.on_quit(Box::new(move || {
+            calls_in_callback.fetch_add(1, Ordering::SeqCst);
+        }));
+        platform.quit_platform();
+        assert!(platform.should_quit());
+        assert!(platform.finish_activity_on_exit.load(Ordering::SeqCst));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "quit_platform 不应同步回调 on_quit"
+        );
+        platform.fire_quit_callback();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let platform = AndroidPlatform::new(true);
+        platform.quit_from_destroy();
+        assert!(platform.should_quit());
+        assert!(!platform.finish_activity_on_exit.load(Ordering::SeqCst));
     }
 }

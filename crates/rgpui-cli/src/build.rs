@@ -19,6 +19,8 @@ pub struct ResolvedProfile {
 ///
 /// 自定义档（如 `size`）按 release 打包；`dev` 档按 debug 打包。这样装机包用
 /// `size` 档时仍能拿到正式签名 APK，而不必同时写 `--release`（两者语义冲突）。
+/// 未显式给档位时 `name` 为 None，由 [`profile_args`] 按 `release_like` 决定
+/// 透传 `--release` 还是留空走 cargo 默认 dev。
 pub fn resolve_profile(
     release: bool,
     cli: Option<&str>,
@@ -33,6 +35,17 @@ pub fn resolve_profile(
             name: None,
             release_like: release,
         },
+    }
+}
+
+/// 档位对应的 cargo ndk 参数：显式档位走 `--profile <name>`，无档位且按
+/// release 打包必须显式传 `--release`——不传的话 cargo 会按默认 dev 编译，
+/// `--release` 参数就白给了（产物仍是带调试信息的 dev `.so`）。
+pub fn profile_args(profile: &ResolvedProfile) -> Vec<String> {
+    match &profile.name {
+        Some(name) => vec!["--profile".to_string(), name.clone()],
+        None if profile.release_like => vec!["--release".to_string()],
+        None => Vec::new(),
     }
 }
 
@@ -90,11 +103,9 @@ pub fn run(
         jni_libs.clone(),
         "build".to_string(),
     ];
-    if let Some(name) = &profile.name {
-        // 任意自定义档都走 --profile（含显式 `release` / `dev`），避免与 --release 冲突。
-        ndk_args.push("--profile".to_string());
-        ndk_args.push(name.clone());
-    }
+    // 显式档位走 `--profile <name>`（含 `release` / `dev`）；只有 `--release`
+    // 没配档位时补 `--release`，否则 cargo 会静默按 dev 编译。
+    ndk_args.extend(profile_args(&profile));
     // Android NativeActivity 只加载 lib<name>.so（cdylib），不执行 bin target。
     // 只构建 --lib：避开桌面 bin 的 `fn main` 与 rgpui-android ASLR 锚点 `main` 的重复符号冲突
     // （已有 workspace 项目同时带 bin 与 lib 时必现），也省去无用链接。
@@ -108,7 +119,7 @@ pub fn run(
 
     let mut cmd = Command::new("cargo");
     cmd.args(&ndk_args);
-    if !release && profile.name.as_deref().is_none() && !cfg.debug_symbols() {
+    if !release && !cfg.debug_symbols() {
         // debug 的 DWARF 最终会被 strip 掉；不生成能让 target 里的 .so 小一个数量级，
         // 链接也明显更快。需要 ndk-gdb 时在 rgpui.toml 设 debug_symbols = true。
         cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
@@ -256,7 +267,7 @@ fn find_llvm_strip() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_profile;
+    use super::{profile_args, resolve_profile};
 
     #[test]
     fn resolve_profile_prefers_cli_then_config_then_release() {
@@ -282,6 +293,20 @@ mod tests {
         let p = resolve_profile(true, Some("dev"), None);
         assert_eq!(p.name.as_deref(), Some("dev"));
         assert!(!p.release_like);
+    }
+
+    /// 回归：`--release` 不带档位时必须给 cargo 传 `--release`，否则实际编成 dev。
+    #[test]
+    fn release_without_profile_passes_release_flag_to_cargo() {
+        let p = resolve_profile(true, None, None);
+        assert_eq!(profile_args(&p), vec!["--release".to_string()]);
+        let p = resolve_profile(false, None, None);
+        assert!(profile_args(&p).is_empty());
+        let p = resolve_profile(true, Some("size"), None);
+        assert_eq!(
+            profile_args(&p),
+            vec!["--profile".to_string(), "size".to_string()]
+        );
     }
 }
 
