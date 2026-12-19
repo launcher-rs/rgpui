@@ -715,6 +715,26 @@ mod native {
             self.state.lock().renderer.is_some()
         }
 
+        /// paint 期借出窗口当前 wgpu 设备与队列，供外部生产者（如视频帧上传）
+        /// 在同一设备上建纹理。设备忙 / surface 未就绪 / 已丢失时返回可恢复错误，
+        /// 绝不 panic——对齐核心 `PlatformWindow::with_render_device` 的契约。
+        ///
+        /// 先把 `WgpuRenderDevice`（内部是 `Arc` 克隆）取出再放锁，回调期间不持锁，
+        /// 避免回调重入窗口状态时死锁（Windows 用 `try_borrow` 是同一目的）。
+        pub(crate) fn borrowed_render_device(
+            &self,
+        ) -> anyhow::Result<rgpui_wgpu::WgpuRenderDevice> {
+            let state = self
+                .state
+                .try_lock()
+                .ok_or_else(|| anyhow::anyhow!("Android 渲染设备当前忙"))?;
+            let renderer = state
+                .renderer
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Android 渲染器尚未初始化（surface 未就绪）"))?;
+            renderer.borrowed_render_device()
+        }
+
         /// 更新缩放因子（Activity 密度在分屏/字体缩放时变化）；返回是否真变了。
         pub fn set_scale_factor(&self, scale_factor: f32) -> bool {
             let mut state = self.state.lock();
@@ -1527,6 +1547,25 @@ impl PlatformWindow for AndroidPlatformWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.window.gpu_specs()
+    }
+
+    /// paint 期借出窗口 wgpu 设备，供视频帧等外部生产者建同设备纹理。
+    /// 真机从 `WgpuRenderer` 借；主机桩无渲染设备，返回可恢复错误走默认降级。
+    fn with_render_device(
+        &self,
+        callback: &mut dyn FnMut(&mut dyn std::any::Any),
+    ) -> anyhow::Result<()> {
+        #[cfg(target_os = "android")]
+        {
+            let mut handle = self.window.borrowed_render_device()?;
+            callback(&mut handle as &mut dyn std::any::Any);
+            Ok(())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = callback;
+            Err(anyhow::anyhow!("当前平台无可借出的渲染设备"))
+        }
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
