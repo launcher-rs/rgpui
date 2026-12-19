@@ -602,20 +602,21 @@ mod tests {
     #[test]
     fn small_rounded_checkbox_renders_as_box_glyph() {
         let mask = text_grid_mask(40.0, 20.0);
-        let mut checkbox = text_grid_quad(
-            rgpui::Bounds {
-                origin: rgpui::Point::new(rgpui::ScaledPixels(2.0), rgpui::ScaledPixels(3.0)),
-                size: rgpui::size(rgpui::ScaledPixels(14.0), rgpui::ScaledPixels(14.0)),
-            },
-            rgpui::hsla(0.0, 0.0, 0.95, 1.0),
-            mask,
-        );
-        checkbox.corner_radii = rgpui::Corners::all(rgpui::ScaledPixels(4.0));
-        checkbox.border_widths = rgpui::Edges::all(rgpui::ScaledPixels(1.0));
-        checkbox.border_color = rgpui::hsla(0.0, 0.0, 0.3, 1.0);
+        let bounds = rgpui::Bounds {
+            origin: rgpui::Point::new(rgpui::ScaledPixels(2.0), rgpui::ScaledPixels(3.0)),
+            size: rgpui::size(rgpui::ScaledPixels(14.0), rgpui::ScaledPixels(14.0)),
+        };
+        // gpui 把复选框拆成同 bounds 的填充 Quad 与边框 Quad。
+        let mut fill = text_grid_quad(bounds, rgpui::hsla(0.0, 0.0, 0.95, 1.0), mask);
+        fill.corner_radii = rgpui::Corners::all(rgpui::ScaledPixels(4.0));
+        let mut border = text_grid_quad(bounds, rgpui::hsla(0.0, 0.0, 0.0, 0.0), mask);
+        border.corner_radii = rgpui::Corners::all(rgpui::ScaledPixels(4.0));
+        border.border_widths = rgpui::Edges::all(rgpui::ScaledPixels(1.0));
+        border.border_color = rgpui::hsla(0.0, 0.0, 0.3, 1.0);
 
         let mut scene = rgpui::Scene::default();
-        scene.insert_primitive(checkbox);
+        scene.insert_primitive(fill);
+        scene.insert_primitive(border);
         let atlas = TuiAtlas::new();
         let text_system = TuiTextSystem::new(1.0, Some(10));
         let grid = rasterize_text(
@@ -1231,12 +1232,15 @@ struct CheckBoxGlyph {
     checked: bool,
 }
 
-/// 小圆角方框的几何与配色；命中不到时返回 None，继续走通用背景/边框路径。
-fn checkbox_shape(
+/// 复选框的几何判定：14px 左右的圆角方框（宽约 1.15~1.95 格、高约半格到一格）。
+///
+/// gpui 可能把背景填充与边框拆成两个同 bounds 的 Quad，因此这里只判形状，
+/// 由 [`collect_checkboxes`] 汇总同一矩形的填充与边框，两者齐全才认定为复选框。
+fn checkbox_geometry(
     quad: &rgpui::Quad,
     cell_w: usize,
     cell_h: usize,
-) -> Option<((f32, f32, f32, f32), [u8; 3], f32, [u8; 3], f32)> {
+) -> Option<(f32, f32, f32, f32)> {
     visible_quad_rect(quad)?;
     let left = quad.bounds.origin.x.as_f32();
     let top = quad.bounds.origin.y.as_f32();
@@ -1261,33 +1265,106 @@ fn checkbox_shape(
     if corner < w.min(h) * 0.08 || corner > w.min(h) * 0.45 {
         return None;
     }
-    if quad.border_widths.top.as_f32() <= 0.0
-        || quad.border_widths.right.as_f32() <= 0.0
-        || quad.border_widths.bottom.as_f32() <= 0.0
-        || quad.border_widths.left.as_f32() <= 0.0
-    {
-        return None;
+    Some((left, top, left + w, top + h))
+}
+
+fn rects_match(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    (a.0 - b.0).abs() <= 1.0
+        && (a.1 - b.1).abs() <= 1.0
+        && (a.2 - b.2).abs() <= 1.0
+        && (a.3 - b.3).abs() <= 1.0
+}
+
+/// 扫描 Scene 中成对的「填充 Quad + 边框 Quad」，确认为复选框并汇总其颜色。
+fn collect_checkboxes(
+    scene: &Scene,
+    cell_w: usize,
+    cell_h: usize,
+    cols: usize,
+    rows: usize,
+) -> Vec<CheckBoxGlyph> {
+    struct Candidate {
+        rect: (f32, f32, f32, f32),
+        fill: Option<([u8; 3], f32)>,
+        border: Option<([u8; 3], f32)>,
     }
-    let fill = PaintBackground::parse(&quad.background).and_then(|bg| bg.solid_color())?;
-    if fill[3] <= 0.0 {
-        return None;
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for batch in scene.batches() {
+        if let rgpui::PrimitiveBatch::Quads(range) = batch {
+            for quad in &scene.quads[range] {
+                let Some(rect) = checkbox_geometry(quad, cell_w, cell_h) else {
+                    continue;
+                };
+                let index = candidates
+                    .iter()
+                    .position(|candidate| rects_match(candidate.rect, rect));
+                let index = match index {
+                    Some(index) => index,
+                    None => {
+                        candidates.push(Candidate {
+                            rect,
+                            fill: None,
+                            border: None,
+                        });
+                        candidates.len() - 1
+                    }
+                };
+                let candidate = &mut candidates[index];
+                if let Some(rgba) =
+                    PaintBackground::parse(&quad.background).and_then(|bg| bg.solid_color())
+                    && rgba[3] > 0.0
+                {
+                    candidate.fill = Some((
+                        to_u8(Rgba {
+                            r: rgba[0],
+                            g: rgba[1],
+                            b: rgba[2],
+                            a: rgba[3],
+                        }),
+                        rgba[3].clamp(0.0, 1.0),
+                    ));
+                }
+                let border_width = quad.border_widths.top.as_f32()
+                    + quad.border_widths.right.as_f32()
+                    + quad.border_widths.bottom.as_f32()
+                    + quad.border_widths.left.as_f32();
+                let border = quad.border_color.to_rgb();
+                if border_width > 0.0 && border.a > 0.0 {
+                    candidate.border = Some((to_u8(border), border.a.clamp(0.0, 1.0)));
+                }
+            }
+        }
     }
-    let border = quad.border_color.to_rgb();
-    if border.a <= 0.0 {
-        return None;
-    }
-    Some((
-        (left, top, left + w, top + h),
-        to_u8(border),
-        border.a.clamp(0.0, 1.0),
-        to_u8(Rgba {
-            r: fill[0],
-            g: fill[1],
-            b: fill[2],
-            a: fill[3],
-        }),
-        fill[3].clamp(0.0, 1.0),
-    ))
+    candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let (fill, fill_alpha) = candidate.fill?;
+            let (border, border_alpha) = candidate.border?;
+            let col = (candidate.rect.0.max(0.0) / cell_w.max(1) as f32) as usize;
+            let row = (candidate.rect.1.max(0.0) / cell_h.max(1) as f32) as usize;
+            (col < cols && row < rows).then_some(CheckBoxGlyph {
+                col,
+                row,
+                rect: candidate.rect,
+                border,
+                border_alpha,
+                fill,
+                fill_alpha,
+                checked: false,
+            })
+        })
+        .collect()
+}
+
+/// 这个 Quad 是否属于已确认的复选框（背景/边框都要让位给 ☐/☑）。
+fn is_checkbox_quad(
+    quad: &rgpui::Quad,
+    checkboxes: &[CheckBoxGlyph],
+    cell_w: usize,
+    cell_h: usize,
+) -> bool {
+    checkbox_geometry(quad, cell_w, cell_h)
+        .is_some_and(|rect| checkboxes.iter().any(|checkbox| rects_match(checkbox.rect, rect)))
 }
 
 fn visible_mask(mask: &rgpui::ContentMask<rgpui::ScaledPixels>) -> Option<(f32, f32, f32, f32)> {
@@ -1506,7 +1583,11 @@ pub(crate) fn rasterize_text(
     } = config;
     let mut grid = CharGrid::new(cols, rows, [16, 18, 24]);
     let mut markers: Vec<MarkerGlyph> = Vec::new();
-    let mut checkboxes: Vec<CheckBoxGlyph> = Vec::new();
+    let mut checkboxes = if include_borders {
+        collect_checkboxes(scene, cell_w, cell_h, cols, rows)
+    } else {
+        Vec::new()
+    };
 
     // 1. Quad 层：填充背景色（按 content_mask 裁剪并按 alpha 混合到当前格底色）。
     //    非纯色背景按格子中心采样；字符层没有像素精度，渐变/棋盘格只表达近似色。
@@ -1532,24 +1613,7 @@ pub(crate) fn rasterize_text(
                     continue;
                 }
                 // 小型圆角方框（复选框）不整格铺底，稍后统一输出 ☐/☑。
-                if include_borders
-                    && let Some((rect, border, border_alpha, fill, fill_alpha)) =
-                        checkbox_shape(quad, cell_w, cell_h)
-                {
-                    let col = (rect.0.max(0.0) / cell_w.max(1) as f32) as usize;
-                    let row = (rect.1.max(0.0) / cell_h.max(1) as f32) as usize;
-                    if col < cols && row < rows {
-                        checkboxes.push(CheckBoxGlyph {
-                            col,
-                            row,
-                            rect,
-                            border,
-                            border_alpha,
-                            fill,
-                            fill_alpha,
-                            checked: false,
-                        });
-                    }
+                if include_borders && is_checkbox_quad(quad, &checkboxes, cell_w, cell_h) {
                     continue;
                 }
                 let Some(background) = PaintBackground::parse(&quad.background) else {
@@ -1688,7 +1752,7 @@ pub(crate) fn rasterize_text(
                         continue;
                     }
                     // 复选框方框本身由 ☐/☑ 表达，不再拼 box-drawing。
-                    if checkbox_shape(quad, cell_w, cell_h).is_some() {
+                    if is_checkbox_quad(quad, &checkboxes, cell_w, cell_h) {
                         continue;
                     }
                     let w_t = quad.border_widths.top.as_f32();
