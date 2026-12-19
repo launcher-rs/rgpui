@@ -311,6 +311,13 @@ pub trait SheetDelegate: Sized + 'static {
         column_label(col).into()
     }
 
+    /// 列头排序标记：`(优先级, 是否升序)`，优先级从 1 开始；`None` 表示未排序。
+    ///
+    /// 控件只负责在列头右侧画出箭头与多关键字序号，排序本身仍由应用层完成。
+    fn sort_indicator(&self, _col: usize, _cx: &App) -> Option<(usize, bool)> {
+        None
+    }
+
     /// 行头标签，默认 `1`、`2`、…。
     fn row_label(&self, row: usize, _cx: &App) -> SharedString {
         (row + 1).to_string().into()
@@ -1088,6 +1095,21 @@ impl<D: SheetDelegate> SheetGridState<D> {
             header = header
                 .bg(theme.table_active)
                 .text_color(theme.table_active_border);
+        }
+        if let Some((priority, ascending)) = self.delegate.sort_indicator(col, cx) {
+            let marker = if priority > 1 {
+                format!("{}{}", if ascending { "↑" } else { "↓" }, priority)
+            } else {
+                (if ascending { "↑" } else { "↓" }).to_string()
+            };
+            header = header.child(
+                div()
+                    .absolute()
+                    .right(px(10.0))
+                    .text_size(px(10.0))
+                    .text_color(crate::rgb(0x4f46e5))
+                    .child(marker),
+            );
         }
         header
             .child(label)
