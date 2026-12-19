@@ -175,6 +175,7 @@ iTerm2 按 `TERM_PROGRAM_VERSION` 在 KGP（≥ 3.6.9）与 OSC 1337 间选择�
 
 - 不启用 `rgpui-platform` 的 `tui` / `tui-text` feature 即可，默认构建完全不引入终端依赖。
 - 只想去掉图形协议依赖时，用 `tui-text`（或直接 `rgpui-tui` 的 `default-features = false`），Text / ANSI 仍可用。
+- 想进一步去掉核心的 SVG 光栅化栈（resvg / usvg / ttf-parser / icu_properties 及 fontdb、tiny-skia 等传递依赖）时，对 `rgpui` 使用 `default-features = false`（不启用 `svg` feature）。此时 `SvgRenderer` 仍在 API 中，但 `render_single_frame` 返回错误、`render_alpha_mask` 返回空，图标/图形不显示；TUI 的 Text 模式本就不依赖 SVG。`rumark` 的纯 TUI 别名（`cargo tui`）已按此配置。
 - 不使用 `tui_application()` / `tui_platform()` / `Application::with_platform(tui_platform())`，应用仍走桌面默认后端。
 - 运行时可用 `RGPUI_TUI_MODE=text` 强制纯字符模式，或 `RGPUI_TUI_ALTERNATE=0` 留在主屏；没有“关闭整个 TUI”的运行时开关，后端选择在启动时确定。
 - 若同时提供 GUI 与 TUI 两个入口，建议像 `platform_switch` 示例一样用环境变量/命令行参数显式选择，而不是按 `target_os` 自动切换。

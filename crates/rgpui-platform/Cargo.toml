@@ -16,7 +16,7 @@ path = "src/rgpui_platform.rs"
 [features]
 # 桌面后端默认开启以保持既有行为；TUI-only 构建用
 # `--no-default-features --features tui`，不会拉起任何 GUI / GPU 平台依赖。
-default = ["desktop", "font-kit", "web-bundled-fonts", "svg-raster-images"]
+default = ["desktop", "font-kit", "web-bundled-fonts", "svg", "svg-raster-images"]
 desktop = [
     "dep:rgpui-macos",
     "dep:rgpui-windows",
@@ -32,8 +32,10 @@ multithreaded = ["rgpui-web/multithreaded"]
 font-kit = ["desktop", "rgpui-macos/font-kit"]
 # Browser apps can opt out when they register their own font set.
 web-bundled-fonts = ["rgpui-web/bundled-fonts"]
+# SVG 光栅化：转发给核心的 `rgpui/svg`，默认开启；纯 TUI 用 `--no-default-features` 关闭。
+svg = ["rgpui/svg"]
 # Preserve the core crate's default SVG behavior for apps using the platform facade.
-svg-raster-images = ["rgpui/svg-raster-images"]
+svg-raster-images = ["svg", "rgpui/svg-raster-images"]
 # test-support 要把各平台 crate 一起带上：平台侧的 render_to_image 等窗口方法
 # 挂在各自 crate 的同名 feature 上，只转发 rgpui/test-support 会让「核心要、平台没编进来」
 test-support = ["desktop", "rgpui/test-support", "rgpui-macos/test-support", "rgpui-windows/test-support", "rgpui-linux/test-support"]

@@ -17,7 +17,7 @@ workspace = true
 [features]
 # 默认特性集合：macOS 字体回退栈 font-kit、Linux 的 Wayland/X11 平台后端、
 # Windows 应用清单嵌入。
-default = ["font-kit", "wayland", "x11", "windows-manifest", "svg-raster-images"]
+default = ["font-kit", "wayland", "x11", "windows-manifest", "svg", "svg-raster-images"]
 # 测试支持：启用泄漏检测、proptest 属性测试、假 HTTP 客户端（FakeHttpClient）
 # 与 visual_test（macOS 截图对比测试），并启用 Wayland/X11 依赖。
 test-support = [
@@ -71,8 +71,13 @@ effects = []
 qr-code = ["dep:qrcode"]
 # 文本差异查看器（引入 similar 依赖）。默认关闭。
 diff = ["dep:similar"]
+# SVG 光栅化（resvg/usvg + 字体属性表）。默认开启以保持桌面行为；纯文本 TUI 等
+# 不需要 SVG 的场景可用 `--no-default-features` 关闭，从而去掉 resvg/usvg/ttf-parser/
+# icu_properties 及其传递依赖（fontdb、tiny-skia 等）。关闭后 `SvgRenderer` 仍存在于
+# API 中，但渲染返回错误、`render_alpha_mask` 返回空，图标/图形不显示。
+svg = ["dep:resvg", "dep:usvg", "dep:ttf-parser", "dep:icu_properties"]
 # SVG 内嵌栅格图解码（GIF / JPEG / WebP）。默认开启；不需要 SVG <image> 的应用可关闭。
-svg-raster-images = ["resvg/raster-images"]
+svg-raster-images = ["svg", "resvg/raster-images"]
 # AVIF 图片解码：默认关闭以减体积（image 的 avif 特性会引入 rav1e 整套 AV1
 # 编码器链，对只做解码的 UI 框架是纯负担）。需要时显式开启。
 image-avif = ["image/avif"]
@@ -266,13 +271,13 @@ rustc-hash.workspace = true
 # 热更新（可选，仅 hot-reload feature）：函数级补丁边界与 devserver 连接。
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
-resvg = { version = "0.50.0", default-features = false, features = [
+resvg = { version = "0.50.0", default-features = false, optional = true, features = [
     "text",
     "system-fonts",
     "memmap-fonts",
 ] }
-usvg = { version = "0.50.0", default-features = false }
-ttf-parser = "0.25.1"
+usvg = { version = "0.50.0", default-features = false, optional = true }
+ttf-parser = { version = "0.25.1", optional = true }
 schemars.workspace = true
 seahash = "4.1.0"
 serde.workspace = true
@@ -327,7 +332,7 @@ unicode-segmentation = { workspace = true }
 # UAX #14 断行（LineSegmenter，与 zed 同款；compiled_data 把规则表编进二进制）
 icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 # Emoji_Presentation 属性判定（替代一次性 regex 编译，且覆盖更新的 emoji 码点）
-icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4.0", default-features = false, optional = true, features = ["compiled_data"] }
 qrcode = { workspace = true, optional = true }
 wry = { version = "0.58.2", optional = true }
 tree-sitter = { version = "0.27.2", optional = true }

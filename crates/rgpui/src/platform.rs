@@ -3897,7 +3897,7 @@ impl From<String> for ClipboardString {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "svg"))]
 mod image_tests {
     use super::*;
     use std::sync::Arc;

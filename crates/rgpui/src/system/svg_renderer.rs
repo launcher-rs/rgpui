@@ -1,17 +1,19 @@
 //! SVG 渲染器：加载并光栅化 SVG 资源为位图。
 
-use crate::{
-    AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
-    swap_rgba_pa_to_bgra,
-};
+use crate::{AssetSource, DevicePixels, RenderImage, Result, SharedString, Size};
+#[cfg(feature = "svg")]
+use crate::{IsZero, swap_rgba_pa_to_bgra};
+#[cfg(feature = "svg")]
 use icu_properties::{CodePointSetData, props::EmojiPresentation};
+#[cfg(feature = "svg")]
 use image::Frame;
+#[cfg(feature = "svg")]
 use resvg::tiny_skia::Pixmap;
+#[cfg(feature = "svg")]
 use smallvec::SmallVec;
-use std::{
-    hash::Hash,
-    sync::{Arc, LazyLock, OnceLock},
-};
+#[cfg(feature = "svg")]
+use std::sync::{LazyLock, OnceLock};
+use std::{hash::Hash, sync::Arc};
 
 /// 内部不变量：值为 `None` 说明前提被破坏（位图尺寸与缓冲长度一致），必须立刻暴露。
 ///
@@ -19,6 +21,7 @@ use std::{
 /// 断言」的意图写进调用点，模块级 `deny` 仍能拦住随手写的 unwrap。
 #[inline]
 #[allow(clippy::panic)] // 不变量断言：前提被破坏必须立刻暴露
+#[cfg(feature = "svg")]
 fn invariant<T>(value: Option<T>, message: &str) -> T {
     match value {
         Some(value) => value,
@@ -26,13 +29,13 @@ fn invariant<T>(value: Option<T>, message: &str) -> T {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "svg", target_os = "macos"))]
 const EMOJI_FONT_FAMILIES: &[&str] = &["Apple Color Emoji", ".AppleColorEmojiUI"];
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "svg", target_os = "windows"))]
 const EMOJI_FONT_FAMILIES: &[&str] = &["Segoe UI Emoji", "Segoe UI Symbol"];
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(all(feature = "svg", any(target_os = "linux", target_os = "freebsd")))]
 const EMOJI_FONT_FAMILIES: &[&str] = &[
     "Noto Color Emoji",
     "Emoji One",
@@ -40,20 +43,25 @@ const EMOJI_FONT_FAMILIES: &[&str] = &[
     "JoyPixels",
 ];
 
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "linux",
-    target_os = "freebsd",
-)))]
+#[cfg(all(
+    feature = "svg",
+    not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "freebsd",
+    ))
+))]
 const EMOJI_FONT_FAMILIES: &[&str] = &[];
 
+#[cfg(feature = "svg")]
 fn is_emoji_presentation(c: char) -> bool {
     // 用 Unicode Emoji_Presentation 属性直接查表：不再为单个码点编译正则，
     // 也覆盖 regex Unicode 表偏旧时漏掉的新 emoji。
     CodePointSetData::new::<EmojiPresentation>().contains(c)
 }
 
+#[cfg(feature = "svg")]
 fn font_has_char(db: &usvg::fontdb::Database, id: usvg::fontdb::ID, ch: char) -> bool {
     db.with_face_data(id, |font_data, face_index| {
         ttf_parser::Face::parse(font_data, face_index)
@@ -64,6 +72,7 @@ fn font_has_char(db: &usvg::fontdb::Database, id: usvg::fontdb::ID, ch: char) ->
     .unwrap_or(false)
 }
 
+#[cfg(feature = "svg")]
 fn select_emoji_font(
     ch: char,
     fonts: &[usvg::fontdb::ID],
@@ -107,9 +116,22 @@ pub struct RenderSvgParams {
 #[derive(Clone)]
 /// 包含渲染 SVG 所需一切的结构体。
 pub struct SvgRenderer {
+    #[cfg(feature = "svg")]
     asset_source: Arc<dyn AssetSource>,
+    #[cfg(feature = "svg")]
     usvg_options: Arc<usvg::Options<'static>>,
 }
+
+/// SVG 渲染错误类型。
+///
+/// 开启 `svg` 时是 `usvg::Error`；关闭时退化为 `std::io::Error`，这样调用方的
+/// `map_err(Into::into)` 在两种 feature 下都能编译（两个错误类型都能转成
+/// `ImageCacheError` 与 `anyhow::Error`），关闭时实际返回一个说明性的错误。
+#[cfg(feature = "svg")]
+pub type SvgRenderError = usvg::Error;
+/// 关闭 `svg` 时的占位错误类型（见 `SvgRenderError` 的开启侧文档）。
+#[cfg(not(feature = "svg"))]
+pub type SvgRenderError = std::io::Error;
 
 /// SVG 的渲染尺寸。
 pub enum SvgSize {
@@ -119,6 +141,7 @@ pub enum SvgSize {
     ScaleFactor(f32),
 }
 
+#[cfg(feature = "svg")]
 impl SvgRenderer {
     /// 使用提供的资产源创建新的 SVG 渲染器。
     pub fn new(asset_source: Arc<dyn AssetSource>) -> Self {
@@ -191,7 +214,7 @@ impl SvgRenderer {
         &self,
         bytes: &[u8],
         scale_factor: f32,
-    ) -> Result<Arc<RenderImage>, usvg::Error> {
+    ) -> Result<Arc<RenderImage>, SvgRenderError> {
         self.render_pixmap(
             bytes,
             SvgSize::ScaleFactor(scale_factor * SMOOTH_SVG_SCALE_FACTOR),
@@ -269,6 +292,39 @@ impl SvgRenderer {
     }
 }
 
+/// `svg` feature 关闭时的轻量替身：保留 API 形状，但不光栅化任何内容。
+///
+/// - `render_single_frame` 返回说明性错误，调用方 `.ok()` 或 `map_err(Into::into)` 均可照常工作；
+/// - `render_alpha_mask` 返回 `Ok(None)`，窗口绘制路径会跳过该 sprite，不会 panic。
+#[cfg(not(feature = "svg"))]
+impl SvgRenderer {
+    /// 使用提供的资产源创建渲染器（关闭 svg 时不保留任何状态）。
+    pub fn new(_asset_source: Arc<dyn AssetSource>) -> Self {
+        Self {}
+    }
+
+    /// 未启用 `svg` feature，无法渲染 SVG。
+    pub fn render_single_frame(
+        &self,
+        _bytes: &[u8],
+        _scale_factor: f32,
+    ) -> Result<Arc<RenderImage>, SvgRenderError> {
+        Err(std::io::Error::other(
+            "SVG rendering is disabled: enable the `rgpui/svg` feature",
+        ))
+    }
+
+    /// 未启用 `svg` feature，无可用的 alpha mask。
+    pub(crate) fn render_alpha_mask(
+        &self,
+        _params: &RenderSvgParams,
+        _bytes: Option<&[u8]>,
+    ) -> Result<Option<(Size<DevicePixels>, Vec<u8>)>> {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "svg")]
 fn load_bundled_fonts(asset_source: &dyn AssetSource, db: &mut usvg::fontdb::Database) {
     let font_paths = [
         "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf",
@@ -286,6 +342,7 @@ fn load_bundled_fonts(asset_source: &dyn AssetSource, db: &mut usvg::fontdb::Dat
 // fontdb defaults generic families to Microsoft fonts ("Arial", "Times New Roman")
 // which aren't installed on most Linux systems. fontconfig normally overrides these,
 // but when it fails the defaults remain and all generic family queries return None.
+#[cfg(feature = "svg")]
 fn fix_generic_font_families(db: &mut usvg::fontdb::Database) {
     use usvg::fontdb::{Family, Query};
 
@@ -316,7 +373,7 @@ fn fix_generic_font_families(db: &mut usvg::fontdb::Database) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "svg"))]
 mod tests {
     use super::*;
     use usvg::fontdb::{Database, Family, Query};
