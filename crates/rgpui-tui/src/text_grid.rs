@@ -600,6 +600,45 @@ mod tests {
     }
 
     #[test]
+    fn small_rounded_checkbox_renders_as_box_glyph() {
+        let mask = text_grid_mask(40.0, 20.0);
+        let mut checkbox = text_grid_quad(
+            rgpui::Bounds {
+                origin: rgpui::Point::new(rgpui::ScaledPixels(2.0), rgpui::ScaledPixels(3.0)),
+                size: rgpui::size(rgpui::ScaledPixels(14.0), rgpui::ScaledPixels(14.0)),
+            },
+            rgpui::hsla(0.0, 0.0, 0.95, 1.0),
+            mask,
+        );
+        checkbox.corner_radii = rgpui::Corners::all(rgpui::ScaledPixels(4.0));
+        checkbox.border_widths = rgpui::Edges::all(rgpui::ScaledPixels(1.0));
+        checkbox.border_color = rgpui::hsla(0.0, 0.0, 0.3, 1.0);
+
+        let mut scene = rgpui::Scene::default();
+        scene.insert_primitive(checkbox);
+        let atlas = TuiAtlas::new();
+        let text_system = TuiTextSystem::new(1.0, Some(10));
+        let grid = rasterize_text(
+            &scene,
+            &atlas,
+            &text_system,
+            TextGridConfig {
+                cols: 4,
+                rows: 1,
+                cell_w: 10,
+                cell_h: 20,
+                include_underlines: true,
+                include_borders: true,
+                include_shadows: true,
+            },
+        );
+        assert_eq!(grid.cells[0].text(), "☐");
+        // 方框背景不整格铺色，保留底层背景。
+        assert_eq!(grid.cells[0].bg, [16, 18, 24]);
+        assert_eq!(grid.cells[1].text(), " ");
+    }
+
+    #[test]
     fn glyphs_outside_content_mask_are_clipped_in_text_layer() {
         use rgpui::{AtlasKey, DevicePixels, FontId, PlatformAtlas, PlatformTextSystem as _};
         use std::borrow::Cow;
@@ -1176,6 +1215,81 @@ fn marker_cell(
     (col < cols && row < rows).then_some((col, row))
 }
 
+/// 字符层的小型圆角方框（如任务列表复选框）。
+///
+/// 复选框在桌面端是 14px 左右的圆角方框 + 可选 `✓` 字形；直接映射到字符格会变成
+/// 整格色块/残缺边框。字符层改为输出 `☐` / `☑`：方框内的 `✓` 字形被吸收并置为选中态。
+#[derive(Clone, Copy)]
+struct CheckBoxGlyph {
+    col: usize,
+    row: usize,
+    rect: (f32, f32, f32, f32),
+    border: [u8; 3],
+    border_alpha: f32,
+    fill: [u8; 3],
+    fill_alpha: f32,
+    checked: bool,
+}
+
+/// 小圆角方框的几何与配色；命中不到时返回 None，继续走通用背景/边框路径。
+fn checkbox_shape(
+    quad: &rgpui::Quad,
+    cell_w: usize,
+    cell_h: usize,
+) -> Option<((f32, f32, f32, f32), [u8; 3], f32, [u8; 3], f32)> {
+    visible_quad_rect(quad)?;
+    let left = quad.bounds.origin.x.as_f32();
+    let top = quad.bounds.origin.y.as_f32();
+    let w = quad.bounds.size.width.as_f32();
+    let h = quad.bounds.size.height.as_f32();
+    let cw = cell_w.max(1) as f32;
+    let ch = cell_h.max(1) as f32;
+    if !(cw * 1.15..=cw * 1.95).contains(&w) || !(ch * 0.5..=ch * 1.0).contains(&h) {
+        return None;
+    }
+    let aspect = w / h;
+    if !(0.8..=1.25).contains(&aspect) {
+        return None;
+    }
+    let corner = quad
+        .corner_radii
+        .top_left
+        .as_f32()
+        .min(quad.corner_radii.top_right.as_f32())
+        .min(quad.corner_radii.bottom_left.as_f32())
+        .min(quad.corner_radii.bottom_right.as_f32());
+    if corner < w.min(h) * 0.08 || corner > w.min(h) * 0.45 {
+        return None;
+    }
+    if quad.border_widths.top.as_f32() <= 0.0
+        || quad.border_widths.right.as_f32() <= 0.0
+        || quad.border_widths.bottom.as_f32() <= 0.0
+        || quad.border_widths.left.as_f32() <= 0.0
+    {
+        return None;
+    }
+    let fill = PaintBackground::parse(&quad.background).and_then(|bg| bg.solid_color())?;
+    if fill[3] <= 0.0 {
+        return None;
+    }
+    let border = quad.border_color.to_rgb();
+    if border.a <= 0.0 {
+        return None;
+    }
+    Some((
+        (left, top, left + w, top + h),
+        to_u8(border),
+        border.a.clamp(0.0, 1.0),
+        to_u8(Rgba {
+            r: fill[0],
+            g: fill[1],
+            b: fill[2],
+            a: fill[3],
+        }),
+        fill[3].clamp(0.0, 1.0),
+    ))
+}
+
 fn visible_mask(mask: &rgpui::ContentMask<rgpui::ScaledPixels>) -> Option<(f32, f32, f32, f32)> {
     let w = mask.bounds.size.width.as_f32();
     let h = mask.bounds.size.height.as_f32();
@@ -1392,6 +1506,7 @@ pub(crate) fn rasterize_text(
     } = config;
     let mut grid = CharGrid::new(cols, rows, [16, 18, 24]);
     let mut markers: Vec<MarkerGlyph> = Vec::new();
+    let mut checkboxes: Vec<CheckBoxGlyph> = Vec::new();
 
     // 1. Quad 层：填充背景色（按 content_mask 裁剪并按 alpha 混合到当前格底色）。
     //    非纯色背景按格子中心采样；字符层没有像素精度，渐变/棋盘格只表达近似色。
@@ -1412,6 +1527,27 @@ pub(crate) fn rasterize_text(
                             row,
                             color,
                             alpha,
+                        });
+                    }
+                    continue;
+                }
+                // 小型圆角方框（复选框）不整格铺底，稍后统一输出 ☐/☑。
+                if include_borders
+                    && let Some((rect, border, border_alpha, fill, fill_alpha)) =
+                        checkbox_shape(quad, cell_w, cell_h)
+                {
+                    let col = (rect.0.max(0.0) / cell_w.max(1) as f32) as usize;
+                    let row = (rect.1.max(0.0) / cell_h.max(1) as f32) as usize;
+                    if col < cols && row < rows {
+                        checkboxes.push(CheckBoxGlyph {
+                            col,
+                            row,
+                            rect,
+                            border,
+                            border_alpha,
+                            fill,
+                            fill_alpha,
+                            checked: false,
                         });
                     }
                     continue;
@@ -1549,6 +1685,10 @@ pub(crate) fn rasterize_text(
                                 alpha,
                             });
                         }
+                        continue;
+                    }
+                    // 复选框方框本身由 ☐/☑ 表达，不再拼 box-drawing。
+                    if checkbox_shape(quad, cell_w, cell_h).is_some() {
                         continue;
                     }
                     let w_t = quad.border_widths.top.as_f32();
@@ -1767,6 +1907,27 @@ pub(crate) fn rasterize_text(
         }
     }
 
+    // 复选框内的 ✓ 字形吸收为 ☑ 状态：不单独输出，避免方框里再叠一个勾。
+    if !checkboxes.is_empty() {
+        let mut kept = Vec::with_capacity(glyphs.len());
+        for glyph in glyphs {
+            let is_check = matches!(glyph.text.as_str(), "✓" | "✔" | "√");
+            if is_check
+                && let Some(checkbox) = checkboxes.iter_mut().find(|checkbox| {
+                    glyph.x >= checkbox.rect.0 - 2.0
+                        && glyph.x <= checkbox.rect.2
+                        && glyph.y >= checkbox.rect.1 - 2.0
+                        && glyph.y <= checkbox.rect.3 + 4.0
+                })
+            {
+                checkbox.checked = true;
+                continue;
+            }
+            kept.push(glyph);
+        }
+        glyphs = kept;
+    }
+
     // 3. 按基线 y 聚类（y 差 < cell_h/2 视为同一行）。精灵 bounds 的 y 含各字形
     //    不同的 raster origin，前面已减掉还原为基线，避免字形高低差把同一行拆开。
     //    x 坐标已网格对齐，直接量化就是精确列号。
@@ -1835,6 +1996,20 @@ pub(crate) fn rasterize_text(
             }
             grid.put_text(col, row, &text, fg, style);
         }
+    }
+
+    // 5. 复选框最后落字符：文字层已就位，方框用 ☐ / ☑ 单独占一个标记格。
+    for checkbox in checkboxes {
+        let bg = grid.cells[checkbox.row * cols + checkbox.col].bg;
+        let (ch, color, alpha) = if checkbox.checked {
+            ('☑', checkbox.fill, checkbox.fill_alpha)
+        } else {
+            ('☐', checkbox.border, checkbox.border_alpha)
+        };
+        let fg = blend_rgb(color, bg, alpha);
+        let mut encoded = [0u8; 4];
+        let text = ch.encode_utf8(&mut encoded);
+        grid.put_text(checkbox.col, checkbox.row, text, fg, GlyphStyle::default());
     }
 
     grid
