@@ -62,6 +62,11 @@ pub struct AndroidConfig {
     /// 注意：白色 windowBackground 始终保留，它只是冷启动期间的窗口底色，
     /// 用于避免黑屏，与「启动页面」不是一回事，不受此项控制。
     pub splash: Option<bool>,
+    /// cargo 构建档位名（自定义 profile，如 `size`）。
+    ///
+    /// 设置后 `rgpui android build` 以 `--profile <name>` 构建，CLI 的
+    /// `--profile` 参数优先。未设置时沿用 `--release` 的 release/dev 行为。
+    pub profile: Option<String>,
     /// debug 构建是否生成 DWARF 调试符号。
     ///
     /// 默认关闭：Android NativeActivity 的 .so 最终会被 strip，保留调试信息只会让
@@ -125,6 +130,11 @@ impl Config {
             .unwrap_or_else(|| "arm64-v8a".into())
     }
 
+    /// Android 构建档位名（无配置时由 CLI 的 --release 决定）。
+    pub fn profile(&self) -> Option<&str> {
+        self.android.profile.as_deref()
+    }
+
     /// 最低 API。
     pub fn min_sdk(&self) -> u32 {
         self.android.min_sdk.unwrap_or(26)
@@ -179,7 +189,7 @@ impl Config {
     /// 展示生效配置（`config show` 子命令）。
     pub fn print_effective(&self, sources: &[(&'static str, bool)]) {
         println!("{}", style("生效配置：").bold().cyan());
-        let rows: [(&str, String); 19] = [
+        let rows: [(&str, String); 20] = [
             ("project.git", self.git().to_string()),
             ("project.branch", self.branch().to_string()),
             ("project.package_prefix", self.package_prefix().to_string()),
@@ -191,6 +201,12 @@ impl Config {
             ("android.platform_api", self.platform_api().to_string()),
             ("android.strip", self.strip().to_string()),
             ("android.splash", self.splash().to_string()),
+            (
+                "android.profile",
+                self.profile()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "（默认：--release）".into()),
+            ),
             ("android.debug_symbols", self.debug_symbols().to_string()),
             (
                 "scene.bin_path",
@@ -254,6 +270,7 @@ impl Config {
         merge_opt!(self.android.platform_api, other.android.platform_api);
         merge_opt!(self.android.strip, other.android.strip);
         merge_opt!(self.android.splash, other.android.splash);
+        merge_opt!(self.android.profile, other.android.profile);
         merge_opt!(self.android.debug_symbols, other.android.debug_symbols);
         merge_opt!(self.scene.bin_path, other.scene.bin_path);
         merge_opt!(self.scene.package, other.scene.package);
@@ -332,6 +349,8 @@ strip = true
 # 冷启动页（图标/文字 + 最短 800ms）；设为 false 则首帧直接呈现、启动更快。
 # 白色 windowBackground 始终保留以避免冷启动黑屏，与本项无关。
 splash = true
+# cargo 构建档位名（任意自定义 profile，如 "size"；CLI --profile 优先）
+# profile = "size"
 # debug 构建是否生成 DWARF 调试符号（默认 false：.so 最终会被 strip，保留只会拖慢链接并膨胀 target）
 debug_symbols = false
 

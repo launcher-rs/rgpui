@@ -25,6 +25,8 @@ python scripts/project-health.py deps                   # 按需体检，clean �
 
 命令从窄到宽，能小不大；只改注释、文档、UI 样式不做无意义编译。工程体检 `deps` / `timings` / `clean` 按需跑，不进 CI。
 
+Android 构建档位：`rgpui android build/run --profile <NAME>` 支持任意 Cargo profile 名，`crate::build::resolve_profile` 统一决定优先级（CLI > `[android] profile` > `--release`）与打包类型（`dev` → assembleDebug，其它档位 → assembleRelease）；自定义档传给 `cargo ndk --profile <name>`，不再叠加 `--release`。新增配置字段时必须同步 `AndroidConfig` 的 merge / print_effective / 默认模板与 `new.rs` 的初始化。
+
 ## 功能：组件库索引
 
 写 UI 前先查组件速查表；表内已有控件必须用现成组件，禁止用 `div` / `Button` 手搓同类行为（开关 `Switch`、页签 `TabBar`/`ToggleGroup`、提示 `Tooltip`、弹窗 `Dialog`、卡片 `Card`、滚动 `Scrollable`、长列表 `VirtualList`、左导航 `Sidebar`、文件菜单 `Backstage`、可停靠面板 `TaskPane`）。下表第一列是子系统名，**必须与 `examples/showcase/coverage.toml` 的表键一致**（守卫校验，见文末结构完整性检查）；详细 API 见 `skills/rgpui/references/` 与源码。

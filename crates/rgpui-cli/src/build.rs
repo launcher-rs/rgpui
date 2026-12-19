@@ -6,10 +6,46 @@ use std::process::Command;
 
 use crate::config::Config;
 
+/// cargo profile 解析结果：显式档位名 + 是否按 release 打包（决定 assembleRelease）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedProfile {
+    /// 传给 `cargo ndk build --profile <name>` 的档位；None 表示用 cargo 默认行为。
+    pub name: Option<String>,
+    /// 是否走 release 打包路径（签名 APK / apk_path(release)）。
+    pub release_like: bool,
+}
+
+/// 解析构建档位：CLI `--profile` > `[android] profile` > `--release` > cargo 默认 dev。
+///
+/// 自定义档（如 `size`）按 release 打包；`dev` 档按 debug 打包。这样装机包用
+/// `size` 档时仍能拿到正式签名 APK，而不必同时写 `--release`（两者语义冲突）。
+pub fn resolve_profile(
+    release: bool,
+    cli: Option<&str>,
+    configured: Option<&str>,
+) -> ResolvedProfile {
+    match cli.or(configured) {
+        Some(name) => ResolvedProfile {
+            release_like: name != "dev",
+            name: Some(name.to_string()),
+        },
+        None => ResolvedProfile {
+            name: None,
+            release_like: release,
+        },
+    }
+}
+
 /// `rgpui android build` — cargo ndk → llvm-strip → gradlew assembleDebug
 ///
 /// `features`：透传给 cargo ndk build（如 `hot-reload` 构建可热补丁的调试包）。
-pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
+/// `profile`：显式 cargo profile 名（任意自定义档，如 `size`）。
+pub fn run(
+    release: bool,
+    cfg: &Config,
+    features: Option<&str>,
+    profile: Option<&str>,
+) -> Result<()> {
     // 找到项目名（当前目录的 Cargo.toml 中的 name）
     let manifest = std::fs::read_to_string("Cargo.toml")
         .context("当前目录找不到 Cargo.toml，请在 rgpui 项目根目录运行")?;
@@ -18,8 +54,12 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
     let abi = cfg.primary_abi();
     let platform_api = cfg.platform_api().to_string();
     let do_strip = cfg.strip();
-
-    let build_type = if release { "release" } else { "debug" };
+    let profile = resolve_profile(release, profile, cfg.profile());
+    let release = profile.release_like;
+    let build_type = profile
+        .name
+        .clone()
+        .unwrap_or_else(|| if release { "release" } else { "debug" }.to_string());
     let gradle_task = if release {
         "assembleRelease"
     } else {
@@ -27,7 +67,7 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
     };
 
     println!(
-        "{} 构建 {} ({}, abi={}, strip={})...",
+        "{} 构建 {} (profile={}, abi={}, strip={})...",
         style("🔨").cyan(),
         style(&name).bold(),
         build_type,
@@ -52,8 +92,10 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
         jni_libs.clone(),
         "build".to_string(),
     ];
-    if release {
-        ndk_args.push("--release".to_string());
+    if let Some(name) = &profile.name {
+        // 任意自定义档都走 --profile（含显式 `release` / `dev`），避免与 --release 冲突。
+        ndk_args.push("--profile".to_string());
+        ndk_args.push(name.clone());
     }
     // Android NativeActivity 只加载 lib<name>.so（cdylib），不执行 bin target。
     // 只构建 --lib：避开桌面 bin 的 `fn main` 与 rgpui-android ASLR 锚点 `main` 的重复符号冲突
@@ -68,7 +110,7 @@ pub fn run(release: bool, cfg: &Config, features: Option<&str>) -> Result<()> {
 
     let mut cmd = Command::new("cargo");
     cmd.args(&ndk_args);
-    if !release && !cfg.debug_symbols() {
+    if !release && profile.name.as_deref().is_none() && !cfg.debug_symbols() {
         // debug 的 DWARF 最终会被 strip 掉；不生成能让 target 里的 .so 小一个数量级，
         // 链接也明显更快。需要 ndk-gdb 时在 rgpui.toml 设 debug_symbols = true。
         cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
@@ -222,6 +264,37 @@ fn find_llvm_strip() -> Option<String> {
         Some(path)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_profile;
+
+    #[test]
+    fn resolve_profile_prefers_cli_then_config_then_release() {
+        // CLI 优先
+        let p = resolve_profile(false, Some("size"), Some("profile-from-config"));
+        assert_eq!(p.name.as_deref(), Some("size"));
+        assert!(p.release_like);
+        // 配置次之
+        let p = resolve_profile(false, None, Some("size"));
+        assert_eq!(p.name.as_deref(), Some("size"));
+        assert!(p.release_like);
+        // 都没配时仍是 --release / dev 的旧行为
+        let p = resolve_profile(true, None, None);
+        assert_eq!(p.name, None);
+        assert!(p.release_like);
+        let p = resolve_profile(false, None, None);
+        assert_eq!(p.name, None);
+        assert!(!p.release_like);
+    }
+
+    #[test]
+    fn resolve_profile_dev_is_debug_packaging() {
+        let p = resolve_profile(true, Some("dev"), None);
+        assert_eq!(p.name.as_deref(), Some("dev"));
+        assert!(!p.release_like);
     }
 }
 

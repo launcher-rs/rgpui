@@ -27,7 +27,12 @@ impl Platform for Android {
 
     fn build(&self, opts: &BuildOpts) -> Result<()> {
         let cfg = load_cfg(Some(opts))?;
-        crate::build::run(opts.release, &cfg, opts.features.as_deref())
+        crate::build::run(
+            opts.release,
+            &cfg,
+            opts.features.as_deref(),
+            opts.profile.as_deref(),
+        )
     }
 
     fn run(&self, opts: &BuildOpts) -> Result<()> {
@@ -298,7 +303,10 @@ pub(crate) fn run_flow(
     launch: impl FnOnce(bool, &Config) -> Result<()>,
 ) -> Result<()> {
     build(opts)?;
-    launch(opts.release, cfg)
+    let release =
+        crate::build::resolve_profile(opts.release, opts.profile.as_deref(), cfg.profile())
+            .release_like;
+    launch(release, cfg)
 }
 
 /// 把通用 BuildOpts 映射到 Android 配置（abi / strip）。
@@ -358,6 +366,7 @@ mod tests {
     fn run_builds_before_install_and_start() {
         let opts = BuildOpts {
             release: true,
+            profile: None,
             target: Some("arm64-v8a".into()),
             bin: None,
             package: None,

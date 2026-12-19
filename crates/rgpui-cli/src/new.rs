@@ -120,6 +120,7 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
             platform_api: Some(cfg.platform_api()),
             strip: Some(cfg.strip()),
             splash: Some(cfg.splash()),
+            profile: cfg.profile().map(str::to_owned),
             debug_symbols: Some(cfg.debug_symbols()),
         },
         scene: crate::config::SceneConfig {

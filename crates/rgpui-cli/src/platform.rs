@@ -56,6 +56,8 @@ pub struct BuildOpts {
     pub example: Option<String>,
     /// 传给 cargo 的 features（如 `hot-reload`，多个用逗号分隔）。
     pub features: Option<String>,
+    /// cargo profile 名（自定义档如 `size`；优先于 --release 与项目配置）。
+    pub profile: Option<String>,
     /// 是否跳过 strip（仅 Android 有意义）。
     pub no_strip: bool,
     /// TUI 专用运行选项（其它平台忽略）。

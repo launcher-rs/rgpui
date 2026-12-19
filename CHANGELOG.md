@@ -13,6 +13,7 @@ dev server 推送 + 自动重绘），并下沉到叶子 `render`、补齐 Andro
 
 ### 新增
 
+- **`rgpui android build/run --profile <NAME>`**：支持任意 Cargo profile 名（如 `size` / `dev` / 自定义档），透传给 `cargo ndk build`；也可用 `rgpui.toml` 的 `[android] profile = "size"` 固化。优先级 CLI > 配置 > `--release`，自定义档按 release 打包、`dev` 档按 debug 打包。
 - **移动端工具栏保持输入法**：`InteractiveElement::keep_soft_keyboard()` 让按钮/快捷栏的触摸不再抢焦点或收起软键盘；`SavePath::with_target()` / `target()` 把 Android SAF 目标标识带回保存结果，便于宿主后续直接覆盖写回原文档；`with_display_name()` / `display_name()` 回传用户在系统另存框里改过的真实文件名，宿主据此更新标题与私有副本名。
 - **热更新边界下沉到叶子 `render`**：`AnyView::render` 保持直调，叶子视图经
   `render_view::<V>()` / `render_once_view::<T>()` 用 `subsecond::HotFn::current` 取补丁函数。

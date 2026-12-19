@@ -178,6 +178,12 @@ fn build_command(name: &'static str, platform: &str) -> Command {
                 );
         }
     } else {
+        if platform == "android" {
+            cmd =
+                cmd.arg(Arg::new("profile").long("profile").value_name("NAME").help(
+                    "cargo profile 名（任意自定义档，如 size；优先于 --release 与 rgpui.toml）",
+                ));
+        }
         cmd = cmd.arg(
             Arg::new("no-strip")
                 .long("no-strip")
@@ -198,6 +204,7 @@ fn opts_from(matches: &ArgMatches) -> BuildOpts {
         package: opt_str("package"),
         example: opt_str("example"),
         features: opt_str("features"),
+        profile: opt_str("profile"),
         no_strip: matches
             .try_get_one::<bool>("no-strip")
             .ok()
@@ -309,6 +316,27 @@ mod tests {
         let opts = opts_from(&matches);
         assert_eq!(opts.features.as_deref(), Some("hot-reload"));
         assert!(opts.no_strip);
+    }
+
+    #[test]
+    fn build_parses_arbitrary_profile_name() {
+        let cmd = build_command("build", "android");
+        let matches = cmd
+            .try_get_matches_from(["build", "--profile", "size"])
+            .expect("--profile 是合法参数");
+        let opts = opts_from(&matches);
+        assert_eq!(opts.profile.as_deref(), Some("size"));
+        assert!(!opts.release);
+    }
+
+    #[test]
+    fn profile_flag_is_android_only() {
+        let cmd = build_command("build", "linux");
+        assert!(
+            cmd.try_get_matches_from(["build", "--profile", "size"])
+                .is_err(),
+            "非 Android 平台不应暴露 --profile"
+        );
     }
 
     #[test]

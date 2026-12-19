@@ -296,11 +296,41 @@ cargo check --target aarch64-linux-android -p hello_mobile
   （M2 照搬）。应用层自己加 NDK 调用时同理：高版本 API 先判 `android_get_device_api_level()`。
 - 多 ABI：`cargo ndk -t arm64-v8a -t armeabi-v7a ...` 一次全出，
   与 `abiFilters` 保持一致，多出的 ABI 只增包体积。
+### 自定义 cargo profile（`--profile <NAME>`）
+
+`rgpui android build` 除 `--release` 外支持任意 Cargo profile 名，直接透传
+`cargo ndk build --profile <NAME>`。例如项目在 `Cargo.toml` 定义了体积优先档：
+
+```toml
+[profile.size]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+```
+
+则可以用：
+
+```bash
+rgpui android build --profile size
+```
+
+规则：
+
+- 优先级：CLI `--profile` > `rgpui.toml` 的 `[android] profile = "size"` > `--release` > cargo 默认 dev。
+- 档位名任意（`size` / `min`、`fast` 等），只要 `Cargo.toml` 有对应 `[profile.<name>]`；
+  显式 `dev` 档走 `assembleDebug`，其它自定义档（含 `size`）走 `assembleRelease`。
+- 用自定义档时不要再叠加 `--release`，两者语义由 `--profile` 统一决定。
+- `rgpui android run --profile size` 会按同一档位构建、安装并启动。
+
 - release：Rust 侧在包的 `[profile.release]` 加
   `opt-level = "z" lto = true strip = true`（示例已可按需加），
   然后 `cargo ndk ... build --release -p hello_mobile` +
   `./gradlew assembleRelease`（`minifyEnabled=false`，Rust 符号不受 R8 影响，
   开了也减不了体积，反而可能误杀 NativeActivity 引用，保持关闭）。
+- 自定义档位见上节；`rgpui.toml` 里写 `[android] profile = "size"` 可把体积档固化到工程，
+  不必每次输 `--profile`。
 - 体积预期：`rgpui android build` 的 debug 默认不生成 DWARF（`CARGO_PROFILE_DEV_DEBUG=0`），
   target 里的 .so 约为 strip 后的量级（不再出现 GB 级中间文件）；`strip` 后 .so 约几十 MB。
   需要 ndk-gdb 时在 `rgpui.toml` 设 `[android] debug_symbols = true`，中间文件会明显变大。
