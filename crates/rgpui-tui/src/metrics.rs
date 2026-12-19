@@ -56,7 +56,8 @@ fn detect_cell_pixels() -> (usize, usize) {
     }
 
     // 2. KGP TIOCGWINSZ ioctl —— Unix 上非阻塞，但多数终端不填 xpixel/ypixel，
-    //    只有值合理时才采信。
+    //    只有值合理时才采信。纯文本构建不带 KGP 依赖，直接走保守默认。
+    #[cfg(feature = "kgp")]
     if let Ok(ws) = kitty_graphics_protocol::get_window_size() {
         let w = ws.cell_width() as usize;
         let h = ws.cell_height() as usize;

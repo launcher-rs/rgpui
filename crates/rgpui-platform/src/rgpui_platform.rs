@@ -53,17 +53,17 @@ pub fn headless_with_gpu_selection(selection: rgpui::GpuSelection) -> rgpui::App
     rgpui::Application::with_platform(current_platform_with_gpu_selection(true, selection))
 }
 
-/// 重新导出终端平台后端 `rgpui-tui`（需开启 `tui` feature）。
-#[cfg(feature = "tui")]
+/// 重新导出终端平台后端 `rgpui-tui`（需开启 `tui` 或 `tui-text` feature）。
+#[cfg(any(feature = "tui", feature = "tui-text"))]
 pub use rgpui_tui as tui;
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "tui-text"))]
 pub use rgpui_tui::{RenderMode, detected_render_mode, tui_platform, tui_platform_with_size};
 
-/// 返回一个 TUI（终端）应用程序实例（需开启 `tui` feature）。
+/// 返回一个 TUI（终端）应用程序实例（需开启 `tui` 或 `tui-text` feature）。
 ///
 /// 与 [`application`] 返回同一个 [`rgpui::Application`]，仅注入的平台实现不同；
 /// TUI 是运行时的输出模式，不按 `target_os` 替换默认平台。
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "tui-text"))]
 pub fn tui_application() -> rgpui::Application {
     rgpui::Application::with_platform(tui_platform())
 }

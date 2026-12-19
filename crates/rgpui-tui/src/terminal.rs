@@ -11,6 +11,7 @@
 //! 所有模式共用 `FrameSink` 通道，平台侧无需关心输出方式。
 
 use crate::metrics::TerminalMetrics;
+#[cfg(feature = "iterm2")]
 use base64::Engine as _;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -18,7 +19,9 @@ use crossterm::{
     style::{Attribute, Color, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{Clear, ClearType},
 };
+#[cfg(feature = "sixel")]
 use icy_sixel::SixelImage;
+#[cfg(feature = "kgp")]
 use kitty_graphics_protocol::{Action, Command, CommandBuilder, CursorPolicy, ImageFormat};
 use std::{
     cell::Cell,
@@ -79,17 +82,22 @@ impl RenderMode {
 
 /// 探测终端输出模式。
 ///
-/// 优先级：显式环境变量 `RGPUI_TUI_MODE` > 终端环境推断。
+/// 优先级：显式环境变量 `RGPUI_TUI_MODE` > 终端环境推断。图形协议受编译期
+/// feature 门控：未启用 `kgp` / `iterm2` / `sixel` 时，对应的探测结果会自动
+/// 退化为 `Text` 真字符，不会把未编译的像素路径选出来。
+///
 /// iTerm2 3.6.9+ 支持 KGP，旧版走 OSC 1337；mlterm/foot/Contour 等走 Sixel；
 /// 探测拿不准（Windows Terminal、tmux、未知终端）走 `Text` 真字符：
 /// 它只用 SGR 颜色和普通字符，任何终端都能显示，文字还是终端原生字形，
 /// 不会被半块采样放大成色块。Ansi 只在显式 `RGPUI_TUI_MODE=ansi` 时启用。
 pub(crate) fn detect_render_mode() -> RenderMode {
     match std::env::var("RGPUI_TUI_MODE").as_deref() {
-        Ok("kitty" | "kgp" | "pixel") => return RenderMode::Kitty,
-        Ok("hybrid") => return RenderMode::Hybrid,
-        Ok("iterm2" | "iterm" | "osc1337") => return RenderMode::Iterm2,
-        Ok("sixel" | "six") => return RenderMode::Sixel,
+        Ok("kitty" | "kgp" | "pixel") if cfg!(feature = "kgp") => return RenderMode::Kitty,
+        Ok("hybrid") if cfg!(feature = "kgp") => return RenderMode::Hybrid,
+        Ok("iterm2" | "iterm" | "osc1337") if cfg!(feature = "iterm2") => {
+            return RenderMode::Iterm2;
+        }
+        Ok("sixel" | "six") if cfg!(feature = "sixel") => return RenderMode::Sixel,
         Ok("text" | "chars") => return RenderMode::Text,
         Ok("ansi" | "halfblock") => return RenderMode::Ansi,
         _ => {}
@@ -112,11 +120,18 @@ pub(crate) fn detect_render_mode() -> RenderMode {
     let is_iterm2 =
         prog.eq_ignore_ascii_case("iTerm.app") || std::env::var_os("ITERM_SESSION_ID").is_some();
     if is_iterm2 {
-        return if iterm2_supports_kgp() {
-            RenderMode::Kitty
-        } else {
-            RenderMode::Iterm2
-        };
+        #[cfg(feature = "kgp")]
+        if iterm2_supports_kgp() {
+            return RenderMode::Kitty;
+        }
+        #[cfg(feature = "iterm2")]
+        {
+            return RenderMode::Iterm2;
+        }
+        #[cfg(not(feature = "iterm2"))]
+        {
+            return RenderMode::Text;
+        }
     }
 
     let kitty = term.contains("kitty")
@@ -125,7 +140,7 @@ pub(crate) fn detect_render_mode() -> RenderMode {
         || std::env::var_os("WEZTERM_PANE").is_some()
         || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
         || std::env::var_os("KONSOLE_VERSION").is_some();
-    if kitty {
+    if kitty && cfg!(feature = "kgp") {
         return RenderMode::Kitty;
     }
 
@@ -138,7 +153,7 @@ pub(crate) fn detect_render_mode() -> RenderMode {
         )
         || std::env::var_os("SIXEL").is_some()
         || std::env::var_os("MLTERM_VERSION").is_some();
-    if sixel {
+    if sixel && cfg!(feature = "sixel") {
         RenderMode::Sixel
     } else {
         RenderMode::Text
@@ -147,6 +162,7 @@ pub(crate) fn detect_render_mode() -> RenderMode {
 
 /// `TERM_PROGRAM_VERSION` 是否 ≥ 3.6.9（iTerm2 的 KGP 起始版本）。
 /// 用前导数字解析，兼容 `3.6.9nightly` 之类的尾巴。
+#[cfg(feature = "kgp")]
 fn iterm2_supports_kgp() -> bool {
     let version = std::env::var("TERM_PROGRAM_VERSION").unwrap_or_default();
     let mut parts = version.split('.');
@@ -212,10 +228,22 @@ impl FrameSink {
         std::thread::Builder::new()
             .name("tui-render".into())
             .spawn(move || match mode {
+                #[cfg(feature = "kgp")]
                 RenderMode::Kitty => kitty_loop(rx),
+                #[cfg(not(feature = "kgp"))]
+                RenderMode::Kitty => ansi_loop(rx),
+                #[cfg(feature = "kgp")]
                 RenderMode::Hybrid => hybrid_loop(rx),
+                #[cfg(not(feature = "kgp"))]
+                RenderMode::Hybrid => text_loop(rx),
+                #[cfg(feature = "iterm2")]
                 RenderMode::Iterm2 => iterm2_loop(rx),
+                #[cfg(not(feature = "iterm2"))]
+                RenderMode::Iterm2 => ansi_loop(rx),
+                #[cfg(feature = "sixel")]
                 RenderMode::Sixel => sixel_loop(rx),
+                #[cfg(not(feature = "sixel"))]
+                RenderMode::Sixel => ansi_loop(rx),
                 RenderMode::Text => text_loop(rx),
                 RenderMode::Ansi => ansi_loop(rx),
             })
@@ -241,17 +269,23 @@ impl FrameSink {
     }
 }
 
+#[cfg(feature = "kgp")]
 const BASE_IMAGE_ID: u32 = 1;
 /// 虚拟图像 tile 的稳定 ID 起点：`id = OVERLAY_IMAGE_ID + tile_index`。
 /// 固定映射让同一 tile 反复变化只需重传该 ID，不再受 slot 分配/复用上限约束。
+#[cfg(feature = "kgp")]
 const OVERLAY_IMAGE_ID: u32 = 2;
 /// 每个 tile 占多少字符格；cell 对齐保证 KGP placement 精确铺满。
+#[cfg(feature = "kgp")]
 const TILE_CELL_COLS: usize = 4;
+#[cfg(feature = "kgp")]
 const TILE_CELL_ROWS: usize = 2;
 /// 虚拟图像数量上限，防止超大终端耗尽 image ID / 终端侧资源。
+#[cfg(feature = "kgp")]
 const MAX_VIRTUAL_TILES: usize = 2048;
 
 /// 像素矩形（右/下开区间）。
+#[cfg(feature = "kgp")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DirtyRect {
     x0: usize,
@@ -261,6 +295,7 @@ struct DirtyRect {
 }
 
 /// cell 对齐的虚拟图像网格：帧被切成固定 tile，每块独立缓存为一张 KGP image。
+#[cfg(feature = "kgp")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TileGrid {
     cols: usize,
@@ -274,6 +309,7 @@ struct TileGrid {
     height: usize,
 }
 
+#[cfg(feature = "kgp")]
 impl TileGrid {
     fn new(width: usize, height: usize, cell_w: usize, cell_h: usize) -> Self {
         let cw = cell_w.max(1);
@@ -323,6 +359,7 @@ impl TileGrid {
 }
 
 /// tile 差异：无变化 / 变化 tile 的 index 列表 / 需要全量重传。
+#[cfg(feature = "kgp")]
 #[derive(Debug)]
 enum TileDiff {
     Clean,
@@ -332,6 +369,7 @@ enum TileDiff {
 
 /// 逐 tile 比较两帧。变化 tile 超过总数一半（或超上限）就全量，
 /// 避免零散变化导致大量小 image 反而比一张底图更贵。
+#[cfg(feature = "kgp")]
 fn diff_tiles(prev: &[u8], curr: &[u8], grid: TileGrid) -> TileDiff {
     if prev.len() != curr.len() || prev.is_empty() || grid.len() == 0 {
         return TileDiff::Full;
@@ -362,7 +400,7 @@ fn diff_tiles(prev: &[u8], curr: &[u8], grid: TileGrid) -> TileDiff {
 }
 
 /// 旧的单 bbox diff，仅保留作对照测试；生产路径已改为 tile diff。
-#[cfg(test)]
+#[cfg(all(test, feature = "kgp"))]
 #[derive(Debug)]
 enum FrameDiff {
     Clean,
@@ -370,7 +408,7 @@ enum FrameDiff {
     Full,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "kgp"))]
 fn diff_frames(prev: &[u8], curr: &[u8], width: usize) -> FrameDiff {
     if prev.len() != curr.len() || width == 0 || prev.is_empty() {
         return FrameDiff::Full;
@@ -409,6 +447,7 @@ fn diff_frames(prev: &[u8], curr: &[u8], width: usize) -> FrameDiff {
     }
 }
 
+#[cfg(feature = "kgp")]
 fn extract_rect(rgba: &[u8], width: usize, rect: DirtyRect) -> Vec<u8> {
     let rw = rect.x1 - rect.x0;
     let rh = rect.y1 - rect.y0;
@@ -421,6 +460,7 @@ fn extract_rect(rgba: &[u8], width: usize, rect: DirtyRect) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "kgp")]
 fn send_chunks(stdout: &mut io::Stdout, cmd: Command, data: &[u8]) -> bool {
     let chunks = match cmd.serialize_chunked(data) {
         Ok(chunks) => chunks,
@@ -444,6 +484,7 @@ fn send_chunks(stdout: &mut io::Stdout, cmd: Command, data: &[u8]) -> bool {
 /// 与旧的单 bbox overlay 相比，固定 tile 网格有两个优势：
 /// 1. 多处分散变化只重传各自 tile，不受「包围盒膨胀 → 全量」退化影响；
 /// 2. tile ID 固定映射，终端侧形成真正的虚拟图像缓存，重复区域无需重新分配 ID。
+#[cfg(feature = "kgp")]
 struct KgpRenderer {
     prev: Vec<u8>,
     z: i32,
@@ -455,6 +496,7 @@ struct KgpRenderer {
     debug: bool,
 }
 
+#[cfg(feature = "kgp")]
 impl KgpRenderer {
     fn new(z: i32, cell_w: usize, cell_h: usize) -> Self {
         Self {
@@ -623,6 +665,7 @@ impl KgpRenderer {
 }
 
 /// Kitty 图形协议模式：把每帧 RGBA 作为图像推到终端。
+#[cfg(feature = "kgp")]
 fn kitty_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
     with_stdout_lock(|| {
@@ -664,6 +707,7 @@ fn kitty_loop(rx: mpsc::Receiver<FrameMsg>) {
 ///
 /// OSC 1337 没有 KGP 的 z-order / 虚拟图像复用，因此这里只做帧级去重：
 /// 静态帧零输出，变化帧整屏重画。细节见 `build_iterm2_sequence`。
+#[cfg(feature = "iterm2")]
 fn iterm2_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
     with_stdout_lock(|| {
@@ -737,6 +781,7 @@ fn iterm2_loop(rx: mpsc::Receiver<FrameMsg>) {
 }
 
 /// RGBA 帧编码为 PNG。iTerm2 内联图像接受 PNG，避免把原始 RGBA 塞进 OSC。
+#[cfg(feature = "iterm2")]
 fn encode_png(rgba: &[u8], width: u32, height: u32) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     {
@@ -759,6 +804,7 @@ fn encode_png(rgba: &[u8], width: u32, height: u32) -> io::Result<Vec<u8>> {
 /// 参数取自 iTerm2 官方协议：`width`/`height` 用字符格数，`preserveAspectRatio=0`
 /// 让物理像素帧精确铺满 `cols×rows` 格；`inline=1` 表示直接显示而非下载。
 /// 数据用标准 base64，BEL(0x07) 结尾；ST(`ESC \`) 也可，但 BEL 更省字节。
+#[cfg(feature = "iterm2")]
 fn build_iterm2_sequence(png: &[u8], cols: u16, rows: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(png.len() / 3 * 4 + 80);
     out.extend_from_slice(
@@ -778,6 +824,7 @@ fn build_iterm2_sequence(png: &[u8], cols: u16, rows: u16) -> Vec<u8> {
 ///
 /// Sixel 没有 KGP 的 z-order / 图片复用，也不支持 OSC 1337 那种内联 PNG；
 /// 这里与 iTerm2 路径一样只做帧级去重：静止帧零输出，变化帧移动光标后重画。
+#[cfg(feature = "sixel")]
 fn sixel_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
     with_stdout_lock(|| {
@@ -1007,6 +1054,7 @@ fn render_char_frame<W: Write>(
 ///
 /// 文字层不设置背景色（`Color::Reset`），让像素图形从文字背后透出；
 /// 只重写脏格，未变化的字符保持原样。这是「图形保真 + 文本可选中」的叠加形态。
+#[cfg(feature = "kgp")]
 fn hybrid_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut stdout = io::stdout();
     with_stdout_lock(|| {
@@ -1144,8 +1192,27 @@ fn text_loop(rx: mpsc::Receiver<FrameMsg>) {
     let mut state = CharFrameState::default();
 
     for msg in rx {
-        let FrameMsg::Chars { cells, cols, rows } = msg else {
-            continue;
+        // 纯文本构建下 Hybrid 会回退到这里：只画字符层，忽略被裁掉的 KGP 像素层。
+        let (cells, cols, rows) = match msg {
+            FrameMsg::Chars { cells, cols, rows } => (cells, cols, rows),
+            #[cfg(feature = "kgp")]
+            FrameMsg::Hybrid {
+                cells, cols, rows, ..
+            } => (cells, cols, rows),
+            #[cfg(not(feature = "kgp"))]
+            FrameMsg::Hybrid {
+                cells,
+                cols,
+                rows,
+                rgba,
+                width,
+                height,
+            } => {
+                // 纯文本构建没有像素层，显式消费这些字段避免 dead_code 警告。
+                let _ = (rgba, width, height);
+                (cells, cols, rows)
+            }
+            _ => continue,
         };
         let _guard = stdout_guard();
         let _ = render_char_frame(
@@ -1301,6 +1368,7 @@ mod tests {
         assert!(text.contains('A') && text.contains('B'));
     }
 
+    #[cfg(feature = "kgp")]
     #[test]
     fn tile_grid_never_exceeds_virtual_image_limit() {
         let grid = TileGrid::new(100_000, 100_000, 1, 1);
@@ -1455,6 +1523,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "iterm2")]
     #[test]
     fn png_roundtrip_preserves_rgba() {
         let rgba = vec![
@@ -1473,6 +1542,7 @@ mod tests {
         assert_eq!(&decoded[..rgba.len()], rgba.as_slice());
     }
 
+    #[cfg(feature = "iterm2")]
     #[test]
     fn iterm2_sequence_has_expected_header_and_bel() {
         let payload = b"\x89PNG\r\n\x1a\n";
@@ -1489,6 +1559,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "kgp")]
     #[test]
     fn frame_diff_detects_clean_partial_and_full() {
         let mut first = vec![0u8; 4 * 4 * 4];
@@ -1510,6 +1581,7 @@ mod tests {
         assert!(matches!(diff_frames(&first, &full, 4), FrameDiff::Full));
     }
 
+    #[cfg(feature = "kgp")]
     #[test]
     fn tile_grid_snaps_to_cells_and_clips_edges() {
         // 12 列 × 8 行字符格，tile = 4×2 格 → 3×4 = 12 个 tile。
@@ -1549,6 +1621,7 @@ mod tests {
         assert!(last.x1 <= clipped.width && last.y1 <= clipped.height);
     }
 
+    #[cfg(feature = "kgp")]
     #[test]
     fn diff_tiles_isolates_scattered_changes_without_bbox_bloat() {
         let width = 12;
@@ -1590,6 +1663,7 @@ mod tests {
         assert_eq!(sample_block(&rgba, 4, 4, 0, 0, 1, 1), [16, 18, 24]);
     }
 
+    #[cfg(feature = "sixel")]
     #[test]
     fn sixel_output_is_decodable() {
         let rgba = vec![

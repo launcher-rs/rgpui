@@ -2,6 +2,10 @@
 //!
 //! 把现代终端当帧缓冲用 —— Scene 渲染成 RGBA，经图形协议（或半块字符降级）
 //! 推送到终端。详见仓库根目录的 DESIGN.md。
+//!
+//! `kgp` / `iterm2` / `sixel` 三个 feature 分别控制 Kitty 图形协议、iTerm2
+//! OSC 1337 与 Sixel 输出，默认全开；用 `default-features = false` 可得到只
+//! 依赖 ANSI 真字符/半块字符的纯文本后端，未启用的模式会自动降级。
 
 mod atlas;
 mod background;

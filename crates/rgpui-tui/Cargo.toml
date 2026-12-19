@@ -11,7 +11,15 @@ categories = ["gui", "command-line-interface"]
 repository = "https://github.com/launcher-rs/rgpui"
 
 [features]
-default = []
+# 默认保留全部终端图形协议，兼容既有用户；纯文本构建可通过
+# `default-features = false` 关闭全部图形协议，只保留 ANSI/真字符输出。
+default = ["kgp", "iterm2", "sixel"]
+# Kitty graphics protocol（含 Hybrid 图形层）。
+kgp = ["dep:kitty-graphics-protocol"]
+# iTerm2 OSC 1337 内联 PNG。
+iterm2 = ["dep:png"]
+# Sixel DCS 像素输出。
+sixel = ["dep:icy_sixel"]
 
 [dependencies]
 rgpui = { workspace = true, features = ["charts"] }
@@ -20,10 +28,10 @@ futures.workspace = true
 parking_lot.workspace = true
 log.workspace = true
 crossterm.workspace = true
-kitty-graphics-protocol.workspace = true
+kitty-graphics-protocol = { workspace = true, optional = true }
 base64.workspace = true
-png.workspace = true
-icy_sixel.workspace = true
+png = { workspace = true, optional = true }
+icy_sixel = { workspace = true, optional = true }
 ab_glyph.workspace = true
 ttf-parser.workspace = true
 serde_json.workspace = true

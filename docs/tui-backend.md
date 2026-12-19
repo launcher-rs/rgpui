@@ -1,7 +1,7 @@
 # 终端渲染后端 rgpui-tui
 
 > 面向：想让同一套 rgpui 元素/布局/事件代码直接跑在终端里的开发者。
-> 相关 crate：`crates/rgpui-tui`（README、DESIGN.md、REPLICATION.md）、`crates/rgpui-platform`（`tui` feature）。
+> 相关 crate：`crates/rgpui-tui`（README、DESIGN.md、REPLICATION.md）、`crates/rgpui-platform`（`tui` / `tui-text` feature）。
 > 演示：`crates/rgpui-tui/examples/` 下的 11 个示例，以及 `rgpui-platform` 的 `platform_switch` 示例。
 > CLI 入口：`rgpui tui doctor / mode / examples / example <name> / run`（见 `docs/cli.md` §4.4）。
 
@@ -21,7 +21,10 @@
 ## 2. 默认状态：默认关闭
 
 - `rgpui-tui` 是独立 crate，不被任何默认 feature 依赖。
-- `rgpui-platform` 通过可选 feature `tui` 暴露 `tui_application()` / `tui_platform()`，**默认构建不引入终端依赖**。
+- `rgpui-platform` 通过可选 feature `tui`（完整图形协议）或 `tui-text`（纯文本）暴露
+  `tui_application()` / `tui_platform()`，**默认构建不引入终端依赖**。
+- `rgpui-tui` 自身有 `kgp` / `iterm2` / `sixel` 三个 feature，默认全开；用
+  `default-features = false` 可去掉 KGP / iTerm2 / Sixel 依赖，只保留 Text 与 ANSI 输出。
 - TUI 是运行时输出模式而非 OS 平台，框架**不会按 `target_os` 自动替换默认 GUI 平台**；必须显式选择
   `tui_application()` / `tui_platform()` 或 `Application::with_platform(Rc<dyn Platform>)`。
 
@@ -91,6 +94,13 @@ rgpui = { path = "…/crates/rgpui" }
 rgpui-platform = { path = "…/crates/rgpui-platform", features = ["tui"] }
 ```
 
+只需真字符/半块字符、想去掉 KGP / iTerm2 / Sixel 依赖时用 `tui-text`：
+
+```toml
+[dependencies]
+rgpui-platform = { path = "…/crates/rgpui-platform", default-features = false, features = ["tui-text"] }
+```
+
 ```rust
 fn main() {
     rgpui_platform::tui_application().run(|cx: &mut rgpui::App| {
@@ -132,6 +142,9 @@ RGPUI_BACKEND=gui cargo run -p rgpui-platform --features tui --example platform_
 | Text | `text`（别名 `chars`） | 真字符 + SGR，可选中复制，无图形层 | tmux / screen / Windows Terminal / 默认兜底 |
 | ANSI | `ansi`（别名 `halfblock`） | 真彩色半块字符，每格上下两个采样点 | 显式降级，文字较粗 |
 
+前三种图形模式分别需要 `kgp` / `iterm2` / `sixel` feature；未编入时自动探测或显式
+`RGPUI_TUI_MODE` 都会退化为 Text / ANSI，不会把未编译的像素路径选出来。
+
 自动探测规则：显式 `RGPUI_TUI_MODE` 优先；`TMUX` / `STY` / `WT_SESSION` 强制 Text；
 iTerm2 按 `TERM_PROGRAM_VERSION` 在 KGP（≥ 3.6.9）与 OSC 1337 间选择；
 其他终端按 `TERM` / `TERM_PROGRAM` / `KITTY_WINDOW_ID` / `WEZTERM_PANE` / `GHOSTTY_RESOURCES_DIR` / `KONSOLE_VERSION` 判定 KGP；
@@ -160,7 +173,8 @@ iTerm2 按 `TERM_PROGRAM_VERSION` 在 KGP（≥ 3.6.9）与 OSC 1337 间选择�
 
 ## 6. 如何关闭
 
-- 不启用 `rgpui-platform` 的 `tui` feature 即可，默认构建完全不引入终端依赖。
+- 不启用 `rgpui-platform` 的 `tui` / `tui-text` feature 即可，默认构建完全不引入终端依赖。
+- 只想去掉图形协议依赖时，用 `tui-text`（或直接 `rgpui-tui` 的 `default-features = false`），Text / ANSI 仍可用。
 - 不使用 `tui_application()` / `tui_platform()` / `Application::with_platform(tui_platform())`，应用仍走桌面默认后端。
 - 运行时可用 `RGPUI_TUI_MODE=text` 强制纯字符模式，或 `RGPUI_TUI_ALTERNATE=0` 留在主屏；没有“关闭整个 TUI”的运行时开关，后端选择在启动时确定。
 - 若同时提供 GUI 与 TUI 两个入口，建议像 `platform_switch` 示例一样用环境变量/命令行参数显式选择，而不是按 `target_os` 自动切换。

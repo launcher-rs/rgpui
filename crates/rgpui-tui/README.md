@@ -1,6 +1,6 @@
 # rgpui-tui
 
-rgpui 的终端（TUI）平台后端：让同一套 rgpui 元素/布局/事件代码在终端里跑。本 crate 位于 rgpui 工作区 `crates/rgpui-tui`，可通过 `rgpui-platform` 的 `tui` feature 使用统一入口 `rgpui_platform::tui_application()` / `tui_platform()`。
+rgpui 的终端（TUI）平台后端：让同一套 rgpui 元素/布局/事件代码在终端里跑。本 crate 位于 rgpui 工作区 `crates/rgpui-tui`，可通过 `rgpui-platform` 的 `tui`（完整图形协议）或 `tui-text`（纯文本）feature 使用统一入口 `rgpui_platform::tui_application()` / `tui_platform()`。crate 自身默认开启 `kgp` / `iterm2` / `sixel`；`default-features = false` 可裁掉全部图形协议依赖。
 
 ## 路线
 
@@ -58,7 +58,7 @@ cargo run -p rgpui-tui --example effects    # 阴影（外/模糊/内）与 emoj
 ## GUI / TUI 后端切换
 
 `Application::with_platform(Rc<dyn Platform>)` 是 rgpui 核心提供的统一后端注入点。
-`rgpui-platform` 通过可选 feature `tui` 暴露 `tui_application()` / `tui_platform()`，默认构建不引入终端依赖；
+`rgpui-platform` 通过可选 feature `tui` / `tui-text` 暴露 `tui_application()` / `tui_platform()`，默认构建不引入终端依赖；
 `rgpui-platform` 的 `examples/platform_switch.rs` 演示同一份 `run(|cx| ...)` 业务代码，通过环境变量手动选择后端：
 
 ```bash

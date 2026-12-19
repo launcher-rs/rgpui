@@ -6,7 +6,8 @@
 ## 14.1 默认状态：默认关闭
 
 - `rgpui-tui` 是独立 crate，不被默认 feature 依赖。
-- `rgpui-platform` 用可选 feature `tui` 暴露 `tui_application()` / `tui_platform()`，默认构建不引入终端依赖。
+- `rgpui-platform` 用可选 feature `tui`（完整图形协议）或 `tui-text`（纯文本）暴露
+  `tui_application()` / `tui_platform()`，默认构建不引入终端依赖。
 - TUI 是运行时输出模式，不是 OS 平台；框架**不会按 `target_os` 自动替换默认 GUI 后端**，必须显式选择。
 
 ## 14.2 好处与代价
@@ -63,6 +64,12 @@ rgpui = { path = "…/crates/rgpui" }
 rgpui-platform = { path = "…/crates/rgpui-platform", features = ["tui"] }
 ```
 
+只要 Text / ANSI、不要图形协议依赖时改用 `tui-text`：
+
+```toml
+rgpui-platform = { path = "…/crates/rgpui-platform", default-features = false, features = ["tui-text"] }
+```
+
 ```rust
 fn main() {
     rgpui_platform::tui_application().run(|cx: &mut rgpui::App| {
@@ -93,6 +100,9 @@ RGPUI_BACKEND=gui cargo run -p rgpui-platform --features tui --example platform_
 | Text | `text` | 真字符 + SGR，可选中复制，默认兜底 |
 | ANSI | `ansi` | 真彩色半块字符，显式降级 |
 
+Kitty / Hybrid / iTerm2 / Sixel 分别需要 `rgpui-tui` 的 `kgp` / `iterm2` / `sixel` feature；
+未编入时会自动退化为 Text / ANSI。
+
 常用环境变量：
 
 | 变量 | 作用 |
@@ -111,7 +121,8 @@ iTerm2 按版本选 KGP 或 OSC 1337 → 其他终端按 `TERM` / `TERM_PROGRAM`
 
 ## 14.4 如何关闭
 
-- 不启用 `rgpui-platform` 的 `tui` feature，默认构建就不会引入终端依赖。
+- 不启用 `rgpui-platform` 的 `tui` / `tui-text` feature，默认构建就不会引入终端依赖。
+- 只去掉图形协议依赖时用 `tui-text`，Text / ANSI 仍可用。
 - 不调用 `tui_application()` / `tui_platform()`，应用仍走桌面默认后端。
 - 运行时可用 `RGPUI_TUI_MODE=text` 强制纯字符模式；没有“关闭整个 TUI”的运行时开关，后端在启动时确定。
 - 同时提供 GUI 与 TUI 入口时，用环境变量/参数显式选择，不要按 `target_os` 自动切换。
