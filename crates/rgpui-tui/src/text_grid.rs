@@ -542,6 +542,151 @@ mod tests {
         assert_eq!(grid.cells[0].text(), " ");
     }
 
+    #[test]
+    fn small_markers_render_as_dot_glyphs_instead_of_full_cell_blocks() {
+        let mask = text_grid_mask(40.0, 20.0);
+        let marker_bounds = |left: f32| rgpui::Bounds {
+            origin: rgpui::Point::new(
+                rgpui::ScaledPixels(left),
+                rgpui::ScaledPixels(7.0),
+            ),
+            size: rgpui::size(rgpui::ScaledPixels(5.0), rgpui::ScaledPixels(5.0)),
+        };
+        let mut bullet = text_grid_quad(
+            marker_bounds(2.0),
+            rgpui::hsla(0.0, 0.0, 0.0, 1.0),
+            mask,
+        );
+        bullet.corner_radii = rgpui::Corners::all(rgpui::ScaledPixels(2.5));
+
+        let mut ring = text_grid_quad(
+            marker_bounds(12.0),
+            rgpui::hsla(0.0, 0.0, 0.0, 0.0),
+            mask,
+        );
+        ring.corner_radii = rgpui::Corners::all(rgpui::ScaledPixels(2.5));
+        ring.border_widths = rgpui::Edges::all(rgpui::ScaledPixels(1.0));
+        ring.border_color = rgpui::hsla(0.0, 0.0, 1.0, 1.0);
+
+        let mut scene = rgpui::Scene::default();
+        scene.insert_primitive(bullet);
+        scene.insert_primitive(ring);
+        let atlas = TuiAtlas::new();
+        let text_system = TuiTextSystem::new(1.0, Some(10));
+        let grid = rasterize_text(
+            &scene,
+            &atlas,
+            &text_system,
+            TextGridConfig {
+                cols: 4,
+                rows: 1,
+                cell_w: 10,
+                cell_h: 20,
+                include_underlines: true,
+                include_borders: true,
+                include_shadows: true,
+            },
+        );
+        // 实心圆点落在第 0 格：用 • 而不是把整格背景染黑。
+        assert_eq!(grid.cells[0].text(), "•");
+        assert_eq!(grid.cells[0].bg, [16, 18, 24]);
+        assert_eq!(grid.cells[0].fg, [0, 0, 0]);
+        // 空心圆环落在第 1 格：用 ◦ 而不是残缺 box-drawing。
+        assert_eq!(grid.cells[1].text(), "◦");
+        assert_eq!(grid.cells[1].fg, [255, 255, 255]);
+        // 未受影响的格子保持空白背景。
+        assert_eq!(grid.cells[2].text(), " ");
+        assert_eq!(grid.cells[2].bg, [16, 18, 24]);
+    }
+
+    #[test]
+    fn glyphs_outside_content_mask_are_clipped_in_text_layer() {
+        use rgpui::{AtlasKey, DevicePixels, FontId, PlatformAtlas, PlatformTextSystem as _};
+        use std::borrow::Cow;
+
+        let text_system = TuiTextSystem::new(1.0, Some(10));
+        let glyph = text_system.glyph_for_char(FontId(1), 'A').unwrap();
+        let params = rgpui::RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: glyph,
+            font_size: rgpui::px(16.0),
+            subpixel_variant: rgpui::Point::new(0, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        text_system
+            .rasterize_glyph(
+                &params,
+                rgpui::Bounds {
+                    origin: rgpui::Point::new(DevicePixels(0), DevicePixels(0)),
+                    size: rgpui::size(DevicePixels(4), DevicePixels(4)),
+                },
+            )
+            .unwrap();
+
+        let scene_with_mask = |mask_width: f32| {
+            let atlas = TuiAtlas::new();
+            let tile = atlas
+                .get_or_insert_with(&AtlasKey::Glyph(params.clone()), &mut || {
+                    Ok(Some((
+                        rgpui::size(DevicePixels(4), DevicePixels(4)),
+                        Cow::Owned(vec![255u8; 16]),
+                    )))
+                })
+                .unwrap()
+                .unwrap();
+            let mut scene = rgpui::Scene::default();
+            scene.insert_primitive(rgpui::MonochromeSprite {
+                order: 0,
+                animation: rgpui::SpriteAnimationId::NONE,
+                bounds: rgpui::Bounds {
+                    origin: rgpui::Point::new(rgpui::ScaledPixels(20.0), rgpui::ScaledPixels(36.0)),
+                    size: rgpui::size(rgpui::ScaledPixels(4.0), rgpui::ScaledPixels(4.0)),
+                },
+                content_mask: rgpui::ContentMask {
+                    bounds: rgpui::Bounds {
+                        origin: rgpui::Point::new(
+                            rgpui::ScaledPixels(0.0),
+                            rgpui::ScaledPixels(0.0),
+                        ),
+                        size: rgpui::size(
+                            rgpui::ScaledPixels(mask_width),
+                            rgpui::ScaledPixels(60.0),
+                        ),
+                    },
+                },
+                color: rgpui::hsla(0.0, 0.0, 1.0, 1.0),
+                tile,
+                transformation: rgpui::TransformationMatrix::unit(),
+            });
+            let grid = rasterize_text(
+                &scene,
+                &atlas,
+                &text_system,
+                TextGridConfig {
+                    cols: 6,
+                    rows: 3,
+                    cell_w: 10,
+                    cell_h: 20,
+                    include_underlines: true,
+                    include_borders: true,
+                    include_shadows: true,
+                },
+            );
+            (0..6)
+                .map(|col| grid.cells[6 + col].text())
+                .collect::<Vec<_>>()
+                .join("")
+        };
+
+        // 蒙版只覆盖左侧两列，col2 的 A 必须被裁掉。
+        assert_eq!(scene_with_mask(20.0), "      ");
+        // 蒙版扩到 col2 之后字形正常输出。
+        assert_eq!(scene_with_mask(40.0), "  A   ");
+    }
+
     fn rasterize_test_quad(quad: rgpui::Quad, cols: usize, rows: usize, borders: bool) -> CharGrid {
         let mut scene = rgpui::Scene::default();
         scene.insert_primitive(quad);
@@ -919,6 +1064,126 @@ struct Glyph {
     y: f32,
     fg: [u8; 3],
     style: GlyphStyle,
+    /// 精灵的 content_mask 可见矩形；格子完全落在蒙版外时不得输出（滚动裁剪）。
+    mask: Option<(f32, f32, f32, f32)>,
+}
+
+/// 字符层的小型几何标记（列表圆点/方点、空心圆环等）。
+///
+/// 这些图元远小于一个字符格：若按整格背景填色，一个 5px 圆点会把 10×20 的格子
+/// 整个染黑成方块；若走边框字符又会退化成残缺的 box-drawing。这里记下近似字形，
+/// 在字符层用 `•` / `▪` / `◦` 居中表达，前景色由调用方与格底色混合。
+#[derive(Clone, Copy)]
+struct MarkerGlyph {
+    ch: char,
+    col: usize,
+    row: usize,
+    color: [u8; 3],
+    alpha: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkerKind {
+    Filled,
+    Hollow,
+}
+
+/// 判断 Quad 是否是亚格精度的列表标记，并给出近似字符与颜色。
+///
+/// 只接管明显小于一格的近方形/圆形图元；光标竖条、复选框（≥1 格）、按钮等
+/// 继续走既有整格背景/边框路径，避免影响正文排版与交互控件。
+fn marker_shape(
+    quad: &rgpui::Quad,
+    cell_w: usize,
+    cell_h: usize,
+) -> Option<(MarkerKind, char, [u8; 3], f32)> {
+    // 完全被 content_mask 裁掉的图元不产生标记。
+    visible_quad_rect(quad)?;
+    let w = quad.bounds.size.width.as_f32();
+    let h = quad.bounds.size.height.as_f32();
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let cw = cell_w.max(1) as f32;
+    let ch = cell_h.max(1) as f32;
+    if w > cw * 0.75 || h > ch * 0.75 {
+        return None;
+    }
+    let aspect = w / h;
+    if !(0.5..=2.0).contains(&aspect) {
+        return None;
+    }
+    let radius = quad
+        .corner_radii
+        .top_left
+        .as_f32()
+        .max(quad.corner_radii.top_right.as_f32())
+        .max(quad.corner_radii.bottom_left.as_f32())
+        .max(quad.corner_radii.bottom_right.as_f32());
+    let circular = radius >= w.min(h) * 0.35;
+    let border = quad.border_widths.top.as_f32()
+        + quad.border_widths.right.as_f32()
+        + quad.border_widths.bottom.as_f32()
+        + quad.border_widths.left.as_f32();
+    if let Some(rgba) = PaintBackground::parse(&quad.background).and_then(|bg| bg.solid_color())
+        && rgba[3] > 0.0
+    {
+        let ch = if circular {
+            '•'
+        } else if w >= cw * 0.55 {
+            '■'
+        } else {
+            '▪'
+        };
+        return Some((
+            MarkerKind::Filled,
+            ch,
+            to_u8(Rgba {
+                r: rgba[0],
+                g: rgba[1],
+                b: rgba[2],
+                a: rgba[3],
+            }),
+            rgba[3].clamp(0.0, 1.0),
+        ));
+    }
+    if border > 0.0 && circular {
+        let rgba = quad.border_color.to_rgb();
+        if rgba.a > 0.0 {
+            return Some((
+                MarkerKind::Hollow,
+                '◦',
+                to_u8(rgba),
+                rgba.a.clamp(0.0, 1.0),
+            ));
+        }
+    }
+    None
+}
+
+/// 图元中心落在哪个字符格。
+fn marker_cell(
+    quad: &rgpui::Quad,
+    cell_w: usize,
+    cell_h: usize,
+    cols: usize,
+    rows: usize,
+) -> Option<(usize, usize)> {
+    let cx = quad.bounds.origin.x.as_f32() + quad.bounds.size.width.as_f32() / 2.0;
+    let cy = quad.bounds.origin.y.as_f32() + quad.bounds.size.height.as_f32() / 2.0;
+    let col = (cx.max(0.0) / cell_w.max(1) as f32) as usize;
+    let row = (cy.max(0.0) / cell_h.max(1) as f32) as usize;
+    (col < cols && row < rows).then_some((col, row))
+}
+
+fn visible_mask(mask: &rgpui::ContentMask<rgpui::ScaledPixels>) -> Option<(f32, f32, f32, f32)> {
+    let w = mask.bounds.size.width.as_f32();
+    let h = mask.bounds.size.height.as_f32();
+    (w > 0.0 && h > 0.0).then(|| {
+        let left = mask.bounds.origin.x.as_f32();
+        let top = mask.bounds.origin.y.as_f32();
+        (left, top, left + w, top + h)
+    })
 }
 
 /// 把 Scene 还原为字符帧。
@@ -1126,6 +1391,7 @@ pub(crate) fn rasterize_text(
         include_shadows,
     } = config;
     let mut grid = CharGrid::new(cols, rows, [16, 18, 24]);
+    let mut markers: Vec<MarkerGlyph> = Vec::new();
 
     // 1. Quad 层：填充背景色（按 content_mask 裁剪并按 alpha 混合到当前格底色）。
     //    非纯色背景按格子中心采样；字符层没有像素精度，渐变/棋盘格只表达近似色。
@@ -1134,6 +1400,22 @@ pub(crate) fn rasterize_text(
     for batch in scene.batches() {
         if let rgpui::PrimitiveBatch::Quads(range) = batch {
             for quad in &scene.quads[range] {
+                // 小型实心标记（列表圆点/方点）不整格铺底，改为居中近似字符。
+                if include_borders
+                    && let Some((MarkerKind::Filled, ch, color, alpha)) =
+                        marker_shape(quad, cell_w, cell_h)
+                {
+                    if let Some((col, row)) = marker_cell(quad, cell_w, cell_h, cols, rows) {
+                        markers.push(MarkerGlyph {
+                            ch,
+                            col,
+                            row,
+                            color,
+                            alpha,
+                        });
+                    }
+                    continue;
+                }
                 let Some(background) = PaintBackground::parse(&quad.background) else {
                     continue;
                 };
@@ -1252,6 +1534,23 @@ pub(crate) fn rasterize_text(
         for batch in scene.batches() {
             if let rgpui::PrimitiveBatch::Quads(range) = batch {
                 for quad in &scene.quads[range] {
+                    // 小型空心圆环（如二级列表符号）用 `◦` 表达，不走残缺的
+                    // box-drawing 拼接；实心标记在背景层已处理，这里一并跳过。
+                    if let Some((kind, ch, color, alpha)) = marker_shape(quad, cell_w, cell_h) {
+                        if kind == MarkerKind::Hollow
+                            && let Some((col, row)) =
+                                marker_cell(quad, cell_w, cell_h, cols, rows)
+                        {
+                            markers.push(MarkerGlyph {
+                                ch,
+                                col,
+                                row,
+                                color,
+                                alpha,
+                            });
+                        }
+                        continue;
+                    }
                     let w_t = quad.border_widths.top.as_f32();
                     let w_r = quad.border_widths.right.as_f32();
                     let w_b = quad.border_widths.bottom.as_f32();
@@ -1384,6 +1683,15 @@ pub(crate) fn rasterize_text(
         }
     }
 
+    // 1d. 应用小型几何标记的近似字形：此时背景与边框已就位，用格底色混合前景。
+    for marker in markers {
+        let bg = grid.cells[marker.row * cols + marker.col].bg;
+        let fg = blend_rgb(marker.color, bg, marker.alpha);
+        let mut encoded = [0u8; 4];
+        let text = marker.ch.encode_utf8(&mut encoded);
+        grid.put_text(marker.col, marker.row, text, fg, GlyphStyle::default());
+    }
+
     // 2. 收集所有字形，反查字符。灰度与 LCD 亚像素精灵都必须收集：
     //    开启 subpixel 后 Scene 会生成 SubpixelSprite，漏掉会让真字符层空白。
     let mut glyphs: Vec<Glyph> = Vec::new();
@@ -1402,6 +1710,7 @@ pub(crate) fn rasterize_text(
                             y,
                             fg: to_u8(sprite.color.to_rgb()),
                             style: text_system.style_for_glyph(glyph),
+                            mask: visible_mask(&sprite.content_mask),
                         });
                     }
                 }
@@ -1419,6 +1728,7 @@ pub(crate) fn rasterize_text(
                             y,
                             fg: to_u8(sprite.color.to_rgb()),
                             style: text_system.style_for_glyph(glyph),
+                            mask: visible_mask(&sprite.content_mask),
                         });
                     }
                 }
@@ -1448,6 +1758,7 @@ pub(crate) fn rasterize_text(
                             y,
                             fg: [255, 255, 255],
                             style: text_system.style_for_glyph(glyph),
+                            mask: visible_mask(&sprite.content_mask),
                         });
                     }
                 }
@@ -1483,19 +1794,45 @@ pub(crate) fn rasterize_text(
         let mut sorted = line.clone();
         sorted.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
         let row = sorted[0].y.max(0.0) as usize / cell_h.max(1);
-        let mut clusters: Vec<(f32, String, [u8; 3], GlyphStyle)> = Vec::new();
+        let mut clusters: Vec<(
+            f32,
+            String,
+            [u8; 3],
+            GlyphStyle,
+            Option<(f32, f32, f32, f32)>,
+        )> = Vec::new();
         for glyph in &sorted {
             if let Some(last) = clusters
                 .last_mut()
-                .filter(|(x, _, _, _)| (*x - glyph.x).abs() < 0.5)
+                .filter(|(x, _, _, _, _)| (*x - glyph.x).abs() < 0.5)
             {
                 last.1.push_str(&glyph.text);
             } else {
-                clusters.push((glyph.x, glyph.text.clone(), glyph.fg, glyph.style));
+                clusters.push((
+                    glyph.x,
+                    glyph.text.clone(),
+                    glyph.fg,
+                    glyph.style,
+                    glyph.mask,
+                ));
             }
         }
-        for (x, text, fg, style) in clusters {
+        for (x, text, fg, style, mask) in clusters {
             let col = x.max(0.0) as usize / cell_w.max(1);
+            // 字符格完全落在 content_mask 外时跳过：滚动区域外的文字不能在
+            // 字符层泄漏到状态栏/其它面板上（字符层没有像素裁剪）。
+            let cell_left = col as f32 * cell_w.max(1) as f32;
+            let cell_top = row as f32 * cell_h.max(1) as f32;
+            let cell_width = cell_w.max(1) as f32 * TuiTextSystem::text_cells(&text) as f32;
+            let cell_height = cell_h.max(1) as f32;
+            if let Some((ml, mt, mr, mb)) = mask
+                && (cell_left + cell_width <= ml
+                    || cell_left >= mr
+                    || cell_top + cell_height <= mt
+                    || cell_top >= mb)
+            {
+                continue;
+            }
             grid.put_text(col, row, &text, fg, style);
         }
     }
