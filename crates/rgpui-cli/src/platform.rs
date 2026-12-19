@@ -77,6 +77,8 @@ pub struct TuiOpts {
     pub font: Option<String>,
     /// 指定毫秒后自动退出（对应 `RGPUI_TUI_AUTO_QUIT_MS`，验收用）。
     pub auto_quit_ms: Option<u64>,
+    /// 显式指定 cargo target 目录；未设置时 TUI 默认隔离到 `target/tui`，避免覆盖桌面构建产物。
+    pub target_dir: Option<String>,
 }
 
 /// 平台能力：CLI 用它生成子命令并分发。

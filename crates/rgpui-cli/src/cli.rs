@@ -142,6 +142,12 @@ fn build_command(name: &'static str, platform: &str) -> Command {
                     .long("example")
                     .value_name("NAME")
                     .help("指定 cargo 示例名（如 showcase / hello）"),
+            )
+            .arg(
+                Arg::new("target-dir")
+                    .long("target-dir")
+                    .value_name("DIR")
+                    .help("cargo target 目录（默认 target/tui，避免覆盖桌面构建产物；传 target 复用默认目录）"),
             );
         if name == "run" {
             cmd = cmd
@@ -226,6 +232,7 @@ fn opts_from(matches: &ArgMatches) -> BuildOpts {
                 .ok()
                 .flatten()
                 .copied(),
+            target_dir: opt_str("target-dir"),
         },
     }
 }

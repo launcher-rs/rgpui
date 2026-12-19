@@ -56,7 +56,8 @@ impl Platform for Tui {
     fn build(&self, opts: &BuildOpts) -> Result<()> {
         let mut cmd = Command::new("cargo");
         cmd.arg("build");
-        push_target_args(&mut cmd, opts);
+        cmd.args(target_args(opts));
+        apply_target_dir(&mut cmd, opts.tui.target_dir.as_deref());
         println!(
             "{} 构建 TUI 后端{} ...",
             style("🔨").cyan(),
@@ -73,7 +74,8 @@ impl Platform for Tui {
     fn run(&self, opts: &BuildOpts) -> Result<()> {
         let mut cmd = Command::new("cargo");
         cmd.arg("run");
-        push_target_args(&mut cmd, opts);
+        cmd.args(target_args(opts));
+        apply_target_dir(&mut cmd, opts.tui.target_dir.as_deref());
         apply_tui_env(&mut cmd, &opts.tui)?;
 
         let target = opts
@@ -141,6 +143,12 @@ impl Platform for Tui {
                         .value_name("MS")
                         .value_parser(clap::value_parser!(u64))
                         .help("指定毫秒后自动退出（验收用）"),
+                )
+                .arg(
+                    Arg::new("target-dir")
+                        .long("target-dir")
+                        .value_name("DIR")
+                        .help("cargo target 目录（默认 target/tui）"),
                 ),
             ClapCommand::new("mode").about("打印当前终端探测到的输出模式与原因"),
         ]
@@ -169,6 +177,7 @@ impl Platform for Tui {
                         .ok()
                         .flatten()
                         .copied(),
+                    target_dir: opt_string(matches, "target-dir"),
                 };
                 run_example(example, &opts, matches.get_flag("release"))
             }
@@ -187,23 +196,48 @@ fn opt_string(matches: &ArgMatches, id: &str) -> Option<String> {
     matches.try_get_one::<String>(id).ok().flatten().cloned()
 }
 
+/// TUI 默认的独立 cargo target 目录：与桌面构建（`target/debug`）隔离，避免互相覆盖产物
+/// 以及 feature 集切换引起的整轮重编。
+const DEFAULT_TUI_TARGET_DIR: &str = "target/tui";
+
 /// 把通用 build/run 参数转成 cargo 参数。
-fn push_target_args(cmd: &mut Command, opts: &BuildOpts) {
+fn target_args(opts: &BuildOpts) -> Vec<String> {
+    let mut args = Vec::new();
     if opts.release {
-        cmd.arg("--release");
+        args.push("--release".to_string());
     }
     if let Some(package) = &opts.package {
-        cmd.args(["--package", package]);
+        args.extend(["--package".to_string(), package.clone()]);
     }
     if let Some(example) = &opts.example {
-        cmd.args(["--example", example]);
+        args.extend(["--example".to_string(), example.clone()]);
     }
     if let Some(bin) = &opts.bin {
-        cmd.args(["--bin", bin]);
+        args.extend(["--bin".to_string(), bin.clone()]);
+    }
+    if let Some(features) = &opts.features {
+        args.extend(["--features".to_string(), features.clone()]);
     }
     if let Some(target) = &opts.target {
-        cmd.args(["--target", target]);
+        args.extend(["--target".to_string(), target.clone()]);
     }
+    args
+}
+
+/// 解析最终使用的 target 目录：显式 `--target-dir` > 外部 `CARGO_TARGET_DIR` > 默认隔离目录。
+fn target_dir_env(explicit: Option<&str>, inherited: Option<String>) -> String {
+    if let Some(dir) = explicit.map(str::trim).filter(|dir| !dir.is_empty()) {
+        return dir.to_string();
+    }
+    inherited
+        .filter(|dir| !dir.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TUI_TARGET_DIR.to_string())
+}
+
+/// 为 TUI 的 cargo 命令注入隔离的 target 目录。
+fn apply_target_dir(cmd: &mut Command, target_dir: Option<&str>) {
+    let inherited = std::env::var("CARGO_TARGET_DIR").ok();
+    cmd.env("CARGO_TARGET_DIR", target_dir_env(target_dir, inherited));
 }
 
 /// 校验并注入 TUI 相关环境变量。
@@ -264,6 +298,7 @@ fn run_example(name: &str, opts: &TuiOpts, release: bool) -> Result<()> {
     if release {
         cmd.arg("--release");
     }
+    apply_target_dir(&mut cmd, opts.target_dir.as_deref());
     apply_tui_env(&mut cmd, opts)?;
     println!(
         "{} 运行 rgpui-tui 示例 {} ...",
@@ -482,7 +517,35 @@ fn iterm2_supports_kgp() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXAMPLES, normalize_mode, parse_cell};
+    use super::{EXAMPLES, normalize_mode, parse_cell, target_args, target_dir_env};
+    use crate::platform::BuildOpts;
+
+    /// `--features` / `--bin` / `--release` 等参数必须真正转发给 cargo。
+    #[test]
+    fn target_args_forwards_features_and_bin() {
+        let opts = BuildOpts {
+            release: true,
+            bin: Some("rumark".into()),
+            features: Some("tui".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            target_args(&opts),
+            vec!["--release", "--bin", "rumark", "--features", "tui"]
+        );
+    }
+
+    /// TUI 默认使用独立 target 目录，显式参数与外部环境变量优先。
+    #[test]
+    fn target_dir_defaults_to_isolated_directory() {
+        assert_eq!(target_dir_env(None, None), "target/tui");
+        assert_eq!(target_dir_env(Some("  "), Some(" ".into())), "target/tui");
+        assert_eq!(target_dir_env(None, Some("target".into())), "target");
+        assert_eq!(
+            target_dir_env(Some("target/shared"), Some("target".into())),
+            "target/shared"
+        );
+    }
 
     /// 模式别名归一到规范名，未知值返回 None。
     #[test]
