@@ -188,13 +188,9 @@ impl TuiPlatform {
             window.schedule_frame();
             return;
         }
-        // Ctrl+C 兜底退出：仍然把按键分发给应用，但主循环下一轮会结束。
-        // 这样应用可以绑定自己的 ctrl-c action，也不会把终端卡在 raw mode。
-        if let Event::Key(key) = &event
-            && is_ctrl_c(key)
-        {
-            self.quit();
-        }
+        // Ctrl+C 兜底退出：只在应用没有绑定/消费该按键（事件继续冒泡）时才退出。
+        // 否则编辑器绑定到 ctrl-c 的「复制」等操作会被平台强行打断。
+        let ctrl_c = matches!(&event, Event::Key(key) if is_ctrl_c(key));
         let event = match event {
             Event::Key(key)
                 if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
@@ -284,7 +280,10 @@ impl TuiPlatform {
         };
 
         if let Some(input) = event {
-            window.dispatch_input(input);
+            let result = window.dispatch_input(input);
+            if ctrl_c && result.propagate {
+                self.quit();
+            }
             window.schedule_frame();
         }
     }
@@ -913,6 +912,21 @@ fn map_mouse_event(
         rgpui::px(mouse.row as f32 * cell_h.max(1) as f32),
     );
     let modifiers = to_modifiers(mouse.modifiers);
+    // 滚轮方向与桌面平台/Viewport 一致：向上、向左为正（滚动内容向下/向右）。
+    // Shift + 竖向滚轮转成横向滚动，对齐 X11 `make_scroll_wheel_event` 与 Windows 的处理。
+    let scroll = |x: f32, y: f32| {
+        let (dx, dy) = if modifiers.shift && y != 0.0 {
+            (y, 0.0)
+        } else {
+            (x, y)
+        };
+        Some(PlatformInput::ScrollWheel(rgpui::ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Lines(Point::new(dx, dy)),
+            modifiers,
+            touch_phase: TouchPhase::default(),
+        }))
+    };
 
     match mouse.kind {
         MouseEventKind::Down(b) => Some(PlatformInput::MouseDown(rgpui::MouseDownEvent {
@@ -938,30 +952,10 @@ fn map_mouse_event(
             pressed_button: None,
             modifiers,
         })),
-        MouseEventKind::ScrollUp => Some(PlatformInput::ScrollWheel(rgpui::ScrollWheelEvent {
-            position,
-            delta: ScrollDelta::Lines(Point::new(0.0, -3.0)),
-            modifiers,
-            touch_phase: TouchPhase::default(),
-        })),
-        MouseEventKind::ScrollDown => Some(PlatformInput::ScrollWheel(rgpui::ScrollWheelEvent {
-            position,
-            delta: ScrollDelta::Lines(Point::new(0.0, 3.0)),
-            modifiers,
-            touch_phase: TouchPhase::default(),
-        })),
-        MouseEventKind::ScrollLeft => Some(PlatformInput::ScrollWheel(rgpui::ScrollWheelEvent {
-            position,
-            delta: ScrollDelta::Lines(Point::new(-3.0, 0.0)),
-            modifiers,
-            touch_phase: TouchPhase::default(),
-        })),
-        MouseEventKind::ScrollRight => Some(PlatformInput::ScrollWheel(rgpui::ScrollWheelEvent {
-            position,
-            delta: ScrollDelta::Lines(Point::new(3.0, 0.0)),
-            modifiers,
-            touch_phase: TouchPhase::default(),
-        })),
+        MouseEventKind::ScrollUp => scroll(0.0, 3.0),
+        MouseEventKind::ScrollDown => scroll(0.0, -3.0),
+        MouseEventKind::ScrollLeft => scroll(3.0, 0.0),
+        MouseEventKind::ScrollRight => scroll(-3.0, 0.0),
     }
 }
 
@@ -1112,8 +1106,9 @@ mod tests {
 
     #[test]
     fn scroll_direction_and_modifiers_map_correctly() {
+        // 向上/向左为正，与桌面平台（X11/Windows）和 Viewport 的约定一致。
         let down = map_mouse_event(
-            mouse(MouseEventKind::ScrollDown, 0, 0, KeyModifiers::SHIFT),
+            mouse(MouseEventKind::ScrollDown, 0, 0, KeyModifiers::NONE),
             10,
             20,
             1,
@@ -1121,8 +1116,7 @@ mod tests {
         let Some(PlatformInput::ScrollWheel(event)) = down else {
             panic!("应为 ScrollWheel");
         };
-        assert!(matches!(event.delta, ScrollDelta::Lines(p) if p.y == 3.0));
-        assert!(event.modifiers.shift);
+        assert!(matches!(event.delta, ScrollDelta::Lines(p) if p.y == -3.0));
 
         let up = map_mouse_event(
             mouse(MouseEventKind::ScrollUp, 0, 0, KeyModifiers::NONE),
@@ -1131,7 +1125,30 @@ mod tests {
             1,
         );
         assert!(
-            matches!(up, Some(PlatformInput::ScrollWheel(e)) if matches!(e.delta, ScrollDelta::Lines(p) if p.y == -3.0))
+            matches!(up, Some(PlatformInput::ScrollWheel(e)) if matches!(e.delta, ScrollDelta::Lines(p) if p.y == 3.0))
+        );
+
+        // Shift + 竖向滚轮转成横向滚动，与 X11/Windows 平台一致。
+        let shift_up = map_mouse_event(
+            mouse(MouseEventKind::ScrollUp, 0, 0, KeyModifiers::SHIFT),
+            10,
+            20,
+            1,
+        );
+        let Some(PlatformInput::ScrollWheel(event)) = shift_up else {
+            panic!("应为 ScrollWheel");
+        };
+        assert!(event.modifiers.shift);
+        assert!(matches!(event.delta, ScrollDelta::Lines(p) if p.x == 3.0 && p.y == 0.0));
+
+        let left = map_mouse_event(
+            mouse(MouseEventKind::ScrollLeft, 0, 0, KeyModifiers::NONE),
+            10,
+            20,
+            1,
+        );
+        assert!(
+            matches!(left, Some(PlatformInput::ScrollWheel(e)) if matches!(e.delta, ScrollDelta::Lines(p) if p.x == 3.0))
         );
     }
 
