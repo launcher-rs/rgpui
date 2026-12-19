@@ -109,6 +109,21 @@ impl TuiWindow {
     }
 
     pub(crate) fn dispatch_input(&self, event: PlatformInput) -> DispatchEventResult {
+        // 可打印按键产生的文本：与 X11/Android 平台一致，在事件未被绑定消费（propagate）
+        // 且修饰键仅为 shift 时补发给输入处理器。核心的 `dispatch_key_event` 只做绑定与
+        // 监听器派发，不会因平台 KeyDown 自动调用 `replace_text_in_range`。
+        let text_input = match &event {
+            PlatformInput::KeyDown(key_down)
+                if key_down
+                    .keystroke
+                    .modifiers
+                    .is_subset_of(&rgpui::Modifiers::shift()) =>
+            {
+                key_down.keystroke.key_char.clone()
+            }
+            _ => None,
+        };
+
         // rgpui 处理按键时会回调 take_input_handler()/set_input_handler()
         // （见 rgpui/src/window.rs 的 dispatch_keystroke）。若此处持有 borrow_mut
         // 执行回调，就会在同一 state 上重入借用并 panic。参照 pump_frame/set_active：
@@ -119,6 +134,18 @@ impl TuiWindow {
         };
         let result = callback(event);
         self.0.borrow_mut().input_callback = Some(callback);
+
+        if result.propagate
+            && let Some(text) = text_input
+        {
+            // 先取出并释放 state 借用：输入处理器会同步更新实体、触发重绘与
+            // 下一轮渲染，重入回调若仍持有状态借用会 panic。
+            let input_handler = self.0.borrow_mut().input_handler.take();
+            if let Some(mut input_handler) = input_handler {
+                input_handler.replace_text_in_range(None, &text);
+                self.0.borrow_mut().input_handler = Some(input_handler);
+            }
+        }
         result
     }
 

@@ -201,13 +201,7 @@ impl TuiPlatform {
             {
                 let modifiers = key_modifiers(&key);
                 self.sync_modifiers(&window, modifiers);
-                let key_str = key_event_to_str(&key);
-                let mut keystroke = Keystroke::parse(&key_str).unwrap_or_else(|_| Keystroke {
-                    key: key_str,
-                    ..Default::default()
-                });
-                // parse 已解析 ctrl-/alt-/shift- 前缀，这里覆盖确保 SUPER 等也带上。
-                keystroke.modifiers = modifiers;
+                let keystroke = keystroke_from_key_event(&key);
                 Some(rgpui::PlatformInput::KeyDown(rgpui::KeyDownEvent {
                     keystroke,
                     is_held: key.kind == KeyEventKind::Repeat,
@@ -217,12 +211,7 @@ impl TuiPlatform {
             Event::Key(key) if key.kind == KeyEventKind::Release => {
                 let modifiers = key_modifiers(&key);
                 self.sync_modifiers(&window, modifiers);
-                let key_str = key_event_to_str(&key);
-                let mut keystroke = Keystroke::parse(&key_str).unwrap_or_else(|_| Keystroke {
-                    key: key_str,
-                    ..Default::default()
-                });
-                keystroke.modifiers = modifiers;
+                let keystroke = keystroke_from_key_event(&key);
                 Some(rgpui::PlatformInput::KeyUp(rgpui::KeyUpEvent { keystroke }))
             }
             Event::Mouse(mouse) => {
@@ -988,6 +977,22 @@ fn key_modifiers(key: &KeyEvent) -> rgpui::Modifiers {
 
 /// crossterm 按键 → `Keystroke::parse` 可识别的字符串。空串表示终端没有对应
 /// 的 rgpui 按键语义（如媒体键、锁键），上层会跳过。
+/// 由 crossterm 按键构造 Keystroke，并按核心 `dispatch_keystroke` 的口径补齐 `key_char`。
+///
+/// 文本输入由平台窗口在按键未被绑定消费后交给输入处理器（见
+/// [`crate::window::TuiWindow::dispatch_input`]）；`Keystroke::parse` 本身只填 key 与
+/// modifiers，不填 key_char，漏掉这步会导致所有可打印按键都不产生文本。
+fn keystroke_from_key_event(key: &KeyEvent) -> Keystroke {
+    let key_str = key_event_to_str(key);
+    let mut keystroke = Keystroke::parse(&key_str).unwrap_or_else(|_| Keystroke {
+        key: key_str,
+        ..Default::default()
+    });
+    // parse 已解析 ctrl-/alt-/shift- 前缀，这里覆盖确保 SUPER 等也带上。
+    keystroke.modifiers = key_modifiers(key);
+    keystroke.with_simulated_ime()
+}
+
 fn key_event_to_str(key: &KeyEvent) -> String {
     let mut mods = String::new();
     if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1141,6 +1146,31 @@ mod tests {
         let mut release = press;
         release.kind = KeyEventKind::Release;
         assert!(!is_ctrl_c(&release));
+    }
+
+    /// 可打印按键必须带 key_char，平台窗口才能把文本送进输入处理器；
+    /// 带 ctrl/alt 等修饰键的快捷键不得产生文本。
+    #[test]
+    fn printable_key_events_populate_key_char() {
+        let letter =
+            keystroke_from_key_event(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(letter.key, "a");
+        assert_eq!(letter.key_char.as_deref(), Some("a"));
+
+        let upper =
+            keystroke_from_key_event(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(upper.key_char.as_deref(), Some("A"));
+
+        let space =
+            keystroke_from_key_event(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(space.key_char.as_deref(), Some(" "));
+
+        let cjk = keystroke_from_key_event(&KeyEvent::new(KeyCode::Char('中'), KeyModifiers::NONE));
+        assert_eq!(cjk.key_char.as_deref(), Some("中"));
+
+        let ctrl =
+            keystroke_from_key_event(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(ctrl.key_char.is_none());
     }
 
     #[test]
