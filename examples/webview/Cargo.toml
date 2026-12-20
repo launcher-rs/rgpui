@@ -19,7 +19,9 @@ test = false
 
 [dependencies]
 rgpui.workspace = true
-rgpui-platform.workspace = true
+# 与 showcase 同理：main.rs 调用 application()，显式启用 desktop 才能在单独
+# `-p webview_example` 编译时通过（CI 的 clippy webview 步骤）。
+rgpui-platform = { workspace = true, features = ["desktop"] }
 wry = { version = "0.58.2", optional = true }
 
 [lints]

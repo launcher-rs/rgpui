@@ -10,7 +10,10 @@ autobins = false
 
 [dependencies]
 rgpui = { workspace = true, features = ["reqwest"] }
-rgpui-platform.workspace = true
+# showcase 是纯 GUI 示例集合，8 个 gallery bin 都调用 application()，必须显式启用
+# desktop：workspace 根把 rgpui-platform 设为 default-features = false，`--all-features`
+# 只开 showcase 自己的 feature，不会带出依赖的 desktop，缺它则 application() 被 cfg 掉。
+rgpui-platform = { workspace = true, features = ["desktop"] }
 rgpui-markdown.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
