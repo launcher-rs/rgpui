@@ -546,24 +546,13 @@ mod tests {
     fn small_markers_render_as_dot_glyphs_instead_of_full_cell_blocks() {
         let mask = text_grid_mask(40.0, 20.0);
         let marker_bounds = |left: f32| rgpui::Bounds {
-            origin: rgpui::Point::new(
-                rgpui::ScaledPixels(left),
-                rgpui::ScaledPixels(7.0),
-            ),
+            origin: rgpui::Point::new(rgpui::ScaledPixels(left), rgpui::ScaledPixels(7.0)),
             size: rgpui::size(rgpui::ScaledPixels(5.0), rgpui::ScaledPixels(5.0)),
         };
-        let mut bullet = text_grid_quad(
-            marker_bounds(2.0),
-            rgpui::hsla(0.0, 0.0, 0.0, 1.0),
-            mask,
-        );
+        let mut bullet = text_grid_quad(marker_bounds(2.0), rgpui::hsla(0.0, 0.0, 0.0, 1.0), mask);
         bullet.corner_radii = rgpui::Corners::all(rgpui::ScaledPixels(2.5));
 
-        let mut ring = text_grid_quad(
-            marker_bounds(12.0),
-            rgpui::hsla(0.0, 0.0, 0.0, 0.0),
-            mask,
-        );
+        let mut ring = text_grid_quad(marker_bounds(12.0), rgpui::hsla(0.0, 0.0, 0.0, 0.0), mask);
         ring.corner_radii = rgpui::Corners::all(rgpui::ScaledPixels(2.5));
         ring.border_widths = rgpui::Edges::all(rgpui::ScaledPixels(1.0));
         ring.border_color = rgpui::hsla(0.0, 0.0, 1.0, 1.0);
@@ -1190,12 +1179,7 @@ fn marker_shape(
     if border > 0.0 && circular {
         let rgba = quad.border_color.to_rgb();
         if rgba.a > 0.0 {
-            return Some((
-                MarkerKind::Hollow,
-                '◦',
-                to_u8(rgba),
-                rgba.a.clamp(0.0, 1.0),
-            ));
+            return Some((MarkerKind::Hollow, '◦', to_u8(rgba), rgba.a.clamp(0.0, 1.0)));
         }
     }
     None
@@ -1363,8 +1347,11 @@ fn is_checkbox_quad(
     cell_w: usize,
     cell_h: usize,
 ) -> bool {
-    checkbox_geometry(quad, cell_w, cell_h)
-        .is_some_and(|rect| checkboxes.iter().any(|checkbox| rects_match(checkbox.rect, rect)))
+    checkbox_geometry(quad, cell_w, cell_h).is_some_and(|rect| {
+        checkboxes
+            .iter()
+            .any(|checkbox| rects_match(checkbox.rect, rect))
+    })
 }
 
 fn visible_mask(mask: &rgpui::ContentMask<rgpui::ScaledPixels>) -> Option<(f32, f32, f32, f32)> {
@@ -1738,8 +1725,7 @@ pub(crate) fn rasterize_text(
                     // box-drawing 拼接；实心标记在背景层已处理，这里一并跳过。
                     if let Some((kind, ch, color, alpha)) = marker_shape(quad, cell_w, cell_h) {
                         if kind == MarkerKind::Hollow
-                            && let Some((col, row)) =
-                                marker_cell(quad, cell_w, cell_h, cols, rows)
+                            && let Some((col, row)) = marker_cell(quad, cell_w, cell_h, cols, rows)
                         {
                             markers.push(MarkerGlyph {
                                 ch,

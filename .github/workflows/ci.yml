@@ -281,12 +281,9 @@ jobs:
 
       - name: cargo fmt
         shell: bash
-        # rgpui-linux 的 Rust 2024 edition 语法在 stable rustfmt 下解析会失败，逐 crate 检查并跳过它。
         # fmt 与平台无关，只需在这里跑一次（原三平台矩阵里各跑一遍属冗余）。
-        run: |
-          for crate in rgpui rgpui-3d rgpui-android rgpui-character rgpui-cli rgpui-dom rgpui-ios rgpui-macros rgpui-markdown rgpui-platform rgpui-term rgpui-tooling rgpui-web rgpui-wgpu rgpui-windows showcase; do
-            cargo fmt -p "$crate" -- --check
-          done
+        # 用 --all 覆盖全部 workspace crate 与 example，避免逐 crate 列表漏项。
+        run: cargo fmt --all -- --check
 
       - name: cargo machete
         run: |
