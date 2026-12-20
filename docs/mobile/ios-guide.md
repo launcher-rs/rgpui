@@ -7,7 +7,7 @@
 ## M1 状态
 
 - `crates/rgpui-ios`：`IosPlatform` 桩（窗口/显示器/文本系统空实现），
-  版本 0.0.1，仅作为仓库内结构占位。
+  版本 0.0.1，作为结构占位（已发布到 crates.io 占位名称，不随 workspace 版本号迭代）。
 - `rgpui-platform`：已移除 iOS 目标依赖与 `current_platform()` 的 iOS 分支；
   iOS 目标会给出明确 `compile_error!`，避免误以为平台门面已支持 iOS。
 - CLI 生成模板与移动示例不再声明 `rgpui-ios`，下游锁文件不会因占位 crate

@@ -93,7 +93,7 @@ impl TextCore {
     }
 
     /// 结束未提交的 IME 组合：组合文本已写入 `text`，这里只清掉标记，
-    /// 文本与选区原样保留（失焦提交语义，对齐 gpui-kit）。
+    /// 文本与选区原样保留（失焦提交语义，对齐参考实现）。
     pub(super) fn end_ime_composition(&mut self) {
         self.ime_marked_range.take();
     }

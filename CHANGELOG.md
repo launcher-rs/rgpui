@@ -697,14 +697,14 @@ atlas 提供 `upload_texture` 钩子）、透明 pass 的真 alpha 混合。
 - 调用点：`examples/v1_2_showcase/src/bin/editor.rs` 的 `DemoCodeActionProvider`
   （行首加注释 / 选区替换 / 有诊断时首选标注）；`cargo test -p rgpui --lib`
   全绿（含 4 条 code_action 用例），`cargo check --workspace` 与改动包
-  clippy 全绿，验证细节见 `docs/1.4.2/gpui-kit-borrow-plan.md` §四
+  clippy 全绿，验证细节见 1.4.2 借用计划 §四
 
 ### 无障碍：基础组件标注补齐
 
 - `Checkbox` 报 `CheckBox` + 切换态 + 标签，`Radio` 报 `RadioButton` +
   切换态 + 选中态 + 标签，`RadioGroup` 容器报 `RadioGroup` + 布局方向，
   `Slider` 报 `Slider` + 数值/范围/步长/方向 + 递增递减动作，禁用态不挂增减
-  （辅助技术拿不到改值入口，与 checkbox/radio 同款口径，照抄 gpui-kit）。
+  （辅助技术拿不到改值入口，与 checkbox/radio 同款口径，照抄参考实现）。
 - 新增 `SliderState::min_value/max_value/step_value` 取值器；渲染树零变化。
 - `Switch` 本来就有，`Toggle` 经 `Button` 间接继承，都不动。
 
@@ -795,7 +795,7 @@ atlas 提供 `upload_texture` 钩子）、透明 pass 的真 alpha 混合。
   `border` / `radius`）配色，浅色主题下同样可读
 - **如实标注限制**：rgpui 不内置按平台采集 CPU/GPU/内存，CPU/内存两行默认关闭，
   需调用方经 `update_cpu` / `update_memory` 喂值后再 `show_cpu(true)` /
-  `show_memory(true)`（gpui-kit `crates/fps` 的按平台采集属独立特性，本次未移植）
+  `show_memory(true)`（参考实现 `crates/fps` 的按平台采集属独立特性，本次未移植）
 
 ### 调试：帧覆盖层（`debug_overlay`）
 

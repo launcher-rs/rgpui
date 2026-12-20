@@ -15,7 +15,7 @@ pub(crate) struct WhitespaceIndicators {
     pub(crate) tab: ShapedLine,
 }
 
-/// 行顶纵向坐标累加器（f64 累加，对标 gpui-kit `e028806a` 的 f64 垂直坐标）。
+/// 行顶纵向坐标累加器（f64 累加，对标参考实现 `e028806a` 的 f64 垂直坐标）。
 ///
 /// `Pixels` 是 f32：超过 2^24 px（约 1670 万）后整数精度不再连续，行顶 y 逐行
 /// 累加会漂移。editor 内部（文本/装饰背景/选区/行号/活动行/折叠图标/gutter
@@ -105,7 +105,7 @@ impl LastLayout {
 mod tests {
     use super::*;
 
-    /// `RowTopY` 超长文档精度（对标 gpui-kit `e028806a`）：
+    /// `RowTopY` 超长文档精度（对标参考实现 `e028806a`）：
     /// 100 万行 × 17.3px ≈ 1730 万 px，越过 2^24 的 f32 整数精度界。
     /// f64 累加输出与精确乘积只差一次 f32 舍入（该量级 ulp = 2）；
     /// 朴素 f32 逐行累加因 17.3 不是 ulp 的整数倍、每步都引入舍入误差，

@@ -337,7 +337,7 @@ pub(crate) fn init(cx: &mut App) {
     number_input::init(cx);
 }
 
-/// 行号沟槽样式（对标 gpui-kit 的 editor `GutterStyle`，`d758da0f`）：
+/// 行号沟槽样式（对标参考实现的 editor `GutterStyle`，`d758da0f`）：
 /// 各字段 `None` 回落到主题测量默认，设置后覆盖对应项。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GutterStyle {
@@ -2200,7 +2200,7 @@ impl InputState {
     ///
     /// 用于鼠标释放被上层吞掉（弹出菜单、模态层、窗口失焦等）的情况：
     /// 没有它，输入框会一直停在拖选状态，之后每次鼠标移动都会继续改选区。
-    /// 对齐 gpui-kit `5bece8fc` 的 `cancel_mouse_gesture` 语义（无列选，选区保留）。
+    /// 对齐参考实现 `5bece8fc` 的 `cancel_mouse_gesture` 语义（无列选，选区保留）。
     pub fn cancel_mouse_gesture(&mut self, cx: &mut Context<Self>) {
         let was_selecting = self.selecting;
         self.selecting = false;
@@ -2895,14 +2895,14 @@ impl InputState {
         // 注意：失焦时不取消选择。
         // 因为用户可能想通过 AppMenuBar 复制选中的文本（会获取焦点句柄）。
         // 但进行中的拖选手势要取消：失焦时若还有按键按着，后续移动事件会
-        // 继续改选区（选区本身保留，对齐 gpui-kit 5bece8fc）。
+        // 继续改选区（选区本身保留，对齐参考实现 5bece8fc）。
         self.cancel_mouse_gesture(cx);
 
         self.blink_cursor.update(cx, |cursor, cx| {
             cursor.stop(cx);
         });
         // 失焦结束未提交的 IME 组合：组合文本已经在 core.text 里，这里只清掉
-        // 标记（不再画组合下划线），文本原样保留。对齐 gpui-kit 的失焦提交语义，
+        // 标记（不再画组合下划线），文本原样保留。对齐参考实现的失焦提交语义，
         // 避免焦点切走后留着一段"组合中"的悬挂状态。
         self.core.end_ime_composition();
         self.clamp_number_value(window, cx);

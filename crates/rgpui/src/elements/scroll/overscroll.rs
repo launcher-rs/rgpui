@@ -1,6 +1,6 @@
 //! 越界回弹（overscroll）：滚到边缘后继续滚/拖，内容跟手拉伸，松手回弹。
 //!
-//! 设计（借 gpui-kit `scroll_bounce` 思路，不搬体量）：逻辑位保持钳制
+//! 设计（参考 `scroll_bounce` 思路，不搬体量）：逻辑位保持钳制
 //! （`Div` 每 prepaint 硬钳制，`scrollable_mask` 的瞬时超界断言也不动），
 //! 只做视觉位移——包一层带 `relative` 偏移的 `div`。物理直接用现有的
 //! [`ScrollPhysics`](crate::scroll_physics::ScrollPhysics)（每轴一个，边界

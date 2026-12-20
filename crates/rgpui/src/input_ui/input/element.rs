@@ -417,7 +417,7 @@ fn empty_bottom_height(
 }
 
 /// 行号位数：最大行号的十进制位数再加一列留白，按总行数自适应
-/// （9 位行号——亿级行——天然覆盖，对标 gpui-kit `e028806a` 的 9 位行号）。
+/// （9 位行号——亿级行——天然覆盖，对标参考实现 `e028806a` 的 9 位行号）。
 pub(crate) fn line_number_digits(total_lines: usize) -> usize {
     total_lines.max(1).ilog10() as usize + 2
 }
@@ -456,7 +456,7 @@ impl TextElement {
                 } else if phase.capture() {
                     // 捕获阶段到来的移动事件（无按键拖拽中）说明合成器接管了
                     // 输入路由——拖选已失效，取消手势，避免选区被后续移动继续
-                    // 拖走（对齐 gpui-kit 5bece8fc）。
+                    // 拖走（对齐参考实现 5bece8fc）。
                     state.update(cx, |state, cx| {
                         if state.selecting {
                             state.cancel_mouse_gesture(cx);
@@ -1008,7 +1008,7 @@ impl TextElement {
         let total_lines = text.lines_len();
         // 在最大行号之外再加一列，使右对齐数字与左边缘保持间距。
         let line_number_len = line_number_digits(total_lines);
-        // 行号沟槽样式（宽度/间距/字体覆盖，`None` 跟默认；对标 gpui-kit GutterStyle）。
+        // 行号沟槽样式（宽度/间距/字体覆盖，`None` 跟默认；对标参考实现 GutterStyle）。
         let gutter = &state.gutter_style;
 
         let mut line_number_width = if state.mode.line_number() {
@@ -2008,7 +2008,7 @@ impl Element for TextElement {
         let state = self.state.read(cx);
         let line_numbers = if state.mode.line_number() {
             // 行号颜色跟着高亮主题走，主题没写时退回弱化/正文前景色；
-            // `GutterStyle.color/active_color` 优先于主题（对标 gpui-kit）。
+            // `GutterStyle.color/active_color` 优先于主题（对标参考实现）。
             let gutter = &state.gutter_style;
             let line_number_color = gutter
                 .color
@@ -2589,7 +2589,7 @@ mod tests {
     use super::*;
 
     /// 行号位数按总行数自适应：9 位行号（亿级行）宽度 = 位数 + 一列留白
-    /// （对标 gpui-kit `e028806a` 的 9 位行号）。
+    /// （对标参考实现 `e028806a` 的 9 位行号）。
     #[test]
     fn test_line_number_digits_adaptive() {
         assert_eq!(line_number_digits(0), 2);

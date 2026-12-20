@@ -66,7 +66,7 @@ Editor::new(&editor)
 
 `ChromeGeometry`（`:247`）：`gutter_end`/`numbers_end`/`fold_end`/`text_start`。
 
-`GutterStyle`（`input/state.rs`）：行号沟槽样式，对标 gpui-kit 的 editor
+`GutterStyle`（`input/state.rs`）：行号沟槽样式，对标参考实现的 editor
 `GutterStyle`——`width`（数字区最小宽）/ `gap`（数字区与正文间距）/
 `color`、`active_color`（普通/当前行行号颜色，覆盖高亮主题）/
 `font_size`、`font_family`（行号字体，默认跟正文）；各字段 `None` 回落到

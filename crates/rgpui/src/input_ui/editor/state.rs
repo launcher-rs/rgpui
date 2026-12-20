@@ -201,7 +201,7 @@ impl EditorState {
     }
 
     /// 设置行号沟槽样式（宽度/间距/颜色/字体；见 [`GutterStyle`]，
-    /// 对标 gpui-kit editor 的 `GutterStyle`；默认全 `None` 跟主题）。
+    /// 对标参考实现 editor 的 `GutterStyle`；默认全 `None` 跟主题）。
     pub fn set_gutter_style(&self, style: GutterStyle, cx: &mut App) {
         let _ = self.input.update(cx, |state, cx| {
             state.gutter_style = style;
@@ -490,7 +490,7 @@ mod tests {
         assert_eq!(cursor, "fn main() {}\n".len());
     }
 
-    /// 行号沟槽样式透传：默认全 `None`，设置后原样读回（对标 gpui-kit GutterStyle）。
+    /// 行号沟槽样式透传：默认全 `None`，设置后原样读回（对标参考实现 GutterStyle）。
     #[rgpui::test]
     fn gutter_style_roundtrip(cx: &mut crate::TestAppContext) {
         let (probe, cx) = cx.add_window_view(|window, cx| {

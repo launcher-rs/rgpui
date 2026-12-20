@@ -290,7 +290,7 @@ struct TableState {
 ///
 /// 解析器或其扩展在极端输入上 panic 时，降级为「保留换行的纯文本段落」，
 /// 不让一篇外部来源的 Markdown（AI 输出、粘贴内容）把整个界面打崩。
-/// 对齐 gpui-kit `249a963c`；解析器本身无跨调用状态，捕获是安全的。
+/// 对齐参考实现 `249a963c`；解析器本身无跨调用状态，捕获是安全的。
 pub(crate) fn parse_markdown_with_urls(source: &str) -> (Vec<RichBlock>, Vec<Range<usize>>) {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         parse_markdown_inner(source)

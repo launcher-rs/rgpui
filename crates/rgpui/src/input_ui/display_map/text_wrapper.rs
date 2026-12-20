@@ -40,7 +40,7 @@ pub(crate) struct LineItem {
     /// 该行换行结构稳定的换行宽度半开区间 `[valid_from, valid_to)`。
     ///
     /// 换行宽度变化时，区间覆盖新宽度的行原样保留、不重新换行
-    /// （对齐上游 gpui-kit `514f243d` Part A7：只重换 resize 真正改变的行）。
+    /// （对齐上游参考实现 `514f243d` Part A7：只重换 resize 真正改变的行）。
     /// `(Pixels::MAX, Pixels::MAX)` 表示未测量（不关闭换行时的行），必须重换。
     valid_from: Pixels,
     valid_to: Pixels,
@@ -261,7 +261,7 @@ impl TextWrapper {
     /// 换行宽度变化时的增量重换行：逐行对照 `valid_from..valid_to` 区间，
     /// 覆盖新宽度的行原样克隆，其余行重新测量。换行宽度连续变化（拖分隔条、
     /// 缩放窗口）时，绝大多数行的断点结构其实不变，这是 editor 大文档 resize
-    /// 卡顿的主因（上游 gpui-kit `514f243d` Part A7 同款思路）。
+    /// 卡顿的主因（上游参考实现 `514f243d` Part A7 同款思路）。
     fn rewrap_changed_widths(&mut self, wrap_width: Pixels, cx: &mut App) {
         let mut line_wrapper = cx
             .text_system()

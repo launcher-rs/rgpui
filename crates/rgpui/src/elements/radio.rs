@@ -490,7 +490,7 @@ mod tests {
         assert_eq!(group.layout, Axis::Horizontal);
     }
 
-    /// 无障碍标注：role/label/toggled+selected/点击动作（gpui-kit 同款口径）。
+    /// 无障碍标注：role/label/toggled+selected/点击动作。
     #[rgpui::test]
     fn radio_a11y_role_state_and_action(cx: &mut crate::TestAppContext) {
         use crate::{Element as _, IntoElement as _, Render, canvas};

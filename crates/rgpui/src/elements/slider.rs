@@ -913,7 +913,7 @@ mod tests {
         assert_eq!(state.max, 10.0);
     }
 
-    /// 无障碍标注：role/数值/范围/步长/方向/递增递减动作（gpui-kit 同款口径）。
+    /// 无障碍标注：role/数值/范围/步长/方向/递增递减动作。
     #[rgpui::test]
     fn slider_a11y_role_value_and_actions(cx: &mut crate::TestAppContext) {
         use crate::{Element as _, IntoElement as _, Render, canvas};

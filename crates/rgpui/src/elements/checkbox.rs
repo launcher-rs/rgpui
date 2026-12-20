@@ -402,7 +402,7 @@ mod tests {
         assert!(cb.is_selected());
     }
 
-    /// 无障碍标注：role/label/toggled/点击动作（gpui-kit 同款口径）。
+    /// 无障碍标注：role/label/toggled/点击动作。
     #[rgpui::test]
     fn checkbox_a11y_role_label_and_toggle(cx: &mut TestAppContext) {
         use crate::{Element as _, IntoElement as _, Render, canvas};

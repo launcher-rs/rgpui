@@ -44,3 +44,17 @@ path = "src/bin/rgpui-linker.rs"
 
 [lints]
 workspace = true
+
+# Linux 只发布 musl 静态二进制（本地发版环境没有 glibc 交叉链接工具链）。
+# binstall 默认按 host 三元组找 `*-linux-gnu` 资产，找不到会回退源码编译；
+# 这里把 gnu 目标显式映射到同名 musl 资产（静态链接，可在 glibc 发行版直接运行）。
+# 归档顶层目录按实际资产名（musl）给出，binstall 默认会按 gnu 目标名去找而落空。
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux-musl.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ name }-x86_64-unknown-linux-musl"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ name }-aarch64-unknown-linux-musl"
