@@ -110,8 +110,8 @@ present 延迟归还、生产者 seam（`SurfaceProducer` / `StaticSurfaceProduc
 ## 16.6 无头工具链、CLI 与检查器文本
 
 - **统一 CLI `rgpui`**：独立工具 crate，默认不安装；顶层 `doctor / new / config / dev / scene`，
-  平台子命令 `android|ios|windows|linux|macos|tui` 各有 `doctor/build/run`，Android 另有 `dev/install/init/sync`，
-  `tui` 另有 `examples/example/mode` 且 `run` 支持 TUI 输出开关。
+  平台子命令 `android|ios|windows|linux|macos|web|tui` 各有 `doctor/build/run`（`web` 走 trunk），Android 另有 `dev/install/init/sync`，
+  `tui` 另有 `examples/example/mode` 且 `run` 支持 TUI 输出开关；`doctor plugin --strict` 校验组件平台声明。
   完整用法、代价与卸载见第 17 章与 [`docs/cli.md`](../cli.md)。
 - 编辑守卫并入统一 CLI `rgpui dev`（`serve` / `watch` / `jump`），原独立 `rgpui-hot-guard` 与 dx 启动器移除。
 - 无头自检并入 `rgpui scene`：转发 `--scene/--snap/--tree/--script/--trace` 给 `rgpui-tooling`；

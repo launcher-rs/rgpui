@@ -317,7 +317,7 @@ for guide in &result.guides {            // 绘制参考线
   `set_formula` / `formula` / `clear_formula` 读写的是**原文**
 - `SheetGrid` / `SheetGridState` / `SheetGridEvent`：行列头、双轴虚拟化、矩形选区、
   填充柄拖拽填充；`CellRef` / `CellRange` 表示单元格与区域，`column_label` 生成 A/AA 列头
-- `SheetDelegate`：宿主侧数据与写入协议（读写单元格、由宿主负责重算）
+- `SheetDelegate`：宿主侧数据与写入协议（读写单元格、由宿主负责重算）；`sort_indicator(col, cx) -> Option<(usize, bool)>` 返回列头排序标记（优先级从 1 开始 + 是否升序），控件只画箭头与序号，排序由宿主完成
 - 示例：`cargo run -p showcase --bin {formula_bar,sheet_grid}`
 
 ## 7. 文档分页（`rgpui::page_view`，feature `document`）

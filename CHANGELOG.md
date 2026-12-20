@@ -2,20 +2,22 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
-## [1.9.0] - 2026-12-06
+## [1.9.0] - 2026-12-20
 
 本版主线三条：① 把热更新从「三个互不相干的原型」收敛成一条框架级通道（subsecond 补丁 dylib +
 dev server 推送 + 自动重绘），并下沉到叶子 `render`、补齐 Android 与 Linux 端到端链路；
 ② 打通外部 surface 与视频互操作，补齐多端自适应组件；③ 新增不依赖 GPU 的终端渲染后端 `rgpui-tui`。
 同时把检查器元素树补到「能读出页面上写了什么」，让无头导出取代截图；其余为编辑器长行、AI 编码护栏、
-平台与上游修复、性能专项。含 12-06 定版后继续整合的移动端、surface、TUI 等能力（截至 2026-12-17）。
+平台与上游修复、性能专项。含 12-06 定版后继续整合的移动端、surface、TUI 等能力（截至 2026-12-20）。
 库的公开 API 向后兼容；工具链侧编辑守卫统一收进 `rgpui dev`，原独立 bin 与 dx 启动器移除。
 
 ### 新增
 
 - **`rgpui web` 平台**：`doctor` / `build` / `run` 接入 trunk，`--release` / `--profile` / `--features` 映射到 `trunk build`；doctor 检查 wasm target、trunk、`index.html` 的 `data-trunk rel="rust"`，并提前拦截 `[lib].name` 与 bin 同名的 trunk artifact 冲突。`rgpui new` 生成的 `[lib].name` 改为 `<包名>_lib`，桌面 / Web 入口按 lib 名引用 crate（修复带连字符项目名生成非法 Rust 路径），并补齐 `index.html` / `trunk.toml` Web 脚手架。
+- **`rgpui doctor plugin`**：组件平台声明的机器校验器，读取 `[package.metadata.rgpui]`（schema=1）校验等级合法、metadata / crate 文档 / README 三处平台矩阵一致、`full` 有 evidence 且文件存在、源码有正向 cfg、CI 有 target triple 或 runner 标签；新增 `--strict` 让校验失败返回非零退出码，可作 CI 门禁（默认仍仅诊断）。
 - **`rgpui android build/run --profile <NAME>`**：支持任意 Cargo profile 名（如 `size` / `dev` / 自定义档），透传给 `cargo ndk build`；也可用 `rgpui.toml` 的 `[android] profile = "size"` 固化。优先级 CLI > 配置 > `--release`，自定义档按 release 打包、`dev` 档按 debug 打包。桌面平台 `build/run` 同样支持 `--profile`。
 - **移动端工具栏保持输入法**：`InteractiveElement::keep_soft_keyboard()` 让按钮/快捷栏的触摸不再抢焦点或收起软键盘；`SavePath::with_target()` / `target()` 把 Android SAF 目标标识带回保存结果，便于宿主后续直接覆盖写回原文档；`with_display_name()` / `display_name()` 回传用户在系统另存框里改过的真实文件名，宿主据此更新标题与私有副本名。
+- **Android 渲染设备借出与 `WgpuTexture` 采样**：`PlatformWindow::with_render_device` 在 Android 借出 wgpu 设备与队列（`try_lock` 取设备后立即放锁，回调期间不持锁；设备忙/surface 未就绪/设备丢失返回可恢复错误）；`draw_surfaces` 的 `WgpuTexture` 分支与 `draw_surface_texture` 扩展到 `any(linux, android)`，修复视频帧进场景却不出画面。
 - **热更新边界下沉到叶子 `render`**：`AnyView::render` 保持直调，叶子视图经
   `render_view::<V>()` / `render_once_view::<T>()` 用 `subsecond::HotFn::current` 取补丁函数。
   修复「补丁已装载但界面不动」——此前边界埋在 `AnyView::render`，补丁 so 会经主镜像旧函数指针
@@ -52,6 +54,9 @@ dev server 推送 + 自动重绘），并下沉到叶子 `render`、补齐 Andro
   OSC 52 剪贴板、多窗口、字体契约、鼠标状态等）；resize 时同步字符格尺寸避免行列反推错位，
   定时器统一单 worker 支持取消与退出清理，渲染与主线程 stdout 写入串行化避免控制序列交错花屏。
   不支持的能力按终端边界明确降级而非静默假装成功。
+- **纯 TUI 构建与依赖裁剪**：`rgpui-platform` 新增默认开启的 `desktop` feature，桌面后端依赖改为可选，`--no-default-features --features tui` 不再拉起 wgpu / X11 / Wayland；新增 `tui-text`（纯文本，无图形协议）入口，`rgpui-tui` 的 KGP / iTerm2 / Sixel 改为默认开启的可选 feature；`rgpui` 新增默认开启的 `svg` feature，关闭后去掉 resvg / usvg / ttf-parser / icu_properties 光栅化栈（`SvgRenderer` 保留 stub API）；`rgpui-cli` 的 `tui build/run` 支持 `--no-default-features`、转发 `--features`，并默认隔离构建目录 `target/tui`。
+- **`SheetDelegate::sort_indicator`**：电子表格列头排序标记，返回 `Option<(usize, bool)>`（优先级 + 是否升序），多关键字时带序号绘制；控件只画箭头，排序仍由应用层完成。
+- **图片反色与护眼滤镜**：`StyledImage::invert` / `sepia` 在 CPU 侧变换 BGRA 像素，结果按 ImageId + 帧号 + 滤镜参数缓存到元素状态，避免每帧生成新 ImageId 导致 atlas 反复上传；护眼采用保留亮度的暖色映射，供上层实现 PDF 深色 / 护眼阅读主题。
 - **AI 编码护栏**（A1–A6）：`scripts/agent-audit.py` 即时反模式扫描、`scripts/verify-receipt.py`
   验证收据（严格区分 verified/degraded/skipped 并做 base/head 回归拦截）、`AGENTS.md`
   证据链闭环与锁定口径表、`scripts/project-health.py` 按需工程体检。
@@ -106,6 +111,11 @@ dev server 推送 + 自动重绘），并下沉到叶子 `render`、补齐 Andro
 
 ### 修复
 
+- **Android release 构建与退出链路**：`rgpui android build/run --release` 未指定 profile 时向 cargo 传 `--release`，修复按 dev 编译导致的包体膨胀；仅 dev 构建注入 `CARGO_PROFILE_DEV_DEBUG=0`；模板补 `[profile.release]` / `[profile.size]`、默认 `profile = "size"` 与退出按钮示例；`quit_platform` 只置标记，事件循环退出后统一 finish Activity 并派发 `on_quit`，消除借用冲突 panic；`App::active_window()` 在平台未上报时回退到最近激活且仍存活的窗口，避免 Android 单窗口下产生幽灵窗口。
+- **TUI 输入与交互修复**：平台按键补齐 `key_char`，未消费且仅 shift 修饰的可打印文本派发给 `PlatformInputHandler`；Ctrl+C 仅在未消费时兜底退出；滚轮方向统一为向上/向左为正，Shift+竖滚轮转横向；字符层按 content_mask 裁剪蒙版外字形，小圆点/方框/圆角复选框近似为 `•` / `▪` / `◦` / `☐` / `☑` 并兼容填充/边框拆分 Quad；主屏退出清屏并归位光标，避免残影与提示符重叠。
+- **代码审查 P1/P2 修复**：`rgpui-wgpu` 加 `GPU_INIT_LOCK` 串行化适配器初始化、`rgpui_atlas` 测试辅助接入同一把锁、surface 快路径测试补 Linux/Android cfg 门控，修复无 GPU 环境 5 个 GPU 测试挂起（全量测试 1866 passed）；Linux Wayland/X11 `with_render_device` 裸 `borrow()` 改 `try_borrow()` 返回可恢复错误，与 Windows/Android 契约对齐；`rgpui doctor plugin` 加 `--strict` 并过滤 CI 证据里的整行 YAML 注释避免假阳性；删除未使用依赖 `android_logger`。
+- **CI 回归**：`showcase` 与 `webview_example` 显式启用 `rgpui-platform` 的 `desktop` feature，修复单独 `-p` 编译时 `application()` 被 cfg 掉导致的 unresolved import。
+- **Web 事件闭包重入**：DOM 事件监听器改为 `Fn` 闭包 + `Rc<RefCell>`，重入时 `try_borrow_mut` 失败跳过本次事件；contextmenu 与 ResizeObserver 回调补重入守卫，避免 wasm-bindgen "closure invoked recursively" panic。
 - **Windows 自绘标题栏关闭按钮首次点击偶发无响应**：关闭按钮没有 `on_click` 兜底，完全依赖
   `WM_NCHITTEST` 命中测试；原实现读滞后的 `window.mouse_hit_test`（只随鼠标事件与帧渲染更新），
   且 App 借用时回调被 `skip_if_app_borrowed` 跳过，两者都会让点击退化为 `HTCLIENT` 被吞，表现为

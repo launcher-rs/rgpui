@@ -231,11 +231,11 @@ cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
 示例：`cargo run -p showcase --bin core_gallery -- icons`；`crates/rgpui/tests/guards.rs` 会校验本清单、
 `icons.rs` 与 `assets/icons` 三者一致，改图标务必同步这三处。
 
-**Img**：自由函数 `img(source: impl Into<ImageSource>) -> Img`（`img.rs:198`）。
+**Img**：自由函数 `img(source: impl Into<ImageSource>) -> Img`（`img.rs:251`）。
 `ImageSource`（`:41`）`From`：`SharedUri`/`String`/`SharedString`/`&Path`/`PathBuf`/
-`Arc<RenderImage>`/`Arc<Image>`。`trait StyledImage`（`:147`）：`object_fit`、
-`image_cache(&Entity<I>)`。`Img` 实现 `InteractiveElement`/`StatefulInteractiveElement`，
-可 `.id()` 后交互。
+`Arc<RenderImage>`/`Arc<Image>`。`trait StyledImage`（`:188`）：`grayscale`、`invert`（反色）、
+`sepia`（护眼暖色）、`object_fit`、`with_loading`、`with_fallback`、`image_cache(&Entity<I>)`。
+`Img` 实现 `InteractiveElement`/`StatefulInteractiveElement`，可 `.id()` 后交互。
 
 **Svg**：自由函数 `svg() -> Svg`（`svg.rs:33`）：`path`、`external_path`、`data(&[u8])`、
 `with_transformation(Transformation)`（静态变换）、`with_timed_transformation(TimedTransformation)`

@@ -41,6 +41,7 @@ cargo build -p rgpui-cli                # 产物 target/debug/rgpui(.exe)
 ```text
 rgpui
 ├── doctor [PLATFORM]                检查全部或指定平台环境
+├── doctor plugin [路径] [--strict]   校验组件平台声明（schema=1 门禁，见 §3.1）
 ├── new <name>                       生成新项目骨架（Cargo.toml + src + android/ + rgpui.toml）
 ├── config show | init               查看生效配置 / 生成默认 rgpui.toml
 ├── dev <子命令>                     桌面热更新与底层诊断（见 §5）
@@ -182,9 +183,21 @@ rgpui android doctor                # 等价写法
 注意：
 
 - 探测命令有 5–10 秒超时，卡住的工具按「未检测到」处理，避免 doctor 挂死。
-- **doctor 即使有失败项也返回退出码 0**（只打印红色汇总）；脚本/CI 需要解析输出或直接跑后续构建来判断。
+- **doctor 即使有失败项也返回退出码 0**（只打印红色汇总）；脚本/CI 需要解析输出或直接跑后续构建来判断。`doctor plugin --strict` 例外，失败时返回非零。
 - 桌面平台的 target 检查写死了常见主机 triple（`x86_64-*` / `aarch64-apple-darwin`），
   在 ARM Linux 或 Intel Mac 上可能误报，可按实际环境判断。
+
+#### `doctor plugin` — 组件平台声明校验
+
+```bash
+rgpui doctor plugin                      # 诊断当前仓库（路径可省略，默认当前目录）
+rgpui doctor plugin ../rgpui-video       # 指定组件仓库
+rgpui doctor plugin --strict && cargo build   # CI 门禁：有未通过项即返回非零
+```
+
+读取组件 `Cargo.toml` 的 `[package.metadata.rgpui]`（schema=1），校验等级合法、metadata / crate 文档 /
+README 三处平台矩阵一致、`full` 必有 evidence 且文件存在、源码有正向 cfg、CI 有 target triple 或 runner 标签；
+路径自动向上找 Git 根，兼容单 crate 与 workspace 子成员。默认仅诊断恒返回 0，`--strict` 在有失败项时返回非零。
 
 ### 3.2 `new` — 生成项目骨架
 
@@ -502,7 +515,7 @@ rgpui android dev [--package P] [--app-id ID] [--abi arm64-v8a] [--api 26]
 - **热更新有边界**：只 patch tip crate；结构体/布局改动会被守卫拦截并要求重建；Windows 依赖 PDB 与导出表，
   Linux/Android 走 ELF；macOS 重绘钩子未完成；iOS 明确不支持。`dev` 的符号探测是启发式的，以 `serve`
   的「补丁已下发」为准。
-- **doctor 退出码恒为 0**：有失败项也返回成功，不能只靠 `$?` 判定 CI 是否通过。
+- **doctor 退出码恒为 0**：有失败项也返回成功，不能只靠 `$?` 判定 CI 是否通过（`doctor plugin --strict` 例外）。
 - **默认值可能滞后**：`new` 的默认分支/仓库地址来自 `config.rs` 常量（当前为 `feat/1.9.0`），
   升级到新版本后建议在 `rgpui.toml` 或 `--branch` 里显式指定。
 - **iOS 未闭环**：只有 `doctor`，`build`/`run` 直接报错。

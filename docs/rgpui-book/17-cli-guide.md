@@ -39,7 +39,7 @@ rgpui --help
   `dev serve` 监听本地端口并启动/重启应用。
 - **热更新有边界**：只 patch tip crate，结构改动需重建；Windows 依赖 PDB 与 PE 导出表，Linux/Android 走 ELF；
   macOS 重绘钩子未完成，iOS 不支持。
-- **doctor 退出码恒为 0**：有失败项也返回成功，脚本不能只看 `$?`。
+- **doctor 退出码恒为 0**：有失败项也返回成功，脚本不能只看 `$?`（`doctor plugin --strict` 例外，失败时返回非零）。
 - **iOS 未闭环**：只有 `doctor`，`ios build` / `ios run` 直接报错。
 
 ## 17.3 命令总览
@@ -47,14 +47,16 @@ rgpui --help
 ```text
 rgpui
 ├── doctor [PLATFORM]                检查全部或指定平台环境
+├── doctor plugin [路径] [--strict]   校验组件平台声明（schema=1 门禁）
 ├── new <name>                       生成新项目骨架
 ├── config show | init               查看生效配置 / 生成 rgpui.toml
 ├── dev <子命令>                     桌面热更新与底层诊断
 ├── scene [选项] [--] [参数...]       无头场景自检转发入口
-└── <platform>                       android | ios | windows | linux | macos | tui
+└── <platform>                       android | ios | windows | linux | macos | web | tui
     ├── doctor                       平台环境检查（省略子命令时默认执行它）
     ├── build / run [通用参数]       构建 / 构建并运行
     ├── android 额外有 dev / install / init / sync
+    ├── web 走 trunk（doctor 检查 wasm target / trunk / index.html）
     └── tui 额外有 examples / example / mode（run 支持 TUI 输出开关）
 ```
 
