@@ -51,7 +51,7 @@ const TOP_TABS: &[TopTab] = &[
     },
     TopTab {
         title: "扩展组件",
-        sections: &["gpui-kit 对照", "进阶组件"],
+        sections: &["更多组件", "进阶组件"],
     },
     TopTab {
         title: "常用功能",

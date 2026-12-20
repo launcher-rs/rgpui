@@ -1,4 +1,4 @@
-//! 第二批组件页：gpui-kit 对照里缺失的 Tree / Form / Resizable / Scrollable /
+//! 第二批组件页：Tree / Form / Resizable / Scrollable /
 //! Grid / Chat，以及 rgpui 特色的排序列表、动效数字和聚光灯。
 //!
 //! 所有页面沿用 `pages.rs` 的「样式页签 → 实时预览 → 可复制代码」结构。

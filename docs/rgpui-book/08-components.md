@@ -53,7 +53,7 @@ WASM 默认启用 `rgpui-dom` 纯 DOM 模式：由浏览器绘制文本，正文
 | --- | --- |
 | 文档 | 开始、框架指南、参考 |
 | 基础组件 | 基础组件、输入与导航、数据与输入、布局与内容 |
-| 扩展组件 | gpui-kit 对照、进阶组件 |
+| 扩展组件 | 更多组件、进阶组件 |
 | 常用功能 | 常用功能 |
 | 技能索引 | 技能参考（初始化与注册 + 8 个专题，摘要对应 54 篇技能参考） |
 
@@ -86,101 +86,8 @@ Spring）。「常用功能」部分按任务组织主题切换、快捷键、�
 逐页打开并抓 console：先确认没有 panic，再在有 GPU 的真实浏览器里验证渲染与交互。
 本地预览流程：`trunk build --release --dist dist-local --public-url /` 后
 `python -m http.server 8081 --bind 127.0.0.1 --directory dist-local`。
-「扩展组件」tab 下的「gpui-kit 对照」分类，页面标题和 gpui-kit 官网的组件名保持一致，方便逐项查找。
+「扩展组件」tab 下的「更多组件」分类按组件拆成独立页面，便于逐项查找。
 它和本章的静态清单互为补充：静态清单适合搜索与 AI 索引，交互原型适合「看一眼想起来」。
-
-## 与 gpui-kit 组件目录对照
-
-[gpui-kit 的组件目录](https://gpui-kit.com/component/)按 Basic / Form / Layout / Advanced
-四类组织。为了方便从 gpui-kit 迁移或对照，这里按同样的分类列出 rgpui 的对应组件；
-「交互页」一列指在 `docs/rgpui-docs/` 中有独立或分组演示页的组件。
-
-### Basic Components
-
-| gpui-kit | rgpui 对应 | 交互页 |
-|----------|------------|--------|
-| Accordion / Collapsible | `Accordion` / `Collapsible` / `AnimatedCollapsible` | 标签与折叠 |
-| Alert | `Alert` | 卡片与提示 |
-| Attachment | `UploadState` | 上传 |
-| Avatar | `Avatar` | 徽标头像与分隔 |
-| Badge | `Badge` | 徽标头像与分隔 |
-| Bubble / Message / MessageScroller | `Bubble` / `MessageScroller` / `ChatView` | 聊天消息 Chat |
-| Button | `Button` | 按钮 |
-| Checkbox | `Checkbox` | 选择控件 |
-| DropdownButton | `Button::dropdown_menu` / `DropdownMenu` | 菜单 |
-| Icon | `Icon` / `IconName` | Icon 图标 |
-| Image | `img()` / `ImageViewer` | 图片查看器 |
-| Kbd | `Kbd` | 徽标头像与分隔 |
-| Label | `Label` | 切换与标签 |
-| Marker | `chat::marker::Marker`（会话分隔） | — |
-| Pagination | `Pagination` | 导航组件 |
-| Progress | `AnimatedProgress` | 进度 Progress |
-| Questionnaire | `Questionnaire` | 问卷 |
-| Radio | `Radio` / `RadioGroup` | 选择控件 |
-| Rating | `Rate` | 评分 Rating |
-| Skeleton | `Skeleton` | 加载与占位 |
-| Slider | `Slider` / `SliderState` | 滑块 Slider |
-| Spinner | `Spinner` | 加载与占位 |
-| Stepper | `Steps` | 导航组件 |
-| Switch | `Switch` | 选择控件 |
-| Tag | `Tag` | 徽标头像与分隔 |
-| TextView | `Markdown` / `MermaidDiagram` | 内容展示 |
-| Toggle | `Toggle` / `ToggleGroup` | 切换与标签 |
-| Tooltip | `Tooltip` | 浮层提示 |
-
-### Form Components
-
-| gpui-kit | rgpui 对应 | 交互页 |
-|----------|------------|--------|
-| Input / Textarea | `Input` / `TextArea` | 输入框 Input |
-| Editor | `input_ui::editor::Editor` / `EditorInput` | 编辑器输入 EditorInput |
-| Select / Combobox | `Select` / `Combobox` | 输入框 Input |
-| NumberInput | `NumberInput` | 输入框 Input |
-| DatePicker | `DatePickerState` | 日期与颜色 |
-| TimeField | —（可用 `Input` + 掩码自行组合） | — |
-| OtpInput | `OTPInput` | 输入增强 |
-| Speech | — | — |
-| ColorPicker | `ColorPickerState` | 日期与颜色 |
-| Form | `Form` / `Field` | 表单 Form |
-
-### Layout Components
-
-| gpui-kit | rgpui 对应 | 交互页 |
-|----------|------------|--------|
-| DescriptionList | `DescriptionList` | 内容展示 |
-| GroupBox | `GroupBox` | 分组框 GroupBox |
-| Root / Theme | `Theme::global_mut` / `init_all` | 快速开始 |
-| Dialog | `Dialog` / `AlertDialog` | 对话框 Dialog |
-| Notification | `Notification` / `Toast` | 通知与吐司 |
-| Popover | `Popover` | 浮层提示 |
-| Resizable | `ResizablePanelGroup` / `SplitPane` | 可调整分栏 Resizable、布局分栏 |
-| Scrollable | `ScrollableElement` / `overflow_y_scroll()` | 滚动容器 Scrollable |
-| Sheet | `BottomSheet` | 底部抽屉 Sheet |
-| Sidebar | `Sidebar` | 导航组件 |
-| StatusBar | `StatusBar` | 导航组件 |
-| Toolbar | `MiniToolbar`（需 `ribbon` feature） | — |
-
-### Advanced Components
-
-| gpui-kit | rgpui 对应 | 交互页 |
-|----------|------------|--------|
-| Diff | `DiffView` / `DiffState`（需 `diff` feature） | 差异 Diff |
-| Calendar | `DatePickerState` | 日期与颜色 |
-| Carousel | `Carousel` / `CarouselState` | 轮播 Carousel |
-| Command | `CommandPalette` | 搜索面板 |
-| Chart | `components::charts` | 图表与二维码 |
-| List / VirtualList | `List` / `VirtualList` | 列表与虚拟列表 |
-| Menu | `PopupMenu` / `DropdownMenu` / `ContextMenu` | 菜单 Menu |
-| DataTable | `DataTable` | 表格 Table |
-| Dock | `DockArea` / `DockAreaState` | 停靠布局 Dock |
-| GridLayout | `grid()` / `grid_cols()`（静态网格） | 网格布局 Grid |
-| Tabs | `TabBar` / `Tabs` | 标签与折叠 |
-| Tree | `Tree` / `TreeState` / `TreeItem` | 树 Tree |
-| Settings | `Theme` / `ConfigStore`（无专用设置页组件） | — |
-
-「—」表示 rgpui 当前没有直接对应实现，或交互原型暂未覆盖。例如 TimeField / Speech /
-Settings 没有对应的独立组件；GridLayout 只提供静态网格原语，可拖拽网格请用 DockArea。这份表和组件速查章节
-（`10-component-picker.md`）用途不同：这里按库对齐，速查章节按「我想做 X」组织。
 
 ## 预导入（prelude）
 

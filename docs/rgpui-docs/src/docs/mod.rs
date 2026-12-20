@@ -184,7 +184,7 @@ pub fn registry() -> Vec<Section> {
             ],
         },
         Section {
-            title: "gpui-kit 对照",
+            title: "更多组件",
             pages: vec![
                 Page {
                     title: "Icon 图标",
