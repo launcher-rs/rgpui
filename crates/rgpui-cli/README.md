@@ -7,7 +7,14 @@
 
 ## 安装
 
-在仓库根目录执行：
+已发布到 crates.io，可直接安装：
+
+```bash
+cargo install rgpui-cli        # 从 crates.io 编译安装到 ~/.cargo/bin
+cargo binstall rgpui-cli       # 有预编译 GitHub Release 资产时直接下载，否则回退源码编译
+```
+
+在仓库内开发时：
 
 ```bash
 cargo install --path crates/rgpui-cli

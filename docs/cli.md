@@ -20,13 +20,24 @@
 
 ### 安装与调用名
 
-在仓库根目录：
+已发布到 crates.io（crate 名 `rgpui-cli`，二进制名 `rgpui`）：
+
+```bash
+cargo install rgpui-cli                 # 从 crates.io 编译安装到 ~/.cargo/bin
+cargo binstall rgpui-cli                # 有预编译 Release 资产时直接下载，否则回退源码编译
+```
+
+在仓库根目录开发时：
 
 ```bash
 cargo install --path crates/rgpui-cli   # 安装到 ~/.cargo/bin
 # 或只构建不安装：
 cargo build -p rgpui-cli                # 产物 target/debug/rgpui(.exe)
 ```
+
+> 预编译二进制随 GitHub Release 的 `v<版本>` tag 发布，资产命名为
+> `rgpui-cli-<target>.tar.gz`（Windows 为 `.zip`），解压后顶层目录为 `rgpui-cli-<target>/`，
+> 内含 `rgpui` 与 `rgpui-linker`；`cargo binstall rgpui-cli` 按此默认约定查找。
 
 安装后直接执行 `rgpui <子命令>`（以及 `rgpui --help`、`rgpui <平台> --help`）。
 
@@ -561,7 +572,7 @@ cargo uninstall rgpui-cli             # 卸载 rgpui 与 rgpui-linker
 
 ## 9. 常见问题
 
-- **`rgpui: command not found`**：确认已 `cargo install --path crates/rgpui-cli`，且 `~/.cargo/bin` 在 PATH；
+- **`rgpui: command not found`**：确认已 `cargo install rgpui-cli`（或仓库内 `cargo install --path crates/rgpui-cli`），且 `~/.cargo/bin` 在 PATH；
   或在仓库内用 `cargo run -p rgpui-cli -- <子命令>`。
 - **`error: no such command: rgpui`（执行 `cargo rgpui` 时）**：见 §0，直接执行 `rgpui`，或自建 `cargo-rgpui` 转发脚本。
 - **`rgpui android install` 报 APK 不存在**：它只安装已有 APK，先执行 `rgpui android build`（或直接 `rgpui android run`）。

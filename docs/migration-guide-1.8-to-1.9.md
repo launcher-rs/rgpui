@@ -54,7 +54,8 @@ rgpui = { version = "1.9.0", default-features = false, features = ["svg"] }
 
 ## 二、工具链（CLI）变更（有破坏）
 
-安装统一 CLI：`cargo install --path crates/rgpui-cli`，二进制名 `rgpui`。完整命令见
+安装统一 CLI：`cargo install rgpui-cli`（或 `cargo binstall rgpui-cli`；仓库内开发用
+`cargo install --path crates/rgpui-cli`），二进制名 `rgpui`。完整命令见
 [`docs/cli.md`](cli.md) 与第 17 章 [`rgpui-book/17-cli-guide.md`](rgpui-book/17-cli-guide.md)。
 
 ### 1. 编辑守卫并入 `rgpui dev`
@@ -174,7 +175,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo test --workspace
 
-# 2. CLI 环境与平台声明
+# 2. CLI 环境与平台声明（首次使用先安装：cargo install rgpui-cli）
 rgpui doctor
 rgpui doctor plugin --strict   # 组件仓库（[package.metadata.rgpui] schema=1）
 

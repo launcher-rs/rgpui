@@ -2,8 +2,13 @@
 name = "rgpui-cli"
 version.workspace = true
 edition.workspace = true
-publish = false
+publish = true
 description = "rgpui 统一开发 CLI：多平台构建/部署 + 热更新"
+license = "Apache-2.0"
+repository = "https://github.com/launcher-rs/rgpui"
+readme = "README.md"
+keywords = ["cli", "gui", "android", "tui", "hot-reload"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

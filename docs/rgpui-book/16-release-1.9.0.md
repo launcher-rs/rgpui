@@ -120,7 +120,7 @@ present 延迟归还、生产者 seam（`SurfaceProducer` / `StaticSurfaceProduc
   `rgpui-tooling --tree` 导出前调用 `Window::force_a11y_active_for_test`，无头下 `a11y` 不再恒为 `null`。
 
 ```bash
-cargo install --path crates/rgpui-cli
+cargo install rgpui-cli                    # 安装 rgpui CLI（或 cargo binstall rgpui-cli）
 rgpui scene --tree    # 无头元素树（含可见文本）
 rgpui scene --snap    # 无头截图
 rgpui dev serve       # 启动补丁服务
