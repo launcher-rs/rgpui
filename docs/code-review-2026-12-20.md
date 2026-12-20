@@ -15,10 +15,21 @@
 | clippy 门禁 | `cargo clippy --workspace --all-targets -- -D warnings` | ✅ 通过（0 错误）；修复后 `cargo clippy -p rgpui-wgpu/-p rgpui-cli --all-targets ... -- -D warnings` 亦通过 |
 | Android 编译 | `cargo check -p rgpui-android -p rgpui-wgpu --target aarch64-linux-android` | ✅ 通过（修复 P2-2 后 0 warning） |
 | CLI 测试 | `cargo test -p rgpui-cli` | ✅ 86 passed / 0 failed（含 4 个新增 doctor 测试） |
+| GitHub CI | PR #104（`feat/1.9.0`） | ✅ 6 个 job 全绿（android-apk / check×3 / wasm / hygiene），见「五、CI 回归修复」 |
 
 初次审查未改动源码；审查用的临时 `target/android-audit`、`target/linux-audit`、`target/android-p2-check` 已清理。
 
-> **修复记录（2026-12-20）**：P1-1、P1-2、P2-1、P2-2、P2-3 已修复并验证，详见各条目的「修复」段落。改动 10 个文件（含 `Cargo.lock`、`plugin-platform-spec.md`），均未提交。只剩 P2-4（提交信息，需强推权衡）与 P3-1（长期项）。
+> **修复记录（2026-12-20）**：P1-1、P1-2、P2-1、P2-2、P2-3 已修复并验证，详见各条目的「修复」段落；这批已提交（`109dbac1`）并推送。之后又修复了 CI 回归（`bfc27a20`，见第五节）并推送。只剩 P2-4（提交信息，需强推权衡）与 P3-1（长期项）。
+
+## 五、CI 回归修复（2026-12-20）
+
+推送审查修复后，GitHub CI 的三平台 `check` job 全部失败在同一步：`cargo check -p showcase --all-features`，报 `unresolved import rgpui_platform::application`。
+
+- **根因**：这是 TUI feature 拆分的遗留。workspace 根把 `rgpui-platform` 设为 `default-features = false`，而 `application()` / `current_platform()` 被 `#[cfg(any(feature = "desktop", ...))]` 门控。showcase 与 webview_example 用 `rgpui-platform.workspace = true` 却没声明 `desktop`；平时 `--workspace` 全量构建靠 rgpui-3d 引入的 `desktop` feature 合并才通过，CI 单独 `-p` 编译时该 feature 缺席，`application()` 被 cfg 掉。
+- **修复**：`examples/showcase/Cargo.toml` 与 `examples/webview/Cargo.toml` 显式声明 `rgpui-platform = { workspace = true, features = ["desktop"] }`。
+- **验证**：本地 `cargo check -p showcase --all-features`、`cargo clippy -p webview_example --features webview -- -D warnings` 均通过；推送后 PR #104 的 6 个 job 全部通过（19m26s）。
+
+> 另：`rgpui-video` 的 CI 从启用起（12-16）就全部失败在 checkout 阶段——`launcher-rs/ruzora` 是私有仓库，默认 `GITHUB_TOKEN` 无权跨仓库 checkout，仓库未配置任何 Actions secrets。此项经确认暂不处理；解决需配置有 repo 权限的 PAT secret 或 GitHub App token。
 
 ---
 
