@@ -14,6 +14,7 @@
   `window-close-first-click.md`（Windows 自绘标题栏关闭按钮首次点击无响应：根因、修复与再排查手册）、
   `editor-input-guide.md`（`Input` 与 `EditorInput` 使用指南：各自适用场景、区别与选用；教程版见 `rgpui-book/18-editor-input.md`）、
   `migration-guide-from-rgpui-component.md`（旧 `rgpui-component` / `rgpui-tokio` / `rgpui-ui` 用户迁移指南）、
+  `migration-guide-1.8-to-1.9.md`（1.8→1.9 迁移指南：feature 拆分、CLI/热更新收敛、Android 宿主升级）、
   `migration-guide-1.2-to-1.3.md`（1.2→1.3 迁移指南，回调签名统一为主）、
   `mobile/`（移动端开发：Android 接入、iOS 接线、Android 专项 CLI 指南与开发计划；
   跨版本持续演进，不随单一版本归档）。

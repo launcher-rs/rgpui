@@ -146,6 +146,7 @@ cargo run -p showcase --bin <名称>   # 运行核心示例（见 examples/READM
 - [交互组件文档](docs/rgpui-docs/)：用 rgpui 自身渲染的在线画廊，支持桌面与 WASM，可点击预览并复制代码
 - [组件速查](docs/rgpui-book/10-component-picker.md)：按意图找组件
 - [1.9.0 新能力指南](docs/1.9.0-new-features.md)：默认状态、用法、演示与验收索引
+- [1.8 → 1.9 迁移指南](docs/migration-guide-1.8-to-1.9.md)：feature 拆分、CLI/热更新收敛与 Android 宿主升级
 - [MCP 与控制通道](docs/mcp.md)：好处、代价、启停方式、命令暴露级别与安全清单
 - [rgpui CLI 使用指南](docs/cli.md)：安装、全部子命令、多平台构建、配置、热更新/无头入口、代价风险与卸载
 - [终端渲染后端 rgpui-tui](docs/tui-backend.md)：六种输出模式、接入方式、环境变量与已知限制
