@@ -111,3 +111,45 @@ fn print_check(check: &Check) {
         println!("     {} {}", style("→").yellow(), style(fix).dim());
     }
 }
+
+/// 校验组件平台声明（`rgpui doctor plugin [PATH]`）。
+///
+/// 与平台环境检查共用 Check 渲染，但不因失败而让命令退出码非零——校验器是
+/// 诊断工具，是否作为 CI 门禁由调用方决定（规范 §9）。
+pub fn doctor_plugin(root: &std::path::Path) -> Result<()> {
+    let name = root
+        .canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .display()
+        .to_string();
+    println!(
+        "{}",
+        style(format!("校验组件平台声明: {name}\n")).bold().cyan()
+    );
+    let (package, checks) = crate::doctor_spec::checks(root)?;
+    println!("{}", style(format!("组件: {package}")).dim());
+    let failed = checks.iter().filter(|c| !c.ok).count();
+    for check in &checks {
+        print_check(check);
+    }
+    println!();
+    if failed == 0 {
+        println!(
+            "{}",
+            style(format!("平台声明自洽（{} 项通过）。", checks.len()))
+                .bold()
+                .green()
+        );
+    } else {
+        println!(
+            "{}",
+            style(format!(
+                "{failed}/{} 项未通过：声明不可信，调用方按未声明处理。",
+                checks.len()
+            ))
+            .bold()
+            .red()
+        );
+    }
+    Ok(())
+}

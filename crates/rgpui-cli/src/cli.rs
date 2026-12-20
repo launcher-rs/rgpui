@@ -17,11 +17,22 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
               · 无头自检：scene（转发到应用的场景工具，出 PNG / 元素树 / 时间线）",
         )
         .subcommand(
-            Command::new("doctor").about("检查所有平台的环境").arg(
-                Arg::new("platform")
-                    .value_name("PLATFORM")
-                    .help("只检查指定平台（默认全部）"),
-            ),
+            Command::new("doctor")
+                .about("检查所有平台的环境")
+                .arg(
+                    Arg::new("platform")
+                        .value_name("PLATFORM")
+                        .help("只检查指定平台（默认全部）"),
+                )
+                .subcommand(
+                    Command::new("plugin")
+                        .about("校验第三方组件的平台声明是否自洽（元数据/文档/README/CI/cfg）")
+                        .arg(
+                            Arg::new("path")
+                                .value_name("PATH")
+                                .help("组件 crate 根目录（默认当前目录）"),
+                        ),
+                ),
         )
         .subcommand(
             Command::new("new")
@@ -247,10 +258,19 @@ fn opts_from(matches: &ArgMatches) -> BuildOpts {
 /// 分发解析后的命令。
 pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow::Result<()> {
     match matches.subcommand() {
-        Some(("doctor", m)) => {
-            let only = m.get_one::<String>("platform").map(String::as_str);
-            crate::render::doctor_all(platforms, only)
-        }
+        Some(("doctor", m)) => match m.subcommand() {
+            Some(("plugin", pm)) => {
+                let path = pm
+                    .get_one::<String>("path")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                crate::render::doctor_plugin(&path)
+            }
+            _ => {
+                let only = m.get_one::<String>("platform").map(String::as_str);
+                crate::render::doctor_all(platforms, only)
+            }
+        },
         Some(("new", m)) => {
             let name = m.get_one::<String>("name").expect("required");
             let (mut cfg, _) = crate::config::load(std::path::Path::new("."))?;

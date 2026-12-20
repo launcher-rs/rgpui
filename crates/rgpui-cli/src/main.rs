@@ -10,6 +10,7 @@ mod cli;
 mod config;
 mod dev;
 mod doctor;
+mod doctor_spec;
 mod install;
 mod keystore;
 mod new;
