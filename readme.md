@@ -5,7 +5,7 @@
 [![Docs.rs](https://docs.rs/rgpui/badge.svg)](https://docs.rs/rgpui)
 [![License](https://img.shields.io/crates/l/rgpui)](https://github.com/launcher-rs/rgpui/blob/main/LICENSE)
 
-rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、Linux（X11/Wayland）、Web/WASM 与 Android 移动端，并提供不依赖 GPU 的终端渲染后端 `rgpui-tui`。macOS 平台代码保留在仓库中，但项目暂无 macOS 设备，未做真机验证，暂不承诺 macOS 支持。
+rgpui 是一个 GPU 加速跨平台 UI 框架，支持 Windows、Linux（X11/Wayland）、Web/WASM 与 Android 移动端，并提供不依赖 GPU 的终端渲染后端 `rgpui-tui`。macOS 平台代码保留在仓库中，但项目暂无 macOS 设备，未做真机验证，暂不承诺 macOS 支持。
 
 ## 功能特性
 
