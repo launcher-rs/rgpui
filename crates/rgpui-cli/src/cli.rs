@@ -31,6 +31,12 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
                             Arg::new("path")
                                 .value_name("PATH")
                                 .help("组件 crate 根目录（默认当前目录）"),
+                        )
+                        .arg(
+                            Arg::new("strict")
+                                .long("strict")
+                                .help("有任一项未通过时返回非零退出码（CI 门禁用法；默认仅诊断，退出码恒为 0）")
+                                .action(ArgAction::SetTrue),
                         ),
                 ),
         )
@@ -264,7 +270,8 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
                     .get_one::<String>("path")
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(|| std::path::PathBuf::from("."));
-                crate::render::doctor_plugin(&path)
+                let strict = pm.get_flag("strict");
+                crate::render::doctor_plugin(&path, strict)
             }
             _ => {
                 let only = m.get_one::<String>("platform").map(String::as_str);
@@ -338,7 +345,7 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
 
 #[cfg(test)]
 mod tests {
-    use super::{build_command, opts_from};
+    use super::{build, build_command, opts_from};
 
     /// 锁住 `--features` 到 BuildOpts 的透传：热更新 APK 依赖它把
     /// `hot-reload` 传给 cargo（CLI 之前不支持，导致无法构建可热补丁的包）。
@@ -379,5 +386,40 @@ mod tests {
         let matches = cmd.try_get_matches_from(["build"]).expect("无参数也可解析");
         let opts = opts_from(&matches);
         assert_eq!(opts.features, None);
+    }
+
+    /// 锁住 `doctor plugin --strict`：CI 门禁依赖这个 flag 让校验失败转成非零退出码。
+    #[test]
+    fn doctor_plugin_parses_strict_flag() {
+        let cmd = build(&[]);
+        let matches = cmd
+            .try_get_matches_from(["rgpui", "doctor", "plugin", "--strict", "some/path"])
+            .expect("--strict 是合法参数");
+        let Some(("doctor", doctor_m)) = matches.subcommand() else {
+            panic!("应有 doctor 子命令");
+        };
+        let Some(("plugin", pm)) = doctor_m.subcommand() else {
+            panic!("应有 plugin 子命令");
+        };
+        assert!(pm.get_flag("strict"));
+        assert_eq!(
+            pm.get_one::<String>("path").map(String::as_str),
+            Some("some/path")
+        );
+    }
+
+    #[test]
+    fn doctor_plugin_strict_defaults_to_false() {
+        let cmd = build(&[]);
+        let matches = cmd
+            .try_get_matches_from(["rgpui", "doctor", "plugin"])
+            .expect("无参数也可解析");
+        let Some(("doctor", doctor_m)) = matches.subcommand() else {
+            panic!("应有 doctor 子命令");
+        };
+        let Some(("plugin", pm)) = doctor_m.subcommand() else {
+            panic!("应有 plugin 子命令");
+        };
+        assert!(!pm.get_flag("strict"));
     }
 }

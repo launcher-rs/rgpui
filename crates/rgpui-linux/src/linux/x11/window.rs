@@ -2410,7 +2410,14 @@ impl PlatformWindow for X11Window {
         &self,
         callback: &mut dyn FnMut(&mut dyn std::any::Any),
     ) -> anyhow::Result<()> {
-        let inner = self.0.state.borrow();
+        // 绘制阶段窗口状态可能已被 borrow_mut（例如回调里再次触发借出），用
+        // try_borrow 把「设备忙」转成可恢复错误，而不是 panic——对齐 Windows
+        // 的 try_borrow 与 Android 的 try_lock 契约。
+        let inner = self
+            .0
+            .state
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("X11 渲染设备当前忙（窗口状态被占用）"))?;
         let mut handle = inner.renderer.borrowed_render_device()?;
         callback(&mut handle as &mut dyn std::any::Any);
         Ok(())

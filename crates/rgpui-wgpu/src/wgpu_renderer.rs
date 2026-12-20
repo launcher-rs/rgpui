@@ -2752,7 +2752,14 @@ impl RenderingParameters {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+// 本模块只测 S2/S3（Linux/Android wgpu 同设备快路径）。其他平台（如 Windows 走
+// D3D12 shared texture）的 `draw_surfaces` 会跳过 WgpuTexture，测试必然得到全透明
+// 而误报失败，因此整个模块按快路径平台门控。
+#[cfg(all(
+    test,
+    not(target_family = "wasm"),
+    any(target_os = "linux", target_os = "android")
+))]
 mod tests {
     use super::*;
     use rgpui::{
@@ -2760,7 +2767,7 @@ mod tests {
         WgpuTextureFrame, point, size,
     };
 
-    /// S2/S3（Linux wgpu 同设备快路径）：同设备 RGBA 纹理经 PaintSurface 采样后应原样出现在画面里。
+    /// S2/S3（Linux/Android wgpu 同设备快路径）：同设备 RGBA 纹理经 PaintSurface 采样后应原样出现在画面里。
     ///
     /// 若渲染器仍走旧的“Surfaces 全部跳过”分支，读回会是全透明/背景色而不是红色，本测试会失败。
     #[test]

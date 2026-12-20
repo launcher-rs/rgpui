@@ -146,6 +146,18 @@ fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// 去掉 YAML 整行注释后再做 CI 证据匹配。
+///
+/// 注释里的 target triple（如 `# cargo check --target aarch64-linux-android`）不是
+/// 真正的编译门禁，直接全文 `contains` 会让它骗过校验器造成假阳性。只过滤整行
+/// 注释（行首空白后为 `#`），保留行内注释前的真实配置。
+fn strip_yaml_comments(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// 某平台在 CI 里可接受的证据串（target triple 或 runner 标签）。
 ///
 /// 只认硬证据：target triple 片段或 CI runner 标签。**不要用裸平台名**——
@@ -338,7 +350,7 @@ pub fn checks(root: &Path) -> Result<(String, Vec<Check>)> {
     collect_files(&workflows, "yaml", &mut ci_files);
     for p in &ci_files {
         if let Ok(t) = std::fs::read_to_string(p) {
-            ci_text.push_str(&t);
+            ci_text.push_str(&strip_yaml_comments(&t));
             ci_text.push('\n');
         }
     }
@@ -417,5 +429,43 @@ mod tests {
             assert!(!cfg_hint(id).is_empty(), "缺少 {id} 的 cfg 提示");
             assert!(!ci_hints(id).is_empty(), "缺少 {id} 的 CI 提示");
         }
+    }
+
+    /// 注释里的 target triple 不算 CI 背书——真实踩过的假阳性：
+    /// ci.yml 注释有一行 `# cargo check --target aarch64-linux-android`，
+    /// 就算删掉真正的 job 校验器仍判 Android 通过。
+    #[test]
+    fn strip_yaml_comments_drops_commented_triples() {
+        let yaml = "jobs:\n\
+                    # cargo check --target aarch64-linux-android\n\
+                    build:\n\
+                      targets: [x86_64-pc-windows-msvc]\n";
+        let stripped = strip_yaml_comments(yaml);
+        assert!(
+            !stripped.contains("aarch64-linux-android"),
+            "注释里的 triple 应被过滤"
+        );
+        assert!(
+            stripped.contains("x86_64-pc-windows-msvc"),
+            "真实配置应保留"
+        );
+        assert!(
+            ci_hints("android").iter().any(|h| yaml.contains(h)),
+            "原文确实含假阳性证据"
+        );
+        assert!(
+            !ci_hints("android").iter().any(|h| stripped.contains(h)),
+            "过滤后不应再匹配到任何 Android 证据"
+        );
+    }
+
+    #[test]
+    fn strip_yaml_comments_keeps_inline_trailing_comment() {
+        let yaml = "  targets: [aarch64-linux-android] # 这是真配置\n";
+        let stripped = strip_yaml_comments(yaml);
+        assert!(
+            stripped.contains("aarch64-linux-android"),
+            "行内注释前的真实配置须保留"
+        );
     }
 }

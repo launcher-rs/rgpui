@@ -423,6 +423,9 @@ mod tests {
     }
 
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        // 与生产路径共用全局串行锁：并发 request_adapter 在无独显/软件适配器环境
+        // 会互相竞争挂起；拿到设备后立刻释放，不覆盖后续 atlas 测试逻辑。
+        let _gpu_init_guard = crate::gpu_init_guard();
         block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: test_backends(),

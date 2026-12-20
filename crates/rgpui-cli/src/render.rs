@@ -112,11 +112,11 @@ fn print_check(check: &Check) {
     }
 }
 
-/// 校验组件平台声明（`rgpui doctor plugin [PATH]`）。
+/// 校验组件平台声明（`rgpui doctor plugin [PATH] [--strict]`）。
 ///
-/// 与平台环境检查共用 Check 渲染，但不因失败而让命令退出码非零——校验器是
-/// 诊断工具，是否作为 CI 门禁由调用方决定（规范 §9）。
-pub fn doctor_plugin(root: &std::path::Path) -> Result<()> {
+/// 与平台环境检查共用 Check 渲染。默认仅诊断、退出码恒为 0；`--strict` 下有任一
+/// 项未通过即返回 Err（由 `main` 转成非零退出码），供 CI 当门禁使用（规范 §9）。
+pub fn doctor_plugin(root: &std::path::Path, strict: bool) -> Result<()> {
     let name = root
         .canonicalize()
         .unwrap_or_else(|_| root.to_path_buf())
@@ -149,6 +149,12 @@ pub fn doctor_plugin(root: &std::path::Path) -> Result<()> {
             ))
             .bold()
             .red()
+        );
+    }
+    if strict && failed > 0 {
+        anyhow::bail!(
+            "strict 模式：{failed}/{} 项平台声明校验未通过",
+            checks.len()
         );
     }
     Ok(())

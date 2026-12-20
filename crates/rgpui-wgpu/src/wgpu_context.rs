@@ -4,7 +4,30 @@ use anyhow::Context as _;
 use rgpui::ResultExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::{Mutex, MutexGuard};
 use wgpu::TextureFormat;
+
+/// 串行化 GPU 适配器/设备的初始化。
+///
+/// `wgpu::Instance::request_adapter` 与 `Adapter::request_device` 在无独显、仅有
+/// 软件适配器（lavapipe/WARP）的环境下并发调用会互相竞争，表现为多个离屏渲染
+/// 测试同时卡死（`has been running for over 60 seconds`）。上下文创建是一次性
+/// 操作，串行化没有实际吞吐损失；`cargo test --workspace` 默认多线程并发跑测试，
+/// 必须在源头把这段初始化临界区保护起来。
+///
+/// 锁中毒（持有线程 panic）时直接取回内部 `()` 继续——这里只用于串行，不保护数据。
+#[cfg(not(target_family = "wasm"))]
+static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// 获取 GPU 初始化串行锁；覆盖生产路径与测试辅助里所有 `request_adapter` 调用。
+/// 持有期间完成 adapter/device 请求后立即释放，不覆盖后续渲染器装配。
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn gpu_init_guard() -> MutexGuard<'static, ()> {
+    GPU_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// wgpu GPU 上下文，包含设备、队列和适配器等信息
 pub struct WgpuContext {
@@ -262,6 +285,10 @@ impl WgpuContext {
 
         // 通过实际测试表面配置来选择适配器。
         // 这是在混合 GPU 系统上确定兼容性的唯一可靠方法。
+        //
+        // 串行化 request_adapter/request_device：无独显/软件适配器环境下并发初始化
+        // 会互相竞争导致挂起。锁在拿到设备后立刻释放，不覆盖后续渲染器装配。
+        let _gpu_init_guard = gpu_init_guard();
         let (adapter, device, queue, dual_source_blending, color_texture_format) =
             rgpui::block_on(Self::select_adapter_and_device(
                 &instance,
@@ -271,6 +298,7 @@ impl WgpuContext {
                 reject_software,
                 selection,
             ))?;
+        drop(_gpu_init_guard);
         let device_id = adapter_device_id(&adapter.get_info());
 
         let device_lost = Arc::new(AtomicBool::new(false));

@@ -36,7 +36,8 @@ windows = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
-android_logger = "0.15"
+# 日志后端由宿主 App 初始化（CLI 模板/examples 用 android_logger::init_once），
+# 本 crate 只用 log:: 宏，不直接依赖 android_logger。
 jni = "0.22"
 libc.workspace = true
 ndk = { version = "0.9", features = ["nativewindow"] }

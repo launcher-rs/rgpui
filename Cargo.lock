@@ -6962,7 +6962,6 @@ dependencies = [
  "accesskit",
  "accesskit_android",
  "android-activity",
- "android_logger",
  "anyhow",
  "futures",
  "jni 0.22.4",
