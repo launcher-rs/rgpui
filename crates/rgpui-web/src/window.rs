@@ -83,7 +83,7 @@ pub struct WebWindow {
     display: Rc<dyn PlatformDisplay>,
     _raf_closure: Closure<dyn FnMut()>,
     _resize_observer: Option<web_sys::ResizeObserver>,
-    _resize_observer_closure: Closure<dyn FnMut(js_sys::Array)>,
+    _resize_observer_closure: Closure<dyn Fn(js_sys::Array)>,
     _event_listeners: WebEventListeners,
 }
 
@@ -237,10 +237,24 @@ impl WebWindow {
         })
     }
 
-    fn create_resize_observer_closure(
-        inner: Rc<WebWindowInner>,
-    ) -> Closure<dyn FnMut(js_sys::Array)> {
+    fn create_resize_observer_closure(inner: Rc<WebWindowInner>) -> Closure<dyn Fn(js_sys::Array)> {
         Closure::new(move |entries: js_sys::Array| {
+            // ResizeObserver 回调可能因 observe/unobserve 同步重入，跳过重入帧避免闭包重借 panic。
+            #[cfg(target_family = "wasm")]
+            {
+                if RESIZE_OBSERVER_IN_PROGRESS.with(|f| f.replace(true)) {
+                    return;
+                }
+            }
+            // 用 Drop 守卫保证提前 return 或 panic 时也能复位重入标记。
+            struct ResetOnDrop;
+            impl Drop for ResetOnDrop {
+                fn drop(&mut self) {
+                    #[cfg(target_family = "wasm")]
+                    RESIZE_OBSERVER_IN_PROGRESS.with(|f| f.set(false));
+                }
+            }
+            let _reset = ResetOnDrop;
             let entry: web_sys::ResizeObserverEntry = match entries.get(0).dyn_into().ok() {
                 Some(entry) => entry,
                 None => return,
@@ -348,6 +362,7 @@ impl WebWindow {
 #[cfg(target_family = "wasm")]
 thread_local! {
     static RAF_IN_PROGRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RESIZE_OBSERVER_IN_PROGRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl WebWindowInner {
@@ -427,7 +442,7 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         let observer = observer.clone();
 
-        let closure = Closure::<dyn FnMut(JsValue)>::new(move |_event: JsValue| {
+        let closure = Closure::<dyn Fn(JsValue)>::new(move |_event: JsValue| {
             this.notify_scale.set(true);
             this.observe_canvas(&observer);
             this.watch_dpr_changes(&observer);
@@ -442,13 +457,11 @@ impl WebWindowInner {
         });
     }
 
-    pub(crate) fn register_visibility_change(
-        self: &Rc<Self>,
-    ) -> Option<Closure<dyn FnMut(JsValue)>> {
+    pub(crate) fn register_visibility_change(self: &Rc<Self>) -> Option<Closure<dyn Fn(JsValue)>> {
         let document = self.browser_window.document()?;
         let this = Rc::clone(self);
 
-        let closure = Closure::<dyn FnMut(JsValue)>::new(move |_event: JsValue| {
+        let closure = Closure::<dyn Fn(JsValue)>::new(move |_event: JsValue| {
             let is_visible = this
                 .browser_window
                 .document()
@@ -490,16 +503,14 @@ impl WebWindowInner {
         Some(result)
     }
 
-    pub(crate) fn register_appearance_change(
-        self: &Rc<Self>,
-    ) -> Option<Closure<dyn FnMut(JsValue)>> {
+    pub(crate) fn register_appearance_change(self: &Rc<Self>) -> Option<Closure<dyn Fn(JsValue)>> {
         let mql = self
             .browser_window
             .match_media("(prefers-color-scheme: dark)")
             .ok()??;
 
         let this = Rc::clone(self);
-        let closure = Closure::<dyn FnMut(JsValue)>::new(move |_event: JsValue| {
+        let closure = Closure::<dyn Fn(JsValue)>::new(move |_event: JsValue| {
             // 取出回调后释放借用再调用，避免 rgpui 回调内部再次借用 this.callbacks 时重借。
             let callback = this.callbacks.borrow_mut().appearance_changed.take();
             if let Some(mut callback) = callback {
@@ -532,7 +543,7 @@ fn current_appearance(browser_window: &web_sys::Window) -> WindowAppearance {
 
 struct MqlHandle {
     mql: web_sys::MediaQueryList,
-    _closure: Closure<dyn FnMut(JsValue)>,
+    _closure: Closure<dyn Fn(JsValue)>,
 }
 
 impl Drop for MqlHandle {

@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rgpui::{
@@ -14,7 +15,7 @@ use crate::window::WebWindowInner;
 /// Web 平台事件监听器集合，持有所有注册的 DOM 事件回调
 pub struct WebEventListeners {
     /// 持有 Closure 对象的所有权，防止 JS 侧 drop 后触发 "closure invoked after being dropped" panic
-    closures: Vec<Closure<dyn FnMut(JsValue)>>,
+    closures: Vec<Closure<dyn Fn(JsValue)>>,
 }
 
 impl Drop for WebEventListeners {
@@ -22,6 +23,21 @@ impl Drop for WebEventListeners {
         // 释放前显式清空，确保回调对象在 JS 侧仍存活时被有序回收。
         self.closures.clear();
     }
+}
+
+/// 包装 DOM 事件处理器，避免同一闭包重入时 wasm-bindgen 直接 panic。
+///
+/// wasm-bindgen 生成的 `FnMut` 闭包在回调栈内被同步再次触发时会直接 panic
+/// （closure invoked recursively）。这里统一改成 `Fn` 闭包 + `RefCell`，
+/// 重入时 `try_borrow_mut` 失败即跳过本次事件，由后续事件正常处理。
+fn guarded_event_closure(handler: impl FnMut(JsValue) + 'static) -> Closure<dyn Fn(JsValue)> {
+    let handler = Rc::new(RefCell::new(handler));
+    Closure::<dyn Fn(JsValue)>::new(move |event: JsValue| {
+        let Ok(mut handler) = handler.try_borrow_mut() else {
+            return;
+        };
+        (&mut *handler)(event);
+    })
 }
 
 /// 鼠标点击状态跟踪器，用于计算双击等多击事件
@@ -97,8 +113,8 @@ impl WebWindowInner {
         self: &Rc<Self>,
         event_name: &str,
         handler: impl FnMut(JsValue) + 'static,
-    ) -> Closure<dyn FnMut(JsValue)> {
-        let closure = Closure::<dyn FnMut(JsValue)>::new(handler);
+    ) -> Closure<dyn Fn(JsValue)> {
+        let closure = guarded_event_closure(handler);
         self.canvas
             .add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref())
             .ok();
@@ -109,8 +125,8 @@ impl WebWindowInner {
         self: &Rc<Self>,
         event_name: &str,
         handler: impl FnMut(JsValue) + 'static,
-    ) -> Closure<dyn FnMut(JsValue)> {
-        let closure = Closure::<dyn FnMut(JsValue)>::new(handler);
+    ) -> Closure<dyn Fn(JsValue)> {
+        let closure = guarded_event_closure(handler);
         self.input_element
             .add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref())
             .ok();
@@ -124,8 +140,8 @@ impl WebWindowInner {
         self: &Rc<Self>,
         event_name: &str,
         handler: impl FnMut(JsValue) + 'static,
-    ) -> Closure<dyn FnMut(JsValue)> {
-        let closure = Closure::<dyn FnMut(JsValue)>::new(handler);
+    ) -> Closure<dyn Fn(JsValue)> {
+        let closure = guarded_event_closure(handler);
         if let Some(window) = web_sys::window() {
             window
                 .add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref())
@@ -140,8 +156,8 @@ impl WebWindowInner {
         self: &Rc<Self>,
         event_name: &str,
         handler: impl FnMut(JsValue) + 'static,
-    ) -> Closure<dyn FnMut(JsValue)> {
-        let closure = Closure::<dyn FnMut(JsValue)>::new(handler);
+    ) -> Closure<dyn Fn(JsValue)> {
+        let closure = guarded_event_closure(handler);
         let canvas_js: &JsValue = self.canvas.as_ref();
         let callback_js: &JsValue = closure.as_ref();
         let options = js_sys::Object::new();
@@ -552,7 +568,7 @@ impl WebWindowInner {
         }
     }
 
-    fn register_pointer_down(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_pointer_down(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen("pointerdown", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
@@ -586,7 +602,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_pointer_up(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_pointer_up(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen("pointerup", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
@@ -614,7 +630,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_pointer_move(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_pointer_move(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen("pointermove", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
@@ -638,7 +654,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_pointer_leave(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_pointer_leave(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen("pointerleave", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
@@ -661,7 +677,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_wheel(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_wheel(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen_non_passive("wheel", move |event: JsValue| {
             let event: web_sys::WheelEvent = event.unchecked_into();
@@ -695,13 +711,19 @@ impl WebWindowInner {
         })
     }
 
-    fn register_context_menu(self: &Rc<Self>) -> Vec<Closure<dyn FnMut(JsValue)>> {
-        // 使用捕获阶段监听 contextmenu，在浏览器处理右键菜单之前拦截
+    fn register_context_menu(self: &Rc<Self>) -> Vec<Closure<dyn Fn(JsValue)>> {
+        // 使用捕获阶段监听 contextmenu，在浏览器处理右键菜单之前拦截。
+        // 用 Cell 守卫跳过同步重入，避免 wasm-bindgen 闭包重入 panic。
         let this = Rc::clone(self);
-        let closure = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+        let guard = Rc::new(Cell::new(false));
+        let closure = Closure::<dyn Fn(JsValue)>::new(move |event: JsValue| {
+            if guard.replace(true) {
+                return;
+            }
             let event: web_sys::Event = event.unchecked_into();
             event.prevent_default();
             event.stop_propagation();
+            guard.set(false);
         });
         let canvas_js: &JsValue = this.canvas.as_ref();
         let callback_js: &JsValue = closure.as_ref();
@@ -720,7 +742,11 @@ impl WebWindowInner {
         // 后续 contextmenu 事件会触发已释放的 wasm-bindgen 闭包（"closure invoked
         // recursively or after being dropped"），导致事件循环中断。
         if let Some(document) = this.browser_window.document() {
-            let doc_closure = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+            let guard = Rc::new(Cell::new(false));
+            let doc_closure = Closure::<dyn Fn(JsValue)>::new(move |event: JsValue| {
+                if guard.replace(true) {
+                    return;
+                }
                 let event: web_sys::Event = event.unchecked_into();
                 // 若右键目标在 DOM 覆盖层（data-gpui-dom-layer）内，不阻止默认行为，
                 // 让浏览器显示原生右键菜单，使文本选择后能右键复制。
@@ -735,6 +761,7 @@ impl WebWindowInner {
                 if !in_dom_layer {
                     event.prevent_default();
                 }
+                guard.set(false);
             });
             let doc_js: &JsValue = document.as_ref();
             let doc_callback_js: &JsValue = doc_closure.as_ref();
@@ -752,7 +779,7 @@ impl WebWindowInner {
         vec![closure]
     }
 
-    fn register_dragover(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_dragover(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen("dragover", move |event: JsValue| {
             let event: web_sys::DragEvent = event.unchecked_into();
@@ -770,7 +797,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_drop(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_drop(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen("drop", move |event: JsValue| {
             let event: web_sys::DragEvent = event.unchecked_into();
@@ -795,14 +822,14 @@ impl WebWindowInner {
         })
     }
 
-    fn register_dragleave(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_dragleave(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen("dragleave", move |_event: JsValue| {
             this.dispatch_input(PlatformInput::FileDrop(FileDropEvent::Exited));
         })
     }
 
-    fn register_key_down(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_key_down(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen_window("keydown", move |event: JsValue| {
             let event: web_sys::KeyboardEvent = event.unchecked_into();
@@ -886,7 +913,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_key_up(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_key_up(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen_window("keyup", move |event: JsValue| {
             let event: web_sys::KeyboardEvent = event.unchecked_into();
@@ -936,7 +963,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_composition_start(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_composition_start(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen_input("compositionstart", move |_event: JsValue| {
             this.is_composing.set(true);
@@ -944,7 +971,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_composition_update(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_composition_update(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen_input("compositionupdate", move |event: JsValue| {
             let event: web_sys::CompositionEvent = event.unchecked_into();
@@ -957,7 +984,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_composition_end(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_composition_end(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen_input("compositionend", move |event: JsValue| {
             let event: web_sys::CompositionEvent = event.unchecked_into();
@@ -976,7 +1003,7 @@ impl WebWindowInner {
     /// Web 平台的 `cx.read_from_clipboard` 尚未实现（恒返回 `None`），原生的 cmd/ctrl-v
     /// 走 `Paste` 动作读取剪贴板会落空，因此这里直接从 `ClipboardEvent` 取出文本并
     /// 写入当前聚焦的编辑器，使纯 DOM 模式也能粘贴。
-    fn register_paste(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_paste(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen_input("paste", move |event: JsValue| {
             let event: web_sys::ClipboardEvent = event.unchecked_into();
@@ -993,7 +1020,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_focus(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_focus(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen_input("focus", move |_event: JsValue| {
             {
@@ -1009,7 +1036,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_blur(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_blur(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen_input("blur", move |_event: JsValue| {
             {
@@ -1025,7 +1052,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_pointer_enter(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_pointer_enter(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen("pointerenter", move |_event: JsValue| {
             {
@@ -1041,7 +1068,7 @@ impl WebWindowInner {
         })
     }
 
-    fn register_pointer_leave_hover(self: &Rc<Self>) -> Closure<dyn FnMut(JsValue)> {
+    fn register_pointer_leave_hover(self: &Rc<Self>) -> Closure<dyn Fn(JsValue)> {
         let this = Rc::clone(self);
         self.listen("pointerleave", move |_event: JsValue| {
             {
