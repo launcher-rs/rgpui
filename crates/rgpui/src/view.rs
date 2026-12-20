@@ -111,6 +111,15 @@ impl View for AnyView {
     }
 
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // 注意：这里**不能**挂热更新边界。
+        //
+        // 补丁 so 里也有一份 `AnyView::render`，而 `AnyView` 的 `render` 字段是
+        // **主镜像里那个函数指针**。一旦把这一层交给跳板表，执行流就整体进了补丁 so，
+        // so 里再往下走时拿着主镜像的指针一跳，又回到旧代码——「补丁装载成功、
+        // 界面一动不动」正是这么来的。
+        //
+        // 边界下沉到 [`any_view::render`] 里，只包住「用户 render 函数体」这一次调用：
+        // 树构建、实体更新仍然跑在主镜像里，只有被改的那段函数体来自补丁。
         (self.render)(&self, window, cx)
     }
 }
@@ -171,9 +180,226 @@ impl std::fmt::Debug for AnyWeakView {
     }
 }
 
+/// 修复补丁 dylib 里的 `__chkstk` 调用跳板（仅 Windows + 热更新）。
+///
+/// ## 根因
+///
+/// dx/subsecond 生成的增量 dylib 把所有跨镜像调用写成
+/// `movabs rax, <绝对地址>; jmp rax` 跳板。这些跳板的 8 字节立即数
+/// **不在 PE 的 `.reloc` 重定位表里**（实测 708 个跳板，0 个被覆盖），
+/// `apply_patch` 只平移 `JumpTable::map` 里的地址，管不到它们。
+///
+/// 更要命的是这个跳板**先占用 `rax` 再跳转**。而 Windows x64 上栈帧超过 4KB 的
+/// 函数序言是 `push rbp; mov eax, <帧大小>; call __chkstk; sub rsp, rax`——
+/// `__chkstk` 的入参就在 `rax` 里。于是它收到的是一个函数地址（`0x7ff7...`），
+/// 一路探测踩爆栈的 guard page。实测跳板地址完全正确也照样崩：问题不是地址，
+/// 是寄存器被吃掉了。
+///
+/// - 栈帧 > 4KB：序言调用 `__chkstk`，必崩；
+/// - 栈帧 < 4KB：序言只 `sub rsp, imm`，不探测，正常跑。
+///
+/// ## 修复方式
+///
+/// 扫 dylib `.text` 里 `mov eax, <帧大小>; call <thunk>` 形态的栈探测点，把 thunk
+/// 原地改写成**不触碰任何通用寄存器**的内存间接跳转
+/// `ff 25 02 00 00 00`（`jmp qword ptr [rip+2]`），原立即数原样保留在其后作为
+/// 数据槽。必须在 `apply_patch` 之后、下一次 `render` 之前调用。
+///
+/// 返回改写的跳板数；无法修复时返回 0（调用方不应视为致命错误）。
+#[cfg(all(feature = "hot-reload", debug_assertions, target_os = "windows"))]
+pub(crate) fn repair_stack_probe_thunks() -> usize {
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use std::collections::HashMap;
+    use windows::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualProtect,
+        VirtualQuery,
+    };
+
+    unsafe fn query(addr: usize) -> Option<MEMORY_BASIC_INFORMATION> {
+        if addr < 0x10000 {
+            return None;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `VirtualQuery` 接受任意地址查询，不要求地址已映射；`info` 是有效栈变量，
+        // 缓冲区大小与 `MEMORY_BASIC_INFORMATION` 一致；失败时返回 0。
+        let written = unsafe {
+            VirtualQuery(
+                Some(addr as *const c_void),
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        (written != 0).then_some(info)
+    }
+
+    // SAFETY: 仅在热重载已连接、跳转表已由 subsecond 安装后调用；返回值已判空。
+    let Some(table) = (unsafe { subsecond::get_jump_table() }) else {
+        return 0;
+    };
+
+    // 宿主镜像基址：`aslr_reference` 是本进程 `main` 的地址。
+    // SAFETY: `aslr_reference` 是本进程 `main` 的地址，作为查询地址合法（`query` 自身也做下限检查）。
+    let host_base =
+        unsafe { query(table.aslr_reference as usize) }.map(|info| info.AllocationBase as usize);
+
+    // 补丁 dylib 基址：在 map 的「新地址」里投票，取不属于宿主镜像的那个分配基址。
+    let mut votes: HashMap<usize, usize> = HashMap::new();
+    for value in table.map.values() {
+        // SAFETY: 跳转表里的地址来自 devserver 校验过的补丁映射；`query` 对任意地址安全。
+        let Some(info) = (unsafe { query(*value as usize) }) else {
+            continue;
+        };
+        let base = info.AllocationBase as usize;
+        if Some(base) != host_base {
+            *votes.entry(base).or_insert(0) += 1;
+        }
+    }
+    let Some((base, vote_count)) = votes.into_iter().max_by_key(|(_, count)| *count) else {
+        return 0;
+    };
+
+    // PE 解析：定位 `.text` 节。
+    let mut text = (0usize, 0usize);
+    // SAFETY: `base` 来自 `VirtualQuery` 报告的已映射模块分配基址，按 PE 头布局读取
+    // DOS 头、NT 头与节表；读取范围都在该模块已提交的映像内（PE 解析前已确认是模块基址）。
+    unsafe {
+        let dos = base as *const u8;
+        let pe_off = *(dos.add(0x3c) as *const u32) as usize;
+        let pe = dos.add(pe_off);
+        let section_count = *(pe.add(6) as *const u16) as usize;
+        let optional_size = *(pe.add(20) as *const u16) as usize;
+        let section = pe.add(24 + optional_size);
+        for index in 0..section_count {
+            let entry = section.add(index * 40);
+            let name = std::slice::from_raw_parts(entry, 8);
+            if name.starts_with(b".text") {
+                let size = *(entry.add(8) as *const u32) as usize;
+                let rva = *(entry.add(12) as *const u32) as usize;
+                text = (base + rva, size);
+            }
+        }
+    }
+    let (text_start, text_size) = text;
+    if text_size < 16 {
+        eprintln!("[rgpui-hot] 未找到补丁 dylib 的 .text 节");
+        return 0;
+    }
+    // SAFETY: `text_start` / `text_size` 来自 PE 节表，指向已加载模块内 `.text` 节；
+    // `text_size >= 16` 已检查，该区间在调用期间保持映射且不再被改写（仅本函数原地打补丁）。
+    let code = unsafe { std::slice::from_raw_parts(text_start as *const u8, text_size) };
+
+    // 扫 `mov eax,<frame>`（b8 + imm32）+ `call rel32`，且 call 目标是
+    // `48 b8 <imm64> ff e0` 跳板 —— 即 `__chkstk` 调用点。
+    // 按**位置**去重：多个调用点共用同一跳板时只记一次，但不同跳板即使
+    // 立即数相同也必须各改一次。
+    let mut hits: Vec<(usize, u64, u32)> = Vec::new();
+    let mut index = 0usize;
+    while index + 15 <= code.len() {
+        if code[index] == 0xb8 && code[index + 5] == 0xe8 {
+            let frame = u32::from_le_bytes([
+                code[index + 1],
+                code[index + 2],
+                code[index + 3],
+                code[index + 4],
+            ]);
+            let rel = i32::from_le_bytes([
+                code[index + 6],
+                code[index + 7],
+                code[index + 8],
+                code[index + 9],
+            ]) as isize;
+            let slot = index as isize + 10 + rel;
+            // 改写需要 16 字节（6 字节跳转 + 2 字节填充 + 8 字节数据槽），必须完整落在节内。
+            if slot > 0 && (slot as usize) + 16 <= code.len() {
+                let slot = slot as usize;
+                if code[slot] == 0x48
+                    && code[slot + 1] == 0xb8
+                    && code[slot + 10] == 0xff
+                    && code[slot + 11] == 0xe0
+                    && !hits.iter().any(|(existing, _, _)| *existing == slot)
+                {
+                    let imm = u64::from_le_bytes([
+                        code[slot + 2],
+                        code[slot + 3],
+                        code[slot + 4],
+                        code[slot + 5],
+                        code[slot + 6],
+                        code[slot + 7],
+                        code[slot + 8],
+                        code[slot + 9],
+                    ]);
+                    hits.push((slot, imm, frame));
+                }
+            }
+        }
+        index += 1;
+    }
+    if hits.is_empty() {
+        return 0;
+    }
+
+    let mut old_protect = PAGE_PROTECTION_FLAGS(0);
+    // SAFETY: `text_start` / `text_size` 是已映射的 `.text` 节范围，`old_protect` 是有效栈变量；
+    // 调用期间映像保持加载，返回的旧保护属性用于结尾恢复。
+    let writable = unsafe {
+        VirtualProtect(
+            text_start as *const c_void,
+            text_size,
+            PAGE_EXECUTE_READWRITE,
+            &mut old_protect,
+        )
+        .is_ok()
+    };
+    if !writable {
+        eprintln!("[rgpui-hot] 无法改写 dylib .text（VirtualProtect 失败）");
+        return 0;
+    }
+    // 原地把 `movabs rax, <imm64>; jmp rax`（12 字节 + 4 字节对齐填充）改写成：
+    //
+    //   ff 25 02 00 00 00   jmp qword ptr [rip+2]   ; rip = thunk+6，+2 → thunk+8
+    //   00 00               对齐填充
+    //   <imm64>             数据槽（原立即数原样保留）
+    //
+    // 改成内存间接跳转后不触碰任何通用寄存器，`eax` 得以原样传给 `__chkstk`。
+    let mut patched = 0usize;
+    for (slot, imm, _) in &hits {
+        let mut bytes = [0u8; 16];
+        bytes[..6].copy_from_slice(&[0xff, 0x25, 0x02, 0x00, 0x00, 0x00]);
+        bytes[8..].copy_from_slice(&imm.to_le_bytes());
+        // SAFETY: 前面已把 `.text` 设为可读写执行；`slot + 16 <= code.len()` 已检查，
+        // 目标范围落在 `.text` 节内，`bytes` 与目标不重叠。
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                (text_start + slot) as *mut u8,
+                bytes.len(),
+            );
+        }
+        patched += 1;
+    }
+    let mut ignored = PAGE_PROTECTION_FLAGS(0);
+    // SAFETY: `text_start` / `text_size` 仍指向同一已映射节区，`old_protect` 来自前一次成功调用；
+    // 这里恢复原保护属性，返回值可忽略。
+    let _ = unsafe {
+        VirtualProtect(
+            text_start as *const c_void,
+            text_size,
+            old_protect,
+            &mut ignored,
+        )
+    };
+    // x86/x64 的指令缓存与数据缓存一致，改写代码段后不需要额外 flush。
+
+    eprintln!(
+        "[rgpui-hot] 栈探测跳板已改写 {patched} 处（dylib_base={base:#x}，映射条目 {vote_count} 条）"
+    );
+    patched
+}
+
 mod any_view {
-    use super::invariant_result;
-    use crate::{AnyElement, AnyView, App, IntoElement, Render, Window};
+    use super::{call_render, invariant_result};
+    use crate::{AnyElement, AnyView, App, Render, Window};
 
     pub(crate) fn render<V: 'static + Render>(
         view: &AnyView,
@@ -188,7 +414,95 @@ mod any_view {
             .a11y
             .view_type_names
             .insert(view.entity_id(), std::any::type_name::<V>());
-        view.update(cx, |view, cx| view.render(window, cx).into_any_element())
+        view.update(cx, |view, cx| call_render(view, window, cx))
+    }
+}
+
+/// 把「渲染一个有状态实体」收敛成**一个可命名的函数指针签名**，供热更新边界使用。
+///
+/// [`Render::render`] 返回 `impl IntoElement`（RPITIT），返回类型不可命名，因此没法
+/// 直接取成 `fn(..) -> _` 交给 `subsecond::HotFn`。这个中间函数把返回类型固定成
+/// [`AnyElement`]，函数指针就能写出来了。
+///
+/// 关键性质：本函数是**泛型**的，`render_view::<HelloMobile>` 这类实例只在应用
+/// crate（tip crate）里单态化——所以它的地址会出现在 `rgpui dev` 生成的跳板表里，
+/// 补丁 so 里的新副本再直接调 `Render::render`，解析到同一 dylib 内的新函数体。
+#[inline]
+fn render_view<V: Render>(this: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+    Render::render(this, window, cx).into_any_element()
+}
+
+/// 同上，用于无状态组件（[`RenderOnce`]）。
+#[inline]
+fn render_once_view<T: RenderOnce>(this: T, window: &mut Window, cx: &mut App) -> AnyElement {
+    RenderOnce::render(this, window, cx).into_any_element()
+}
+
+/// 框架级热更新边界：把**用户 render 函数体**这一次调用交给 subsecond 跳板表。
+///
+/// 边界必须落在这一层，不能上提到 `AnyView::render` / `ViewElement` 那一层。
+/// 原因：补丁 so 里也有一份框架代码，而 `AnyView` 里存的是主镜像的函数指针——
+/// 一旦整层被重定向，执行流进了 so，so 再拿着主镜像的指针往下跳，就回到旧代码了
+/// （表现为「补丁装载成功、界面一动不动」）。只把叶子函数换掉，树构建与实体更新
+/// 仍然跑在主镜像里，状态和指针都不会串。
+///
+/// 发布构建走 else 分支，直接调用原函数，零额外开销。
+#[cfg(all(feature = "hot-reload", debug_assertions))]
+#[inline]
+fn call_render<V: Render>(this: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+    let render: fn(&mut V, &mut Window, &mut Context<V>) -> AnyElement = render_view::<V>;
+    trace_hot_boundary::<V>(render as usize);
+    subsecond::HotFn::current(render).call((this, window, cx))
+}
+
+#[cfg(not(all(feature = "hot-reload", debug_assertions)))]
+#[inline]
+fn call_render<V: Render>(this: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+    render_view(this, window, cx)
+}
+
+/// 无状态组件版本的热更新边界，语义同 [`call_render`]。
+#[cfg(all(feature = "hot-reload", debug_assertions))]
+#[inline]
+fn call_render_once<T: RenderOnce>(this: T, window: &mut Window, cx: &mut App) -> AnyElement {
+    let render: fn(T, &mut Window, &mut App) -> AnyElement = render_once_view::<T>;
+    trace_hot_boundary::<T>(render as usize);
+    subsecond::HotFn::current(render).call((this, window, cx))
+}
+
+#[cfg(not(all(feature = "hot-reload", debug_assertions)))]
+#[inline]
+fn call_render_once<T: RenderOnce>(this: T, window: &mut Window, cx: &mut App) -> AnyElement {
+    render_once_view(this, window, cx)
+}
+
+/// 热更新边界的一次性诊断：把「边界函数地址 → 跳板表目标地址」打一行到 stderr。
+///
+/// 只在调试构建 + `hot-reload` 下编译，最多打印 [`TRACE_LIMIT`] 行，不会每帧刷屏。
+/// 补丁还没到时跳板表是空的，此时查任何地址都会落空——那不代表边界有问题，
+/// 所以整段逻辑等表装载之后再启用。
+#[cfg(all(feature = "hot-reload", debug_assertions))]
+fn trace_hot_boundary<T>(boundary: usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const TRACE_LIMIT: usize = 8;
+    static TRACED: AtomicUsize = AtomicUsize::new(0);
+    if !crate::hot_reload::jump_table_ready() {
+        return;
+    }
+    if TRACED.fetch_add(1, Ordering::Relaxed) >= TRACE_LIMIT {
+        return;
+    }
+    let name = std::any::type_name::<T>();
+    match crate::hot_reload::jump_target(boundary) {
+        Some(target) if target == boundary => {
+            eprintln!("[rgpui-hot] 边界 {name} 未重定向（{boundary:#x}）：跳板表目标与原文相同")
+        }
+        Some(target) => {
+            eprintln!("[rgpui-hot] 边界 {name} 已重定向：{boundary:#x} → {target:#x}");
+        }
+        None => {
+            eprintln!("[rgpui-hot] 边界 {name} 不在跳板表（{boundary:#x}）：此调用点不会被补丁接管")
+        }
     }
 }
 
@@ -224,7 +538,8 @@ impl<T: RenderOnce> View for T {
 
     #[inline]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        RenderOnce::render(self, window, cx)
+        // 与 `Entity<T>` 同理：无状态组件的 render 函数体也要能被补丁替换。
+        call_render_once(self, window, cx)
     }
 }
 
@@ -236,9 +551,8 @@ impl<T: Render> View for Entity<T> {
 
     #[inline]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.update(cx, |this, cx| {
-            Render::render(this, window, cx).into_any_element()
-        })
+        // 热更新边界在 `call_render` 里（只包住用户的 render 函数体）。
+        self.update(cx, |this, cx| call_render(this, window, cx))
     }
 }
 
@@ -600,6 +914,9 @@ impl<V: View> Element for ViewElement<V> {
                             let paint_start = window.paint_index();
 
                             if let Some(element) = element {
+                                // 重建：旧绘制区间不重放，先把旧图元占据的像素标脏，
+                                // 否则增量重画会在视图缩小/移动处留下残影。
+                                window.note_rebuilt_bounds(element_state.paint_range.clone());
                                 let refreshing = mem::replace(&mut window.refreshing, true);
                                 element.paint(window, cx);
                                 window.refreshing = refreshing;
@@ -623,9 +940,11 @@ impl<V: View> Element for ViewElement<V> {
                     let paint_end = window.paint_index();
                     window.with_element_state::<ViewElementState, _>(
                         invariant(global_id, "view with an id must have a global element id"),
-                        |element_state, _window| {
+                        |element_state, window| {
                             let mut element_state =
                                 invariant(element_state, "view element state must exist");
+                            // 重建：旧图元不重放，先标脏旧区间防止增量重画残留。
+                            window.note_rebuilt_bounds(element_state.paint_range.clone());
                             element_state.paint_range = paint_start..paint_end;
                             element_state.dependencies.merge(paint_reads);
                             (Some(fresh), element_state)
@@ -703,6 +1022,8 @@ mod tests {
         let second = draw(&mut test_app);
         // 静态帧必有复用（窗口创建时可能已绘制过首帧，故不断言绝对值，只看增量）。
         assert!(second.views_reused > first.views_reused);
+        // 复用帧不应比重建帧写入更多新图元：脏区只统计本次新写入的场景图元。
+        assert!(second.damaged_pixels < first.damaged_pixels.max(1));
     }
 
     /// DOM 后端每帧需要完整 prepaint 树，局部重绘时不得复用并漏掉保留子树。

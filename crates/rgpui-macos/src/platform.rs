@@ -44,10 +44,10 @@ use rgpui::util::{
     command::{new_command, new_std_command},
 };
 use rgpui::{
-    Action, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, FocusedWindowInfo,
-    ForegroundExecutor, KeyContext, Keymap, Keystroke, Menu, MenuItem, NetworkStatus, OsInfo,
-    OsMenu, OwnedMenu, PathPromptOptions, PermissionStatus, PermissionType, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    Action, AnyWindowHandle, BackgroundExecutor, BatteryStatus, ClipboardItem, CursorStyle,
+    FocusedWindowInfo, ForegroundExecutor, KeyContext, Keymap, Keystroke, Menu, MenuItem,
+    NetworkStatus, OsInfo, OsMenu, OwnedMenu, PathPromptOptions, PermissionStatus, PermissionType,
+    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
     PlatformWindow, PowerSaveBlocker, PowerSaveBlockerKind, Result, SharedString, SystemMenuType,
     SystemPowerEvent, Task, ThermalState, TrayIconEvent, TrayMenuItem, WindowAppearance,
     WindowButton, WindowButtonLayout, WindowKind, WindowParams, popup::PopupNotSupportedError,
@@ -203,6 +203,14 @@ pub(crate) struct MacPlatformState {
     tray_icon_event_callback: Option<Box<dyn FnMut(TrayIconEvent)>>,
     /// 托盘菜单项回调（菜单项 id）
     tray_menu_action_callback: Option<Box<dyn FnMut(SharedString)>>,
+    /// 热更新补丁装载后的强制重绘目标：`run()` 把平台实例指针存进来，
+    /// `app.run()` 返回后清空。devserver 回调线程只读这个指针并投递主线程任务。
+    ///
+    /// 不能直接把 `self` 指针交给钩子闭包——`MacPlatform::new` 早于 `run()`，
+    /// 而 `MacPlatform` 在 `run()` 之后仍会被应用持有，用裸指针跨越整个生命周期
+    /// 不安全。这里让 `run()` 显式登记，退出时同时撤掉。
+    #[cfg(debug_assertions)]
+    hot_reload_target: Arc<Mutex<Option<usize>>>,
 }
 
 impl MacPlatform {
@@ -228,6 +236,33 @@ impl MacPlatform {
 
         let keyboard_layout = MacKeyboardLayout::new();
         let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
+
+        #[cfg(debug_assertions)]
+        let hot_reload_target = Arc::new(Mutex::new(None));
+
+        // 热更新补丁在 devserver 的回调线程上装载，那里既拿不到 `&mut App`，
+        // 也不能碰 AppKit（`NSWindow` / `orderedWindows` 只允许主线程）。
+        // 钩子只做一件事：把平台指针投给主队列，让主线程去遍历窗口请求重绘。
+        //
+        // 只在调试构建里注册：release 下 `hot_reload::connect` 是空实现，
+        // 钩子永远不会被调用，但闭包、Arc 和投递代码会一起进发布产物。
+        #[cfg(debug_assertions)]
+        {
+            let target = hot_reload_target.clone();
+            rgpui::hot_reload::set_redraw_hook(move || {
+                // `parking_lot::Mutex::lock` 直接返回 guard（不返回 `Result`），
+                // 取出后立刻放开锁，避免与主线程的 `MacPlatformState` 锁交叉。
+                let Some(platform) = *target.lock() else {
+                    // `run()` 还没登记或已经退出：此时没有可刷新的窗口。
+                    return;
+                };
+                unsafe {
+                    DispatchQueue::main()
+                        .exec_async_f(platform as *mut c_void, force_redraw_all_windows);
+                }
+                log::info!("热补丁重绘钩子：已投递强制重绘事件");
+            });
+        }
 
         Self(Mutex::new(MacPlatformState {
             headless,
@@ -256,6 +291,8 @@ impl MacPlatform {
             tray: None,
             tray_icon_event_callback: None,
             tray_menu_action_callback: None,
+            #[cfg(debug_assertions)]
+            hot_reload_target,
         }))
     }
 
@@ -554,6 +591,12 @@ impl Platform for MacPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
+        // headless 也要登记：`CFRunLoopRun` 下主队列同样会被驱动。
+        #[cfg(debug_assertions)]
+        {
+            *self.0.lock().hot_reload_target.lock() = Some(self as *const Self as usize);
+        }
+
         let mut state = self.0.lock();
         if state.headless {
             drop(state);
@@ -579,6 +622,14 @@ impl Platform for MacPlatform {
 
             (*app).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
             (*NSWindow::delegate(app)).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
+        }
+
+        // 事件循环已结束，再投递重绘任务只会拿到失效指针。
+        // 单独作用域：guard 必须在函数返回前释放，不能跨越任何可能重入的调用。
+        #[cfg(debug_assertions)]
+        {
+            let state = self.0.lock();
+            *state.hot_reload_target.lock() = None;
         }
     }
 
@@ -766,6 +817,14 @@ impl Platform for MacPlatform {
         }
     }
 
+    /// 触发振动（桌面端无操作）。
+    fn vibrate(&self, _duration_ms: u64) {}
+
+    /// 读取电池状态（桌面端恒为未知）。
+    fn battery_status(&self) -> BatteryStatus {
+        BatteryStatus::unknown()
+    }
+
     fn register_url_scheme(&self, scheme: &str) -> Task<anyhow::Result<()>> {
         // API 仅在 Monterey 之后可用
         // https://developer.apple.com/documentation/appkit/nsworkspace/3753004-setdefaultapplicationaturl
@@ -822,7 +881,7 @@ impl Platform for MacPlatform {
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<rgpui::PickedPath>>>> {
         let (done_tx, done_rx) = oneshot::channel();
         self.foreground_executor()
             .spawn(async move {
@@ -853,7 +912,8 @@ impl Platform for MacPlatform {
                         };
 
                         if let Some(done_tx) = done_tx.take() {
-                            let _ = done_tx.send(Ok(result));
+                            let _ = done_tx.send(Ok(result
+                                .map(|ps| ps.into_iter().map(rgpui::PickedPath::local).collect())));
                         }
                     });
                     let block = block.copy();
@@ -873,7 +933,7 @@ impl Platform for MacPlatform {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<rgpui::SavePath>>> {
         let directory = directory.to_owned();
         let suggested_name = suggested_name.map(|s| s.to_owned());
         let (done_tx, done_rx) = oneshot::channel();
@@ -929,7 +989,7 @@ impl Platform for MacPlatform {
                         }
 
                         if let Some(done_tx) = done_tx.take() {
-                            let _ = done_tx.send(Ok(result));
+                            let _ = done_tx.send(Ok(result.map(rgpui::SavePath::local)));
                         }
                     });
                     let block = block.copy();
@@ -982,6 +1042,48 @@ impl Platform for MacPlatform {
                 }
             })
             .detach();
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.0
+            .lock()
+            .background_executor
+            .spawn(async move {
+                tx.send(rgpui::local_list_directory(&path)).ok();
+            })
+            .detach();
+        rx
+    }
+
+    fn read_file(&self, path: &Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.0
+            .lock()
+            .background_executor
+            .spawn(async move {
+                tx.send(rgpui::local_read_file(&path)).ok();
+            })
+            .detach();
+        rx
+    }
+
+    fn write_file(&self, path: &Path, contents: Vec<u8>) -> oneshot::Receiver<anyhow::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.0
+            .lock()
+            .background_executor
+            .spawn(async move {
+                tx.send(rgpui::local_write_file(&path, &contents)).ok();
+            })
+            .detach();
+        rx
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
@@ -1472,6 +1574,19 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
             callback();
         }
     }
+}
+
+/// `dispatch_async_f` 的主线程回调：只校验 `run()` 登记的实例仍有效，
+/// 真正的窗口遍历与帧回调放在 `window.rs`（那里能访问 `MacWindowState`
+/// 的私有字段 `request_frame_callback`，不必把字段暴露给 platform 层）。
+#[cfg(debug_assertions)]
+extern "C" fn force_redraw_all_windows(platform: *mut c_void) {
+    if platform.is_null() {
+        return;
+    }
+    let refreshed = unsafe { crate::window::force_redraw_all_windows() };
+    // 与 Linux 端同一行锚点，便于跨平台比对热更新链路是否走通。
+    log::info!("热更新强制重绘：刷新 {refreshed} 个窗口");
 }
 
 /// AppKit 的 `applicationShouldHandleReopen:hasVisibleWindows:` 返回 `BOOL`。

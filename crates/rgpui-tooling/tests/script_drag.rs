@@ -133,8 +133,8 @@ fn script_drag_uses_eased_steps_and_virtual_clock() {
     };
     assert_dragged(&inspector);
     // scene 起点 1 条 + 脚本事件 1 条 + move/down + 4 步 move + up 共 7 条手势锚点
-    // + 最终 capture 1 条。
-    assert_eq!(trace_len, 10);
+    // + 最终 capture 1 条 + C8 的 gpu_context_released 1 条。
+    assert_eq!(trace_len, 11);
 }
 
 #[test]

@@ -1,0 +1,49 @@
+[package]
+name = "rgpui-android"
+version.workspace = true
+edition.workspace = true
+publish = true
+description = "Android 平台实现（1.4.0 移动端，Android 优先）"
+license = "Apache-2.0"
+repository = "https://github.com/launcher-rs/rgpui"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/rgpui_android.rs"
+
+[features]
+default = []
+
+[dependencies]
+rgpui.workspace = true
+rgpui-wgpu.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+raw-window-handle.workspace = true
+# 无障碍树类型（`TreeUpdate` / handler trait）：`PlatformWindow::a11y_*` 签名引用，
+# 主机与 Android 都要编译（核心已是通用依赖，无额外成本）。
+accesskit.workspace = true
+# display.rs 的确定性显示器 UUID 需要 v5（workspace 已裁剪，按需单独启用）
+uuid = { workspace = true, features = ["v5"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# 仅供 Windows 主机编译桩窗口的 get_raw_handle 签名，真机不用。
+windows = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+# 日志后端由宿主 App 初始化（CLI 模板/examples 用 android_logger::init_once），
+# 本 crate 只用 log:: 宏，不直接依赖 android_logger。
+jni = "0.22"
+libc.workspace = true
+ndk = { version = "0.9", features = ["nativewindow"] }
+ndk-context = "0.1"
+ndk-sys = "0.6"
+# Android 无障碍适配器（TalkBack）。依赖 accesskit ^0.25 / jni ^0.22，与本仓一致。
+# 走 `embedded-dex`：适配器自带 `classes.dex` 并用 `InMemoryDexClassLoader` 加载
+# `dev.accesskit.android.Delegate`，不依赖宿主应用打包任何 Java 类。
+accesskit_android = { version = "0.10", features = ["embedded-dex"] }

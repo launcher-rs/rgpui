@@ -485,6 +485,22 @@ mod tests {
         }
     }
 
+    // 元素动画只登记「下一帧回调」还不够：Android 这类按需帧源必须同时
+    // 请求平台续帧，否则输入结束后没有新的帧回调，动画停在第一帧。
+    #[rgpui::test]
+    fn test_animation_frame_request_reaches_platform(cx: &mut TestAppContext) {
+        let (_, window) = open_test_window(cx);
+        let before = cx.test_window(window.any_handle).frame_requests();
+
+        // 交付一帧：回调把视图标脏并重绘，动画元素在 request_layout 中续帧。
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+
+        assert!(
+            cx.test_window(window.any_handle).frame_requests() > before,
+            "动画续帧必须请求平台再出一帧，否则按需帧源会停住"
+        );
+    }
+
     #[rgpui::test]
     fn test_max_fps_schedules_timer_driven_frames(cx: &mut TestAppContext) {
         let (rendered_deltas, window) = open_test_window_with_max_fps(cx, Some(10.0));

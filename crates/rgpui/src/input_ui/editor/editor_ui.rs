@@ -406,17 +406,121 @@ fn crumb_elements(
     crumbs
 }
 
+/// 一条固定行的渲染数据：行号 + 按语法高亮切好的文本片段。
+struct StickyLineData {
+    row: usize,
+    runs: Vec<(String, crate::HighlightStyle)>,
+}
+
+/// 固定行浮层：盖在编辑区顶部，按语法高亮样式逐行绘制；点击跳到该行行首。
+fn render_sticky_lines(
+    editor: &Entity<EditorState>,
+    lines: Vec<StickyLineData>,
+    cx: &mut App,
+) -> AnyElement {
+    let background = cx.theme().background;
+    let border = cx.theme().border;
+    let foreground = cx.theme().foreground;
+    let rows: Vec<AnyElement> = lines
+        .into_iter()
+        .map(|line| {
+            let editor = editor.clone();
+            let row = line.row;
+            let runs: Vec<AnyElement> = if line.runs.is_empty() {
+                // 空行也要占一行高度，避免固定行叠在一起。
+                vec![div().child(" ").into_any_element()]
+            } else {
+                line.runs
+                    .into_iter()
+                    .map(|(text, style)| {
+                        let mut el = div().flex_none().whitespace_nowrap().child(text);
+                        if let Some(color) = style.color {
+                            el = el.text_color(color);
+                        }
+                        if let Some(weight) = style.font_weight {
+                            el = el.font_weight(weight);
+                        }
+                        if matches!(
+                            style.font_style,
+                            Some(crate::FontStyle::Italic | crate::FontStyle::Oblique)
+                        ) {
+                            el = el.italic();
+                        }
+                        el.into_any_element()
+                    })
+                    .collect()
+            };
+            div()
+                .id(("sticky-line", row))
+                .cursor_pointer()
+                .px(px(12.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .flex()
+                .flex_row()
+                .children(runs)
+                .on_click(move |_, _, cx| {
+                    editor.update(cx, |state, cx| state.goto_sticky_line(row, cx));
+                })
+                .into_any_element()
+        })
+        .collect();
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bg(background)
+        .border_b_1()
+        .border_color(border)
+        .text_color(foreground)
+        .flex()
+        .flex_col()
+        // 吞掉落在固定行上的鼠标事件，不穿透到底层编辑器（避免误移动光标/开始选区）。
+        .occlude()
+        .children(rows)
+        .into_any_element()
+}
+
 impl RenderOnce for Editor {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // 状态行：Ln 行， Col 列（字节列，CJK 以字节计，演示够用）。
-        let (input, stack, sticky_position) = self.editor.read_with(cx, |state, cx| {
-            let stack = if state.sticky_scroll_enabled() {
-                state.sticky_stack(cx)
-            } else {
-                Vec::new()
-            };
-            (state.input().clone(), stack, state.sticky_position())
-        });
+        let (input, stack, sticky_position, sticky_rows) =
+            self.editor.read_with(cx, |state, cx| {
+                let stack = if state.sticky_scroll_enabled() {
+                    state.sticky_stack(cx)
+                } else {
+                    Vec::new()
+                };
+                // 固定行：provider 按视口顶部选行，按语法高亮切成渲染片段。
+                let sticky_rows: Vec<StickyLineData> = state
+                    .sticky_lines(cx)
+                    .into_iter()
+                    .filter_map(|row| {
+                        let input = state.input().read(cx);
+                        let text = input.text();
+                        if row >= text.lines_len() {
+                            return None;
+                        }
+                        let line_text: String = text
+                            .slice_line(row)
+                            .chars()
+                            .filter(|ch| *ch != '\n' && *ch != '\r')
+                            .collect();
+                        let start = text.line_start_offset(row);
+                        let styles = input.syntax_styles(start..start + line_text.len(), cx);
+                        let runs =
+                            super::sticky_scroll::sticky_line_runs(&line_text, start, &styles);
+                        Some(StickyLineData { row, runs })
+                    })
+                    .collect();
+                (
+                    state.input().clone(),
+                    stack,
+                    state.sticky_position(),
+                    sticky_rows,
+                )
+            });
         // 编辑器字号覆盖：builder 设置优先，否则清除。
         let effective_font_size = self.font_size;
         input.update(cx, |state, cx| {
@@ -427,7 +531,10 @@ impl RenderOnce for Editor {
         let editor = self.editor.clone();
         let show_top_bar = matches!(sticky_position, super::sticky_scroll::StickyPosition::Top);
         let muted = cx.theme().muted_foreground;
-        let sticky: Option<AnyElement> = if show_top_bar {
+        let has_sticky_lines = !sticky_rows.is_empty();
+        let sticky_overlay: Option<AnyElement> =
+            has_sticky_lines.then(|| render_sticky_lines(&editor, sticky_rows, cx));
+        let sticky: Option<AnyElement> = if show_top_bar && !has_sticky_lines {
             (!stack.is_empty()).then(|| {
                 div()
                     .flex_none()
@@ -481,6 +588,8 @@ impl RenderOnce for Editor {
                     .flex()
                     .flex_1()
                     .child(input_el)
+                    // 固定行浮层（无固定行时不建元素，零开销）。
+                    .children(sticky_overlay)
                     .when(minimap, |this| {
                         this.child(super::minimap::render_minimap(&editor_for_minimap, cx))
                     })

@@ -1,8 +1,10 @@
 # Input 与 EditorInput 使用指南
 
-> 状态：现行文档。`EditorInput` 是 `dev` 分支新增的组件，服务于 Word / Markdown / Excel
-> 这类"文档内可编辑文本"场景；`Input` 是框架原有的通用输入框。本文说明两者各自适合什么
-> 场景、有什么区别、以及如何选用。
+> 状态：现行文档。`EditorInput` 自 1.9.0 起内置在 `rgpui::input_ui`，服务于 Word / Markdown /
+> Excel 这类"文档内可编辑文本"场景；`Input` 是框架原有的通用输入框。本文说明两者各自适合什么
+> 场景、有什么区别、以及如何选用。教程版见 [`rgpui-book/18-editor-input.md`](rgpui-book/18-editor-input.md)，
+> 可点击对比见交互文档「基础组件 → 编辑器输入 EditorInput」，可运行示例见
+> `cargo run -p showcase --bin form_gallery`（「文档内联编辑 EditorInput」段）。
 
 ## 1. 一句话结论
 
@@ -173,4 +175,7 @@ override 的普通 `Input` 无需改动。
 - 组件源码：`crates/rgpui/src/input_ui/input/editor_input.rs`
 - 底层度量接口：`crates/rgpui/src/input_ui/input/state.rs`
 - 行高/折行的像素对齐实现：`crates/rgpui/src/input_ui/input/element.rs`
+- 教程章节：[`rgpui-book/18-editor-input.md`](rgpui-book/18-editor-input.md)
+- 交互对比：`docs/rgpui-docs/` 的「编辑器输入 EditorInput」页（点击静态段落进入编辑，对比 `EditorInput` 与 `Input`）
+- 可运行示例：`cargo run -p showcase --bin form_gallery`（「文档内联编辑 EditorInput」段）
 - 接入示例：`rujian` 项目的 word / markdown / sheet 编辑器

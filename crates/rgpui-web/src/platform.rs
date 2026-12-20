@@ -5,10 +5,11 @@ use crate::window::WebWindow;
 use anyhow::Result;
 use futures::channel::oneshot;
 use rgpui::{
-    Action, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, DummyKeyboardMapper,
-    ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Task,
-    ThermalState, WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
+    Action, AnyWindowHandle, BackgroundExecutor, BatteryStatus, ClipboardItem, CursorStyle,
+    DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    PlatformWindow, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    popup::PopupNotSupportedError,
 };
 use rgpui_wgpu::WgpuContext;
 #[cfg(feature = "bundled-fonts")]
@@ -133,6 +134,7 @@ impl Platform for WebPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         let wgpu_context = self.wgpu_context.clone();
+        let browser_window = self.browser_window.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match WgpuContext::new_web().await {
                 Ok(context) => {
@@ -140,7 +142,9 @@ impl Platform for WebPlatform {
                     *wgpu_context.borrow_mut() = Some(context);
                 }
                 Err(err) => {
-                    log::error!("Failed to initialize WebGPU context: {err:#}");
+                    let message = format!("{err:#}");
+                    log::error!("Failed to initialize WebGPU context: {message}");
+                    show_gpu_init_error(&browser_window, &message);
                 }
             }
             on_finish_launching();
@@ -184,7 +188,9 @@ impl Platform for WebPlatform {
 
         let context_ref = self.wgpu_context.borrow();
         let context = context_ref.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("WebGPU context not initialized. Was Platform::run() called?")
+            anyhow::anyhow!(
+                "WebGPU context not initialized (GPU adapter unavailable or initialization failed)"
+            )
         })?;
 
         let window = WebWindow::new(handle, params, context, self.browser_window.clone())?;
@@ -224,6 +230,14 @@ impl Platform for WebPlatform {
         self.callbacks.borrow_mut().open_urls = Some(callback);
     }
 
+    /// 触发振动（Web 端暂不支持，走无操作）。
+    fn vibrate(&self, _duration_ms: u64) {}
+
+    /// 读取电池状态（Web 端暂不支持，恒为未知）。
+    fn battery_status(&self) -> BatteryStatus {
+        BatteryStatus::unknown()
+    }
+
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
         Task::ready(Ok(()))
     }
@@ -231,7 +245,7 @@ impl Platform for WebPlatform {
     fn prompt_for_paths(
         &self,
         _options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<rgpui::PickedPath>>>> {
         let (tx, rx) = oneshot::channel();
         tx.send(Err(anyhow::anyhow!(
             "prompt_for_paths is not supported on the web"
@@ -244,7 +258,7 @@ impl Platform for WebPlatform {
         &self,
         _directory: &Path,
         _suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<rgpui::SavePath>>> {
         let (sender, receiver) = oneshot::channel();
         sender
             .send(Err(anyhow::anyhow!(
@@ -261,6 +275,40 @@ impl Platform for WebPlatform {
     fn reveal_path(&self, _path: &Path) {}
 
     fn open_with_system(&self, _path: &Path) {}
+
+    fn list_directory(
+        &self,
+        _path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "list_directory is not supported on the web"
+        )))
+        .ok();
+        rx
+    }
+
+    fn read_file(&self, _path: &Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "read_file is not supported on the web"
+        )))
+        .ok();
+        rx
+    }
+
+    fn write_file(
+        &self,
+        _path: &Path,
+        _contents: Vec<u8>,
+    ) -> oneshot::Receiver<anyhow::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(Err(anyhow::anyhow!(
+            "write_file is not supported on the web"
+        )))
+        .ok();
+        rx
+    }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.callbacks.borrow_mut().quit = Some(callback);
@@ -459,6 +507,59 @@ impl WebPlatform {
         }
         false
     }
+}
+
+/// 在页面上显示 GPU 初始化失败信息，避免页面一直停留在加载状态。
+fn show_gpu_init_error(browser_window: &web_sys::Window, detail: &str) {
+    let Some(document) = browser_window.document() else {
+        return;
+    };
+    let Some(loading) = document.get_element_by_id("loading") else {
+        return;
+    };
+
+    loading.set_inner_html("");
+    let Ok(container) = document.create_element("div") else {
+        return;
+    };
+    let _ = container.set_attribute(
+        "style",
+        "max-width: 560px; padding: 24px; line-height: 1.6; text-align: left; color: #222; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;",
+    );
+
+    let Ok(title) = document.create_element("p") else {
+        return;
+    };
+    let _ = title.set_attribute(
+        "style",
+        "font-size: 18px; font-weight: 600; margin-bottom: 12px; color: #111;",
+    );
+    title.set_text_content(Some("无法初始化图形渲染（WebGPU）"));
+    let _ = container.append_child(&title);
+
+    let Ok(body) = document.create_element("p") else {
+        return;
+    };
+    let _ = body.set_attribute(
+        "style",
+        "font-size: 14px; margin-bottom: 12px; color: #333;",
+    );
+    body.set_text_content(Some(
+        "当前环境未提供可用的 WebGPU 适配器，页面无法渲染。请使用支持 WebGPU 的浏览器，或确认显卡/图形驱动可用后重试。",
+    ));
+    let _ = container.append_child(&body);
+
+    let Ok(detail_el) = document.create_element("pre") else {
+        return;
+    };
+    let _ = detail_el.set_attribute(
+        "style",
+        "font-size: 12px; color: #8a1c1c; background: #fff5f5; border: 1px solid #f2d6d6; padding: 10px; border-radius: 6px; white-space: pre-wrap; word-break: break-word; margin: 0;",
+    );
+    detail_el.set_text_content(Some(detail));
+    let _ = container.append_child(&detail_el);
+
+    let _ = loading.append_child(&container);
 }
 
 struct EventListenerHandle {

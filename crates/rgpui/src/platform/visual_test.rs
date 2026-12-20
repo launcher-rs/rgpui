@@ -7,10 +7,10 @@
 
 use crate::ScreenCaptureSource;
 use crate::{
-    AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, ForegroundExecutor, Keymap,
-    Menu, MenuItem, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Task,
-    TestDispatcher, WindowAppearance, WindowParams,
+    AnyWindowHandle, BackgroundExecutor, BatteryStatus, ClipboardItem, CursorStyle,
+    ForegroundExecutor, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    PlatformWindow, Task, TestDispatcher, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -137,6 +137,14 @@ impl Platform for VisualTestPlatform {
 
     fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {}
 
+    fn vibrate(&self, duration_ms: u64) {
+        self.platform.vibrate(duration_ms)
+    }
+
+    fn battery_status(&self) -> BatteryStatus {
+        self.platform.battery_status()
+    }
+
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
         Task::ready(Ok(()))
     }
@@ -144,7 +152,7 @@ impl Platform for VisualTestPlatform {
     fn prompt_for_paths(
         &self,
         _options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<crate::PickedPath>>>> {
         let (tx, rx) = oneshot::channel();
         tx.send(Ok(None)).ok();
         rx
@@ -154,7 +162,7 @@ impl Platform for VisualTestPlatform {
         &self,
         _directory: &Path,
         _suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<crate::SavePath>>> {
         let (tx, rx) = oneshot::channel();
         tx.send(Ok(None)).ok();
         rx
@@ -170,6 +178,21 @@ impl Platform for VisualTestPlatform {
 
     fn open_with_system(&self, path: &Path) {
         self.platform.open_with_system(path)
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<crate::DirectoryEntry>>> {
+        self.platform.list_directory(path)
+    }
+
+    fn read_file(&self, path: &Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        self.platform.read_file(path)
+    }
+
+    fn write_file(&self, path: &Path, contents: Vec<u8>) -> oneshot::Receiver<anyhow::Result<()>> {
+        self.platform.write_file(path, contents)
     }
 
     fn on_quit(&self, _callback: Box<dyn FnMut()>) {}

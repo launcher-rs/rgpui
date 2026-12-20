@@ -289,6 +289,8 @@ impl<T> Future for FallibleTask<T> {
     type Output = Option<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        // SAFETY: `Pin<&mut Self>` 保证不移动；这里只读取状态枚举并投影到 `Spawned` 的
+        // future，不会把其中的 future 移出。
         match unsafe { self.get_unchecked_mut() } {
             FallibleTask(FallibleTaskState::Ready(val)) => Poll::Ready(val.take()),
             FallibleTask(FallibleTaskState::Spawned(task)) => Pin::new(task).poll(cx),
@@ -312,6 +314,7 @@ impl<T> Future for Task<T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         #[allow(clippy::panic)] // 契约校验：不变量被破坏，必须立刻暴露
+        // SAFETY: 与 `FallibleTask` 相同：只做字段投影与状态读取，不移动被固定的 future。
         match unsafe { self.get_unchecked_mut() } {
             Task(TaskState::Ready(val)) => Poll::Ready(
                 val.take()
@@ -360,6 +363,8 @@ where
                 "local task dropped by a thread that didn't spawn it. Task spawned at {}",
                 self.location
             );
+            // SAFETY: `Checked` 是 future 的唯一所有者，`inner` 在 drop 时只析构这一次，
+            // 且此前未通过 `ManuallyDrop::drop` 释放过。
             unsafe {
                 ManuallyDrop::drop(&mut self.inner);
             }
@@ -375,12 +380,16 @@ where
                 "local task polled by a thread that didn't spawn it. Task spawned at {}",
                 self.location
             );
+            // SAFETY: 投影到 `ManuallyDrop` 内的 future，外层 `Checked` 的固定语义保证
+            // 该 future 在本次 poll 期间保持固定且不移动。
             unsafe { self.map_unchecked_mut(|c| &mut *c.inner).poll(cx) }
         }
     }
 
     let location = metadata.location;
 
+    // SAFETY: 任务只在创建它的线程被 poll / drop（`Checked` 在 poll 与 drop 时断言线程 id），
+    // 因此不会跨线程移动 future；`Checked` 负责在正确线程析构 `ManuallyDrop<F>`。
     unsafe {
         async_task::Builder::new()
             .metadata(metadata)

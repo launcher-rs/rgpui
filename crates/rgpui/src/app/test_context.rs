@@ -7,7 +7,7 @@ use crate::{
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Platform, Point, Render, Result, Size, Task, TestDispatcher, TestPlatform,
     TestScreenCaptureSource, TestWindow, TextSystem, VisualContext, Window, WindowBounds,
-    WindowHandle, WindowOptions, app::GpuiMode, window::ElementArenaScope,
+    WindowHandle, WindowOptions, app::RgpuiMode, window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -63,7 +63,7 @@ impl AppContext for TestAppContext {
         app.update_entity(handle, update)
     }
 
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> super::GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> super::RgpuiBorrow<'a, T>
     where
         T: 'static,
     {
@@ -140,7 +140,7 @@ impl TestAppContext {
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
 
         let app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        app.borrow_mut().mode = RgpuiMode::test();
 
         Self {
             app,
@@ -156,7 +156,7 @@ impl TestAppContext {
 
     /// 在此测试期间跳过所有绘制操作。
     pub fn skip_drawing(&mut self) {
-        self.app.borrow_mut().mode = GpuiMode::Test { skip_drawing: true };
+        self.app.borrow_mut().mode = RgpuiMode::Test { skip_drawing: true };
     }
 
     /// 创建单个 TestAppContext，用于非多客户端测试
@@ -949,12 +949,11 @@ impl VisualTestContext {
     /// 此方法内部会保留 VisualTestContext 直到测试结束。
     pub fn into_mut(self) -> &'static mut Self {
         let ptr = Box::into_raw(Box::new(self));
-        // safety: on_quit will be called after the test has finished.
-        // the executor will ensure that all tasks related to the test have stopped.
-        // so there is no way for cx to be accessed after on_quit is called.
-        // todo: This is unsound under stacked borrows (also tree borrows probably?)
-        // the mutable reference invalidates `ptr` which is later used in the closure
+        // SAFETY: 指针来自 `Box::into_raw`，在 `on_quit` 回调前保持有效，测试结束后执行器
+        // 等待相关任务停止再调用 `on_quit`，此后不再访问 `cx`（Stacked/Tree Borrows 下的已知妥协）。
         let cx = unsafe { &mut *ptr };
+        // SAFETY: 闭包由 `on_quit` 在测试结束时调用一次，此时 `cx` 引用不再使用，
+        // `Box::from_raw` 收回 `Box::into_raw` 交出的所有权并释放。
         cx.on_quit(move || unsafe {
             drop(Box::from_raw(ptr));
         });
@@ -996,7 +995,7 @@ impl AppContext for VisualTestContext {
         self.cx.update_entity(handle, update)
     }
 
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> super::GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> super::RgpuiBorrow<'a, T>
     where
         T: 'static,
     {
@@ -1151,7 +1150,65 @@ mod tests {
         assert!(!cx.did_prompt_for_paths());
 
         let response = receiver.await.unwrap().unwrap();
-        assert_eq!(response, Some(selected));
+        let paths = response
+            .unwrap()
+            .into_iter()
+            .map(|p| p.into_path())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, selected);
+    }
+
+    /// 平台不上报活动窗口（Android 单窗）时，回退到最近创建的存活窗口。
+    #[rgpui::test]
+    async fn active_window_falls_back_when_platform_reports_none(cx: &mut TestAppContext) {
+        use crate::{Context, Render, Window, WindowOptions, div, prelude::*};
+
+        struct View;
+
+        impl Render for View {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let first = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| View))
+                .unwrap()
+        });
+        let second = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| View))
+                .unwrap()
+        });
+        assert_ne!(first.window_id(), second.window_id());
+
+        // 模拟 Android：平台恒返回 None。
+        cx.test_platform.set_active_window(None);
+        cx.update(|cx| {
+            assert_eq!(
+                cx.active_window().map(|handle| handle.window_id()),
+                Some(second.window_id()),
+                "应回退到最近创建的窗口"
+            );
+        });
+
+        // 回退窗口关闭后不再返回已失效句柄。
+        let second_id = second.window_id();
+        cx.update(|cx| {
+            cx.update_window(second.into(), |_, window, _| {
+                window.remove_window();
+            })
+            .ok();
+            let _ = second_id;
+        });
+        cx.test_platform.set_active_window(None);
+        cx.update(|cx| {
+            let active = cx.active_window().map(|handle| handle.window_id());
+            assert_ne!(active, Some(second_id), "已关闭窗口不应再作为回退");
+        });
     }
 
     #[rgpui::test]

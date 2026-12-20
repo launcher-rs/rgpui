@@ -146,7 +146,8 @@ impl TabVariant {
                     right: px(1.),
                     ..Default::default()
                 },
-                border_color: cx.theme().transparent,
+                // 未选中页签也显示竖边框，作为相邻页签之间的分隔线。
+                border_color: cx.theme().border,
                 ..Default::default()
             },
             TabVariant::Outline => TabStyle {
@@ -191,7 +192,8 @@ impl TabVariant {
                     right: px(1.),
                     ..Default::default()
                 },
-                border_color: cx.theme().transparent,
+                // 悬停态同样保留竖边框作为分隔线。
+                border_color: cx.theme().border,
                 ..Default::default()
             },
             TabVariant::Outline => TabStyle {
@@ -282,11 +284,8 @@ impl TabVariant {
             TabVariant::Tab => TabStyle {
                 fg: cx.theme().muted_foreground,
                 bg: cx.theme().transparent.into(),
-                border_color: if selected {
-                    cx.theme().border
-                } else {
-                    cx.theme().transparent
-                },
+                // 禁用态未选中页签也保留分隔线，避免相邻页签之间出现断口。
+                border_color: cx.theme().border,
                 borders: Edges {
                     left: px(1.),
                     right: px(1.),
@@ -801,5 +800,32 @@ impl RenderOnce for Tab {
                     this.on_click(move |event, window, cx| on_click(event, window, cx))
                 })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // 显式导入，避免 `use super::*` 带来的 `rgpui::test` 宏遮蔽 `#[test]`。
+    use super::TabVariant;
+    use crate::{ActiveTheme, theme};
+
+    #[rgpui::test]
+    fn tab_variant_tab_unselected_border_is_visible(cx: &mut crate::TestAppContext) {
+        cx.update(theme::init);
+        cx.update(|cx| {
+            let theme = cx.theme();
+            for style in [
+                TabVariant::Tab.normal(cx),
+                TabVariant::Tab.hovered(false, cx),
+                TabVariant::Tab.disabled(false, cx),
+            ] {
+                assert_eq!(style.borders.left, crate::px(1.));
+                assert_eq!(style.borders.right, crate::px(1.));
+                assert_eq!(
+                    style.border_color, theme.border,
+                    "未选中页签的竖边框应可见，作为相邻页签分隔线"
+                );
+            }
+        });
     }
 }

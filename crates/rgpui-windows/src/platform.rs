@@ -135,11 +135,20 @@ impl WindowsPlatform {
     /// # 返回
     /// 返回初始化成功的 `WindowsPlatform` 实例，或初始化失败的错误
     pub fn new(headless: bool) -> Result<Self> {
+        Self::new_with_selection(headless, &GpuSelection::Default)
+    }
+
+    /// 创建平台实例，并按建窗前选卡策略初始化 DirectX 设备（见 TODO S5）。
+    ///
+    /// `selection` 只用 `GpuDeviceInfo` 的廉价字段筛出目标身份，重的能力查询
+    /// 后置到选定 adapter 上；筛不中则降级默认设备。
+    pub fn new_with_selection(headless: bool, selection: &GpuSelection) -> Result<Self> {
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
         let (directx_devices, text_system, direct_write_text_system) = if !headless {
-            let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+            let devices = DirectXDevices::new_with_selection(selection)
+                .context("Creating DirectX devices")?;
             let dw_text_system = Arc::new(
                 DirectWriteTextSystem::new(&devices)
                     .context("Error creating DirectWriteTextSystem")?,
@@ -224,6 +233,34 @@ impl WindowsPlatform {
         } else {
             HICON::default()
         };
+
+        // 热更新补丁在 devserver 的回调线程上装载，那里拿不到 `&mut App`。
+        // 注册一个可从任意线程调用的钩子：向每个窗口投递强制重绘消息，
+        // 事件循环被唤醒后就会用补丁后的新代码重绘。
+        //
+        // 只在调试构建里注册：release 下 `hot_reload::connect` 本来就是空实现，
+        // 这个钩子永远不会被调用，但它会把闭包、Arc 和投递消息的代码一起编进
+        // 发布产物（实测约 20KB）。测试确认 release 下没有它也一样跑。
+        #[cfg(debug_assertions)]
+        {
+            let windows = Arc::downgrade(&raw_window_handles);
+            rgpui::hot_reload::set_redraw_hook(move || {
+                let Some(windows) = windows.upgrade() else {
+                    return;
+                };
+                for hwnd in windows.read().iter() {
+                    unsafe {
+                        PostMessageW(
+                            Some(hwnd.as_raw()),
+                            WM_GPUI_FORCE_UPDATE_WINDOW,
+                            WPARAM(validation_number),
+                            LPARAM(0),
+                        )
+                        .log_err();
+                    }
+                }
+            });
+        }
 
         Ok(Self {
             inner,
@@ -458,6 +495,10 @@ impl Platform for WindowsPlatform {
         ThermalState::Nominal
     }
 
+    fn available_gpus(&self) -> Vec<GpuDeviceInfo> {
+        enumerate_gpus()
+    }
+
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         on_finish_launching();
         if !self.headless {
@@ -636,15 +677,25 @@ impl Platform for WindowsPlatform {
         self.inner.state.callbacks.open_urls.set(Some(callback));
     }
 
+    /// 触发振动（桌面端无操作）。
+    fn vibrate(&self, _duration_ms: u64) {}
+
+    /// 读取电池状态（桌面端恒为未知）。
+    fn battery_status(&self) -> BatteryStatus {
+        BatteryStatus::unknown()
+    }
+
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> Receiver<Result<Option<Vec<rgpui::PickedPath>>>> {
         let (tx, rx) = oneshot::channel();
         let window = self.find_current_active_window();
         self.foreground_executor()
             .spawn(async move {
-                let _ = tx.send(file_open_dialog(options, window));
+                let _ = tx.send(file_open_dialog(options, window).map(|opt| {
+                    opt.map(|ps| ps.into_iter().map(rgpui::PickedPath::local).collect())
+                }));
             })
             .detach();
 
@@ -655,14 +706,17 @@ impl Platform for WindowsPlatform {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> Receiver<Result<Option<PathBuf>>> {
+    ) -> Receiver<Result<Option<rgpui::SavePath>>> {
         let directory = directory.to_owned();
         let suggested_name = suggested_name.map(|s| s.to_owned());
         let (tx, rx) = oneshot::channel();
         let window = self.find_current_active_window();
         self.foreground_executor()
             .spawn(async move {
-                let _ = tx.send(file_save_dialog(directory, suggested_name, window));
+                let _ = tx.send(
+                    file_save_dialog(directory, suggested_name, window)
+                        .map(|opt| opt.map(rgpui::SavePath::local)),
+                );
             })
             .detach();
 
@@ -700,6 +754,42 @@ impl Platform for WindowsPlatform {
                     .log_err();
             })
             .detach();
+    }
+
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<rgpui::DirectoryEntry>>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.background_executor()
+            .spawn(async move {
+                tx.send(rgpui::local_list_directory(&path)).ok();
+            })
+            .detach();
+        rx
+    }
+
+    fn read_file(&self, path: &Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.background_executor()
+            .spawn(async move {
+                tx.send(rgpui::local_read_file(&path)).ok();
+            })
+            .detach();
+        rx
+    }
+
+    fn write_file(&self, path: &Path, contents: Vec<u8>) -> oneshot::Receiver<anyhow::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_path_buf();
+        self.background_executor()
+            .spawn(async move {
+                tx.send(rgpui::local_write_file(&path, &contents)).ok();
+            })
+            .detach();
+        rx
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
@@ -1652,8 +1742,11 @@ fn handle_gpu_device_lost(
     // If we don't wait, the final drawing result will be blank.
     std::thread::sleep(std::time::Duration::from_millis(350));
 
+    // 按原选卡策略重建：应用选的硬件卡在设备丢失恢复后不能被重置为默认设备。
     *directx_devices = try_to_recover_from_device_lost(|| {
-        DirectXDevices::new().context("Failed to recreate new DirectX devices after device lost")
+        directx_devices
+            .recreate()
+            .context("Failed to recreate new DirectX devices after device lost")
     })?;
     log::info!("DirectX devices successfully recreated.");
 

@@ -122,6 +122,13 @@ pub fn dom_style_to_css(style: &DomStyle) -> String {
     if let Some(cursor) = style.cursor {
         let _ = write!(out, "cursor:{};", cursor_to_css(cursor));
     }
+    if let Some(user_select) = style.user_select {
+        out.push_str(if user_select {
+            "user-select:text;"
+        } else {
+            "user-select:none;"
+        });
+    }
     if let Some(opacity) = style.opacity {
         let _ = write!(out, "opacity:{};", opacity);
     }
@@ -228,6 +235,7 @@ fn white_space_to_css(white_space: WhiteSpace) -> &'static str {
     match white_space {
         WhiteSpace::Normal => "normal",
         WhiteSpace::Nowrap => "nowrap",
+        WhiteSpace::Pre => "pre",
     }
 }
 

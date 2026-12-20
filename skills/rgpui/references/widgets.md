@@ -231,11 +231,11 @@ cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
 示例：`cargo run -p showcase --bin core_gallery -- icons`；`crates/rgpui/tests/guards.rs` 会校验本清单、
 `icons.rs` 与 `assets/icons` 三者一致，改图标务必同步这三处。
 
-**Img**：自由函数 `img(source: impl Into<ImageSource>) -> Img`（`img.rs:198`）。
+**Img**：自由函数 `img(source: impl Into<ImageSource>) -> Img`（`img.rs:251`）。
 `ImageSource`（`:41`）`From`：`SharedUri`/`String`/`SharedString`/`&Path`/`PathBuf`/
-`Arc<RenderImage>`/`Arc<Image>`。`trait StyledImage`（`:147`）：`object_fit`、
-`image_cache(&Entity<I>)`。`Img` 实现 `InteractiveElement`/`StatefulInteractiveElement`，
-可 `.id()` 后交互。
+`Arc<RenderImage>`/`Arc<Image>`。`trait StyledImage`（`:188`）：`grayscale`、`invert`（反色）、
+`sepia`（护眼暖色）、`object_fit`、`with_loading`、`with_fallback`、`image_cache(&Entity<I>)`。
+`Img` 实现 `InteractiveElement`/`StatefulInteractiveElement`，可 `.id()` 后交互。
 
 **Svg**：自由函数 `svg() -> Svg`（`svg.rs:33`）：`path`、`external_path`、`data(&[u8])`、
 `with_transformation(Transformation)`（静态变换）、`with_timed_transformation(TimedTransformation)`
@@ -247,7 +247,32 @@ cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
 `at(elapsed)` 返回该时刻变换。
 
 **Canvas**：`canvas<T>(prepaint, paint)`（`canvas.rs:12`），`Canvas::with_dom`（`:43`，需 `dom-backend`）。
-**Surface**：`surface(impl Into<SurfaceSource>)`（`surface.rs:33`）+ `object_fit`（`:43`，平台专属）。
+**Surface**：`surface(impl Into<SurfaceSource>)`（`elements/surface/mod.rs`）+ `object_fit`，平台专属。
+`SurfaceSource` 是平台枚举（Windows `SharedTextureFrame` / Linux `DmaBufFrame` / Linux 同设备
+`WgpuTextureFrame` / macOS `CVPixelBuffer`），统一读取入口：`format_kind() -> SurfaceFormatKind`
+（像素格式类别）、`color_space() -> YuvColorSpace`（矩阵 + range + transfer）；帧侧用
+`with_format_kind()` / `with_color_space()` builder 声明，默认 BT.709-limited-sRGB。
+外部生产者无须 `match` 平台变体即可读取逐帧色彩语义。
+`YuvColorSpace::to_rgb() -> YuvToRgb`（`elements/surface/color.rs`）把色彩语义推成渲染器可直接用的
+线性系数：`YuvToRgb { matrix: [f32; 9], bias: [f32; 3] }`，输入归一化 `[Y,U,V]`，
+输出 `rgb[c] = Σ matrix[c*3+k]*yuv[k] + bias[c]`；transfer（PQ/HLG）不在线性矩阵内，另行处理。
+帧归还用 `Surface::with_release(impl FnOnce() + 'static)`（`elements/surface/mod.rs`）：paint 提交本帧后
+隔一呈现周期执行闭包，配对 `SurfaceFramePool` 的租约 release；一个元素只登记一次。
+播放节拍见 `PlaybackClock`，帧池/时序见 `SurfaceFramePool` / `PresentReleaseQueue`，
+取帧见 `SurfaceProducer`。需要在窗口 GPU 设备上建纹理的生产者，必须覆写
+`SurfaceProducer::next_frame_with_device`，并在元素 **paint 期**经 `Window::with_render_device`
+借设备取帧（render 期调用会触发 `debug_assert_paint`）。Windows 渲染器已消费 `to_rgb()`：
+双平面 NV12/P010 帧（`SharedTextureFrame::new_bi_planar`）走 `surface_yuv` 管线、逐帧上传
+matrix/bias 转色；跨适配器时用 `new_bi_planar_shared()` + `OpenSharedResource`，但 legacy
+DXGI 共享句柄跨不同物理适配器会返回 `E_INVALIDARG (0x80070057)`，同设备优先 local 指针。
+跨 API 显式同步用 `SharedTextureFrame::with_fence_handle(handle, value)`（`elements/surface/
+mod.rs`）：D3D12 生产者对共享 fence `Signal(value)`、导出 NT 句柄，Windows 渲染器在采样前经
+`ID3D11Device5::OpenSharedFence` + `ID3D11DeviceContext4::Wait` 等待；句柄无效/设备不支持
+D3D11.3 时安全跳过该帧。`with_fence(value)` 只设值不设句柄，无法等待时会跳过（兼容旧调用）。
+wgpu 渲染器已接通同设备 RGBA 快路径：`WgpuTextureFrame::new(Arc<dyn Any + Send + Sync>, size)`
+承载 `wgpu::Texture`（由 `rgpui_wgpu::WgpuRenderDevice` 借设备创建），渲染器 downcast 后直接采样；
+`rgpui_wgpu::wgpu_surface_frame(texture, size)` 提供便捷包装，Linux 侧 `BorrowedWgpuTextureProducer` 提供借设备出帧参考实现。
+Linux dma-buf（Vulkan HAL）导入与 macOS shader 的 BT.601 full 硬编码仍待接（TODO S3）。
 
 ## 文本元素
 

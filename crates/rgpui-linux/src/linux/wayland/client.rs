@@ -36,6 +36,9 @@ use wayland_client::{
         wl_shm_pool, wl_surface,
     },
 };
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
+};
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
@@ -129,6 +132,8 @@ fn take_startup_activation_token_from_environment() -> Option<String> {
 pub struct Globals {
     pub qh: QueueHandle<WaylandClientStatePtr>,
     pub activation: Option<xdg_activation_v1::XdgActivationV1>,
+    pub keyboard_shortcuts_inhibit_manager:
+        Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
     pub compositor: wl_compositor::WlCompositor,
     pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pub data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
@@ -151,23 +156,32 @@ pub struct Globals {
 }
 
 impl Globals {
+    /// 绑定必需的 Wayland 全局协议；合成器缺少核心协议时返回错误而不是 panic。
     fn new(
         globals: GlobalList,
         executor: ForegroundExecutor,
         qh: QueueHandle<WaylandClientStatePtr>,
         seat: wl_seat::WlSeat,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let dialog_v = XdgWmDialogV1::interface().version;
-        Globals {
+        let compositor = globals
+            .bind(
+                &qh,
+                wl_surface::REQ_SET_BUFFER_SCALE_SINCE
+                    ..=wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE,
+                (),
+            )
+            .map_err(|_| anyhow::anyhow!("合成器没有提供兼容版本的 wl_compositor"))?;
+        let shm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|_| anyhow::anyhow!("合成器没有提供 wl_shm"))?;
+        let wm_base = globals
+            .bind(&qh, 1..=5, ())
+            .map_err(|_| anyhow::anyhow!("合成器没有提供 xdg_wm_base"))?;
+        Ok(Globals {
             activation: globals.bind(&qh, 1..=1, ()).ok(),
-            compositor: globals
-                .bind(
-                    &qh,
-                    wl_surface::REQ_SET_BUFFER_SCALE_SINCE
-                        ..=wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE,
-                    (),
-                )
-                .unwrap(),
+            keyboard_shortcuts_inhibit_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            compositor,
             cursor_shape_manager: globals.bind(&qh, 1..=1, ()).ok(),
             data_device_manager: globals
                 .bind(
@@ -177,9 +191,9 @@ impl Globals {
                 )
                 .ok(),
             primary_selection_manager: globals.bind(&qh, 1..=1, ()).ok(),
-            shm: globals.bind(&qh, 1..=1, ()).unwrap(),
+            shm,
             seat,
-            wm_base: globals.bind(&qh, 1..=5, ()).unwrap(),
+            wm_base,
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -191,7 +205,7 @@ impl Globals {
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
             qh,
-        }
+        })
     }
 }
 
@@ -279,6 +293,13 @@ pub(crate) struct WaylandClientState {
     cursor: Cursor,
     pending_activation: Option<PendingActivation>,
     startup_activation_token: Option<String>,
+    /// 外部传入的一次性 activation token（供下一次激活消费）。
+    pending_activation_token: Option<String>,
+    /// 是否请求抑制系统键盘快捷键（Wayland）。
+    keyboard_shortcuts_inhibited: bool,
+    /// 当前快捷键抑制器（聚焦 surface）。
+    keyboard_shortcuts_inhibitor:
+        Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
     event_loop: Option<EventLoop<'static, WaylandClientStatePtr>>,
     pub common: LinuxCommon,
 }
@@ -321,6 +342,14 @@ impl WaylandClientState {
             return;
         };
         activation.activate(startup_activation_token, surface);
+    }
+
+    pub(crate) fn set_pending_activation_token(&mut self, token: String) {
+        self.pending_activation_token = Some(token);
+    }
+
+    pub(crate) fn take_pending_activation_token(&mut self) -> Option<String> {
+        self.pending_activation_token.take()
     }
 }
 
@@ -430,6 +459,10 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
+        let closed_is_keyboard_focus = state
+            .keyboard_focused_window
+            .as_ref()
+            .is_some_and(|w| w.ptr_eq(&closed_window));
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -439,6 +472,11 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.keyboard_focused_window = Some(window);
+        }
+        if closed_is_keyboard_focus {
+            if let Some(inhibitor) = state.keyboard_shortcuts_inhibitor.take() {
+                inhibitor.destroy();
+            }
         }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
@@ -464,6 +502,31 @@ impl WaylandClientState {
         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
         wl_pointer.set_cursor(serial, None, 0, 0);
         self.cursor_hidden_window = Some(focused_window);
+    }
+
+    /// 若开启了快捷键抑制、当前没有 inhibitor 且存在键盘聚焦窗口，则为该窗口的 surface
+    /// 申请 inhibitor。focus-enter 路径直接持有事件 surface，另走自己的申请逻辑；本方法
+    /// 服务于「运行中打开开关」这一路径——此时 focus-enter 早已发生，不会再有事件上来，
+    /// 必须主动按当前聚焦窗口补申请，否则抑制永远不生效。
+    fn acquire_shortcuts_inhibitor_for_focused_window(&mut self) {
+        let state = ShortcutInhibitState {
+            inhibited: self.keyboard_shortcuts_inhibited,
+            no_inhibitor: self.keyboard_shortcuts_inhibitor.is_none(),
+            manager_available: self.globals.keyboard_shortcuts_inhibit_manager.is_some(),
+        };
+        if !state.should_acquire() {
+            return;
+        }
+        let Some(window) = self.keyboard_focused_window.clone() else {
+            return;
+        };
+        let Some(manager) = self.globals.keyboard_shortcuts_inhibit_manager.clone() else {
+            return;
+        };
+        let surface = window.surface();
+        let inhibitor =
+            manager.inhibit_shortcuts(&surface, &self.globals.seat, &self.globals.qh, ());
+        self.keyboard_shortcuts_inhibitor = Some(inhibitor);
     }
 
     fn restore_cursor_after_hide(&mut self) {
@@ -526,6 +589,28 @@ impl Drop for WaylandClient {
 }
 
 const WL_DATA_DEVICE_MANAGER_VERSION: u32 = 3;
+
+/// 是否应为当前聚焦 surface 申请快捷键抑制器。纯判定，便于脱离 compositor 单测。
+///
+/// 只有三个条件同时成立才申请：
+/// - `inhibited`：用户开启了抑制开关；
+/// - `no_inhibitor`：当前还没有生效的 inhibitor（避免重复申请、泄漏对象）；
+/// - `manager_available`：合成器提供了 `zwp_keyboard_shortcuts_inhibit_manager_v1`。
+///
+/// 用具名字段结构而非三个裸 `bool`：调用处一眼可读，符合「布尔参数具名化」约束。
+/// 注意「是否有聚焦窗口」不在此结构内：那是 `acquire_shortcuts_inhibitor_for_focused_window`
+/// 拿到 surface 后的前置条件；focus-enter 路径天然持有 surface，不受此限制。
+struct ShortcutInhibitState {
+    inhibited: bool,
+    no_inhibitor: bool,
+    manager_available: bool,
+}
+
+impl ShortcutInhibitState {
+    fn should_acquire(&self) -> bool {
+        self.inhibited && self.no_inhibitor && self.manager_available
+    }
+}
 
 /// 合成器报出的版本低于我们依赖的最低版本时，跳过该 global 而不是 panic：
 /// 老合成器（以及某些远程/嵌入式会话）仍可提供基本窗口能力，不该让整个应用崩掉。
@@ -636,6 +721,27 @@ impl WaylandClient {
             )
             .map_err(|_| anyhow::anyhow!("注册电源事件源失败"))?;
 
+        // 热更新补丁装载后强制所有窗口重绘；不依赖鼠标/键盘事件。
+        if let Some(force_redraw_source) = common.take_force_redraw_source() {
+            handle
+                .insert_source(
+                    force_redraw_source,
+                    |event, _, client: &mut WaylandClientStatePtr| {
+                        if let calloop::channel::Event::Msg(()) = event {
+                            let state = client.get_client();
+                            let windows: Vec<_> =
+                                state.borrow().windows.values().cloned().collect();
+                            drop(state);
+                            log::info!("热更新强制重绘：刷新 {} 个窗口", windows.len());
+                            for window in windows {
+                                window.request_force_redraw();
+                            }
+                        }
+                    },
+                )
+                .map_err(|_| anyhow::anyhow!("注册热更新重绘事件源失败"))?;
+        }
+
         if let Some(tray_event_source) = common.take_tray_event_source() {
             handle
                 .insert_source(TrayEventSource::new(tray_event_source), {
@@ -656,7 +762,7 @@ impl WaylandClient {
             common.foreground_executor.clone(),
             qh.clone(),
             seat.clone(),
-        );
+        )?;
 
         let data_device = globals
             .data_device_manager
@@ -801,6 +907,9 @@ impl WaylandClient {
             cursor,
             pending_activation: None,
             startup_activation_token,
+            pending_activation_token: None,
+            keyboard_shortcuts_inhibited: false,
+            keyboard_shortcuts_inhibitor: None,
             event_loop: Some(event_loop),
         }));
 
@@ -813,6 +922,37 @@ impl WaylandClient {
 impl LinuxClient for WaylandClient {
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(self.0.borrow().keyboard_layout.clone())
+    }
+
+    fn is_wayland(&self) -> bool {
+        true
+    }
+
+    fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        self.0
+            .borrow()
+            .globals
+            .keyboard_shortcuts_inhibit_manager
+            .is_some()
+    }
+
+    fn set_keyboard_shortcuts_inhibited(&self, inhibited: bool) -> bool {
+        let mut state = self.0.borrow_mut();
+        state.keyboard_shortcuts_inhibited = inhibited;
+        if !inhibited {
+            if let Some(inhibitor) = state.keyboard_shortcuts_inhibitor.take() {
+                inhibitor.destroy();
+            }
+        } else {
+            // 开关打开时 surface 可能早已聚焦（focus-enter 已发生），此时不会再有 enter
+            // 事件触发申请，必须按当前聚焦窗口立即补一个 inhibitor。
+            state.acquire_shortcuts_inhibitor_for_focused_window();
+        }
+        state.globals.keyboard_shortcuts_inhibit_manager.is_some() || !inhibited
+    }
+
+    fn set_next_activation_token(&self, token: String) {
+        self.0.borrow_mut().set_pending_activation_token(token);
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -1310,6 +1450,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 }
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
+delegate_noop!(WaylandClientStatePtr: ignore zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
+delegate_noop!(WaylandClientStatePtr: ignore zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
@@ -1660,6 +1802,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     return;
                 }
                 let xkb_context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+                // SAFETY: `fd` 是 wl_keyboard keymap 事件移交的独占 fd，`size` 是该 keymap
+                // 文本长度，`format` 已校验为 XkbV1；xkbcommon 读取并接管该 fd 的所有权。
                 let keymap = unsafe {
                     xkb::Keymap::new_from_fd(
                         &xkb_context,
@@ -1681,6 +1825,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.enter_token = Some(());
+                if state.keyboard_shortcuts_inhibited
+                    && state.keyboard_shortcuts_inhibitor.is_none()
+                {
+                    if let Some(manager) = state.globals.keyboard_shortcuts_inhibit_manager.clone()
+                    {
+                        let inhibitor = manager.inhibit_shortcuts(
+                            &surface,
+                            &state.globals.seat,
+                            &state.globals.qh,
+                            (),
+                        );
+                        state.keyboard_shortcuts_inhibitor = Some(inhibitor);
+                    }
+                }
 
                 if let Some(window) = state.keyboard_focused_window.clone() {
                     drop(state);
@@ -2486,6 +2644,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     data_offer.set_actions(ACTIONS, ACTIONS);
 
                     let pipe = Pipe::new().unwrap();
+                    // SAFETY: `pipe.write` 在本次调用期间仍打开且存活，借用不会越过调用；
+                    // `receive` 只用该 fd 发送文件描述符，不接管所有权。
                     data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
                         BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
                     });
@@ -2761,5 +2921,41 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod shortcut_inhibit_tests {
+    use super::ShortcutInhibitState;
+
+    /// 三个条件缺一不可：只有开关开、尚无 inhibitor、manager 可用时才申请。
+    #[test]
+    fn shortcut_inhibitor_is_acquired_only_when_all_conditions_hold() {
+        let acquire = |state: ShortcutInhibitState| state.should_acquire();
+        assert!(acquire(ShortcutInhibitState {
+            inhibited: true,
+            no_inhibitor: true,
+            manager_available: true,
+        }));
+        assert!(!acquire(ShortcutInhibitState {
+            inhibited: false,
+            no_inhibitor: true,
+            manager_available: true,
+        }));
+        assert!(!acquire(ShortcutInhibitState {
+            inhibited: true,
+            no_inhibitor: false,
+            manager_available: true,
+        }));
+        assert!(!acquire(ShortcutInhibitState {
+            inhibited: true,
+            no_inhibitor: true,
+            manager_available: false,
+        }));
+        assert!(!acquire(ShortcutInhibitState {
+            inhibited: false,
+            no_inhibitor: false,
+            manager_available: false,
+        }));
     }
 }

@@ -2093,6 +2093,50 @@ unsafe fn get_window_state(object: &Object) -> Arc<Mutex<MacWindowState>> {
     }
 }
 
+/// 对所有 rgpui 窗口请求一次强制重绘，返回实际刷新（存在帧回调）的窗口数。
+///
+/// 只在 `debug_assertions` 下编译：热更新重绘钩子本身也是 debug 限定的。
+/// 放在 `window.rs` 内部是为了访问 `MacWindowState` 的私有字段
+/// `request_frame_callback`，不必把它暴露给 platform 层。
+///
+/// 为什么不用 `[view setNeedsDisplay:]`：macOS 的 `drawRect:` 走 `display_layer`，
+/// 那条路径传的是 `RequestFrameOptions::default()`（`force_render == false`）；核心在
+/// `force_render == false` 时只在 `invalidator.is_dirty()` 成立才真正 `draw`，而热补丁
+/// 装载时通常没有新的失效标记，于是「请求了帧、却没重绘」——正是补丁后界面不动的
+/// 症状。这里显式 `force_render: true`，与 Windows 的 `WM_GPUI_FORCE_UPDATE_WINDOW`
+/// 同口径。调用方须保证已切到主线程（AppKit 只认主线程）。
+#[cfg(debug_assertions)]
+pub(crate) unsafe fn force_redraw_all_windows() -> usize {
+    unsafe {
+        let app = NSApplication::sharedApplication(nil);
+        let windows: id = msg_send![app, orderedWindows];
+        let count: NSUInteger = msg_send![windows, count];
+
+        let mut refreshed = 0usize;
+        for i in 0..count {
+            let window: id = msg_send![windows, objectAtIndex:i];
+            if !is_gpui_window(window) {
+                continue;
+            }
+            let window_state = get_window_state(&*window);
+            let mut lock = window_state.lock();
+            let Some(mut callback) = lock.request_frame_callback.take() else {
+                continue;
+            };
+            drop(lock);
+
+            callback(RequestFrameOptions {
+                require_presentation: true,
+                force_render: true,
+            });
+
+            window_state.lock().request_frame_callback = Some(callback);
+            refreshed += 1;
+        }
+        refreshed
+    }
+}
+
 unsafe fn drop_window_state(object: &Object) {
     unsafe {
         let raw: *mut c_void = *object.get_ivar(WINDOW_STATE_IVAR);

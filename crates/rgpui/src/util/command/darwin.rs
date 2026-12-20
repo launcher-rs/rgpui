@@ -251,6 +251,8 @@ impl Child {
     }
 
     pub fn kill(&mut self) -> io::Result<()> {
+        // SAFETY: `self.pid` 来自 `posix_spawnp` 成功返回的子进程；`kill` 无指针参数，
+        // 进程已退出时返回错误由调用方处理。
         let result = unsafe { libc::kill(self.pid, libc::SIGKILL) };
         if result == -1 {
             Err(io::Error::last_os_error())
@@ -265,6 +267,8 @@ impl Child {
         }
 
         let mut status: libc::c_int = 0;
+        // SAFETY: `status` 是有效栈变量，`self.pid` 是本进程创建且尚未回收的子进程；
+        // `WNOHANG` 不阻塞，返回 0 表示仍在运行。
         let result = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
 
         if result == -1 {
@@ -293,6 +297,8 @@ impl Child {
 
             smol::unblock(move || {
                 let mut status: libc::c_int = 0;
+                // SAFETY: `status` 是有效栈变量，`pid` 是本进程创建的子进程；
+                // 此路径在阻塞线程池执行，等待子进程退出后回收。
                 let result = unsafe { libc::waitpid(pid, &mut status, 0) };
                 if result == -1 {
                     Err(io::Error::last_os_error())
@@ -423,6 +429,9 @@ fn spawn_posix_spawn(
     let mut attr: libc::posix_spawnattr_t = ptr::null_mut();
     let mut file_actions: libc::posix_spawn_file_actions_t = ptr::null_mut();
 
+    // SAFETY: `attr` / `file_actions` 是栈上有效内存，初始化成功后由本块末尾的
+    // `posix_spawnattr_destroy` / `posix_spawn_file_actions_destroy` 配对清理；
+    // `program_cstr` / `current_dir_cstr` 与 `argv_ptrs` / `envp_ptrs` 均在调用期间有效。
     unsafe {
         cvt_nz(libc::posix_spawnattr_init(&mut attr))?;
         cvt_nz(libc::posix_spawn_file_actions_init(&mut file_actions))?;
@@ -524,6 +533,7 @@ fn spawn_posix_spawn(
 
 fn create_pipe() -> io::Result<(libc::c_int, libc::c_int)> {
     let mut fds: [libc::c_int; 2] = [0; 2];
+    // SAFETY: `fds` 是长度 2 的有效数组，`pipe` 成功时写入两个文件描述符。
     let result = unsafe { libc::pipe(fds.as_mut_ptr()) };
     if result == -1 {
         return Err(io::Error::last_os_error());
@@ -532,6 +542,7 @@ fn create_pipe() -> io::Result<(libc::c_int, libc::c_int)> {
 }
 
 fn open_dev_null(flags: libc::c_int) -> io::Result<libc::c_int> {
+    // SAFETY: `c"/dev/null"` 是静态 NUL 结尾字符串，`flags` 由调用方传入有效 open 标志。
     let fd = unsafe { libc::open(c"/dev/null".as_ptr() as *const libc::c_char, flags) };
     if fd == -1 {
         return Err(io::Error::last_os_error());

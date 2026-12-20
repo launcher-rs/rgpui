@@ -1,0 +1,425 @@
+//! clap 命令树：顶层公共命令 + 从平台注册表动态生成的 `<platform>` 子命令。
+
+use clap::{Arg, ArgAction, ArgMatches, Command};
+
+use crate::platform::{BuildOpts, Platform};
+
+/// 构建完整命令树。平台子命令由注册表生成，新增平台无需改这里。
+pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
+    let mut cmd = Command::new("rgpui")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about("rgpui 统一开发 CLI：多平台构建/部署 + 热更新")
+        .long_about(
+            "一站式工具：\n  \
+              · 公共命令：doctor（全平台环境检查）/ new / config\n  \
+              · 平台命令：android / ios / windows / linux / macos / web / tui（doctor / build / run 等）\n  \
+              · 热更新：dev serve / patch / symbols ...\n  \
+              · 无头自检：scene（转发到应用的场景工具，出 PNG / 元素树 / 时间线）",
+        )
+        .subcommand(
+            Command::new("doctor")
+                .about("检查所有平台的环境")
+                .arg(
+                    Arg::new("platform")
+                        .value_name("PLATFORM")
+                        .help("只检查指定平台（默认全部）"),
+                )
+                .subcommand(
+                    Command::new("plugin")
+                        .about("校验第三方组件的平台声明是否自洽（元数据/文档/README/CI/cfg）")
+                        .arg(
+                            Arg::new("path")
+                                .value_name("PATH")
+                                .help("组件 crate 根目录（默认当前目录）"),
+                        )
+                        .arg(
+                            Arg::new("strict")
+                                .long("strict")
+                                .help("有任一项未通过时返回非零退出码（CI 门禁用法；默认仅诊断，退出码恒为 0）")
+                                .action(ArgAction::SetTrue),
+                        ),
+                ),
+        )
+        .subcommand(
+            Command::new("new")
+                .about("创建新的 rgpui 项目")
+                .arg(Arg::new("name").required(true).help("项目名（kebab-case）"))
+                .arg(
+                    Arg::new("package-prefix")
+                        .long("package-prefix")
+                        .value_name("P")
+                        .help("包名前缀"),
+                )
+                .arg(
+                    Arg::new("branch")
+                        .long("branch")
+                        .value_name("B")
+                        .help("rgpui git 分支"),
+                ),
+        )
+        .subcommand(
+            Command::new("config")
+                .about("配置管理")
+                .subcommand_required(true)
+                .subcommand(Command::new("show").about("显示生效配置"))
+                .subcommand(Command::new("init").about("生成默认 rgpui.toml")),
+        )
+        // 热更新：dev 子命令原样透传给 dev::run
+        .subcommand(
+            Command::new("dev")
+                .about("桌面热更新（自建 devserver，替代 dx）")
+                .arg(
+                    Arg::new("args")
+                        .help("dev 子命令及参数，如 `serve --bin app --port 9913`")
+                        .trailing_var_arg(true)
+                        .allow_hyphen_values(true)
+                        .num_args(0..)
+                        .action(ArgAction::Append),
+                ),
+        )
+        // 无头自检：scene 子命令原样透传给场景工具（默认 rgpui-tooling 的 demo）
+        .subcommand(
+            Command::new("scene")
+                .about("无头场景自检（转发到应用的 scene bin）")
+                // --help 由 scene::run 自己处理，显示完整参数（含场景工具参数）
+                .disable_help_flag(true)
+                .long_about(
+                    "把参数转发给场景工具，出 PNG / 元素树 / 时间线。\n\
+                     默认 cargo run -p rgpui-tooling --bin scene_tool_demo；\n\
+                     用 --exe 或 rgpui.toml 的 [scene] 段指向应用自己的场景工具。\n\
+                     用 `rgpui scene --help` 查看完整参数。",
+                )
+                .arg(
+                    Arg::new("args")
+                        .help("转发选项与场景工具参数，如 `--scene form --tree out.json`")
+                        .trailing_var_arg(true)
+                        .allow_hyphen_values(true)
+                        .num_args(0..)
+                        .action(ArgAction::Append),
+                ),
+        );
+
+    for platform in platforms {
+        let mut sub = Command::new(platform.name())
+            .about(platform.about())
+            .subcommand(Command::new("doctor").about(format!("检查 {} 平台环境", platform.name())))
+            .subcommand(build_command("build", platform.name()))
+            .subcommand(build_command("run", platform.name()));
+
+        for extra in platform.extra_commands() {
+            sub = sub.subcommand(extra);
+        }
+        cmd = cmd.subcommand(sub);
+    }
+
+    cmd
+}
+
+/// build / run 共用的参数（release / target / bin / no-strip）。
+fn build_command(name: &'static str, platform: &str) -> Command {
+    let mut cmd = Command::new(name)
+        .about(format!("{name}（{platform} 平台）"))
+        .arg(
+            Arg::new("release")
+                .long("release")
+                .help("release 模式")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("T")
+                .help("目标 triple / ABI"),
+        )
+        .arg(
+            Arg::new("bin")
+                .long("bin")
+                .value_name("BIN")
+                .help("指定 bin"),
+        )
+        .arg(
+            Arg::new("features")
+                .long("features")
+                .value_name("FEAT")
+                .help("cargo features，多个用逗号分隔（如 hot-reload）"),
+        )
+        .arg(
+            Arg::new("no-default-features")
+                .long("no-default-features")
+                .help("禁用 cargo 默认 features")
+                .action(ArgAction::SetTrue),
+        );
+
+    // TUI 不是交叉编译目标，build/run 直接转发给 cargo，因此支持 --package / --example；
+    // run 还支持把 TUI 环境变量做成命令行开关，避免用户手写一长串前缀。
+    if platform == "tui" {
+        cmd = cmd
+            .arg(
+                Arg::new("package")
+                    .long("package")
+                    .value_name("PKG")
+                    .help("指定 cargo 包（工作区多包，如 rgpui-tui）"),
+            )
+            .arg(
+                Arg::new("example")
+                    .long("example")
+                    .value_name("NAME")
+                    .help("指定 cargo 示例名（如 showcase / hello）"),
+            )
+            .arg(
+                Arg::new("target-dir")
+                    .long("target-dir")
+                    .value_name("DIR")
+                    .help("cargo target 目录（默认 target/tui，避免覆盖桌面构建产物；传 target 复用默认目录）"),
+            );
+        if name == "run" {
+            cmd = cmd
+                .arg(
+                    Arg::new("mode")
+                        .long("mode")
+                        .value_name("MODE")
+                        .help("强制输出模式：kitty / hybrid / iterm2 / sixel / text / ansi"),
+                )
+                .arg(
+                    Arg::new("cell")
+                        .long("cell")
+                        .value_name("WxH")
+                        .help("字符格物理像素，如 10x20（对应 RGPUI_TUI_CELL）"),
+                )
+                .arg(
+                    Arg::new("alternate")
+                        .long("alternate")
+                        .help("进入备用屏（保留主屏回滚请勿开启）")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("font")
+                        .long("font")
+                        .value_name("PATH")
+                        .help("指定 TTF 字体（对应 RGPUI_TUI_FONT）"),
+                )
+                .arg(
+                    Arg::new("auto-quit-ms")
+                        .long("auto-quit-ms")
+                        .value_name("MS")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("指定毫秒后自动退出（验收用，对应 RGPUI_TUI_AUTO_QUIT_MS）"),
+                );
+        }
+    } else {
+        if platform == "android" {
+            cmd =
+                cmd.arg(Arg::new("profile").long("profile").value_name("NAME").help(
+                    "cargo profile 名（任意自定义档，如 size；优先于 --release 与 rgpui.toml）",
+                ));
+        }
+        cmd = cmd.arg(
+            Arg::new("no-strip")
+                .long("no-strip")
+                .help("跳过 strip（Android）")
+                .action(ArgAction::SetTrue),
+        );
+    }
+
+    cmd
+}
+
+fn opts_from(matches: &ArgMatches) -> BuildOpts {
+    let opt_str = |id: &str| matches.try_get_one::<String>(id).ok().flatten().cloned();
+    BuildOpts {
+        release: matches.get_flag("release"),
+        target: opt_str("target"),
+        bin: opt_str("bin"),
+        package: opt_str("package"),
+        example: opt_str("example"),
+        features: opt_str("features"),
+        no_default_features: matches.get_flag("no-default-features"),
+        profile: opt_str("profile"),
+        no_strip: matches
+            .try_get_one::<bool>("no-strip")
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or(false),
+        tui: crate::platform::TuiOpts {
+            mode: opt_str("mode"),
+            cell: opt_str("cell"),
+            alternate: matches
+                .try_get_one::<bool>("alternate")
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or(false),
+            font: opt_str("font"),
+            auto_quit_ms: matches
+                .try_get_one::<u64>("auto-quit-ms")
+                .ok()
+                .flatten()
+                .copied(),
+            target_dir: opt_str("target-dir"),
+        },
+    }
+}
+
+/// 分发解析后的命令。
+pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow::Result<()> {
+    match matches.subcommand() {
+        Some(("doctor", m)) => match m.subcommand() {
+            Some(("plugin", pm)) => {
+                let path = pm
+                    .get_one::<String>("path")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let strict = pm.get_flag("strict");
+                crate::render::doctor_plugin(&path, strict)
+            }
+            _ => {
+                let only = m.get_one::<String>("platform").map(String::as_str);
+                crate::render::doctor_all(platforms, only)
+            }
+        },
+        Some(("new", m)) => {
+            let name = m.get_one::<String>("name").expect("required");
+            let (mut cfg, _) = crate::config::load(std::path::Path::new("."))?;
+            if let Some(p) = m.get_one::<String>("package-prefix") {
+                cfg.project.package_prefix = Some(p.clone());
+            }
+            if let Some(b) = m.get_one::<String>("branch") {
+                cfg.project.branch = Some(b.clone());
+            }
+            crate::new::run(name, &cfg)
+        }
+        Some(("config", m)) => match m.subcommand() {
+            Some(("show", _)) => {
+                let (cfg, sources) = crate::config::load(std::path::Path::new("."))?;
+                cfg.print_effective(&sources);
+                Ok(())
+            }
+            Some(("init", _)) => {
+                let path = std::path::Path::new(crate::config::PROJECT_CONFIG_FILE);
+                if path.exists() {
+                    anyhow::bail!("{} 已存在，拒绝覆盖", crate::config::PROJECT_CONFIG_FILE);
+                }
+                std::fs::write(path, crate::config::default_config_toml())?;
+                println!("已生成 {}", crate::config::PROJECT_CONFIG_FILE);
+                Ok(())
+            }
+            _ => unreachable!("subcommand_required"),
+        },
+        Some(("dev", m)) => {
+            let args: Vec<String> = m
+                .get_many::<String>("args")
+                .map(|v| v.cloned().collect())
+                .unwrap_or_default();
+            crate::dev::run(args)
+        }
+        Some(("scene", m)) => {
+            let args: Vec<String> = m
+                .get_many::<String>("args")
+                .map(|v| v.cloned().collect())
+                .unwrap_or_default();
+            crate::scene::run(args)
+        }
+        Some((platform_name, m)) => {
+            let platform = platforms
+                .iter()
+                .find(|p| p.name() == platform_name)
+                .ok_or_else(|| anyhow::anyhow!("未知平台 {platform_name}"))?;
+            match m.subcommand() {
+                Some(("doctor", _)) => crate::render::doctor_one(platform.as_ref()),
+                Some(("build", sub)) => platform.build(&opts_from(sub)),
+                Some(("run", sub)) => platform.run(&opts_from(sub)),
+                Some((extra, sub)) => platform.handle_extra(extra, sub),
+                None => {
+                    crate::render::doctor_one(platform.as_ref())?;
+                    Ok(())
+                }
+            }
+        }
+        None => {
+            build(platforms).print_help()?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build, build_command, opts_from};
+
+    /// 锁住 `--features` 到 BuildOpts 的透传：热更新 APK 依赖它把
+    /// `hot-reload` 传给 cargo（CLI 之前不支持，导致无法构建可热补丁的包）。
+    #[test]
+    fn build_parses_features() {
+        let cmd = build_command("build", "android");
+        let matches = cmd.try_get_matches_from(["build", "--features", "hot-reload", "--no-strip"]);
+        let matches = matches.expect("--features 是合法参数");
+        let opts = opts_from(&matches);
+        assert_eq!(opts.features.as_deref(), Some("hot-reload"));
+        assert!(opts.no_strip);
+    }
+
+    #[test]
+    fn build_parses_arbitrary_profile_name() {
+        let cmd = build_command("build", "android");
+        let matches = cmd
+            .try_get_matches_from(["build", "--profile", "size"])
+            .expect("--profile 是合法参数");
+        let opts = opts_from(&matches);
+        assert_eq!(opts.profile.as_deref(), Some("size"));
+        assert!(!opts.release);
+    }
+
+    #[test]
+    fn profile_flag_is_android_only() {
+        let cmd = build_command("build", "linux");
+        assert!(
+            cmd.try_get_matches_from(["build", "--profile", "size"])
+                .is_err(),
+            "非 Android 平台不应暴露 --profile"
+        );
+    }
+
+    #[test]
+    fn build_features_default_to_none() {
+        let cmd = build_command("build", "android");
+        let matches = cmd.try_get_matches_from(["build"]).expect("无参数也可解析");
+        let opts = opts_from(&matches);
+        assert_eq!(opts.features, None);
+    }
+
+    /// 锁住 `doctor plugin --strict`：CI 门禁依赖这个 flag 让校验失败转成非零退出码。
+    #[test]
+    fn doctor_plugin_parses_strict_flag() {
+        let cmd = build(&[]);
+        let matches = cmd
+            .try_get_matches_from(["rgpui", "doctor", "plugin", "--strict", "some/path"])
+            .expect("--strict 是合法参数");
+        let Some(("doctor", doctor_m)) = matches.subcommand() else {
+            panic!("应有 doctor 子命令");
+        };
+        let Some(("plugin", pm)) = doctor_m.subcommand() else {
+            panic!("应有 plugin 子命令");
+        };
+        assert!(pm.get_flag("strict"));
+        assert_eq!(
+            pm.get_one::<String>("path").map(String::as_str),
+            Some("some/path")
+        );
+    }
+
+    #[test]
+    fn doctor_plugin_strict_defaults_to_false() {
+        let cmd = build(&[]);
+        let matches = cmd
+            .try_get_matches_from(["rgpui", "doctor", "plugin"])
+            .expect("无参数也可解析");
+        let Some(("doctor", doctor_m)) = matches.subcommand() else {
+            panic!("应有 doctor 子命令");
+        };
+        let Some(("plugin", pm)) = doctor_m.subcommand() else {
+            panic!("应有 plugin 子命令");
+        };
+        assert!(!pm.get_flag("strict"));
+    }
+}

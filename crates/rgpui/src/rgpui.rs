@@ -86,7 +86,7 @@ pub mod theme;
 /// 组件文本类型 - 轻量文本封装，供组件库使用
 pub mod component_text;
 /// 重导出命令注册表类型（核心 API）
-pub use commands::{CommandDescriptor, CommandRegistry};
+pub use commands::{CommandDescriptor, CommandRegistry, RemoteExposure};
 /// 重导出组件文本类型
 pub use component_text::{ComponentText, ComponentTextViewStyle};
 
@@ -175,6 +175,9 @@ pub mod queue;
 pub mod machine;
 
 mod rgpui_util;
+
+/// 脏区累加 - 记录一帧内新写入图元覆盖的像素区域，供增量呈现统计使用
+pub(crate) mod damage;
 
 /// 场景系统 - 元素树渲染后的场景描述，用于绘制指令生成
 mod scene;
@@ -331,6 +334,12 @@ pub mod bidi;
 /// 东亚断行（禁则 / kinsoku）：CJK 换行点的行首 / 行末禁则与胶连字符规则，核心，无 feature 门控。
 pub mod line_break;
 
+/// 移动端交互约束：最小点击目标（44pt）、无 hover 的替代通道、滚动条常隐，核心，无 feature 门控。
+pub mod mobile;
+
+/// 多端自适应布局：按窗口可用宽度推导尺寸档位，核心，无 feature 门控。
+pub mod layout;
+
 /// 动画子模块 - 值驱动（弹簧）原语 + 上层动画 DSL + 核心动画桥接
 pub mod animation;
 
@@ -413,10 +422,39 @@ pub mod util;
 /// Retained Mode 实验区 - 增量帧渲染统一收敛于此，管线文件仅保留 hook（见 `fast/mod.rs`）
 pub(crate) mod fast;
 
-pub use fast::FrameStatsSnapshot;
+pub use fast::{BudgetVerdict, FrameBudget, FrameStatsSnapshot, eval_budget};
+
+/// 增量重画决策：脏区集合、缓冲年龄规划器（供渲染器按缓冲年龄做局部提交）。
+pub use damage::{DamageRect, DamageRegion, RedrawPlan, RedrawPlanner};
 
 /// 视图系统 - 定义 View trait 和窗口视图的生命周期管理
 mod view;
+
+/// 框架级热更新（实验性，feature 门控）—— dx devserver 连接与补丁装载。
+/// 默认构建不参与编译；启用 `hot-reload` feature 后由应用调用 [`hot_reload::connect`]。
+#[cfg(feature = "hot-reload")]
+pub mod hot_reload;
+
+/// 未启用 `hot-reload` feature 时提供同名的空操作 API，方便应用无条件引用。
+#[cfg(not(feature = "hot-reload"))]
+pub mod hot_reload {
+    /// 空实现：未启用 `hot-reload` feature，不连接 devserver。
+    pub fn connect() {}
+    /// 空实现：未启用 `hot-reload` feature，永远返回 `false`。
+    pub fn connect_at(_endpoint: impl AsRef<str>) -> bool {
+        false
+    }
+    /// 空实现：未启用 `hot-reload` feature，永远返回 `false`。
+    pub fn is_connected() -> bool {
+        false
+    }
+    /// 空实现：未启用 `hot-reload` feature，不需要重绘钩子。
+    pub fn set_redraw_hook(_hook: impl Fn() + Send + Sync + 'static) {}
+    /// 空实现：未启用 `hot-reload` feature，不会请求重绘。
+    pub fn request_redraw() -> bool {
+        false
+    }
+}
 
 /// 帧率节流 - 失焦 / 温控两档省电帧间隔的判定（窗口内部使用）
 mod frame_throttle;
@@ -598,6 +636,8 @@ pub use interactive::*;
 use key_dispatch::*;
 /// 重导出快捷键映射相关类型
 pub use keymap::*;
+/// 重导出多端布局档位
+pub use layout::{FormFactor, WindowSizeClass};
 /// 重导出路径构建器
 pub use path_builder::*;
 /// 重导出平台抽象层相关类型
@@ -736,11 +776,11 @@ pub trait AppContext {
     where
         T: 'static;
 
-    /// 获取实体的可变借用句柄（`GpuiBorrow`），用于需要长时间持有可变引用的场景。
+    /// 获取实体的可变借用句柄（`RgpuiBorrow`），用于需要长时间持有可变引用的场景。
     ///
-    /// 返回的 `GpuiBorrow` 实现了 `Deref` 和 `DerefMut`，
+    /// 返回的 `RgpuiBorrow` 实现了 `Deref` 和 `DerefMut`，
     /// 允许直接操作实体数据。
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> RgpuiBorrow<'a, T>
     where
         T: 'static;
 
@@ -942,12 +982,177 @@ where
     }
 }
 
+/// 物理 GPU 的稳定身份，用于跨适配器匹配（见 TODO S5）。
+///
+/// 刻意**不含设备名字**：驱动可能对同一物理卡报出不同名字（多语言、OEM 定制、
+/// 驱动升级改名），名字无法作为身份。各平台用系统级的稳定标识：
+/// Windows 用 DXGI `LUID`，Linux 用 DRM render node 的 `(major, minor)` 设备号。
+/// 身份不变则视为同一张卡，可用于「建窗前按能力选卡、多窗共享同一物理 GPU」。
+#[derive(
+    Default, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum GpuDeviceId {
+    /// Windows DXGI 适配器 LUID（`LUID { LowPart, HighPart }`）。
+    WindowsLuid {
+        /// `LUID.LowPart`。
+        low: u32,
+        /// `LUID.HighPart`（DXGI 上报为 i32）。
+        high: i32,
+    },
+    /// Linux DRM render node 的 `(major, minor)` 设备号（如 `/dev/dri/renderD128`）。
+    LinuxRenderNode {
+        /// 主设备号。
+        major: u32,
+        /// 次设备号。
+        minor: u32,
+    },
+    /// 平台没有可用的稳定身份，或尚未接入（macOS / Web / 测试平台）。
+    #[default]
+    Unknown,
+}
+
+impl GpuDeviceId {
+    /// 是否携带了可用的稳定身份。
+    pub fn is_known(self) -> bool {
+        !matches!(self, GpuDeviceId::Unknown)
+    }
+}
+
+/// GPU 厂商，按 PCI / DXGI vendor id 判定（跨平台通用）。
+///
+/// 音视频选卡常用它做廉价筛选：硬解能力通常与厂商/代际相关，谓词可以先按
+/// 厂商缩小候选，再把真正的解码能力查询（能否解 H264 等）放到选定设备之后。
+#[derive(
+    Default, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum GpuVendor {
+    /// 未知厂商（vendor id 为 0 或未接入）。
+    #[default]
+    Unknown,
+    /// NVIDIA（PCI vendor id `0x10DE`）。
+    Nvidia,
+    /// AMD / ATI（PCI vendor id `0x1002`）。
+    Amd,
+    /// Intel（PCI vendor id `0x8086`）。
+    Intel,
+    /// Apple（PCI vendor id `0x106B`）。
+    Apple,
+    /// Qualcomm / Adreno（PCI vendor id `0x5143`）。
+    Qualcomm,
+    /// 其他已知 id 的厂商（保留原始数值供谓词判断）。
+    Other(u32),
+}
+
+impl GpuVendor {
+    /// 由 PCI / DXGI vendor id 映射。`0` 视为未知，其余未识别的放进 [`Self::Other`]。
+    pub const fn from_vendor_id(id: u32) -> Self {
+        match id {
+            0 => Self::Unknown,
+            0x10DE => Self::Nvidia,
+            0x1002 => Self::Amd,
+            0x8086 => Self::Intel,
+            0x106B => Self::Apple,
+            0x5143 => Self::Qualcomm,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// 一块可用物理 GPU 的摘要，供建窗前的能力谓词筛选（见 TODO S5）。
+///
+/// 只带身份、厂商与「是否软件模拟」，刻意不带名字 / 显存等易变或需额外查询的信息：
+/// 谓词应在**建窗前**用最廉价的字段筛掉候选，重的能力查询放到选定设备之后。
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GpuDeviceInfo {
+    /// 稳定身份；`Unknown` 的条目无法用于跨适配器匹配。
+    pub id: GpuDeviceId,
+    /// 是否为软件模拟适配器（如 WARP / llvmpipe）。
+    pub is_software_emulated: bool,
+    /// PCI / DXGI vendor id（`0` 表示未知）。
+    ///
+    /// 新增字段带 `serde(default)`：旧的序列化数据反序列化时补 0，不破坏兼容。
+    #[serde(default)]
+    pub vendor_id: u32,
+}
+
+impl GpuDeviceInfo {
+    /// 厂商分类（由 [`Self::vendor_id`] 映射）。
+    pub fn vendor(&self) -> GpuVendor {
+        GpuVendor::from_vendor_id(self.vendor_id)
+    }
+}
+
+/// 建平台前选择物理 GPU 的策略（见 TODO S5「建窗前能力谓词选卡」）。
+///
+/// 设备在建平台时就确定（早于任何 `open_window`），所以策略在
+/// `rgpui_platform::application_with_gpu_selection` 里注入。筛选只用
+/// [`GpuDeviceInfo`] 里的廉价字段（身份 + 软件标记），重的能力查询（建设备、
+/// feature level）后置到选定候选上执行。
+///
+/// 谓词筛不出候选时一律降级到平台默认设备，不会让应用启动失败。
+#[derive(Clone, Default)]
+pub enum GpuSelection {
+    /// 不干预：直接走平台默认设备（等价于旧的 `application()`）。
+    #[default]
+    Default,
+    /// 优先第一个硬件（非软件模拟）适配器。
+    PreferHardware,
+    /// 优先第一个软件模拟适配器（WARP / llvmpipe，调试与一致性测试用）。
+    PreferSoftware,
+    /// 按稳定身份精确选卡；候选里没有该身份时降级默认。
+    ById(GpuDeviceId),
+    /// 自定义谓词：取第一个返回 `true` 的候选；都不满足则降级默认。
+    Predicate(std::sync::Arc<dyn Fn(&GpuDeviceInfo) -> bool + Send + Sync>),
+}
+
+impl std::fmt::Debug for GpuSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default => f.write_str("Default"),
+            Self::PreferHardware => f.write_str("PreferHardware"),
+            Self::PreferSoftware => f.write_str("PreferSoftware"),
+            Self::ById(id) => f.debug_tuple("ById").field(id).finish(),
+            Self::Predicate(_) => f.write_str("Predicate(..)"),
+        }
+    }
+}
+
+impl GpuSelection {
+    /// 在候选列表上应用策略，返回选中的稳定身份。
+    ///
+    /// 返回 `None` 表示「无匹配候选，走平台默认设备」。身份为 `Unknown` 的
+    /// 条目会被跳过——它们无法用于跨适配器精确匹配。
+    pub fn select(&self, candidates: &[GpuDeviceInfo]) -> Option<GpuDeviceId> {
+        match self {
+            Self::Default => None,
+            Self::PreferHardware => candidates
+                .iter()
+                .find(|info| !info.is_software_emulated && info.id.is_known())
+                .map(|info| info.id),
+            Self::PreferSoftware => candidates
+                .iter()
+                .find(|info| info.is_software_emulated && info.id.is_known())
+                .map(|info| info.id),
+            Self::ById(target) => candidates
+                .iter()
+                .find(|info| info.id == *target && info.id.is_known())
+                .map(|info| info.id),
+            Self::Predicate(predicate) => candidates
+                .iter()
+                .find(|info| info.id.is_known() && predicate(info))
+                .map(|info| info.id),
+        }
+    }
+}
+
 /// GPU 规格信息 - 描述 rgpui 运行所在的 GPU 硬件信息。
 ///
 /// 包含 GPU 是否为软件模拟、设备名称、驱动程序名称和详细信息。
 /// 可通过 [`App::gpu_specs`] 方法获取。
 #[derive(Default, Debug, serde::Serialize, serde::Deserialize, Clone)]
 pub struct GpuSpecs {
+    /// 本窗口实际使用的物理 GPU 身份；未接入的平台为 `Unknown`。
+    pub device_id: GpuDeviceId,
     /// GPU 是否为软件模拟（如 `llvmpipe`）在 CPU 上运行。
     /// 当此值为 `true` 时，渲染性能可能显著下降。
     pub is_software_emulated: bool,

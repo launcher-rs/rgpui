@@ -95,6 +95,10 @@ pub struct ExpandableCard {
     id: ElementId,
     /// 绑定状态实体。
     state: Entity<ExpandableCardState>,
+    /// 可选的头部内容。设置后点击切换只绑定在头部，卡片内容区不再响应点击。
+    header: Option<AnyElement>,
+    /// 是否让整张卡片响应点击切换。设置 `header` 时自动关闭，避免与卡内按钮冲突。
+    toggle_on_card_click: bool,
     /// 收起状态的内容。
     collapsed_content: Option<AnyElement>,
     /// 展开状态的内容。
@@ -111,11 +115,33 @@ impl ExpandableCard {
         Self {
             id: id.into(),
             state,
+            header: None,
+            toggle_on_card_click: true,
             collapsed_content: None,
             expanded_content: None,
             duration: durations::NORMAL,
             style: StyleRefinement::default(),
         }
+    }
+
+    /// 设置卡片头部内容。
+    ///
+    /// 头部独立响应点击切换展开/收起，卡片其余部分（含其中的按钮等交互元素）
+    /// 不再触发切换。这是避免「整卡点击」与卡内按钮冲突的推荐用法。
+    pub fn header(mut self, content: impl IntoElement) -> Self {
+        self.header = Some(content.into_any_element());
+        // 有明确的头部可点击时关闭整卡点击，否则卡内按钮仍会误触切换。
+        self.toggle_on_card_click = false;
+        self
+    }
+
+    /// 是否让整张卡片响应点击切换，默认 `true`。
+    ///
+    /// 通常无需手动设置：调用 [`Self::header`] 会自动关闭整卡点击。
+    /// 若完全自绘头部与切换逻辑，可显式传入 `false` 关闭内置点击处理。
+    pub fn toggle_on_card_click(mut self, enabled: bool) -> Self {
+        self.toggle_on_card_click = enabled;
+        self
     }
 
     /// 设置收起状态的内容。
@@ -154,6 +180,7 @@ impl RenderOnce for ExpandableCard {
         let animation_version = state.animation_version;
         let duration = self.duration;
         let state_for_click = self.state.clone();
+        let state_for_header_click = self.state.clone();
 
         let shadow = BoxShadow {
             color: hsla(0.0, 0.0, 0.0, 0.08),
@@ -171,9 +198,23 @@ impl RenderOnce for ExpandableCard {
             .rounded(theme.radius_lg)
             .shadow(vec![shadow])
             .overflow_hidden()
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                state_for_click.update(cx, |s, cx| s.toggle(cx));
+            .when(self.toggle_on_card_click, |this| {
+                this.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        state_for_click.update(cx, |s, cx| s.toggle(cx));
+                    })
+            })
+            .when_some(self.header, |this, header| {
+                this.child(
+                    div()
+                        .px(px(24.0))
+                        .py(px(16.0))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            state_for_header_click.update(cx, |s, cx| s.toggle(cx));
+                        })
+                        .child(header),
+                )
             })
             .when(!is_expanded && !is_animating, |this| {
                 this.when_some(self.collapsed_content, |this, content| {
@@ -210,5 +251,36 @@ impl RenderOnce for ExpandableCard {
                 el.style().refine(&user_style);
                 el
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // 显式导入，避免 `use super::*` 把 `rgpui::test` 宏带入本模块后
+    // 让 `#[test]` 自递归展开。
+    use super::{ExpandableCard, ExpandableCardState};
+    use crate::{AppContext, ParentElement, div};
+
+    #[rgpui::test]
+    fn header_disables_card_wide_click(cx: &mut crate::TestAppContext) {
+        let state = cx.new(|_| ExpandableCardState::new());
+        let card = ExpandableCard::new("card", state).header(div().child("Title"));
+        assert!(card.header.is_some(), "设置 header 后应保存头部元素");
+        assert!(
+            !card.toggle_on_card_click,
+            "设置 header 后应关闭整卡点击，避免卡内按钮误触切换"
+        );
+    }
+
+    #[rgpui::test]
+    fn card_wide_click_enabled_by_default(cx: &mut crate::TestAppContext) {
+        let state = cx.new(|_| ExpandableCardState::new());
+        let card = ExpandableCard::new("card", state.clone());
+        assert!(card.toggle_on_card_click, "默认整卡可点击切换");
+
+        let card = ExpandableCard::new("card", state)
+            .toggle_on_card_click(false)
+            .header(div().child("Title"));
+        assert!(!card.toggle_on_card_click, "显式关闭整卡点击后应保持关闭");
     }
 }

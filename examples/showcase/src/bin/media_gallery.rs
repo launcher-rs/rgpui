@@ -1,7 +1,7 @@
 //! 图片 / 窗口 / 列表 示例集合。
 //!
 //! 用法：cargo run -p showcase --bin media_gallery -- <demo>
-//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree
+//! 可用 demo：image_loading / image_gallery / gif_viewer / svg / image / window / custom_title_bar / opacity / shadow / transparent / window_movable / window_positioning / window_shadow / list_example / uniform_list / data_table / tree / audio_console / input_console / video_texture（Windows） / video_texture_borrowed（Windows/Linux）
 //! 不带参数时默认运行 image_loading，传 --list 打印清单。
 
 #![cfg_attr(target_family = "wasm", no_main)]
@@ -3898,6 +3898,301 @@ mod tree {
 }
 
 /// Gallery 根视图：左侧竖行 tab + 右侧示例内容。
+mod audio_console {
+    //! 音频控制台演示：`Mixer` 通道条（推子 + 声像 + 电平表 + 静音/独奏）配合
+    //! 页面级区块（`PageHeader` / `Callout`）。电平由 80ms 定时器驱动的正弦叠加模拟。
+    //!
+    //! 验证要点：拖动推子与旋钮、键盘 Tab 到推子/旋钮/静音/独奏后方向键改值、
+    //! 点静音后推子禁用且名字转灰、点独奏后其余通道压暗。
+
+    use rgpui::components::{Callout, CalloutSeverity, Mixer, MixerChannelState, PageHeader};
+    use rgpui::{
+        AnyView, App, Bounds, Button, Context, Entity, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, WindowBounds, WindowOptions, div, prelude::*, px, size, v_flex,
+    };
+    use rgpui_platform::application;
+    use std::time::Duration;
+
+    /// 通道名与电平基准（人声最响，鼓组次之）。
+    const CHANNELS: [(&str, f32); 4] = [
+        ("人声", 1.0),
+        ("吉他", 0.78),
+        ("贝斯", 0.85),
+        ("鼓组", 0.92),
+    ];
+
+    struct Console {
+        channels: Vec<Entity<MixerChannelState>>,
+        /// 模拟信号的相位，每次 tick 递增。
+        phase: f32,
+    }
+
+    impl Console {
+        fn new(cx: &mut Context<Self>) -> Self {
+            let channels: Vec<Entity<MixerChannelState>> = CHANNELS
+                .iter()
+                .map(|(name, _)| cx.new(|cx| MixerChannelState::new(*name, cx)))
+                .collect();
+
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    if this.update(cx, |console, cx| console.tick(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+            Self {
+                channels,
+                phase: 0.0,
+            }
+        }
+
+        fn tick(&mut self, cx: &mut Context<Self>) {
+            self.phase += 0.22;
+            for (index, channel) in self.channels.iter().enumerate() {
+                let (_, base) = CHANNELS[index];
+                // 两个不同频率的正弦叠加，避免四条通道同相跳动
+                let wave = (self.phase + index as f32 * 1.1).sin().abs() * 0.35
+                    + (self.phase * 2.3 + index as f32).sin().abs() * 0.15;
+                channel.update(cx, |state, cx| state.set_level(base * (0.5 + wave), cx));
+            }
+            cx.notify();
+        }
+
+        /// 把所有通道恢复成 0 dB、声像居中、不静音不独奏。
+        fn reset(&mut self, cx: &mut Context<Self>) {
+            for channel in &self.channels {
+                channel.update(cx, |state, cx| {
+                    state.set_gain_db(0.0, cx);
+                    state.set_pan(0.0, cx);
+                    state.set_muted(false, cx);
+                    state.set_soloed(false, cx);
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    impl Render for Console {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut mixer = Mixer::new().fader_length(px(160.));
+            for channel in &self.channels {
+                mixer = mixer.channel(channel);
+            }
+
+            v_flex()
+                .id("audio-console")
+                .size_full()
+                .gap(px(16.))
+                .p(px(20.))
+                .overflow_y_scroll()
+                .child(
+                    PageHeader::new("console", "音频控制台")
+                        .description("拖动推子与声像旋钮，或 Tab 到控件后用方向键调整")
+                        .action(
+                            Button::new("console-reset")
+                                .label("归位")
+                                .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+                        ),
+                )
+                .child(
+                    Callout::new(
+                        "console-tip",
+                        "静音后该通道推子禁用；独奏时其余通道压暗，但不改变它们的实际参数。",
+                    )
+                    .severity(CalloutSeverity::Info)
+                    .title("操作提示"),
+                )
+                .child(div().child(mixer))
+        }
+    }
+
+    pub fn run_example() {
+        application().run(|cx: &mut App| {
+            rgpui::theme::init(cx);
+            let bounds = Bounds::centered(None, size(px(720.0), px(620.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(Console::new),
+            )
+            .unwrap();
+            cx.activate(true);
+        });
+    }
+
+    /// 构建可嵌入 gallery 的示例视图。
+    pub fn build(_window: &mut Window, cx: &mut App) -> AnyView {
+        cx.new(Console::new).into()
+    }
+}
+
+mod input_console {
+    //! 输入交互演示：`SpeechInput`（语音输入状态机）与 `TouchSelection`（文本选择手柄 + 菜单）。
+    //!
+    //! 验证要点：点击/回车切换语音按钮的聆听态；拖动文本两端手柄改变选择区间；
+    //! 点浮动菜单的复制/剪切/粘贴/全选观察下方动作提示，全选会真正写回选择状态。
+
+    use rgpui::components::{
+        SelectionHandle, SpeechInput, SpeechState, TouchSelection, TouchSelectionAction,
+        TouchSelectionState,
+    };
+    use rgpui::{
+        AnyView, App, Bounds, Context, Entity, IntoElement, ParentElement as _, Render,
+        SharedString, Styled as _, Window, WindowBounds, WindowOptions, div, point, prelude::*, px,
+        size, v_flex,
+    };
+    use rgpui_platform::application;
+
+    const SAMPLE: &str = "触摸并选择这段文本，然后拖动两端的手柄调整选区。";
+
+    struct Console {
+        speech: Entity<SpeechState>,
+        selection: Entity<TouchSelectionState>,
+        action: Entity<SharedString>,
+    }
+
+    impl Console {
+        fn new(cx: &mut Context<Self>) -> Self {
+            Self {
+                speech: cx.new(|_| SpeechState::new()),
+                selection: cx.new(|cx| {
+                    let mut state = TouchSelectionState::new();
+                    state.set_text_len(SAMPLE.chars().count(), cx);
+                    state.select(2, 10, cx);
+                    state
+                }),
+                action: cx.new(|_| "尚未执行操作".into()),
+            }
+        }
+    }
+
+    impl Render for Console {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let speech_start = self.speech.clone();
+            let speech_status = self.speech.clone();
+            let speech_cancel = self.speech.clone();
+            let selection = self.selection.clone();
+            let selection_for_drag = self.selection.clone();
+            let action_for_menu = self.action.clone();
+            let selection_for_action = self.selection.clone();
+
+            v_flex()
+                .id("input-console")
+                .size_full()
+                .gap(px(20.))
+                .p(px(24.))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .text_xl()
+                        .font_semibold()
+                        .child("输入交互：语音与文本选择"),
+                )
+                .child(
+                    div().flex().items_center().gap(px(12.)).child(
+                        SpeechInput::new(&self.speech)
+                            .on_start(move |_, cx| {
+                                speech_start
+                                    .update(cx, |state, cx| state.set_interim("正在聆听…", cx));
+                            })
+                            .on_stop(move |_, cx| {
+                                speech_status.update(cx, |state, cx| {
+                                    state.commit("这是一段模拟的识别结果", cx)
+                                });
+                            })
+                            .on_cancel(move |_, cx| {
+                                speech_cancel.update(cx, |state, cx| state.cancel(cx));
+                            }),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("selection-stage")
+                        .relative()
+                        .w_full()
+                        .h(px(160.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(cx.theme().tokens.border.color)
+                        .child(div().text_sm().child(SAMPLE))
+                        .child(
+                            div()
+                                .mt(px(12.))
+                                .text_xs()
+                                .text_color(cx.theme().tokens.muted_foreground.color)
+                                .child("拖动两端手柄（第 10px ≈ 1 个字符），或点菜单项。"),
+                        )
+                        .child(
+                            TouchSelection::new(&selection)
+                                .start_at(point(px(24.), px(24.)))
+                                .end_at(point(px(120.), px(24.)))
+                                .menu_at(point(px(24.), px(64.)))
+                                .on_handle_drag(move |handle, position, _, cx| {
+                                    let index =
+                                        ((f32::from(position.y) - 24.0) / 10.0).max(0.0) as usize;
+                                    selection_for_drag.update(cx, |state, cx| {
+                                        let (start, end) = (state.start(), state.end());
+                                        match handle {
+                                            SelectionHandle::Start => {
+                                                state.select(index.min(end), end, cx)
+                                            }
+                                            SelectionHandle::End => {
+                                                state.select(start, index.max(start), cx)
+                                            }
+                                        }
+                                    });
+                                })
+                                .on_action(move |action, _, cx| {
+                                    action_for_menu.update(cx, |label, cx| {
+                                        *label = format!("已执行：{}", action.label()).into();
+                                        cx.notify();
+                                    });
+                                    if action == TouchSelectionAction::SelectAll {
+                                        selection_for_action
+                                            .update(cx, |state, cx| state.select_all(cx));
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().tokens.muted_foreground.color)
+                        .child(self.action.read(cx).clone()),
+                )
+        }
+    }
+
+    pub fn run_example() {
+        application().run(|cx: &mut App| {
+            rgpui::theme::init(cx);
+            let bounds = Bounds::centered(None, size(px(640.0), px(420.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(Console::new),
+            )
+            .unwrap();
+            cx.activate(true);
+        });
+    }
+
+    pub fn build(_window: &mut Window, cx: &mut App) -> AnyView {
+        cx.new(Console::new).into()
+    }
+}
+
 struct GalleryApp {
     titles: Vec<&'static str>,
     /// 当前示例的介绍与用法。
@@ -3920,6 +4215,8 @@ impl GalleryApp {
             "uniform_list",
             "data_table",
             "tree",
+            "audio_console",
+            "input_console",
         ];
         let builds: &[fn(&mut Window, &mut App) -> AnyView] = &[
             image_loading::build,
@@ -3934,6 +4231,8 @@ impl GalleryApp {
             uniform_list::build,
             data_table::build,
             tree::build,
+            audio_console::build,
+            input_console::build,
         ];
         let views = builds.iter().map(|build| build(window, cx)).collect();
         Self {
@@ -3991,6 +4290,661 @@ impl Render for GalleryApp {
     }
 }
 
+mod video_texture {
+    //! Windows 共享纹理视频源 demo（TODO S3）：真实生产者把 DXGI 共享纹理交给
+    //! `SurfaceProducer` seam，渲染器跨设备导入并绘制。画面是合成的滚动彩条动画
+    //! （自产像素，不是解码器输出；解码线程仍属 TODO S7）。
+    //! 用法：cargo run -p showcase --bin media_gallery -- video_texture
+
+    // 公共 import：两个平台分支都要用。Windows-only 的类型 / 常量在下面单独 cfg 导入。
+    use rgpui::{
+        App, Bounds, Context, IntoElement, ParentElement, Render, Window, WindowBounds,
+        WindowOptions, div, prelude::*, px, rgb, size,
+    };
+    use rgpui_platform::application;
+
+    #[cfg(target_os = "windows")]
+    use rgpui::{
+        Button, ButtonVariants, Element, ElementId, Entity, GlobalElementId, InspectorElementId,
+        LayoutId, Style, StyleRefinement, Styled, Surface, SurfaceProducer, SurfaceSource,
+    };
+    #[cfg(target_os = "windows")]
+    use rgpui_windows::{BorrowedTextureVideoProducer, SharedTextureVideoProducer};
+    #[cfg(target_os = "windows")]
+    use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    use rgpui::{
+        Button, ButtonVariants, Element, ElementId, Entity, GlobalElementId, InspectorElementId,
+        LayoutId, Style, StyleRefinement, Styled, SurfaceProducer, SurfaceSource,
+    };
+    #[cfg(target_os = "linux")]
+    use rgpui_wgpu::BorrowedWgpuTextureProducer;
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    const WIDTH: u32 = 320;
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    const HEIGHT: u32 = 240;
+
+    struct VideoTexture {
+        /// 真实生产者；建不出 WARP 设备时为 None（降级到说明文字，不 panic）。
+        #[cfg(target_os = "windows")]
+        producer: Option<SharedTextureVideoProducer>,
+        #[cfg(target_os = "windows")]
+        paused: bool,
+        /// 最近一帧：producer 返回 None 时沿用（last-good），避免画面闪断。
+        #[cfg(target_os = "windows")]
+        last_frame: Option<SurfaceSource>,
+    }
+
+    impl VideoTexture {
+        fn new() -> Self {
+            #[cfg(target_os = "windows")]
+            {
+                let producer = match SharedTextureVideoProducer::new(WIDTH, HEIGHT, 30.0) {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        log::warn!("共享纹理视频源初始化失败，降级为说明文字：{err:#}");
+                        None
+                    }
+                };
+                Self {
+                    producer,
+                    paused: false,
+                    last_frame: None,
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Self {}
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        fn tick(&mut self, cx: &mut Context<Self>) {
+            // 帧推进放在异步 tick 里，而不是 render 里：render 可能一帧被调用多次，
+            // 在 render 里调 next_frame 会重复 mark_presented 打乱节拍（S7 约定）。
+            let mut new_frame = false;
+            if let Some(producer) = &mut self.producer {
+                if let Some(frame) = producer.next_frame() {
+                    self.last_frame = Some(frame);
+                    new_frame = true;
+                }
+            }
+            if new_frame {
+                cx.notify();
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+            self.paused = !self.paused;
+            if let Some(producer) = &mut self.producer {
+                producer.set_paused(self.paused);
+            }
+            cx.notify();
+        }
+    }
+
+    /// paint 期借窗口设备取帧的 surface 元素（S2 生产者侧）。
+    ///
+    /// 取帧必须发生在 `Window::with_render_device` 回调里：纹理用窗口自己的 D3D11
+    /// 设备创建，产出的 local 帧由渲染器走 C18 快路径直接采样。`None` 时沿用上一帧。
+    #[cfg(target_os = "windows")]
+    struct BorrowedDeviceSurface {
+        entity: Entity<VideoTextureBorrowed>,
+        style: StyleRefinement,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Element for BorrowedDeviceSurface {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, Self::RequestLayoutState) {
+            let mut style = Style::default();
+            style.refine(&self.style);
+            (window.request_layout(style, [], cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: rgpui::Bounds<rgpui::Pixels>,
+            _: &mut Self::RequestLayoutState,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Self::PrepaintState {
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            bounds: rgpui::Bounds<rgpui::Pixels>,
+            _: &mut Self::RequestLayoutState,
+            _: &mut Self::PrepaintState,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            let mut borrowed_frame = None;
+            let mut borrow_error = None;
+            if let Err(err) = window.with_render_device(&mut |device| {
+                borrowed_frame = self.entity.update(cx, |video, _| {
+                    video
+                        .producer
+                        .as_mut()
+                        .and_then(|producer| producer.next_frame_with_device(device))
+                });
+            }) {
+                borrow_error = Some(err.to_string());
+            }
+            let source = match borrowed_frame {
+                Some(frame) => {
+                    self.entity
+                        .update(cx, |video, _| video.last_frame = Some(frame.clone()));
+                    Some(frame)
+                }
+                // 没到节拍 / 设备忙：沿用 last-good，不清屏。
+                None => self.entity.read(cx).last_frame.clone(),
+            };
+            if let Some(source) = source {
+                window.paint_surface(bounds, source);
+            } else if let Some(err) = borrow_error {
+                log::debug!("paint 期借渲染设备失败，暂不绘制表面：{err}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl IntoElement for BorrowedDeviceSurface {
+        type Element = Self;
+        fn into_element(self) -> Self::Element {
+            self
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Styled for BorrowedDeviceSurface {
+        fn style(&mut self) -> &mut StyleRefinement {
+            &mut self.style
+        }
+    }
+
+    /// 借用窗口设备的视频源 demo 视图。不需要异步 tick：节拍由绘制阶段的
+    /// `PlaybackClock` 按墙钟过滤，`request_animation_frame` 负责持续刷新。
+    #[cfg(target_os = "windows")]
+    struct VideoTextureBorrowed {
+        producer: Option<BorrowedTextureVideoProducer>,
+        paused: bool,
+        last_frame: Option<SurfaceSource>,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Render for VideoTextureBorrowed {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.request_animation_frame();
+            let entity = cx.entity();
+            let mut content = div().flex().flex_col().size_full().gap_4().p_6().child(
+                div()
+                    .text_lg()
+                    .font_semibold()
+                    .child("同设备纹理视频源（S2 生产者侧 · Windows）"),
+            );
+            match &self.last_frame {
+                Some(_) => {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgpui::black())
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(
+                                BorrowedDeviceSurface {
+                                    entity,
+                                    style: StyleRefinement::default(),
+                                }
+                                .w(px(WIDTH as f32))
+                                .h(px(HEIGHT as f32)),
+                            ),
+                    );
+                }
+                None => {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgpui::red())
+                            .child("等待 paint 期借出窗口 D3D11 设备…"),
+                    );
+                }
+            }
+            let paused = self.paused;
+            content.child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        Button::new("toggle-borrowed-pause")
+                            .label(if paused { "继续" } else { "暂停" })
+                            .when(paused, |b| b.primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paused = !this.paused;
+                                if let Some(producer) = &mut this.producer {
+                                    producer.set_paused(this.paused);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(0x999999))
+                            .child("滚动彩条由窗口借出的设备合成，local 纹理直接采样"),
+                    ),
+            )
+        }
+    }
+
+    impl Render for VideoTexture {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            #[cfg(target_os = "windows")]
+            {
+                let mut content = div().flex().flex_col().size_full().gap_4().p_6().child(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .child("共享纹理视频源（S3 · Windows）"),
+                );
+
+                // render 只读 last_frame；取帧由异步 tick 驱动（见 tick 注释）。
+                match &self.last_frame {
+                    Some(source) => {
+                        let element: Surface = rgpui::surface(source.clone());
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgpui::black())
+                                .rounded_md()
+                                .overflow_hidden()
+                                .child(element.w(px(WIDTH as f32)).h(px(HEIGHT as f32))),
+                        );
+                    }
+                    None => {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgpui::red())
+                                .child("共享纹理生产者不可用（WARP 设备创建失败）"),
+                        );
+                    }
+                }
+
+                let paused = self.paused;
+                content.child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            Button::new("toggle-pause")
+                                .label(if paused { "继续" } else { "暂停" })
+                                .when(paused, |b| b.primary())
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(rgb(0x999999))
+                                .child("滚动彩条由独立 D3D11 设备合成，经 DXGI 共享句柄跨设备导入"),
+                        ),
+                )
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                // 非 Windows 只显示说明，cx 未使用（Windows 分支用于按钮 listener）。
+                let _ = &cx;
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_semibold()
+                            .child("共享纹理视频源（S3）"),
+                    )
+                    .child(
+                        div().text_sm().text_color(rgb(0x999999)).child(
+                            "此 demo 仅 Windows 可用：DXGI 共享纹理导入路径见 docs/TODO.md S3",
+                        ),
+                    )
+            }
+        }
+    }
+
+    pub fn run_example() {
+        env_logger::init();
+        application().run(|cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(720.0), px(520.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: true,
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx: &mut Context<VideoTexture>| {
+                        #[cfg(not(target_os = "windows"))]
+                        let _ = &cx; // 非 Windows 无 tick 循环，cx 未使用。
+                        #[cfg(target_os = "windows")]
+                        {
+                            cx.spawn(async move |this, cx| {
+                                loop {
+                                    // 用 16ms 轮询（约 60Hz），clock 按 30fps 墙钟出帧：
+                                    // 两个独立周期会有轻微漂移，轮询更密可把画面延迟压到一帧内。
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(16))
+                                        .await;
+                                    if this.update(cx, |video, cx| video.tick(cx)).is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                        VideoTexture::new()
+                    })
+                },
+            )
+            .unwrap();
+            cx.activate(true);
+        });
+    }
+
+    /// Linux 借用窗口 wgpu 设备的视频源 demo（S2/S3 同设备快路径）。
+    #[cfg(target_os = "linux")]
+    struct BorrowedWgpuSurface {
+        entity: Entity<VideoTextureBorrowedLinux>,
+        style: StyleRefinement,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Element for BorrowedWgpuSurface {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, Self::RequestLayoutState) {
+            let mut style = Style::default();
+            style.refine(&self.style);
+            (window.request_layout(style, [], cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: rgpui::Bounds<rgpui::Pixels>,
+            _: &mut Self::RequestLayoutState,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Self::PrepaintState {
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            bounds: rgpui::Bounds<rgpui::Pixels>,
+            _: &mut Self::RequestLayoutState,
+            _: &mut Self::PrepaintState,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            let mut borrowed_frame = None;
+            let mut borrow_error = None;
+            if let Err(err) = window.with_render_device(&mut |device| {
+                borrowed_frame = self.entity.update(cx, |video, _| {
+                    video
+                        .producer
+                        .as_mut()
+                        .and_then(|producer| producer.next_frame_with_device(device))
+                });
+            }) {
+                borrow_error = Some(err.to_string());
+            }
+            let source = match borrowed_frame {
+                Some(frame) => {
+                    self.entity
+                        .update(cx, |video, _| video.last_frame = Some(frame.clone()));
+                    Some(frame)
+                }
+                // 没到节拍 / 设备忙：沿用 last-good，不清屏。
+                None => self.entity.read(cx).last_frame.clone(),
+            };
+            if let Some(source) = source {
+                window.paint_surface(bounds, source);
+            } else if let Some(err) = borrow_error {
+                log::debug!("paint 期借渲染设备失败，暂不绘制表面：{err}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl IntoElement for BorrowedWgpuSurface {
+        type Element = Self;
+        fn into_element(self) -> Self::Element {
+            self
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Styled for BorrowedWgpuSurface {
+        fn style(&mut self) -> &mut StyleRefinement {
+            &mut self.style
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct VideoTextureBorrowedLinux {
+        producer: Option<BorrowedWgpuTextureProducer>,
+        paused: bool,
+        last_frame: Option<SurfaceSource>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Render for VideoTextureBorrowedLinux {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.request_animation_frame();
+            let entity = cx.entity();
+            let mut content = div().flex().flex_col().size_full().gap_4().p_6().child(
+                div()
+                    .text_lg()
+                    .font_semibold()
+                    .child("同设备 wgpu 纹理视频源（S2 生产者侧 · Linux）"),
+            );
+            match &self.last_frame {
+                Some(_) => {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgpui::black())
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(
+                                BorrowedWgpuSurface {
+                                    entity,
+                                    style: StyleRefinement::default(),
+                                }
+                                .w(px(WIDTH as f32))
+                                .h(px(HEIGHT as f32)),
+                            ),
+                    );
+                }
+                None => {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgpui::red())
+                            .child("等待 paint 期借出窗口 wgpu 设备…"),
+                    );
+                }
+            }
+            let paused = self.paused;
+            content.child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        Button::new("toggle-borrowed-pause-linux")
+                            .label(if paused { "继续" } else { "暂停" })
+                            .when(paused, |b| b.primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paused = !this.paused;
+                                if let Some(producer) = &mut this.producer {
+                                    producer.set_paused(this.paused);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(0x999999))
+                            .child("滚动彩条由窗口借出的 wgpu 设备合成，同设备纹理直接采样"),
+                    ),
+            )
+        }
+    }
+
+    /// 借用设备版本：`cargo run -p showcase --bin media_gallery -- video_texture_borrowed`
+    pub fn run_borrowed_example() {
+        env_logger::init();
+        application().run(|cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(720.0), px(520.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: true,
+                    ..Default::default()
+                },
+                |_, cx| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        cx.new(|_: &mut Context<VideoTextureBorrowed>| {
+                            let producer =
+                                match BorrowedTextureVideoProducer::new(WIDTH, HEIGHT, 30.0) {
+                                    Ok(producer) => Some(producer),
+                                    Err(err) => {
+                                        log::warn!(
+                                            "借用设备视频源初始化失败，降级为等待提示：{err:#}"
+                                        );
+                                        None
+                                    }
+                                };
+                            VideoTextureBorrowed {
+                                producer,
+                                paused: false,
+                                last_frame: None,
+                            }
+                        })
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        cx.new(|_: &mut Context<VideoTextureBorrowedLinux>| {
+                            let producer = match BorrowedWgpuTextureProducer::new(
+                                WIDTH, HEIGHT, 30.0,
+                            ) {
+                                Ok(producer) => Some(producer),
+                                Err(err) => {
+                                    log::warn!(
+                                        "Linux 借用设备视频源初始化失败，降级为等待提示：{err:#}"
+                                    );
+                                    None
+                                }
+                            };
+                            VideoTextureBorrowedLinux {
+                                producer,
+                                paused: false,
+                                last_frame: None,
+                            }
+                        })
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                    {
+                        cx.new(|_: &mut Context<VideoTexture>| VideoTexture::new())
+                    }
+                },
+            )
+            .unwrap();
+            cx.activate(true);
+        });
+    }
+}
+
 fn run() {
     // 传 -- <demo> 时保留原有独立窗口行为；不带参数时打开 gallery 导航界面。
     if let Some(name) = std::env::args().nth(1) {
@@ -4012,6 +4966,10 @@ fn run() {
             "uniform_list" => uniform_list::run_example(),
             "data_table" => data_table::run_example(),
             "tree" => tree::run_example(),
+            "audio_console" => audio_console::run_example(),
+            "input_console" => input_console::run_example(),
+            "video_texture" => video_texture::run_example(),
+            "video_texture_borrowed" => video_texture::run_borrowed_example(),
             _ => eprintln!("未知 demo：{name}"),
         }
         return;

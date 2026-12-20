@@ -6,8 +6,9 @@
 use std::time::Duration;
 
 use rgpui::animation::{
-    Spring, bounce_in, ease_in_elastic, ease_out_back, fade_in, scale_in, slide_up,
+    Spring, bounce_in, ease_out_back, fade_in, scale_in, slide_up,
 };
+use rgpui::animation::easings::pulsating_between;
 use rgpui::prelude::*;
 use rgpui::{
     Animation, AnimationExt as _, AnyElement, Button, ButtonVariants as _, Context, Entity,
@@ -21,6 +22,18 @@ use super::pages::{VariantState, variant_doc_page, variant_selector};
 const SPRING_TRACK_MAX: f32 = 240.0;
 /// 弹簧指示块的边长。
 const SPRING_KNOB: f32 = 20.0;
+
+/// 文档专用的弹性进度：核心各 elastic 缓动为保证输出落在 [0,1]，把负半周削平成
+/// 0、正半周削平成 1，直接拿去驱动宽度会「长时间不动然后突然跳到终点」。
+/// 这里在平滑上升曲线上叠加一个衰减振荡，既保持在 [0,1]，又真的看得出弹性。
+fn elastic_progress(t: f32) -> f32 {
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let base = t * t * (3.0 - 2.0 * t);
+    let wobble = (1.0 - t) * (t * std::f32::consts::TAU * 2.5).sin() * 0.28;
+    (base + wobble).clamp(0.0, 1.0)
+}
 
 /// 根据背景亮度选黑/白前景，保证动画卡片文字始终可读。
 fn readable_on(background: rgpui::Hsla) -> rgpui::Hsla {
@@ -91,6 +104,18 @@ impl SpringState {
         self.spring.impulse(velocity);
         self.start_ticking(cx);
     }
+
+    /// 重新播放：位置/速度归零后给一个新目标，让弹簧从头走一遍。
+    ///
+    /// Spring 是值驱动原语，单纯换 ElementId（其他变体的 replay 做法）不会
+    /// 改变弹簧状态，必须显式归零并重新启动 tick 循环。
+    fn replay(&mut self, cx: &mut Context<Self>) {
+        self.epoch += 1; // 旧循环下一轮检测到 epoch 变化即退出
+        self.spring.reset();
+        self.target = 0.0;
+        self.spring.set_target(0.0);
+        self.retarget(SPRING_TRACK_MAX * 0.66, cx);
+    }
 }
 
 impl VariantState for AnimationPage {
@@ -117,18 +142,24 @@ impl AnimationPage {
 const ANIMATION_CODES: [&str; 4] = [
     r#"use rgpui::{Animation, AnimationExt as _, fade_in, bounce_in, ease_out_cubic};
 
-// 预设动画：淡入 / 回弹 / 滑入
-let animation = fade_in().to_animation();
-div().id("card")
-    .bg(cx.theme().primary)
-    .with_animation(("fade", tick), animation, |el, delta| {
-        el.opacity(delta)
-    })
+// 预设只给时长与缓动曲线，具体效果写在 animator 里
+div().id("fade-in").with_animation(
+    ("fade", tick), fade_in().to_animation(),
+    |el, delta| el.opacity(delta),
+);
+div().id("slide-up").with_animation(
+    ("slide", tick), slide_up().to_animation(),
+    |el, delta| el.top(px(24.0 * (1.0 - delta))),
+);
+div().id("scale-in").with_animation(
+    ("scale", tick), scale_in().to_animation(),
+    |el, delta| el.w(px(72.0 + 48.0 * delta)),
+);
 
-// 自定义：循环 + 缓动 + 限制帧率
-Animation::new(Duration::from_millis(700))
+// 循环呼吸：缓动曲线两端都在中间值，循环时不跳变
+Animation::new(Duration::from_millis(1200))
     .repeat()
-    .with_easing(ease_out_cubic)
+    .with_easing(pulsating_between(0.35, 1.0))
     .with_max_fps(30.0)"#,
     r#"use rgpui::{Transition, px};
 
@@ -142,8 +173,9 @@ Transition::new(Duration::from_millis(500))
 // 回弹进入：ease_out_back 会先过冲再回落
 Animation::new(Duration::from_millis(700))
     .with_easing(ease_out_back)
-// 弹性振荡：适合强调性反馈
-Animation::new(Duration::from_millis(900)).with_easing(ease_in_elastic)"#,
+// 弹性：核心 elastic 系列钳制在 [0,1]，驱动宽度时前段会「贴底不动」，
+// 演示里改用叠加衰减振荡的进度函数，才能看出弹性节奏
+Animation::new(Duration::from_millis(900)).with_easing(elastic_progress)"#,
     r#"use rgpui::animation::{Spring, SpringBridge};
 use std::time::Duration;
 
@@ -186,12 +218,21 @@ impl Render for AnimationPage {
             .small()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.tick += 1;
+                if this.variant == 3 {
+                    this.spring.update(cx, |state, cx| state.replay(cx));
+                }
                 cx.notify();
             }));
 
         let demo: AnyElement = match self.variant {
             0 => {
-                let card = |id: &'static str, color: rgpui::Hsla, anim: Animation| {
+                // 预设只提供时长与缓动曲线，具体「变成什么」由 animator 决定。
+                // 之前所有卡片都只改 opacity，slide-up / scale-in / bounce-in 的
+                // 标签与实际效果不符（六张卡片看起来都只是淡入）。
+                let card = |id: &'static str,
+                            color: rgpui::Hsla,
+                            anim: Animation,
+                            effect: usize| {
                     div()
                         .id(id)
                         .w(px(120.0))
@@ -204,26 +245,42 @@ impl Render for AnimationPage {
                         .text_size(px(12.0))
                         .text_color(readable_on(color))
                         .child(id)
-                        .with_animation((id, tick), anim, |el, delta| el.opacity(delta))
+                        .with_animation((id, tick), anim, move |el, delta| {
+                            let el = el.opacity(delta);
+                            match effect {
+                                // 上滑进入
+                                1 => el.top(px(24.0 * (1.0 - delta))),
+                                // 缩放进入（DOM 模式没有 transform 合成，直接改布局尺寸）
+                                2 => el
+                                    .w(px(72.0 + 48.0 * delta))
+                                    .h(px(28.0 + 20.0 * delta)),
+                                // 回弹进入
+                                3 => el.top(px(-14.0 * (1.0 - delta))),
+                                _ => el,
+                            }
+                        })
                 };
                 h_flex()
                     .gap(px(12.0))
                     .items_center()
-                    .child(card("fade-in", theme.primary, fade_in().to_animation()))
-                    .child(card("slide-up", theme.success, slide_up().to_animation()))
-                    .child(card("scale-in", theme.warning, scale_in().to_animation()))
-                    .child(card("bounce-in", theme.danger, bounce_in().to_animation()))
+                    .child(card("fade-in", theme.primary, fade_in().to_animation(), 0))
+                    .child(card("slide-up", theme.success, slide_up().to_animation(), 1))
+                    .child(card("scale-in", theme.warning, scale_in().to_animation(), 2))
+                    .child(card("bounce-in", theme.danger, bounce_in().to_animation(), 3))
                     .child(card(
                         "loop-pulse",
                         theme.primary,
-                        Animation::new(Duration::from_millis(700))
+                        Animation::new(Duration::from_millis(1200))
                             .repeat()
-                            .with_easing(ease_out_cubic),
+                            // 呼吸曲线在 0/1 两侧都是 0.5，循环接缝处不会从亮突跳到暗
+                            .with_easing(pulsating_between(0.35, 1.0)),
+                        0,
                     ))
                     .child(card(
                         "slow-ease",
                         theme.success,
                         Animation::new(Duration::from_millis(1200)).with_easing(ease_out_cubic),
+                        0,
                     ))
                     .into_any_element()
             }
@@ -274,7 +331,7 @@ impl Render for AnimationPage {
                     .gap(px(10.0))
                     .child(stripe("ease_out_cubic", theme.primary, ease_out_cubic))
                     .child(stripe("ease_out_back", theme.success, ease_out_back))
-                    .child(stripe("elastic", theme.warning, ease_in_elastic))
+                    .child(stripe("elastic", theme.warning, elastic_progress))
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -292,7 +349,9 @@ impl Render for AnimationPage {
                 // 指示块按「当前位置 / 最大行程」定位：过冲阶段会短暂越过目标，
                 // 负过冲（重置回 0 时）也不会跑出轨道。
                 let usable = SPRING_TRACK_MAX - SPRING_KNOB;
-                let knob_left = (position / SPRING_TRACK_MAX * usable).clamp(-4.0, usable + 4.0);
+                // 回弹过冲可达 ~20px，留足可见区间，否则重置时圆点会贴着轨道左端
+                // 停住半秒，看起来像卡死。
+                let knob_left = (position / SPRING_TRACK_MAX * usable).clamp(-20.0, usable + 20.0);
                 v_flex()
                     .gap(px(12.0))
                     .child(

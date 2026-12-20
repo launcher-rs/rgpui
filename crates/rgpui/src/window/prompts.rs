@@ -148,8 +148,11 @@ impl Render for FallbackPromptRenderer {
         div()
             .size_full()
             .child(
+                // 全窗遮罩必须 occlude：提示框在根视图之上绘制，但下层视图的
+                // capture 鼠标监听仍可能被命中并抢焦点或拦截默认行为。
                 div()
                     .size_full()
+                    .occlude()
                     .bg(opaque_grey(0.5, 0.6))
                     .absolute()
                     .top_0()
@@ -227,5 +230,68 @@ impl Deref for PromptBuilder {
             Self::Default => &fallback_prompt_renderer,
             Self::Custom(f) => f.as_ref(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Modifiers, TestAppContext, point, px};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct PromptOcclusionProbe {
+        captured: Rc<Cell<usize>>,
+        renderer: Option<Entity<FallbackPromptRenderer>>,
+    }
+
+    impl Render for PromptOcclusionProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let captured = self.captured.clone();
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("underlay")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .capture_any_mouse_down(move |_, _, _| captured.set(captured.get() + 1)),
+                )
+                .children(self.renderer.clone())
+        }
+    }
+
+    /// 提示层全窗遮罩必须遮挡下层视图：点击提示外区域不应触发下层 capture 监听。
+    #[rgpui::test]
+    fn fallback_prompt_backdrop_blocks_underlying_view(cx: &mut TestAppContext) {
+        let captured = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view({
+            let captured = captured.clone();
+            move |_window, cx| {
+                let renderer = cx.new(|cx| FallbackPromptRenderer {
+                    _level: PromptLevel::Info,
+                    message: "提示".into(),
+                    detail: None,
+                    actions: Vec::new(),
+                    focus: cx.focus_handle(),
+                });
+                PromptOcclusionProbe {
+                    captured,
+                    renderer: Some(renderer),
+                }
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+        let _ = view;
+
+        cx.simulate_click(point(px(10.), px(10.)), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(captured.get(), 0, "提示层遮罩应拦住下层视图的鼠标事件");
     }
 }

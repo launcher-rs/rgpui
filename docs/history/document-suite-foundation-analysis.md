@@ -1997,7 +1997,7 @@ ink 模块的两个暂缓项落地（模块文档同步更新）：
 
 - `Box<dyn Any>::downcast::<T>()` 返回 `Result<Box<T>, Box<dyn Any>>`，`downcast_mut` 返回
   `Option<&mut T>` —— 两者要用不同的助手（`invariant_result` / `invariant`）。
-- `GpuiBorrow` 持有的是 `Option<Lease<T>>`，`Lease<T>: Deref<Target = T>`，因此
+- `RgpuiBorrow` 持有的是 `Option<Lease<T>>`，`Lease<T>: Deref<Target = T>`，因此
   `Borrow` / `Deref` 实现里要显式标注 `let lease: &Lease<T> = ...` 再交给自动 deref。
 
 ### 测试支撑子模块的口径

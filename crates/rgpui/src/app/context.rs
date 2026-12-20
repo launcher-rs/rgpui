@@ -882,7 +882,7 @@ impl<T> AppContext for Context<'_, T> {
     }
 
     #[inline]
-    fn as_mut<'a, E>(&'a mut self, handle: &Entity<E>) -> super::GpuiBorrow<'a, E>
+    fn as_mut<'a, E>(&'a mut self, handle: &Entity<E>) -> super::RgpuiBorrow<'a, E>
     where
         E: 'static,
     {

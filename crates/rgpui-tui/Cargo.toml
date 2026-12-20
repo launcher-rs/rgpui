@@ -1,0 +1,47 @@
+[package]
+name = "rgpui-tui"
+version.workspace = true
+edition.workspace = true
+publish = true
+description = "rgpui 终端平台后端：把终端当帧缓冲，通过 KGP / iTerm2 / Sixel / 真字符输出运行 rgpui 应用"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["terminal", "tui", "gui", "platform", "graphics"]
+categories = ["gui", "command-line-interface"]
+repository = "https://github.com/launcher-rs/rgpui"
+
+[features]
+# 默认保留全部终端图形协议，兼容既有用户；纯文本构建可通过
+# `default-features = false` 关闭全部图形协议，只保留 ANSI/真字符输出。
+default = ["kgp", "iterm2", "sixel"]
+# Kitty graphics protocol（含 Hybrid 图形层）。
+kgp = ["dep:kitty-graphics-protocol"]
+# iTerm2 OSC 1337 内联 PNG。
+iterm2 = ["dep:png"]
+# Sixel DCS 像素输出。
+sixel = ["dep:icy_sixel"]
+
+[dependencies]
+rgpui = { workspace = true, features = ["charts"] }
+anyhow.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+log.workspace = true
+crossterm.workspace = true
+kitty-graphics-protocol = { workspace = true, optional = true }
+base64.workspace = true
+png = { workspace = true, optional = true }
+icy_sixel = { workspace = true, optional = true }
+ab_glyph.workspace = true
+ttf-parser.workspace = true
+serde_json.workspace = true
+raw-window-handle.workspace = true
+uuid.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[lints]
+workspace = true

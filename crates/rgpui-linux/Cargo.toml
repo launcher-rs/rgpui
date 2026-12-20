@@ -42,7 +42,6 @@ x11 = [
     "x11rb",
     "xkbcommon",
     "xim",
-    "x11-clipboard",
     "filedescriptor",
     "open",
     # 核心层的 X11 语义（后端选择、EWMH strut）都挂在这个 feature 上，
@@ -134,4 +133,3 @@ xim = { features = [
     "x11rb-xcb",
     "x11rb-client",
 ], package = "rgpui-xim", version = "0.5.0", optional = true }
-x11-clipboard = { version = "0.9.3", optional = true }

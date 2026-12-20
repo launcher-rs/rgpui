@@ -22,11 +22,15 @@ mod events;
 mod fast;
 mod focused_window;
 mod global_hotkey;
+#[cfg(all(test, feature = "gpu-tests"))]
+mod gpu_test_support;
 mod keyboard;
 mod native_menu;
 mod notifications;
 mod platform;
 mod power;
+mod render_device;
+mod shared_texture_producer;
 mod system_info;
 mod system_settings;
 mod tray;
@@ -61,5 +65,18 @@ pub(crate) use wrapper::*;
 
 /// Windows 平台实现，实现了 RGPUI 的 `Platform` trait
 pub use platform::WindowsPlatform;
+
+/// paint 阶段从窗口借出的 D3D11 设备句柄（见 TODO S2）。
+/// 用 `downcast_mut::<WindowsRenderDevice>()` 从 `Window::with_render_device` 的回调里取得。
+pub use render_device::WindowsRenderDevice;
+
+/// 真实视频纹理生产者：把 DXGI 共享纹理交给 `SurfaceProducer` seam（见 TODO S3）。
+pub use shared_texture_producer::SharedTextureVideoProducer;
+
+/// 借用 paint 期窗口设备的生产者：用同设备 local 纹理走 C18 快路径（见 TODO S2）。
+pub use shared_texture_producer::BorrowedTextureVideoProducer;
+
+/// 枚举本机 DXGI 适配器摘要，供外部解码 crate 在建窗前按身份/厂商选卡（见 TODO S5）。
+pub use directx_devices::enumerate_gpus;
 
 pub(crate) use windows::Win32::Foundation::HWND;

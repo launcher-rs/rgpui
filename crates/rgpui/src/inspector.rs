@@ -75,7 +75,9 @@ pub use conditional::*;
 mod conditional {
     use super::*;
     use crate::collections::{FxHashMap, TypeIdHashMap};
-    use crate::{AnyElement, App, Bounds, Context, Empty, IntoElement, Pixels, Render, Window};
+    use crate::{
+        AnyElement, App, Bounds, Context, Empty, IntoElement, Pixels, Render, SharedString, Window,
+    };
     use std::any::{Any, TypeId};
 
     /// 由元素构造源位置限定的 `GlobalElementId`。
@@ -365,6 +367,8 @@ mod conditional {
         pub(crate) parent: Option<InspectorElementId>,
         /// 子节点（绘制顺序）。
         pub(crate) children: Vec<InspectorElementId>,
+        /// 该元素承载的可见文本（仅文本元素有；供导出与 AI 读取，不参与渲染）。
+        pub(crate) text: Option<SharedString>,
     }
 
     /// 崩溃快照里的单个节点（可序列化，事后回放/排查用）。
@@ -382,6 +386,9 @@ mod conditional {
         pub parent: Option<String>,
         /// 边界（x/y/w/h 逻辑像素，无 hitbox 时为 `None`）。
         pub bounds: Option<[f32; 4]>,
+        /// 元素承载的可见文本（只有文本元素带，供 AI/脚本读取页面内容）。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub text: Option<String>,
     }
 
     /// 检查器崩溃快照（滚动写入 `last.json`，死后排查用）。
@@ -535,6 +542,7 @@ mod conditional {
                 instance: 0,
                 parent: None,
                 bounds: Some([0.0, 0.0, 10.0, 10.0]),
+                text: Some("hello".to_string()),
             }),
             ancestors: Vec::new(),
             tree_total: 1,

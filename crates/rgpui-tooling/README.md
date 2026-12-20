@@ -16,18 +16,28 @@ agent 可以「看一眼、点一下、再截一张」，不需要改测试文�
 
 ## 快速开始
 
+统一入口是 `rgpui scene`（转发到场景工具 bin）：
+
 ```sh
 # 列出内置场景
-cargo run -p rgpui-tooling --bin scene_tool_demo -- --list
+rgpui scene --list
 
 # 渲染 hello 场景，同时导出元素树
-cargo run -p rgpui-tooling --bin scene_tool_demo -- \
-  --scene hello --snap out.png --tree out.json --width 480 --height 320
+rgpui scene --scene hello --snap out.png --tree out.json --width 480 --height 320
 
 # 注入输入脚本后截图
-cargo run -p rgpui-tooling --bin scene_tool_demo -- \
-  --scene hello --script click.json --snap after-click.png --trace trace.jsonl
+rgpui scene --scene hello --script click.json --snap after-click.png --trace trace.jsonl
 ```
+
+`rgpui scene` 默认转发到 `cargo run -p rgpui-tooling --bin scene_tool_demo`。等价的直接调用
+（脱离 CLI 时）仍可用：
+
+```sh
+cargo run -p rgpui-tooling --bin scene_tool_demo -- --list
+```
+
+转发目标可在 `rgpui.toml` 配 `[scene]` 段，或用 `rgpui scene --package my-app --bin scene_tool -- ...`
+/ `--exe <path>` 指向应用自己的场景工具。
 
 `click.json`：
 
@@ -178,6 +188,24 @@ golden 刻意用**无文字**场景：字体、DPR、后端抗锯齿都可能跨
 - **确定性优先**：所有时间推进走虚拟时钟（固定 16.667ms/帧），不读 `Instant::now()`。同一脚本在同一机器上可重复。
 - **无头文字**：Windows 的 `current_platform(true)` 在无头下不初始化 DirectWrite，文字会整段消失；这里统一用 `rgpui_wgpu::CosmicTextSystem`。
 - **一次一个场景**：一次运行只构建一个场景，不共享状态。
+
+## 帧预算门禁
+
+`perf_budget` bin 跑一个固定场景（60 面板 × 64 标签，每帧变更 6 个面板），用无头
+CPU 绘制的 p50 / p95 与阈值比较，越界就非零退出，可进 CI 当回归门禁：
+
+```sh
+cargo run -p rgpui-tooling --release --bin perf_budget -- \
+    --warmup 10 --frames 60 --p50-ms 8 --p95-ms 16
+```
+
+输出单行 `BUDGET verdict=pass|fail p50=... p95=... frames=...`。不给阈值时只报告不失败。
+测量口径是 `window.draw()` 的 CPU 段（布局 + 场景构建 + 文本排版），不含 GPU 提交；
+绝对毫秒数随机器差异很大，阈值须按目标机器标定。与端到端 FPS 探针互补：
+门禁求稳、可复现，FPS 求真实体感。
+
+无头假平台的文本图元边界为零，该场景的 `damage` 读数恒为 0，故门禁只判耗时；
+脏区维度的判定能力保留在 `rgpui::FrameBudget`，供真实窗口调用方使用。
 
 ## 测试
 

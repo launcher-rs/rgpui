@@ -1,8 +1,8 @@
 use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
-    Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, IntoElement, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource,
-    SharedString, SharedUri, StyleRefinement, Styled, Task, Window, px,
+    Entity, GlobalElementId, Hitbox, Image, ImageCache, ImageId, InspectorElementId,
+    InteractiveElement, Interactivity, IntoElement, LayoutId, Length, ObjectFit, Pixels,
+    RenderImage, Resource, SharedString, SharedUri, StyleRefinement, Styled, Task, Window, px,
 };
 use anyhow::Result;
 
@@ -162,6 +162,10 @@ where
 /// 图像元素的样式。
 pub struct ImageStyle {
     grayscale: bool,
+    /// 反色滤镜。渲染器 shader 未覆盖此效果，因此在 CPU 侧变换像素。
+    invert: bool,
+    /// 怀旧色调滤镜，用于护眼/纸质阅读模式。
+    sepia: bool,
     object_fit: ObjectFit,
     loading: Option<Box<dyn Fn() -> AnyElement>>,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
@@ -171,6 +175,8 @@ impl Default for ImageStyle {
     fn default() -> Self {
         Self {
             grayscale: false,
+            invert: false,
+            sepia: false,
             object_fit: ObjectFit::Contain,
             loading: None,
             fallback: None,
@@ -186,6 +192,18 @@ pub trait StyledImage: Sized {
     /// 设置图像以灰度显示。
     fn grayscale(mut self, grayscale: bool) -> Self {
         self.image_style().grayscale = grayscale;
+        self
+    }
+
+    /// 设置图像以反色（底片）显示。
+    fn invert(mut self, invert: bool) -> Self {
+        self.image_style().invert = invert;
+        self
+    }
+
+    /// 设置图像以怀旧色调（棕褐）显示。
+    fn sepia(mut self, sepia: bool) -> Self {
+        self.image_style().sepia = sepia;
         self
     }
 
@@ -308,12 +326,63 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
+    /// 反色/怀旧色调滤镜的缓存。键相同则复用同一 RenderImage，
+    /// 避免每帧生成新 ImageId 导致 sprite atlas 反复上传纹理。
+    filtered: Option<(ImageId, usize, bool, bool, Arc<RenderImage>)>,
 }
 
 /// 帧之间的图像布局状态
 pub struct ImgLayoutState {
     frame_index: usize,
     replacement: Option<AnyElement>,
+    /// 当前帧经过滤镜处理后的图像，绘制时优先使用。
+    filtered_image: Option<Arc<RenderImage>>,
+}
+
+/// 在 CPU 侧应用反色/怀旧色调滤镜。
+///
+/// RenderImage 内部像素为 BGRA 字节序，因此按 B/G/R/A 顺序处理。
+fn apply_pixel_filters(
+    data: &RenderImage,
+    frame_index: usize,
+    invert: bool,
+    sepia: bool,
+) -> Option<Arc<RenderImage>> {
+    if !invert && !sepia {
+        return None;
+    }
+    let bytes = data.as_bytes(frame_index)?;
+    let size = data.size(frame_index);
+    let mut pixels = bytes.to_vec();
+    for chunk in pixels.chunks_exact_mut(4) {
+        // BGRA 字节序：chunk[0]=B, chunk[1]=G, chunk[2]=R, chunk[3]=A
+        let (mut b, mut g, mut r) = (chunk[0] as f32, chunk[1] as f32, chunk[2] as f32);
+        if invert {
+            r = 255.0 - r;
+            g = 255.0 - g;
+            b = 255.0 - b;
+        }
+        if sepia {
+            // 保留亮度的暖色映射：白底变为米黄（护眼纸色），黑字仍为深色。
+            // 经典 sepia 矩阵会把白色钳到纯白，起不到护眼作用，故不用它。
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            r = (lum * 1.07).min(255.0);
+            g = (lum * 0.98).min(255.0);
+            b = (lum * 0.81).min(255.0);
+        }
+        chunk[0] = b as u8;
+        chunk[1] = g as u8;
+        chunk[2] = r as u8;
+    }
+    let buffer = image::ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
+        size.width.0 as u32,
+        size.height.0 as u32,
+        pixels,
+    )?;
+    Some(Arc::new(RenderImage::new(SmallVec::from_elem(
+        Frame::new(buffer),
+        1,
+    ))))
 }
 
 impl Element for Img {
@@ -373,6 +442,7 @@ impl Element for Img {
         let mut layout_state = ImgLayoutState {
             frame_index: 0,
             replacement: None,
+            filtered_image: None,
         };
 
         window.with_optional_element_state(global_id, |state, window| {
@@ -381,6 +451,7 @@ impl Element for Img {
                     frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
+                    filtered: None,
                 })
             });
 
@@ -432,6 +503,41 @@ impl Element for Img {
                                 }
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
+                            }
+
+                            // CPU 滤镜结果缓存到跨帧状态：键相同则复用同一 RenderImage，
+                            // 否则每帧生成新 ImageId 会让 sprite atlas 反复上传纹理。
+                            if self.style.invert || self.style.sepia {
+                                let key =
+                                    (data.id, frame_index, self.style.invert, self.style.sepia);
+                                let cached = state
+                                    .as_ref()
+                                    .and_then(|state| state.filtered.as_ref())
+                                    .filter(|(id, fi, inv, sep, _)| {
+                                        *id == key.0
+                                            && *fi == key.1
+                                            && *inv == key.2
+                                            && *sep == key.3
+                                    })
+                                    .map(|(_, _, _, _, image)| image.clone());
+                                let image = match cached {
+                                    Some(image) => image,
+                                    None => {
+                                        let image = apply_pixel_filters(
+                                            &data,
+                                            frame_index,
+                                            self.style.invert,
+                                            self.style.sepia,
+                                        )
+                                        .unwrap_or_else(|| data.clone());
+                                        if let Some(state) = state.as_mut() {
+                                            state.filtered =
+                                                Some((key.0, key.1, key.2, key.3, image.clone()));
+                                        }
+                                        image
+                                    }
+                                };
+                                layout_state.filtered_image = Some(image);
                             }
 
                             let image_size = data.render_size(frame_index);
@@ -573,6 +679,8 @@ impl Element for Img {
                     if data.frame_count() == 0 {
                         return;
                     }
+                    // 滤镜后的图像尺寸与原图一致，仅像素不同；优先绘制滤镜结果。
+                    let data = layout_state.filtered_image.clone().unwrap_or(data);
                     let new_bounds = self
                         .style
                         .object_fit
@@ -868,6 +976,7 @@ pub enum ImageCacheError {
     #[error("image error: {0}")]
     Image(Arc<ImageError>),
     /// 处理 SVG 时发生的错误。
+    #[cfg(feature = "svg")]
     #[error("svg error: {0}")]
     Usvg(Arc<usvg::Error>),
 }
@@ -884,6 +993,7 @@ impl From<io::Error> for ImageCacheError {
     }
 }
 
+#[cfg(feature = "svg")]
 impl From<usvg::Error> for ImageCacheError {
     fn from(value: usvg::Error) -> Self {
         Self::Usvg(Arc::new(value))
@@ -925,6 +1035,28 @@ mod tests {
                 });
             },
         )
+    }
+
+    #[test]
+    fn pixel_filters_invert_and_sepia_bgra() {
+        // 一个 1x1 的纯白像素，BGRA 字节序。
+        let white = ImageBuffer::from_pixel(1, 1, Rgba([255, 255, 255, 255]));
+        let image = RenderImage::new(SmallVec::from_elem(Frame::new(white), 1));
+
+        let inverted = apply_pixel_filters(&image, 0, true, false).unwrap();
+        let bytes = inverted.as_bytes(0).unwrap();
+        assert_eq!(&bytes[..3], &[0, 0, 0]);
+        assert_eq!(bytes[3], 255);
+
+        let sepia = apply_pixel_filters(&image, 0, false, true).unwrap();
+        let bytes = sepia.as_bytes(0).unwrap();
+        // 白色经护眼映射后变为米黄底：BGRA 顺序下 R 钳到 255，G/B 依次降低，alpha 不变。
+        assert_eq!(bytes[2], 255);
+        assert!(bytes[0] < bytes[1] && bytes[1] < bytes[2]);
+        assert_eq!(bytes[3], 255);
+
+        // 未启用任何滤镜时返回 None，绘制侧直接使用原图。
+        assert!(apply_pixel_filters(&image, 0, false, false).is_none());
     }
 
     #[rgpui::test]

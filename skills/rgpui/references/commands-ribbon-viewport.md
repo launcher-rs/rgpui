@@ -67,9 +67,12 @@ registry.categories();                          // 去重分类
 cx.dispatch_command("app::Open", None)?;        // App::dispatch_command(id, params)
 ```
 
-`CommandDescriptor`：`id`/`label`/`category`/`description`/`default_keystrokes`，
-构建用 `with_category` / `with_description` / `with_keystroke` / `with_keystrokes`，
-读取用同名 getter。
+`CommandDescriptor`：`id`/`label`/`category`/`description`/`default_keystrokes`/`remote_exposure`，
+构建用 `with_category` / `with_description` / `with_keystroke` / `with_keystrokes` /
+`with_remote_exposure`，读取用同名 getter。
+
+`RemoteExposure`（默认 `Hidden`）：`Hidden` 不进入 MCP `tools/list`、远程派发拒绝；
+`Confirm` 需请求带 `confirm: true`；`Allowed` 直接放行。只对需要自动化/MCP 调用的命令声明。
 
 ### 命令面板接入
 
@@ -314,7 +317,7 @@ for guide in &result.guides {            // 绘制参考线
   `set_formula` / `formula` / `clear_formula` 读写的是**原文**
 - `SheetGrid` / `SheetGridState` / `SheetGridEvent`：行列头、双轴虚拟化、矩形选区、
   填充柄拖拽填充；`CellRef` / `CellRange` 表示单元格与区域，`column_label` 生成 A/AA 列头
-- `SheetDelegate`：宿主侧数据与写入协议（读写单元格、由宿主负责重算）
+- `SheetDelegate`：宿主侧数据与写入协议（读写单元格、由宿主负责重算）；`sort_indicator(col, cx) -> Option<(usize, bool)>` 返回列头排序标记（优先级从 1 开始 + 是否升序），控件只画箭头与序号，排序由宿主完成
 - 示例：`cargo run -p showcase --bin {formula_bar,sheet_grid}`
 
 ## 7. 文档分页（`rgpui::page_view`，feature `document`）
@@ -335,7 +338,10 @@ for guide in &result.guides {            // 绘制参考线
   `ControlChannelOptions::with_key` 设密钥（不设则 `generate_key` 随机生成，
   经 `ControlChannel::key()` 读出交给调用方）；请求顶层 `key` 字段不匹配即拒绝
   （`authorized`）
-- `McpServer` / `tool_name`：stdio 上的 MCP 工具面，一条命令映射一个工具
+- `McpServer` / `tool_name`：stdio 上的 MCP 工具面，一条命令映射一个工具；
+  只暴露 `RemoteExposure::Allowed` / `Confirm` 的命令（默认 `Hidden` 不可见也不可调），
+  `Confirm` 需 `tools/call` 的 `params` 带 `"confirm": true`
+- `command.dispatch` 同样遵守 `RemoteExposure`：`Hidden` 拒绝，`Confirm` 需 `confirm: true`
 - wasm 目标下这两个模块不编译（`not(target_family = "wasm")`），开了 feature 也没有服务端
 - 示例：`cargo run -p showcase --bin suite_gallery`（加 `--mcp` 走 stdio MCP）；
   回归：`cargo test -p showcase --bin suite_gallery`

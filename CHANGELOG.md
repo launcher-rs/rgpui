@@ -2,9 +2,165 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.9.0] - 2026-12-20
 
-暂无未发布变更。
+本版主线三条：① 把热更新从「三个互不相干的原型」收敛成一条框架级通道（subsecond 补丁 dylib +
+dev server 推送 + 自动重绘），并下沉到叶子 `render`、补齐 Android 与 Linux 端到端链路；
+② 打通外部 surface 与视频互操作，补齐多端自适应组件；③ 新增不依赖 GPU 的终端渲染后端 `rgpui-tui`。
+同时把检查器元素树补到「能读出页面上写了什么」，让无头导出取代截图；其余为编辑器长行、AI 编码护栏、
+平台与上游修复、性能专项。含 12-06 定版后继续整合的移动端、surface、TUI 等能力（截至 2026-12-20）。
+库的公开 API 向后兼容；工具链侧编辑守卫统一收进 `rgpui dev`，原独立 bin 与 dx 启动器移除。
+
+### 新增
+
+- **`rgpui web` 平台**：`doctor` / `build` / `run` 接入 trunk，`--release` / `--profile` / `--features` 映射到 `trunk build`；doctor 检查 wasm target、trunk、`index.html` 的 `data-trunk rel="rust"`，并提前拦截 `[lib].name` 与 bin 同名的 trunk artifact 冲突。`rgpui new` 生成的 `[lib].name` 改为 `<包名>_lib`，桌面 / Web 入口按 lib 名引用 crate（修复带连字符项目名生成非法 Rust 路径），并补齐 `index.html` / `trunk.toml` Web 脚手架。
+- **`rgpui doctor plugin`**：组件平台声明的机器校验器，读取 `[package.metadata.rgpui]`（schema=1）校验等级合法、metadata / crate 文档 / README 三处平台矩阵一致、`full` 有 evidence 且文件存在、源码有正向 cfg、CI 有 target triple 或 runner 标签；新增 `--strict` 让校验失败返回非零退出码，可作 CI 门禁（默认仍仅诊断）。
+- **`rgpui android build/run --profile <NAME>`**：支持任意 Cargo profile 名（如 `size` / `dev` / 自定义档），透传给 `cargo ndk build`；也可用 `rgpui.toml` 的 `[android] profile = "size"` 固化。优先级 CLI > 配置 > `--release`，自定义档按 release 打包、`dev` 档按 debug 打包。桌面平台 `build/run` 同样支持 `--profile`。
+- **移动端工具栏保持输入法**：`InteractiveElement::keep_soft_keyboard()` 让按钮/快捷栏的触摸不再抢焦点或收起软键盘；`SavePath::with_target()` / `target()` 把 Android SAF 目标标识带回保存结果，便于宿主后续直接覆盖写回原文档；`with_display_name()` / `display_name()` 回传用户在系统另存框里改过的真实文件名，宿主据此更新标题与私有副本名。
+- **Android 渲染设备借出与 `WgpuTexture` 采样**：`PlatformWindow::with_render_device` 在 Android 借出 wgpu 设备与队列（`try_lock` 取设备后立即放锁，回调期间不持锁；设备忙/surface 未就绪/设备丢失返回可恢复错误）；`draw_surfaces` 的 `WgpuTexture` 分支与 `draw_surface_texture` 扩展到 `any(linux, android)`，修复视频帧进场景却不出画面。
+- **热更新边界下沉到叶子 `render`**：`AnyView::render` 保持直调，叶子视图经
+  `render_view::<V>()` / `render_once_view::<T>()` 用 `subsecond::HotFn::current` 取补丁函数。
+  修复「补丁已装载但界面不动」——此前边界埋在 `AnyView::render`，补丁 so 会经主镜像旧函数指针
+  跳回旧代码；真机连续修改常量和字符串均即时生效，点击状态保留。
+- **Android 移动端能力闭环**：Android 无障碍在 API 30+ 可用、API 28 优雅降级；触摸按 44pt、
+  无 hover 与移动端滚动条策略适配；`PlatformView` 采用独立 `PopupWindow` 承载原生 View，
+  `NativeActivity` 的 `takeSurface()` 导致普通 decorView 不可见的问题已绕开；通知、SAF 目录选择与
+  `ACTION_CREATE_DOCUMENT` 保存链路完成真机验收；`frame_pacer` 按需唤醒、空场景跳帧与
+  分屏 resize 均已在真机验证。
+- **Linux 桌面热更新链路补齐**：`LinuxCommon::new` 注册 calloop 重绘钩子，X11/Wayland 主循环
+  收到补丁事件后强制窗口 `request_frame(force_render: true)`；`rgpui dev serve` 在 Linux 自动走
+  ELF 链路（基线 exe 导出 `main`、patch `.so` 哨兵、`.symtab` 跳板表、WebSocket 下发），
+  不依赖 Windows 垫片 / PDB。已在 Xorg/xrdp 虚拟机（X11 + llvmpipe Vulkan）端到端验证：
+  无输入自动刷新、连续补丁生效、进程不重启。
+- **外部 surface 与视频互操作**（S1–S10）：核心新增 `SurfaceSource` 的 Linux dma-buf /
+  Windows D3D12 共享纹理变体、3 槽帧池 `SurfaceFramePool` 与 present 延迟归还、生产者 seam
+  （`SurfaceProducer` / `StaticSurfaceProducer`）、墙钟节拍器 `PlaybackClock`、输入映射
+  `SurfaceInputMapper`、逐帧色彩语义入口（`format_kind` / `color_space` / `to_rgb`）；
+  Windows 接通 DXGI 共享纹理导入 + 同设备快路径 + D3D12 fence 跨 API 同步 + NV12/P010
+  GPU 转色全链路（`surface_yuv` 着色器），Linux 接通 wgpu 同设备纹理与单平面 dma-buf
+  零拷贝导入；`rgpui scene` 无头截图链路实测可用。需真机验证的跨端缺口（多平面 dmabuf、
+  macOS/Web/Android 设备借出、macOS 设备身份、guest 模式）经评估判定不做。
+- **多端自适应组件**（M1–M10）：布局断点改按窗口可用宽度（compact < 600 / medium /
+  expanded）而非设备类型，运行时输入形态（touch/mouse/keyboard）与 44pt 命中区；
+  新增 `AppShell` / `AppBar` / `NavRail` / `NavDrawer` / 自适应浮层与共享 `NavDestination`，
+  Material / Cupertino 两套 token 由主题与平台选择；`mobile_lab` 一份源码跨端运行。
+- **编辑器长行与新宿主钩子**（1.9.0 gaps）：无软换行等宽长行只 shape 可见横向窗口
+  （`LongLineIndex` + 缓存，回退规则覆盖 tab/宽字符/RTL/比例字体/软换行）；新增按字节范围读
+  style runs、可见行样式提供者、宿主搜索匹配器与补全插入处理器、固定行 sticky scroll、
+  缩进引导线、hover 开关、离屏编辑入口、`surround_selection` 与配对规则探针。
+- **终端渲染后端 `rgpui-tui`**：新增不依赖 GPU 的跨平台 TUI 后端，六种渲染模式
+  （Kitty / iTerm2 / Sixel / hybrid / ANSI / 字符），审计出的 15 项能力缺口全部闭环
+  （焦点事件链、稳定 GlyphId、等像素 resize、键位映射、光标生命周期、备用屏与 panic 恢复、
+  OSC 52 剪贴板、多窗口、字体契约、鼠标状态等）；resize 时同步字符格尺寸避免行列反推错位，
+  定时器统一单 worker 支持取消与退出清理，渲染与主线程 stdout 写入串行化避免控制序列交错花屏。
+  不支持的能力按终端边界明确降级而非静默假装成功。
+- **纯 TUI 构建与依赖裁剪**：`rgpui-platform` 新增默认开启的 `desktop` feature，桌面后端依赖改为可选，`--no-default-features --features tui` 不再拉起 wgpu / X11 / Wayland；新增 `tui-text`（纯文本，无图形协议）入口，`rgpui-tui` 的 KGP / iTerm2 / Sixel 改为默认开启的可选 feature；`rgpui` 新增默认开启的 `svg` feature，关闭后去掉 resvg / usvg / ttf-parser / icu_properties 光栅化栈（`SvgRenderer` 保留 stub API）；`rgpui-cli` 的 `tui build/run` 支持 `--no-default-features`、转发 `--features`，并默认隔离构建目录 `target/tui`。
+- **`SheetDelegate::sort_indicator`**：电子表格列头排序标记，返回 `Option<(usize, bool)>`（优先级 + 是否升序），多关键字时带序号绘制；控件只画箭头，排序仍由应用层完成。
+- **图片反色与护眼滤镜**：`StyledImage::invert` / `sepia` 在 CPU 侧变换 BGRA 像素，结果按 ImageId + 帧号 + 滤镜参数缓存到元素状态，避免每帧生成新 ImageId 导致 atlas 反复上传；护眼采用保留亮度的暖色映射，供上层实现 PDF 深色 / 护眼阅读主题。
+- **AI 编码护栏**（A1–A6）：`scripts/agent-audit.py` 即时反模式扫描、`scripts/verify-receipt.py`
+  验证收据（严格区分 verified/degraded/skipped 并做 base/head 回归拦截）、`AGENTS.md`
+  证据链闭环与锁定口径表、`scripts/project-health.py` 按需工程体检。
+- **框架级热更新（`hot-reload` feature，仅调试构建生效）**：`AnyView::render` 加 subsecond 边界，
+  由 dx 的 devserver 推送补丁 dylib、`apply_patch` 就地替换函数体。应用侧两条
+  （依赖/自 crate 开 feature + `rgpui::hot_reload::connect()`），`scripts/rgpui-dev.sh` 封装
+  `dx serve --hot-patch`。实测改函数体 **28s**（showcase）/ **6s**（小型 bin）生效，
+  进程不重启、`Entity` 状态与输入内容全保留。新增 `docs/hot-reload.md`
+  （用法、实测数据、硬边界、P1–P11 已知问题、按收益排序的优化候选）。
+- **保存即自动重绘**：`hot_reload::set_redraw_hook` / `request_redraw`。Windows 平台注册钩子，
+  向每个窗口投递 `WM_GPUI_FORCE_UPDATE_WINDOW`，补丁装载后不必动鼠标就能看到新界面。
+- **检查器元素树带出可见文本**：新增 `Element::inspector_text()`（`Text` / `&'static str` /
+  `SharedString` 三处实现），没有独立节点的文本上提到最近的已记录祖先；`SnapshotNode` 增加
+  `text` 字段（`None` 不序列化），`inspector_tree_text` 每行附 `= "内容"`。
+  `rgpui-tooling --tree` 导出前调用 `Window::force_a11y_active_for_test`，无头下 `a11y` 不再恒为 `null`。
+- **`skills/rgpui/references/tooling.md`**：无头场景 + 同一渲染器的结构化导出（`--tree` / `--snap` /
+  `--script` / `--trace`），以及 AI 读页面的正确顺序与当前拿不到什么。
+
+### 变更
+
+- **编辑守卫彻底并入统一 CLI**：判定本体（syn 双指纹）从 `rgpui-hot-guard` 搬进
+  `crates/rgpui-cli/src/dev/fingerprint.rs`，独立 crate 删除、workspace 少一个成员；
+  原独立 bin 的盯目录能力收为 `rgpui dev watch`，dx 时代的一体启动器随自研 CLI 收敛移除。
+  `rgpui dev serve` 与 `dev watch` 共用这套指纹做补丁/重建判定。
+- **Android 热更新阶段 0（接线与编译）**：`hot-reload` feature 在 `aarch64-linux-android`
+  编译通过；`hello_mobile` 新增 `hot-reload` feature 转发，`android_main` 调 `connect()` 并
+  注册跨线程重绘钩子（`rgpui_android::request_frame_from_any_thread`，走 `ALooper_wake` +
+  `schedule_frame`），Manifest 开启 INTERNET 权限。iOS 明确不支持。支持矩阵见 `docs/hot-reload.md` §2.1。
+- **Android 热更新阶段 1（ASLR 锚点 + ELF 跳板表）**：新增 `rgpui_android::aslr_anchor`，在
+  cdylib 导出 C ABI 的 `main` 哨兵，并在 `connect()` 前用 `dladdr` + `dlopen(RTLD_GLOBAL)`
+  把 so 符号表提升进全局作用域，解决 `subsecond::aslr_reference()` 在 Android 上恒为 0 的问题；
+  `connect_once` 打印锚点值便于 logcat 诊断。CLI 新增 ELF 跳板表路径：`symbols::load_elf`
+  读 `.symtab`（跳过 undefined）、`jump::native` 按符号名 join、`main_elf_address` 取 main
+  的 `st_value` 当锚点，`rgpui dev jump --elf` 可离线验证。
+- **Android 热更新阶段 1（CLI 下发，全链路接通）**：新增 `rgpui android dev`，照桌面
+  `dev serve` 的链路把补丁送到真机——`cargo ndk` 重编 patch .so（带 hot-reload、不 strip）→
+  `adb push` 到 `/data/local/tmp/rgpui/patch.so` → 把 `jump_table.lib` 改成设备路径 →
+  WebSocket 下发；`adb reverse` 转发 devserver 端口，地址 push 到 `/data/local/tmp/rgpui/devserver.addr`
+  供 app 侧 `endpoint_from_env()` 读取（Android 进程拿不到 CLI 环境变量）。补丁用完整重编
+  而非 thin 增量（subsecond 只要自包含 so 按名字能取到函数地址）。支持矩阵见 `docs/hot-reload.md` §2.1，
+  真机已端到端验收：改 `BUILD_STAMP` 常量和字符串字面量后界面即时变化，点击计数等实体状态保留。
+- **无头自检并入统一 CLI**：新增 `rgpui scene`，把 `--scene/--snap/--tree/--script/--trace`
+  原样转发给场景工具，默认指向 `rgpui-tooling` 的 demo bin。场景注册表仍由应用自己提供，
+  `rgpui-tooling` 保留为库，CLI 不引入 `rgpui`/`rgpui-wgpu` 图形栈。转发目标可用
+  `rgpui.toml` 的 `[scene]` 段（`bin_path` / `package` / `bin`）或 `--exe/--package/--bin` 指定。
+- **旧热更新三原型下线**：`examples/hot_reload`（移动端数据帧）、`hot_reload_abi`（换库）、
+  `hot_reload_view`（热替换视图模块）及其文档一并移除，框架级方案成为唯一实现。
+- **文档站清理**：删除 `docs/1.1.0` ~ `docs/1.5.0` 的历史归档（过期的开发计划与设计稿），
+  文档构建改用 `cargo-binstall` 安装 trunk。
+- **README 精简**：去掉检查器整节与版本标注，文档清单改为按价值列举（教程 11 章、热更新、
+  保留模式、编辑器输入、UTF-8 安全、旧包迁移、任务状态板等）。
+
+### 修复
+
+- **Android release 构建与退出链路**：`rgpui android build/run --release` 未指定 profile 时向 cargo 传 `--release`，修复按 dev 编译导致的包体膨胀；仅 dev 构建注入 `CARGO_PROFILE_DEV_DEBUG=0`；模板补 `[profile.release]` / `[profile.size]`、默认 `profile = "size"` 与退出按钮示例；`quit_platform` 只置标记，事件循环退出后统一 finish Activity 并派发 `on_quit`，消除借用冲突 panic；`App::active_window()` 在平台未上报时回退到最近激活且仍存活的窗口，避免 Android 单窗口下产生幽灵窗口。
+- **TUI 输入与交互修复**：平台按键补齐 `key_char`，未消费且仅 shift 修饰的可打印文本派发给 `PlatformInputHandler`；Ctrl+C 仅在未消费时兜底退出；滚轮方向统一为向上/向左为正，Shift+竖滚轮转横向；字符层按 content_mask 裁剪蒙版外字形，小圆点/方框/圆角复选框近似为 `•` / `▪` / `◦` / `☐` / `☑` 并兼容填充/边框拆分 Quad；主屏退出清屏并归位光标，避免残影与提示符重叠。
+- **代码审查 P1/P2 修复**：`rgpui-wgpu` 加 `GPU_INIT_LOCK` 串行化适配器初始化、`rgpui_atlas` 测试辅助接入同一把锁、surface 快路径测试补 Linux/Android cfg 门控，修复无 GPU 环境 5 个 GPU 测试挂起（全量测试 1866 passed）；Linux Wayland/X11 `with_render_device` 裸 `borrow()` 改 `try_borrow()` 返回可恢复错误，与 Windows/Android 契约对齐；`rgpui doctor plugin` 加 `--strict` 并过滤 CI 证据里的整行 YAML 注释避免假阳性；删除未使用依赖 `android_logger`。
+- **CI 回归**：`showcase` 与 `webview_example` 显式启用 `rgpui-platform` 的 `desktop` feature，修复单独 `-p` 编译时 `application()` 被 cfg 掉导致的 unresolved import。
+- **Web 事件闭包重入**：DOM 事件监听器改为 `Fn` 闭包 + `Rc<RefCell>`，重入时 `try_borrow_mut` 失败跳过本次事件；contextmenu 与 ResizeObserver 回调补重入守卫，避免 wasm-bindgen "closure invoked recursively" panic。
+- **Windows 自绘标题栏关闭按钮首次点击偶发无响应**：关闭按钮没有 `on_click` 兜底，完全依赖
+  `WM_NCHITTEST` 命中测试；原实现读滞后的 `window.mouse_hit_test`（只随鼠标事件与帧渲染更新），
+  且 App 借用时回调被 `skip_if_app_borrowed` 跳过，两者都会让点击退化为 `HTCLIENT` 被吞，表现为
+  首次点击无反应、再点才关闭。改为用实时光标坐标重做命中测试消除一帧滞后，闭包内缓存上次控件
+  区域供借用期间兜底，回退分支留默认静默的 `log::debug!` 诊断日志。排查与再入手手册见
+  `docs/window-close-first-click.md`。
+- **平台与组件缺口**（C1–C17）：X11 `window_min_size` 转 device pixels、Windows 真实 frame
+  offset 定位、Wayland layer-shell 零尺寸按轴解析、Android system chrome 切 UI 线程 + retry/resume
+  与无障碍加固、`cmd/ctrl` 不切换输入模态、点击/释放局部重绘不整窗刷新、headless 截图后
+  显式释放 GPU context、DirectWrite 启动跳过字体同步刷新、自定义标题栏 caption button 优先、
+  `request_attention` 三端对齐、Windows 子进程用 Job Object 替代进程组清理整树；补
+  Stepper / LiveRegion / Settings / Speech / TouchSelection / Sortable / LevelMeter / Knob /
+  Fader / Mixer / Blocks 组件与受控排序。
+- **上游修复核对**（P0-1..7、U1–U13）：Windows sRGB 转换方向、连字保留、精灵排序键、
+  `uniform_list` f64 精度、换行器池引用环、`element_arena` 别名 UB、`WM_USER` 校验；
+  图集纹理释放、命中测试越界、Unicode 分隔符、副屏 DPI、COLR emoji、合成 `WM_MOUSEMOVE`、
+  修饰键超时、鼠标离开事件、自绘标题栏 UIA、taffy 缓存合并、emoji `icu_properties` 判定、
+  字体名回退。
+- **retained 嵌套视图状态读取**：嵌套视图重建时，仅在 gap 中被读取的滚动/列表状态取本帧值
+  （P2a 保守重建 + 回归测试 `nested_rebuild_state_read_keeps_this_frames_version`）；
+  stretch splice（P2b）性能优化评估后判定不做。
+- **CI**：macOS `SurfaceSource` 新增变体后 metal renderer 不可反驳绑定改为 `let-else` 安全跳过；
+  Linux DRM 测试在 sysfs 身份不可读时改为可观测跳过；非 Linux 平台 surface 快路径死代码
+  以 `cfg_attr` 豁免，恢复全平台 clippy `-D warnings` 全绿。
+- **Windows x64 补丁后必崩的栈探测崩溃**：subsecond 跳板是 `movabs rax, <addr>; jmp rax`，
+  而栈帧 >4KB 的函数序言为 `mov eax, <size>; call __chkstk`，探测长度就放在 `rax` 里——
+  跳板先吃掉 `rax`，长度变成函数地址，`__chkstk` 一路踩到 guard page。跳板地址正确也照样崩。
+  改为原地 16 字节 `jmp qword ptr [rip+2]` + 保留原 imm64 数据槽，不触碰任何通用寄存器；
+  去重键从「立即数」改为「跳板位置」后，实际改写 29 处。
+- **补丁装载瞬间递归连接**：补丁 dylib 里也链接了 `rgpui`，被 `libloading` 加载时会重跑 `#[ctor]`，
+  在 `apply_patch` 的调用栈中再次连 devserver，表现为装载即栈溢出。移除 `auto_connect`，
+  改为入口显式 `connect()`。
+- **SVG 未指定 `text_color` 时文字不可见**：回退到当前文字颜色 (#101)。
+- **无头导出缺文本**：见「新增」第三条 —— 此前树里只有 label/source/bounds，页面内容只能靠截图。
+
+### 性能
+
+- **终端 `layout_grid`**（T13）去整屏克隆 + 背景合并线性化：12,000 格整屏布局
+  817 → 628 µs，逐格交错底色 241 ms → 1.85 ms；DirectWrite `IDWriteTextFormat1` 缓存约 −16%、
+  `paint_line` 行级/字形级裁剪约 −4%；新增仓库内 `text_shaping` / `scene_build` 基准。
+- **Markdown 增量**：`MarkdownState` 流式防抖解析 + 容量 8 LRU 缓存（T6）、文档级选区与复制（T7）。
+- **release 产物里的死钩子**：平台构造无条件注册重绘钩子，而 release 下 `connect()` 是空实现，
+  钩子永不触发，却把闭包与 `PostMessageW` 投递代码编进发布产物（实测 +19968 B / +0.15%）。
+  按 `debug_assertions` 门控后降到 **+512 B（+0.004%）**；同时确认 `subsecond` /
+  `dioxus-devtools` 在 release 下完全不进产物，开启该 feature 无发布代价、也无收益。
 
 ## [1.8.6] - 2026-12-04
 
@@ -191,8 +347,7 @@ Linux / macOS 平台 API 契约对等性修复与示例整理。
 ## [1.8.0] - 2026-11-21
 
 本版所有发布 crate 统一到 1.8.0。主线是上游借鉴批次 A–D 的渲染管线升级
-（路径 / 深度缓冲 / 批处理 / 部分重绘）与文本系统升级（UAX #14、大文档），
-完整对照与升级指南见 `docs/1.8-vs-1.7-upgrade.md`。
+（路径 / 深度缓冲 / 批处理 / 部分重绘）与文本系统升级（UAX #14、大文档）。
 
 ### 新增
 
@@ -243,7 +398,6 @@ Linux / macOS 平台 API 契约对等性修复与示例整理。
 - SVG 场景层动画帧纳入三档帧节流；节流早退改用一次性 timer 延迟续帧，避免动画卡死。
 - opaque quad 与非 quad 图元的 z-order：三后端引入视口深度游标，非 quad 批按深度
   测试剔除被不透明矩形遮挡的片元。
-- 二次审查完整记录与验证数据见 `docs/1.8-review-2026-11-21.md`。
 
 ## [1.7.0] - 2026-11-06
 
@@ -667,7 +821,7 @@ atlas 提供 `upload_texture` 钩子）、透明 pass 的真 alpha 混合。
 > `version = "1.4.2"`，跳出了「全 workspace 版本统一」的约定，**下次发版需改回
 > `version.workspace = true`**。下游按 `cargo update -p rgpui-linux` 单独取用即可。
 
-### Linux / X11：窗口可见性与启动行为（Rupix 反馈，详见 `docs/linux-platform-audit.md` §3.5 / §2.5 / §2.7 / §2.8）
+### Linux / X11：窗口可见性与启动行为（Rupix 反馈）
 
 - **不透明窗口不再被强制走 32 位 ARGB visual**：visual 选择改成三条与 —— 请求的背景非
   `Opaque`、X 服务器存在 32 位 visual、且合成管理器在场；任一不满足即回退不透明 visual。

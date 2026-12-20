@@ -222,6 +222,7 @@ impl RenderOnce for ControlIcon {
             .hover(|style| style.bg(hover_bg).text_color(hover_fg))
             .active(|style| style.bg(active_bg).text_color(hover_fg))
             .when(is_windows, |this| {
+                // Windows 上窗口控制按钮完全由 WM_NCHITTEST → NC down/up 路径处理。
                 this.window_control_area(self.window_control_area())
             })
             .when(is_linux, |this| {
@@ -347,24 +348,35 @@ impl RenderOnce for TitleBar {
                     .on_mouse_down_out(window.listener_for(&state, |state, _, _, _| {
                         state.should_move = false;
                     }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        window.listener_for(&state, |state, _, _, _| {
-                            state.should_move = true;
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        window.listener_for(&state, |state, _, _, _| {
-                            state.should_move = false;
-                        }),
-                    )
-                    .on_mouse_move(window.listener_for(&state, |state, _, window, _| {
-                        if state.should_move {
-                            state.should_move = false;
-                            window.start_window_move();
-                        }
-                    }))
+                    // Windows 上标题栏拖拽完全由 `window_control_area(Drag)` 交给系统
+                    // NC 命中测试处理（HTCAPTION → DefWindowProcW），不需要这套应用层
+                    // 状态机。若在 Windows 上启用它，按下控制按钮期间的任意鼠标微动都会
+                    // 走 `start_window_move()` 发出一条合成的 WM_NCLBUTTONDOWN(HTCAPTION)，
+                    // 打断关闭/最小化/最大化按钮的 NC down/up 配对，导致首次点击失效。
+                    // Linux / macOS 的 window_control_area 不生效，仍需此状态机。
+                    .when(!is_windows, |this| {
+                        this.on_mouse_down(
+                            MouseButton::Left,
+                            window.listener_for(&state, |state, _, _, _| {
+                                state.should_move = true;
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            window.listener_for(&state, |state, _, _, _| {
+                                state.should_move = false;
+                            }),
+                        )
+                        .on_mouse_move(window.listener_for(
+                            &state,
+                            |state, _, window, _| {
+                                if state.should_move {
+                                    state.should_move = false;
+                                    window.start_window_move();
+                                }
+                            },
+                        ))
+                    })
                     .child(
                         h_flex()
                             .id("bar")

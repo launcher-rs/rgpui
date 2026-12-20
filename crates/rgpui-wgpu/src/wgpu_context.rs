@@ -4,7 +4,30 @@ use anyhow::Context as _;
 use rgpui::ResultExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::{Mutex, MutexGuard};
 use wgpu::TextureFormat;
+
+/// 串行化 GPU 适配器/设备的初始化。
+///
+/// `wgpu::Instance::request_adapter` 与 `Adapter::request_device` 在无独显、仅有
+/// 软件适配器（lavapipe/WARP）的环境下并发调用会互相竞争，表现为多个离屏渲染
+/// 测试同时卡死（`has been running for over 60 seconds`）。上下文创建是一次性
+/// 操作，串行化没有实际吞吐损失；`cargo test --workspace` 默认多线程并发跑测试，
+/// 必须在源头把这段初始化临界区保护起来。
+///
+/// 锁中毒（持有线程 panic）时直接取回内部 `()` 继续——这里只用于串行，不保护数据。
+#[cfg(not(target_family = "wasm"))]
+static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// 获取 GPU 初始化串行锁；覆盖生产路径与测试辅助里所有 `request_adapter` 调用。
+/// 持有期间完成 adapter/device 请求后立即释放，不覆盖后续渲染器装配。
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn gpu_init_guard() -> MutexGuard<'static, ()> {
+    GPU_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// wgpu GPU 上下文，包含设备、队列和适配器等信息
 pub struct WgpuContext {
@@ -15,6 +38,7 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     device_lost: Arc<AtomicBool>,
+    device_id: rgpui::GpuDeviceId,
 }
 
 /// 合成器 GPU 提示，用于适配器选择
@@ -24,6 +48,147 @@ pub struct CompositorGpuHint {
     pub device_id: u32,
 }
 
+/// Linux DRM 节点的稳定身份（major, minor），用于把 wgpu 适配器映射到
+/// [`rgpui::GpuDeviceId::LinuxRenderNode`]。
+///
+/// 优先匹配 `/dev/dri/renderD*`，没有时回退到 `/dev/dri/card*`（本机 Hyper-V
+/// 虚拟机只有 card 节点）。匹配按 PCI vendor/device id 在 sysfs 里做，找不到或
+/// 不唯一时返回 `None`，调用方退回 `GpuDeviceId::Unknown`。
+#[cfg(target_os = "linux")]
+fn linux_drm_node_id(vendor: u32, device: u32) -> Option<(u32, u32)> {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    fn read_hex(path: &Path) -> Option<u32> {
+        let text = fs::read_to_string(path).ok()?;
+        u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+    }
+
+    fn scan(prefix: &str, vendor: u32, device: u32) -> Option<(u32, u32)> {
+        let entries = fs::read_dir("/dev/dri").ok()?;
+        let mut matched = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let sys = Path::new("/sys/class/drm").join(name).join("device");
+            let Some(v) = read_hex(&sys.join("vendor")) else {
+                continue;
+            };
+            let Some(d) = read_hex(&sys.join("device")) else {
+                continue;
+            };
+            if v == vendor && d == device {
+                let meta = fs::metadata(entry.path()).ok()?;
+                let rdev = meta.rdev();
+                // Linux 上 major/minor 编码在 dev_t 里；用 libc 宏语义的等价位运算。
+                let major = ((rdev >> 8) & 0xfff) as u32;
+                let minor = ((rdev & 0xff) | ((rdev >> 12) & 0xfffff00)) as u32;
+                matched.push((major, minor));
+            }
+        }
+        if matched.len() == 1 {
+            matched.pop()
+        } else {
+            None
+        }
+    }
+
+    if vendor == 0 && device == 0 {
+        return None;
+    }
+    scan("renderD", vendor, device).or_else(|| scan("card", vendor, device))
+}
+
+/// 把 wgpu 适配器信息映射为 rgpui 的设备身份（见 TODO S5）。
+#[cfg(not(target_family = "wasm"))]
+fn adapter_device_id(info: &wgpu::AdapterInfo) -> rgpui::GpuDeviceId {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some((major, minor)) = linux_drm_node_id(info.vendor, info.device) {
+            return rgpui::GpuDeviceId::LinuxRenderNode { major, minor };
+        }
+    }
+    // macOS / Web / 无 DRM 节点 / 无 PCI id：暂无稳定身份。
+    let _ = info;
+    rgpui::GpuDeviceId::Unknown
+}
+
+/// 枚举本机可用于 wgpu 的 GPU 适配器摘要（见 TODO S5）。
+///
+/// 用与渲染相同的后端/标志创建实例并枚举适配器；只读廉价字段（身份、厂商、
+/// 软件标记），不创建设备。失败或无适配器时返回空列表，让调用方降级默认设备。
+#[cfg(not(target_family = "wasm"))]
+pub fn enumerate_gpus() -> Vec<rgpui::GpuDeviceInfo> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        flags: instance_flags(),
+        backend_options: wgpu::BackendOptions::default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+    });
+    enumerate_gpus_with_instance(&instance)
+}
+
+/// 用给定实例枚举 GPU（便于测试与复用）。
+#[cfg(not(target_family = "wasm"))]
+pub fn enumerate_gpus_with_instance(instance: &wgpu::Instance) -> Vec<rgpui::GpuDeviceInfo> {
+    let adapters =
+        rgpui::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN | wgpu::Backends::GL));
+    adapters
+        .into_iter()
+        .map(|adapter| {
+            let info = adapter.get_info();
+            rgpui::GpuDeviceInfo {
+                id: adapter_device_id(&info),
+                is_software_emulated: info.device_type == wgpu::DeviceType::Cpu,
+                vendor_id: info.vendor,
+            }
+        })
+        .collect()
+}
+
+/// 计算选卡策略命中的适配器索引（纯逻辑，便于测试）。
+#[cfg(not(target_family = "wasm"))]
+fn preferred_gpu_index(
+    selection: &rgpui::GpuSelection,
+    infos: &[rgpui::GpuDeviceInfo],
+) -> Option<usize> {
+    if matches!(selection, rgpui::GpuSelection::Default) {
+        return None;
+    }
+    if let Some(picked) = selection.select(infos) {
+        if let Some(pos) = infos.iter().position(|gi| gi.id == picked) {
+            return Some(pos);
+        }
+    }
+    match selection {
+        rgpui::GpuSelection::PreferHardware => infos.iter().position(|gi| !gi.is_software_emulated),
+        rgpui::GpuSelection::PreferSoftware => infos.iter().position(|gi| gi.is_software_emulated),
+        rgpui::GpuSelection::Predicate(p) => infos.iter().position(|gi| p(gi)),
+        _ => None,
+    }
+}
+/// 实例标志：允许软件驱动，同时绕开 Android 模拟器 Vulkan 驱动的调试命名崩溃。
+#[cfg(not(target_family = "wasm"))]
+fn instance_flags() -> wgpu::InstanceFlags {
+    let base =
+        wgpu::InstanceFlags::default() | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
+    #[cfg(target_os = "android")]
+    {
+        // Android 模拟器的 vulkan.ranchu 在 vk_common_SetDebugUtilsObjectNameEXT
+        // 里 SIGSEGV；丢弃 HAL label 即可绕开，不影响绘制结果，也保留其余校验。
+        let mut flags = base;
+        flags.insert(wgpu::InstanceFlags::DISCARD_HAL_LABELS);
+        flags
+    }
+    #[cfg(not(target_os = "android"))]
+    base
+}
+
 impl WgpuContext {
     #[cfg(not(target_family = "wasm"))]
     pub fn new(
@@ -31,7 +196,29 @@ impl WgpuContext {
         surface: &wgpu::Surface<'_>,
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, Some(surface), compositor_gpu, false)
+        Self::new_with_selection(
+            instance,
+            surface,
+            compositor_gpu,
+            &rgpui::GpuSelection::Default,
+        )
+    }
+
+    /// 与 [`Self::new`] 相同，但按建窗前选卡策略选择适配器（TODO S5）。
+    #[cfg(not(target_family = "wasm"))]
+    pub fn new_with_selection(
+        instance: wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+        compositor_gpu: Option<CompositorGpuHint>,
+        selection: &rgpui::GpuSelection,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_options_and_selection(
+            instance,
+            Some(surface),
+            compositor_gpu,
+            false,
+            selection,
+        )
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -53,8 +240,7 @@ impl WgpuContext {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             // 与窗口路径同理：不开这个标志，Mesa 软件驱动会被直接过滤掉
-            flags: wgpu::InstanceFlags::default()
-                | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER,
+            flags: instance_flags(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display: None,
@@ -69,6 +255,23 @@ impl WgpuContext {
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
     ) -> anyhow::Result<Self> {
+        Self::new_with_options_and_selection(
+            instance,
+            surface,
+            compositor_gpu,
+            reject_software,
+            &rgpui::GpuSelection::Default,
+        )
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn new_with_options_and_selection(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        compositor_gpu: Option<CompositorGpuHint>,
+        reject_software: bool,
+        selection: &rgpui::GpuSelection,
+    ) -> anyhow::Result<Self> {
         let device_id_filter = match std::env::var("ZED_DEVICE_ID") {
             Ok(val) => parse_pci_id(&val)
                 .context("Failed to parse device ID from `ZED_DEVICE_ID` environment variable")
@@ -82,6 +285,10 @@ impl WgpuContext {
 
         // 通过实际测试表面配置来选择适配器。
         // 这是在混合 GPU 系统上确定兼容性的唯一可靠方法。
+        //
+        // 串行化 request_adapter/request_device：无独显/软件适配器环境下并发初始化
+        // 会互相竞争导致挂起。锁在拿到设备后立刻释放，不覆盖后续渲染器装配。
+        let _gpu_init_guard = gpu_init_guard();
         let (adapter, device, queue, dual_source_blending, color_texture_format) =
             rgpui::block_on(Self::select_adapter_and_device(
                 &instance,
@@ -89,7 +296,10 @@ impl WgpuContext {
                 surface,
                 compositor_gpu.as_ref(),
                 reject_software,
+                selection,
             ))?;
+        drop(_gpu_init_guard);
+        let device_id = adapter_device_id(&adapter.get_info());
 
         let device_lost = Arc::new(AtomicBool::new(false));
         device.set_device_lost_callback({
@@ -131,6 +341,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             device_lost,
+            device_id,
         })
     }
 
@@ -197,6 +408,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             device_lost,
+            device_id: rgpui::GpuDeviceId::Unknown,
         })
     }
 
@@ -227,6 +439,7 @@ impl WgpuContext {
                 required_limits: wgpu::Limits::downlevel_defaults()
                     .using_resolution(adapter.limits())
                     .using_alignment(adapter.limits()),
+                default_queue: wgpu::QueueDescriptor::default(),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -248,8 +461,7 @@ impl WgpuContext {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             // 允许暴露未通过 Vulkan 一致性测试的驱动（如 Mesa lavapipe/llvmpipe 软件渲染），
             // 否则在无独立显卡的虚拟机上会枚举不到任何适配器
-            flags: wgpu::InstanceFlags::default()
-                | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER,
+            flags: instance_flags(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display: Some(display),
@@ -285,6 +497,7 @@ impl WgpuContext {
         surface: Option<&wgpu::Surface<'_>>,
         compositor_gpu: Option<&CompositorGpuHint>,
         reject_software: bool,
+        selection: &rgpui::GpuSelection,
     ) -> anyhow::Result<(
         wgpu::Adapter,
         wgpu::Device,
@@ -356,6 +569,39 @@ impl WgpuContext {
                 backend_priority,
             )
         });
+
+        // TODO S5：建窗前选卡策略。先按稳定身份精确匹配；身份未知（Linux 无 DRM 节点等）
+        // 时退回按软件/硬件标记或谓词匹配，避免 Unknown 把 PreferHardware/PreferSoftware 吞掉。
+        // 必须在默认排序之后应用，否则排序会把 Cpu/软件适配器压回末尾，导致 PreferSoftware 失效。
+        // 当 ZED_DEVICE_ID 已显式命中首位时，不覆盖该调试覆盖。
+        if !matches!(selection, rgpui::GpuSelection::Default) {
+            let zed_override_active = device_id_filter.is_some_and(|id| {
+                adapters.first().is_some_and(|a| {
+                    let info = a.get_info();
+                    info.device != 0 && info.device == id
+                })
+            });
+            if !zed_override_active {
+                let mut scored: Vec<_> = adapters
+                    .into_iter()
+                    .map(|adapter| {
+                        let info = adapter.get_info();
+                        let gi = rgpui::GpuDeviceInfo {
+                            id: adapter_device_id(&info),
+                            is_software_emulated: info.device_type == wgpu::DeviceType::Cpu,
+                            vendor_id: info.vendor,
+                        };
+                        (adapter, gi)
+                    })
+                    .collect();
+                let infos: Vec<_> = scored.iter().map(|(_, gi)| *gi).collect();
+                if let Some(pos) = preferred_gpu_index(selection, &infos) {
+                    let item = scored.remove(pos);
+                    scored.insert(0, item);
+                }
+                adapters = scored.into_iter().map(|(a, _)| a).collect();
+            }
+        }
 
         // 记录所有可用的适配器（按排序顺序）
         log::info!("Found {} GPU adapter(s):", adapters.len());
@@ -445,7 +691,7 @@ impl WgpuContext {
     /// 渲染一次 16×16 的清空并回读，验证这台驱动真的会退休 `MAP_READ` 提交。
     ///
     /// 等待只用 `PollType::Poll` 自旋：`Wait{timeout}` 在本机 lavapipe 上立即返回
-    /// `Timeout` 且不推进围栏（详见 `docs/linux-platform-audit.md` §2.6）。
+    /// `Timeout` 且不推进围栏。
     #[cfg(not(target_family = "wasm"))]
     fn probe_offscreen_readback(device: &wgpu::Device, queue: &wgpu::Queue) -> anyhow::Result<()> {
         const SIZE: u32 = 16;
@@ -464,6 +710,7 @@ impl WgpuContext {
             format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -625,6 +872,11 @@ impl WgpuContext {
         self.color_texture_format
     }
 
+    /// 适配器的稳定身份（TODO S5）。无稳定身份时为 `Unknown`。
+    pub fn device_id(&self) -> rgpui::GpuDeviceId {
+        self.device_id
+    }
+
     /// 返回 GPU 设备是否丢失（例如由于驱动崩溃、挂起/恢复）。
     /// 当返回 true 时，需要重新创建上下文。
     pub fn device_lost(&self) -> bool {
@@ -675,5 +927,178 @@ mod tests {
             parse_pci_id(&format!("{:#x}", 0x1234)).unwrap(),
             parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
         );
+    }
+
+    /// 枚举不 panic；无 GPU/无 DRM 节点时返回空列表或 Unknown 身份都可接受。
+    #[test]
+    fn enumerate_gpus_does_not_panic() {
+        let gpus = super::enumerate_gpus();
+        for gpu in &gpus {
+            // 软件适配器标记与身份可同时存在；Unknown 身份也合法（降级路径）。
+            let _ = (gpu.is_software_emulated, gpu.id.is_known(), gpu.vendor_id);
+        }
+    }
+
+    /// 选卡策略：Unknown 身份时 PreferHardware/PreferSoftware 仍能命中软件/硬件标记。
+    #[test]
+    fn preferred_gpu_index_falls_back_when_identity_unknown() {
+        let infos = [
+            rgpui::GpuDeviceInfo {
+                id: rgpui::GpuDeviceId::Unknown,
+                is_software_emulated: true,
+                vendor_id: 0x1,
+            },
+            rgpui::GpuDeviceInfo {
+                id: rgpui::GpuDeviceId::Unknown,
+                is_software_emulated: false,
+                vendor_id: 0x2,
+            },
+        ];
+        assert_eq!(
+            super::preferred_gpu_index(&rgpui::GpuSelection::PreferHardware, &infos),
+            Some(1)
+        );
+        assert_eq!(
+            super::preferred_gpu_index(&rgpui::GpuSelection::PreferSoftware, &infos),
+            Some(0)
+        );
+        let by_vendor =
+            rgpui::GpuSelection::Predicate(std::sync::Arc::new(|info: &rgpui::GpuDeviceInfo| {
+                info.vendor_id == 0x1
+            }));
+        assert_eq!(super::preferred_gpu_index(&by_vendor, &infos), Some(0));
+    }
+
+    /// Linux DRM 节点身份解析：零 vendor/device 不误匹配；真实 DRM 节点可解析到稳定身份。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_drm_node_id_zero_is_unknown_and_real_card_resolves() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+
+        assert!(super::linux_drm_node_id(0, 0).is_none());
+
+        fn read_hex(path: &Path) -> Option<u32> {
+            let text = fs::read_to_string(path).ok()?;
+            u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+        }
+        fn rdev_to_major_minor(rdev: u64) -> (u32, u32) {
+            let major = ((rdev >> 8) & 0xfff) as u32;
+            let minor = ((rdev & 0xff) | ((rdev >> 12) & 0xfffff00)) as u32;
+            (major, minor)
+        }
+
+        // 找一个本机真实存在的 DRM 节点（优先 renderD，其次 card），用它的 PCI 身份做正向断言。
+        // 这样既覆盖 Hyper-V 只有 card 的 VM，也覆盖真实机器（多 GPU / 有 renderD）。
+        let mut checked = false;
+        for prefix in ["renderD", "card"] {
+            let Ok(entries) = fs::read_dir("/dev/dri") else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.starts_with(prefix) {
+                    continue;
+                }
+                let sys = Path::new("/sys/class/drm").join(name).join("device");
+                let Some(vendor) = read_hex(&sys.join("vendor")) else {
+                    continue;
+                };
+                let Some(device) = read_hex(&sys.join("device")) else {
+                    continue;
+                };
+                let Some(got) = super::linux_drm_node_id(vendor, device) else {
+                    // 同 vendor/device 有多个同类节点时函数返回 None（歧义），属于约定行为。
+                    checked = true;
+                    continue;
+                };
+                // 函数优先 renderD：若本机存在同 PCI 身份的 renderD，结果必须是那个 renderD；
+                // 否则应落在同 PCI 身份的 card 节点上。
+                assert!(got.0 > 0, "解析出的 DRM major 应为正数: {:?}", got);
+                let mut render_matches = Vec::new();
+                let mut card_matches = Vec::new();
+                if let Ok(scan) = fs::read_dir("/dev/dri") {
+                    for e in scan.flatten() {
+                        let Some(n) = e.file_name().to_str().map(str::to_owned) else {
+                            continue;
+                        };
+                        let is_render = n.starts_with("renderD");
+                        let is_card = n.starts_with("card");
+                        if !is_render && !is_card {
+                            continue;
+                        }
+                        let s = Path::new("/sys/class/drm").join(&n).join("device");
+                        if read_hex(&s.join("vendor")) == Some(vendor)
+                            && read_hex(&s.join("device")) == Some(device)
+                        {
+                            if let Ok(m) = fs::metadata(e.path()) {
+                                let id = rdev_to_major_minor(m.rdev());
+                                if is_render {
+                                    render_matches.push(id);
+                                } else {
+                                    card_matches.push(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                if render_matches.len() == 1 {
+                    assert_eq!(
+                        got, render_matches[0],
+                        "存在唯一 renderD 时应优先返回 renderD"
+                    );
+                } else if render_matches.is_empty() && card_matches.len() == 1 {
+                    assert_eq!(got, card_matches[0], "无 renderD 时应回退到唯一 card 节点");
+                }
+                checked = true;
+            }
+        }
+        // 环境里至少应有一个 sysfs 身份可读的 DRM 节点才要求正向断言。
+        // CI 容器 / VM 常见 /dev/dri 有节点但 /sys/class/drm/*/device/{vendor,device}
+        // 不可读（sysfs 未挂载或权限受限），此时无任何节点可解析，按项目「可观测跳过」
+        // 约定打印 SKIP，而不是把环境差异判成测试失败。
+        if !checked {
+            let has_drm = fs::read_dir("/dev/dri").ok().into_iter().any(|it| {
+                it.flatten().any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("card") || n.starts_with("renderD"))
+                })
+            });
+            if has_drm {
+                eprintln!(
+                    "[gpu-test] SKIP linux_drm_node_id_zero_is_unknown_and_real_card_resolves: \
+                     存在 DRM 节点但 sysfs 身份均不可读（容器/VM 常见），跳过正向解析断言"
+                );
+            }
+        }
+    }
+
+    /// 离屏渲染器烟测：能建出则画一帧并回读；建不出（无 Vulkan/GL/lavapipe 回读）则可观测跳过。
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn headless_render_smoke_or_observable_skip() {
+        use crate::gpu_test_support::headless_renderer_or_skip;
+        let Some(mut renderer) = headless_renderer_or_skip(
+            "wgpu_context::headless_render_smoke_or_observable_skip",
+            16,
+            16,
+        ) else {
+            return;
+        };
+        assert_eq!(renderer.skipped_dmabuf_surface_batches(), 0);
+        let scene = rgpui::Scene::default();
+        let size = rgpui::Size {
+            width: rgpui::DevicePixels(16),
+            height: rgpui::DevicePixels(16),
+        };
+        let (w, h, pixels) = renderer
+            .render_to_pixels(&scene, size)
+            .expect("离屏渲染回读失败");
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(pixels.len(), 16 * 16 * 4);
+        assert_eq!(renderer.skipped_dmabuf_surface_batches(), 0);
     }
 }

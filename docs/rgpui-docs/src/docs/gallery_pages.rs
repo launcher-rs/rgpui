@@ -65,7 +65,8 @@ impl Render for TreePage {
         let theme = cx.theme().clone();
         let demo = v_flex()
             .gap(px(8.0))
-            .w(px(420.0))
+            .w_full()
+            .max_w(px(420.0))
             .child(
                 div()
                     .h(px(220.0))
@@ -292,7 +293,8 @@ impl Render for ScrollablePage {
                 div()
                     .id("docs-scroll-area")
                     .h(px(180.0))
-                    .w(px(360.0))
+                    .w_full()
+                    .max_w(px(360.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.handle)
                     .child(rows),
@@ -332,7 +334,7 @@ impl Render for GridPage {
             );
         }
         let demo = v_flex()
-            .w(px(480.0))
+            .w_full().max_w(px(480.0))
             .gap(px(8.0))
             .child(grid)
             .child(
@@ -389,7 +391,8 @@ impl Render for ChatPage {
             .child(
                 div()
                     .h(px(240.0))
-                    .w(px(520.0))
+                    .w_full()
+                    .max_w(px(520.0))
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(theme.border)
@@ -464,7 +467,8 @@ impl Render for SortablePage {
         let (muted, background, border) = (theme.muted, theme.background, theme.border);
         let state = self.state.clone();
         let demo = v_flex()
-            .w(px(360.0))
+            .w_full()
+            .max_w(px(360.0))
             .gap(px(6.0))
             .child(
                 SortableList::new(self.state.clone(), move |item, ix, dragging| {
@@ -670,7 +674,8 @@ impl Render for SpotlightPage {
             .size(px(240.0))
             .intensity(0.55)
             .h(px(180.0))
-            .w(px(520.0))
+            .w_full()
+            .max_w(px(520.0))
             .rounded(px(10.0))
             .border_1()
             .border_color(theme.border)

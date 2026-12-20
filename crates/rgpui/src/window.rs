@@ -34,19 +34,20 @@ use crate::{
     Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-    Hsla, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke,
-    KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite,
-    MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
-    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet,
-    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
-    TextRenderingMode, TextStyle, TextStyleRefinement, TransformationMatrix, Underline,
-    UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls,
-    WindowDecorations, WindowKind, WindowOptions, WindowParams, WindowTextSystem, point,
-    prelude::*, profiler, px, root::Root, size, transparent_black,
+    Hsla, ImeEvent, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
+    MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent,
+    PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render,
+    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab, SystemWindowTabController,
+    TabStopMap, TaffyLayoutEngine, Task, TextRenderingMode, TextStyle, TextStyleRefinement,
+    TouchPhase, TransformationMatrix, Underline, UnderlineStyle, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
+    WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, profiler, px, root::Root,
+    size, transparent_black,
 };
 
 use crate::collections::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -56,8 +57,6 @@ use crate::rgpui_util::post_inc;
 use crate::rgpui_util::{ResultExt, log_err, measure};
 use crate::scheduler::Instant;
 use anyhow::{Context as _, Result, anyhow};
-#[cfg(target_os = "macos")]
-use core_video::pixel_buffer::CVPixelBuffer;
 use derive_more::{Deref, DerefMut};
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -826,6 +825,11 @@ pub struct Hitbox {
     pub content_mask: ContentMask<Pixels>,
     /// 指定 hitbox 行为的标志。
     pub behavior: HitboxBehavior,
+    /// 触摸命中此 hitbox 时是否保持软键盘与当前输入焦点（移动端）。
+    ///
+    /// 默认触摸任何位置都会先收起软键盘并降级焦点；编辑工具栏等需要在输入态
+    /// 直接操作的控件可用 [`InteractiveElement::keep_soft_keyboard`] 标记。
+    pub keep_soft_keyboard: bool,
 }
 
 impl Hitbox {
@@ -1161,6 +1165,29 @@ enum InputModality {
     Touch,
 }
 
+/// 快捷键（cmd/ctrl 组合）只触发动作，不代表用户开始用键盘导航；不应切换
+/// focus-visible 模态，也不应抑制鼠标悬停。AltGr 虽带 ctrl 标记，但
+/// `prefer_character_input` 表示它是在输入字符，仍按键盘模态处理。
+fn input_modality_for(event: &PlatformInput, current: InputModality) -> InputModality {
+    match event {
+        PlatformInput::KeyDown(key_down) => {
+            let modifiers = key_down.keystroke.modifiers;
+            let is_command_shortcut =
+                !key_down.prefer_character_input && (modifiers.control || modifiers.platform);
+            if is_command_shortcut {
+                current
+            } else {
+                InputModality::Keyboard
+            }
+        }
+        PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) | PlatformInput::FileDrop(_) => {
+            InputModality::Mouse
+        }
+        PlatformInput::Touch(_) => InputModality::Touch,
+        _ => current,
+    }
+}
+
 /// 合成器不提供服务端装饰时，由框架补画的默认标题栏。
 ///
 /// 单独做成实体视图而非直接插入 `RenderOnce` 元素：`TitleBar` 内部用
@@ -1232,6 +1259,9 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    /// 外部 surface 帧归还动作：`present` 提交场景后隔一帧归还，避免生产者
+    /// 覆写 GPU 仍在采样的纹理。每帧 flush 一次（见 `present`）。
+    surface_release_queue: crate::PresentReleaseQueue<Box<dyn FnOnce()>>,
     /// 当前场景里定时变换动画要求的呈现间隔；`Some` 时即使没有重绘也要
     /// 继续呈现（由 `advance_scene_animations` 推进动画）。
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -1240,6 +1270,12 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
+    /// 移动端触摸手势是否已超过拖动阈值（用于抑制拖动后的误点击）。
+    touch_drag_active: bool,
+    touch_drag_start: Option<Point<Pixels>>,
+    /// 上一次触摸移动的位置：`mouse_position` 在拖动期间被移到 (-1,-1) 以隐藏
+    /// hover，不能用来算相邻移动的滚动增量。
+    touch_drag_last_position: Option<Point<Pixels>>,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -1261,6 +1297,8 @@ pub struct Window {
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    /// 上一帧是否已因文字输入获焦请求过软键盘（移动端去重，避免每帧重复 JNI 调用）。
+    soft_keyboard_visible: bool,
     /// 每次焦点移动时递增。用于在焦点变化时使待处理的键盘激活状态失效。
     pub(crate) focus_generation: u64,
     pending_input: Option<PendingInput>,
@@ -1635,6 +1673,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
+        let surface_release_queue = Default::default();
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
@@ -1998,6 +2037,9 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
+                        if active {
+                            cx.note_window_active(window.handle.id);
+                        }
                         window.modifiers = window.platform_window.modifiers();
                         window.capslock = window.platform_window.capslock();
                         window
@@ -2051,10 +2093,10 @@ impl Window {
         #[cfg(feature = "dom-backend")]
         platform_window.on_dom_event({
             let mut cx = cx.to_async();
-            Box::new(move |keys, event| {
+            Box::new(move |keys, event, layout_offset| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        window.dispatch_event_for_dom(keys, event, cx)
+                        window.dispatch_event_for_dom(keys, event, layout_offset, cx)
                     })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
@@ -2083,20 +2125,76 @@ impl Window {
         if cfg!(any(target_os = "windows", target_family = "wasm")) {
             platform_window.on_hit_test_window_control({
                 let mut cx = cx.to_async();
+                // Cache hit-test data so WM_NCHITTEST can be answered even when App is borrowed.
+                let cached_hitboxes: Rc<RefCell<Vec<Hitbox>>> = Rc::new(RefCell::new(Vec::new()));
+                let cached_control_hitboxes: Rc<RefCell<Vec<(WindowControlArea, Hitbox)>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let cached_position: Cell<Point<Pixels>> = Cell::new(Point::default());
+                let last_control_area = Cell::new(None::<WindowControlArea>);
                 Box::new(move || {
-                    skip_if_app_borrowed(handle.update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            // 只有该区域是最上层 hitbox 时才算窗口控制区。
-                            // 标题栏整条是 Drag 区，但其上还压着快速访问工具栏、文件入口等
-                            // 按钮；若按“包含鼠标”判定，系统会把按钮点击当成标题栏拖拽，
-                            // 这些按钮就永远收不到点击。
-                            if window.mouse_hit_test.ids.first() == Some(&hitbox.id) {
-                                return Some(*area);
+                    let compute_area =
+                        |hitboxes: &[Hitbox],
+                         control_hitboxes: &[(WindowControlArea, Hitbox)],
+                         position: Point<Pixels>| {
+                            // Hit-test against cached hitboxes (same logic as RenderedFrame::hit_test).
+                            let mut set_hover_hitbox_count = false;
+                            let mut top_id: Option<HitboxId> = None;
+                            for hitbox in hitboxes.iter().rev() {
+                                let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+                                if bounds.contains(&position) {
+                                    if top_id.is_none() {
+                                        top_id = Some(hitbox.id);
+                                    }
+                                    if !set_hover_hitbox_count
+                                        && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
+                                    {
+                                        set_hover_hitbox_count = true;
+                                    }
+                                    if hitbox.behavior == HitboxBehavior::BlockMouse {
+                                        break;
+                                    }
+                                }
+                            }
+                            let top_id = top_id?;
+                            control_hitboxes
+                                .iter()
+                                .find_map(|(area, hitbox)| (hitbox.id == top_id).then_some(*area))
+                        };
+
+                    let result = skip_if_app_borrowed(handle.update(&mut cx, |_, window, _cx| {
+                        let position = window.platform_window.mouse_position();
+                        let hitboxes = window.rendered_frame.hitboxes.clone();
+                        let control_hitboxes =
+                            window.rendered_frame.window_control_hitboxes.clone();
+                        cached_position.set(position);
+                        *cached_hitboxes.borrow_mut() = hitboxes.clone();
+                        *cached_control_hitboxes.borrow_mut() = control_hitboxes.clone();
+                        compute_area(&hitboxes, &control_hitboxes, position)
+                    }));
+                    match result {
+                        Some(area) => {
+                            last_control_area.set(area);
+                            area
+                        }
+                        None => {
+                            // App is borrowed; use cached hitboxes + last known mouse position.
+                            let position = cached_position.get();
+                            let hitboxes = cached_hitboxes.borrow();
+                            let control_hitboxes = cached_control_hitboxes.borrow();
+                            let area = compute_area(&hitboxes, &control_hitboxes, position);
+                            if area.is_some() {
+                                last_control_area.set(area);
+                                area
+                            } else {
+                                log::debug!(
+                                    "窗口控件命中测试回退到缓存后仍无命中: last={:?}",
+                                    last_control_area.get()
+                                );
+                                // Keep last_control_area as final fallback (rare: no cache yet).
+                                last_control_area.get()
                             }
                         }
-                        None
-                    }))
-                    .unwrap_or(None)
+                    }
                 })
             });
         }
@@ -2216,6 +2314,7 @@ impl Window {
             window_layout: crate::fast::layout_key::WindowLayout::new(),
             retention_override: None,
             next_frame_callbacks,
+            surface_release_queue,
             next_hitbox_id: HitboxId(0),
             hitbox_id_occurrences: FxHashMap::default(),
             next_tooltip_id: TooltipId::default(),
@@ -2225,6 +2324,9 @@ impl Window {
             focus_lost_listeners: SubscriberSet::new(),
             default_prevented: true,
             mouse_position,
+            touch_drag_active: false,
+            touch_drag_start: None,
+            touch_drag_last_position: None,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -2245,6 +2347,7 @@ impl Window {
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            soft_keyboard_visible: false,
             focus_generation: 0,
             pending_input: None,
             pending_modifier: ModifierState::default(),
@@ -2831,6 +2934,8 @@ impl Window {
     /// 即使没有其他变化，它也会导致窗口在下一帧重绘。
     ///
     /// 如果从视图内部调用，它将在下一帧通知该视图。否则，它将刷新整个窗口。
+    /// 同时向平台请求一帧：Android 等按需出帧的后端不会自己持续投递帧回调，
+    /// 只登记 `next_frame_callbacks` 会让元素动画在输入结束后立刻停住。
     ///
     /// 驱动纯装饰动画（旋转器、脉冲等）的调用者应优先使用
     /// [`AnimationExt::with_animation`](crate::AnimationExt::with_animation)，
@@ -2840,6 +2945,7 @@ impl Window {
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
         self.on_next_frame(move |_, cx| cx.notify(entity));
+        self.request_frame();
     }
 
     /// 请平台再交付一帧（即使本窗口当前没有失效区域）。
@@ -2931,6 +3037,15 @@ impl Window {
     pub fn render_to_image(&self) -> anyhow::Result<image::RgbaImage> {
         self.platform_window
             .render_to_image(&self.rendered_frame.scene)
+    }
+
+    /// 主动释放本窗口无头渲染器持有的 GPU context。
+    ///
+    /// 与 [`Window::render_to_image`] 同属测试支持：截图取完像素后调用，让设备、
+    /// 队列和图集纹理在上下文析构前就释放，便于观测与验证。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn release_headless_renderer(&mut self) {
+        self.platform_window.release_headless_renderer();
     }
 
     /// 设置窗口的内容大小。
@@ -3125,6 +3240,12 @@ impl Window {
     /// 与窗口关联的显示器的缩放因子。例如，它可能
     /// 为"Retina"显示器返回 2.0，表示每个逻辑像素实际上
     /// 应渲染为屏幕上的两个像素。
+    /// 返回窗口安全区内边距（逻辑像素），用于避开状态栏/导航栏/刘海等系统遮挡。
+    pub fn safe_area_insets(&self) -> crate::SafeAreaInsets {
+        self.platform_window.safe_area_insets()
+    }
+
+    /// 返回与窗口关联显示器的缩放因子（例如 Retina 为 2.0）。
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
     }
@@ -3416,6 +3537,9 @@ impl Window {
         // paint_range indices remain valid for reuse_paint on the next frame.
         // Search backwards to find the last Some entry, since reuse_paint may
         // have copied None slots from the previous frame. (Fixes #50456)
+        // 先记下本帧是否存在获焦的文字输入处理器：`take()` 之后槽位会变 None，
+        // 焦点切换时靠这个标志决定弹/收软键盘（移动端）。
+        let has_input_handler = self.next_frame.input_handlers.iter().any(Option::is_some);
         if let Some(input_handler) = self
             .next_frame
             .input_handlers
@@ -3455,8 +3579,33 @@ impl Window {
             self.viewport_size,
             self.scale_factor,
         );
+        // 脏区统计取最终场景：保留模式下重放图元不计入，只有本帧真正新写入的图元
+        // 才贡献像素数。调试覆盖层在上文追加，因而也包含在读数里。
+        let damage = self.rendered_frame.scene.damage();
+        let physical_viewport = Size::new(
+            (self.viewport_size.width.0 * self.scale_factor).max(1.0) as u32,
+            (self.viewport_size.height.0 * self.scale_factor).max(1.0) as u32,
+        );
+        self.fast_stats.note_damage(damage, physical_viewport);
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
+        // 移动端：文字输入获焦/失焦时同步软键盘显隐（桌面平台是空操作）。
+        // 按“当前帧是否有获焦的文字输入处理器”做状态切换，而不只看焦点路径变化：
+        // 页面切换/控件卸载时焦点路径可能以意外方式变化，状态式判断更稳；同时用
+        // `soft_keyboard_visible` 去重，避免每帧重复 JNI 调用。
+        // 焦点路径变化但仍在文字输入上（如切换输入框）时也要重新 show，
+        // 覆盖系统返回键收起键盘后再次点选输入框的场景。
+        let wants_keyboard = !current_focus_path.is_empty() && has_input_handler;
+        if wants_keyboard {
+            let focus_changed = previous_focus_path != current_focus_path;
+            if !self.soft_keyboard_visible || focus_changed {
+                self.platform_window.show_soft_keyboard();
+                self.soft_keyboard_visible = true;
+            }
+        } else if self.soft_keyboard_visible {
+            self.platform_window.hide_soft_keyboard();
+            self.soft_keyboard_visible = false;
+        }
         let mut focus_before_listeners = self.focus;
 
         if previous_focus_path != current_focus_path
@@ -3557,6 +3706,13 @@ impl Window {
     #[profiling::function]
     fn present(&mut self) {
         self.platform_window.draw(&self.rendered_frame.scene);
+        // 场景已经提交给 GPU：归还上一帧登记的外部 surface 租约。归还动作是闭包，
+        // 这里只执行排队到期的那一批；本帧刚 paint 的帧要等下次 present 才归还，
+        // 保证生产者不会覆写 GPU 仍在采样的纹理。
+        let due = self.surface_release_queue.finish_present();
+        for release in due {
+            release();
+        }
         #[cfg(feature = "input-latency-histogram")]
         self.input_latency_tracker.record_frame_presented();
         self.needs_present.set(false);
@@ -3975,6 +4131,10 @@ impl Window {
 
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
+            if deferred_draw.element.is_some() {
+                // 重建：旧图元不重放，先标脏旧区间防止增量重画残留。
+                self.note_rebuilt_bounds(deferred_draw.paint_range.clone());
+            }
             if let Some(element) = deferred_draw.element.as_mut() {
                 self.with_rendered_view(deferred_draw.current_view, |window| {
                     window.with_content_mask(content_mask, |window| {
@@ -4074,6 +4234,18 @@ impl Window {
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_log.len(),
         }
+    }
+
+    /// 视图被重建（而非复用）时，把它上一帧的绘制区间并入本帧脏区。
+    ///
+    /// 复用路径由 `reuse_paint` 把旧图元重放进新场景；重建路径不会重放，
+    /// 旧图元占据的像素若不显式标脏，增量重画（颜色 `Load` + scissor）就会
+    /// 留下残影。这里只补「腾空」的旧区域，新图元自身由 `Scene` 记录。
+    pub(crate) fn note_rebuilt_bounds(&mut self, range: Range<PaintIndex>) {
+        let scene_range = range.start.scene_index..range.end.scene_index;
+        let next_scene = &mut self.next_frame.scene;
+        let prev_scene = &self.rendered_frame.scene;
+        next_scene.add_damage_for_scene_range(scene_range, prev_scene);
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
@@ -5263,11 +5435,30 @@ impl Window {
         Ok(())
     }
 
-    /// 在当前 z-index 将表面绘制到下一帧的场景中。
+    /// 在绘制阶段借出窗口自己的底层渲染设备。
     ///
-    /// 此方法只能作为元素绘制的绘制阶段的一部分调用。
-    #[cfg(target_os = "macos")]
-    pub fn paint_surface(&mut self, bounds: Bounds<Pixels>, image_buffer: CVPixelBuffer) {
+    /// 设备以类型擦除的 `&mut dyn Any` 交给回调，平台 crate 会导出具体的可
+    /// downcast 句柄类型（Windows 为 `rgpui_windows::WindowsRenderDevice`）。
+    /// 供外部渲染器复用同一 GPU 设备创建纹理，免去共享句柄的跨设备拷贝。
+    ///
+    /// 只能作为元素绘制阶段的一部分调用。当前平台无真实渲染设备 / 设备忙或丢失时
+    /// 返回 `Err`，调用方须据此降级（显示占位图或沿用上一帧），不要 panic。
+    /// 回调不认识的类型应直接忽略并返回 `Ok(())`。
+    pub fn with_render_device(&mut self, callback: &mut dyn FnMut(&mut dyn Any)) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        self.platform_window.with_render_device(callback)
+    }
+
+    /// 在当前 z-index 将外部表面绘制到下一帧的场景中。
+    ///
+    /// 此方法只能作为元素绘制的绘制阶段的一部分调用。句柄按平台不同
+    /// （macOS CoreVideo / Linux dma-buf / Windows 共享纹理），由渲染器导入成纹理；
+    /// 目标平台尚未接入导入路径时场景里仍会记录这一笔，渲染器自行跳过。
+    pub fn paint_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        source: impl Into<crate::SurfaceSource>,
+    ) {
         use crate::PaintSurface;
 
         self.invalidator.debug_assert_paint();
@@ -5278,8 +5469,22 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            source: source.into(),
         });
+    }
+
+    /// 登记一个外部 surface 帧的归还动作。
+    ///
+    /// paint 阶段取到帧租约后调用；传入的闭包会在**下一次** `present` 提交场景后执行
+    /// （隔一帧，确保 GPU 不再采样该帧）。闭包应把租约还给帧池，例如
+    /// `move || pool.borrow_mut().release(lease)`。不使用 `SurfaceFramePool` 的调用方
+    /// 也可用它做任意「呈现后」清理。
+    ///
+    /// 只能作为元素绘制阶段的一部分调用。窗口销毁时未执行的动作会被丢弃，租约由
+    /// `SurfaceFramePool` 的超时 `sweep` 兜底回收，因此这里不要求闭包捕获窗口本身。
+    pub fn release_surface_after_present(&mut self, release: impl FnOnce() + 'static) {
+        self.invalidator.debug_assert_paint();
+        self.surface_release_queue.submit(Box::new(release));
     }
 
     /// 从精灵图集中移除图像。
@@ -5453,6 +5658,19 @@ impl Window {
     ///
     /// 此方法只能作为元素绘制的预绘制阶段的一部分调用。
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
+        self.insert_hitbox_with_flags(bounds, behavior, false)
+    }
+
+    /// 插入 hitbox 并指定附加标志。
+    ///
+    /// `keep_soft_keyboard` 为 true 时，移动端触摸命中该 hitbox 不会触发
+    /// 「点按收起软键盘 / 焦点降级」的默认处理，见 [`Hitbox::keep_soft_keyboard`]。
+    pub fn insert_hitbox_with_flags(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        behavior: HitboxBehavior,
+        keep_soft_keyboard: bool,
+    ) -> Hitbox {
         self.invalidator.debug_assert_prepaint();
 
         let content_mask = self.content_mask();
@@ -5462,6 +5680,7 @@ impl Window {
             bounds,
             content_mask,
             behavior,
+            keep_soft_keyboard,
         };
         self.next_frame.hitboxes.push(hitbox.clone());
 
@@ -5727,6 +5946,20 @@ impl Window {
         false
     }
 
+    /// 应用输入法组合事件到当前聚焦的输入框（移动端 `InputConnection` 通道）。
+    ///
+    /// 照 `dispatch_keystroke` 的 take/restore 模式：无聚焦输入框时直接丢弃。
+    pub fn dispatch_ime_event(&mut self, event: &ImeEvent, cx: &mut App) {
+        let Some(mut input_handler) = self.platform_window.take_input_handler() else {
+            log::debug!("ime：无聚焦输入框，丢弃 {event:?}");
+            return;
+        };
+        log::debug!("ime：应用 {event:?}");
+        input_handler.apply_ime_event(event, self, cx);
+        self.platform_window.set_input_handler(input_handler);
+        cx.propagate_event = false;
+    }
+
     /// 返回操作的按键绑定字符串，用于在 UI 中显示。使用最高优先级
     /// 的操作绑定（最后添加到键映射的绑定）。
     pub fn keystroke_text_for(&self, action: &dyn Action) -> String {
@@ -5757,9 +5990,10 @@ impl Window {
         &mut self,
         keys: Vec<crate::DomNodeKey>,
         event: PlatformInput,
+        layout_offset: Point<Pixels>,
         cx: &mut App,
     ) -> DispatchEventResult {
-        self.dispatch_event_inner(event, cx, Some(keys))
+        self.dispatch_event_inner(event, cx, Some((keys, layout_offset)))
     }
 
     /// `dispatch_event` 的内部实现，支持可选的 DOM key 覆盖（事件委托时使用）。
@@ -5768,24 +6002,28 @@ impl Window {
         &mut self,
         event: PlatformInput,
         cx: &mut App,
-        dom_keys: Option<Vec<crate::DomNodeKey>>,
+        dom_keys: Option<(Vec<crate::DomNodeKey>, Point<Pixels>)>,
     ) -> DispatchEventResult {
         #[cfg(feature = "input-latency-histogram")]
         let dispatch_time = Instant::now();
+        // 记录最近一次输入形态：命中区与悬停反馈随鼠标 / 触摸 / 键盘切换，
+        // 不再只依赖编译期 IS_MOBILE。
+        if let Some(modality) = crate::mobile::InputModality::from_platform_input(&event) {
+            crate::mobile::report_input_modality(modality);
+        }
         let update_count_before = self.invalidator.update_count();
+        let (dom_keys_for_hit_test, dom_layout_offset) = match &dom_keys {
+            #[cfg(feature = "dom-backend")]
+            Some((keys, offset)) => (Some(keys.as_slice()), *offset),
+            #[cfg(not(feature = "dom-backend"))]
+            Some(_) => (None, Point::default()),
+            None => (None, Point::default()),
+        };
         // Track input modality for focus-visible styling and hover suppression.
         // Hover is suppressed during keyboard modality so that keyboard navigation
         // doesn't show hover highlights on the item under the mouse cursor.
         let old_modality = self.last_input_modality;
-        self.last_input_modality = match &event {
-            PlatformInput::KeyDown(_) => InputModality::Keyboard,
-            PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
-            // 文件拖放随后被翻译成 MouseMove/MouseUp，须按鼠标模态计；否则键盘
-            // 输入后拖入文件时 is_hovered 仍被抑制，根节点的 drop 监听不会触发。
-            PlatformInput::FileDrop(_) => InputModality::Mouse,
-            PlatformInput::Touch(_) => InputModality::Touch,
-            _ => self.last_input_modality,
-        };
+        self.last_input_modality = input_modality_for(&event, old_modality);
         if self.last_input_modality != old_modality {
             self.refresh();
         }
@@ -5878,13 +6116,161 @@ impl Window {
                 }
             },
             PlatformInput::Touch(touch) => PlatformInput::Touch(touch),
+            PlatformInput::Ime(ime) => PlatformInput::Ime(ime),
             PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
         if let Some(any_mouse_event) = event.mouse_event() {
-            self.dispatch_mouse_event(any_mouse_event, cx, dom_keys.as_deref());
+            self.dispatch_mouse_event(
+                any_mouse_event,
+                cx,
+                dom_keys_for_hit_test,
+                dom_layout_offset,
+            );
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
+        } else if let Some(ime_event) = event.ime_event() {
+            self.dispatch_ime_event(ime_event, cx);
+        } else if let Some(touch_event) = event.touch_event() {
+            // 触摸转鼠标：让 on_click 等鼠标监听器在触摸设备上也能响应。
+            // 移动端额外把单指拖动转换为滚动事件，避免内容只能点不能滑。
+            let position = touch_event.position;
+            match touch_event.phase {
+                TouchPhase::Started => {
+                    self.touch_drag_active = false;
+                    self.touch_drag_start = Some(position);
+                    self.touch_drag_last_position = Some(position);
+                    // 移动端：点按先失去当前输入焦点（收软键盘），若点中输入框，
+                    // 后续 mouse_down 会重新聚焦并拉起键盘。不能把焦点清成空：
+                    // 按钮等控件会 `prevent_default()` 抑制聚焦，窗口无焦点后
+                    // 硬件键（Android 返回键）只剩合成根节点路径，应用根节点上的
+                    // `on_key_down` 收不到事件就会被系统直接退出。因此优先把焦点
+                    // 降级到最外层可聚焦祖先（应用根容器），只有当前焦点本身就是
+                    // 最外层（无祖先可退）且软键盘展开时才真正 blur。
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    if !self.touch_keeps_soft_keyboard(position)
+                        && let Some(focus_id) = self.focus
+                    {
+                        let root_focus = {
+                            let path = self.rendered_frame.dispatch_tree.focus_path(focus_id);
+                            (path.len() > 1).then(|| path[0])
+                        };
+                        if let Some(root_focus) = root_focus {
+                            if let Some(handle) = FocusHandle::for_id(root_focus, &cx.focus_handles)
+                            {
+                                self.focus(&handle, cx);
+                            } else {
+                                self.blur();
+                            }
+                        } else if self.soft_keyboard_visible {
+                            self.blur();
+                        }
+                        if self.soft_keyboard_visible {
+                            self.platform_window.hide_soft_keyboard();
+                            self.soft_keyboard_visible = false;
+                        }
+                    }
+                    let mouse_down = MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    };
+                    self.mouse_position = position;
+                    self.dispatch_mouse_event(
+                        &mouse_down,
+                        cx,
+                        dom_keys_for_hit_test,
+                        dom_layout_offset,
+                    );
+                }
+                TouchPhase::Moved => {
+                    let previous = self.touch_drag_last_position.unwrap_or(self.mouse_position);
+                    self.touch_drag_last_position = Some(position);
+                    let delta = point(position.x - previous.x, position.y - previous.y);
+                    if !self.touch_drag_active {
+                        let start = self.touch_drag_start.unwrap_or(previous);
+                        let total_dx = f32::from(position.x - start.x).abs();
+                        let total_dy = f32::from(position.y - start.y).abs();
+                        // 触摸手抖阈值：小位移仍视为点击，避免按钮/列表项点按无反应。
+                        if total_dx > 8.0 || total_dy > 8.0 {
+                            self.touch_drag_active = true;
+                        }
+                    }
+                    if self.touch_drag_active {
+                        // 拖动滚动时把 hover 命中位置移出内容区，避免手指划过时行背景高亮；
+                        // 滚动事件的命中测试改按事件位置计算（见 `dispatch_mouse_event`），
+                        // 否则可滚动容器拿不到 `should_handle_scroll` 而无法滚动。
+                        self.mouse_position = point(px(-1.), px(-1.));
+                        let scroll = crate::ScrollWheelEvent {
+                            position,
+                            delta: crate::ScrollDelta::Pixels(delta),
+                            modifiers: Modifiers::default(),
+                            touch_phase: TouchPhase::Moved,
+                        };
+                        self.dispatch_mouse_event(
+                            &scroll,
+                            cx,
+                            dom_keys_for_hit_test,
+                            dom_layout_offset,
+                        );
+                    } else {
+                        // 未进入拖动前保持位置跟踪（用于点击判定）。
+                        self.mouse_position = position;
+                    }
+                }
+                TouchPhase::Ended => {
+                    // 拖动滚动后抬手不应触发点击（避免移动端滚动误触）。
+                    let was_drag = self.touch_drag_active;
+                    let click_count = if was_drag { 0 } else { 1 };
+                    self.touch_drag_active = false;
+                    self.touch_drag_start = None;
+                    self.touch_drag_last_position = None;
+                    let mouse_up = MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count,
+                    };
+                    // 拖动结束后也不要把 hover 落回手指下的行，避免松手瞬间闪白。
+                    self.mouse_position = if was_drag {
+                        point(px(-1.), px(-1.))
+                    } else {
+                        position
+                    };
+                    self.dispatch_mouse_event(
+                        &mouse_up,
+                        cx,
+                        dom_keys_for_hit_test,
+                        dom_layout_offset,
+                    );
+                    // 触摸屏没有悬停：抬手后把指针移出内容区并补一次移动事件，
+                    // 让 `.hover(...)` 样式与 tooltip 立刻退场——否则点过的元素会一直
+                    // 停在 hover 态（桌面端靠指针移开自动退场，触摸没有这个动作）。
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        let away = point(px(-1.), px(-1.));
+                        self.mouse_position = away;
+                        let mouse_move = MouseMoveEvent {
+                            position: away,
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        };
+                        self.dispatch_mouse_event(
+                            &mouse_move,
+                            cx,
+                            dom_keys_for_hit_test,
+                            dom_layout_offset,
+                        );
+                    }
+                }
+                TouchPhase::Cancelled => {
+                    self.touch_drag_active = false;
+                    self.touch_drag_start = None;
+                    self.touch_drag_last_position = None;
+                }
+            }
         }
 
         if self.invalidator.update_count() > update_count_before {
@@ -5903,26 +6289,59 @@ impl Window {
         }
     }
 
+    /// 触摸落点是否命中标记了「保持软键盘」的元素（含其子元素）。
+    ///
+    /// 自顶向下扫描命中区：遇到第一个带标记的 hitbox 即返回 true；
+    /// 遇到遮挡型 hitbox（`BlockMouse`）时停止，避免穿透到被遮挡的下层控件。
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn touch_keeps_soft_keyboard(&self, position: Point<Pixels>) -> bool {
+        for hitbox in self.rendered_frame.hitboxes.iter().rev() {
+            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+            if !bounds.contains(&position) {
+                continue;
+            }
+            if hitbox.keep_soft_keyboard {
+                return true;
+            }
+            if hitbox.behavior == HitboxBehavior::BlockMouse {
+                break;
+            }
+        }
+        false
+    }
+
     fn dispatch_mouse_event(
         &mut self,
         event: &dyn Any,
         cx: &mut App,
         dom_keys: Option<&[crate::DomNodeKey]>,
+        dom_layout_offset: Point<Pixels>,
     ) {
-        let hit_test = {
+        // 滚轮/触摸滚动事件按事件位置做命中测试：触摸拖动时 `mouse_position` 被移到
+        // (-1,-1) 以免内容区悬停高亮，若仍按 `mouse_position` 命中测试会得到空结果，
+        // 可滚动容器的 `should_handle_scroll` 全部为 false。命中后把 hover 计数清零，
+        // 让 `is_hovered` 保持 false（不触发悬停样式），仅 `should_handle_scroll` 生效。
+        let scroll_position = event
+            .downcast_ref::<crate::ScrollWheelEvent>()
+            .map(|scroll| scroll.position);
+        let hit_test_position = scroll_position.unwrap_or_else(|| self.mouse_position());
+        let mut hit_test = {
             #[cfg(feature = "dom-backend")]
             {
                 match dom_keys {
-                    Some(keys) => self.dom_keys_hit_test(keys),
-                    None => self.rendered_frame.hit_test(self.mouse_position()),
+                    Some(keys) => self.dom_keys_hit_test(keys, dom_layout_offset),
+                    None => self.rendered_frame.hit_test(hit_test_position),
                 }
             }
             #[cfg(not(feature = "dom-backend"))]
             {
-                let _ = dom_keys;
-                self.rendered_frame.hit_test(self.mouse_position())
+                let _ = (dom_keys, dom_layout_offset);
+                self.rendered_frame.hit_test(hit_test_position)
             }
         };
+        if scroll_position.is_some() && hit_test_position != self.mouse_position() {
+            hit_test.hover_hitbox_count = 0;
+        }
         if hit_test != self.mouse_hit_test {
             self.mouse_hit_test = hit_test;
             self.reset_cursor_style(cx);
@@ -5987,8 +6406,18 @@ impl Window {
     ///
     /// 链上所有 key 的 hitbox 都视为命中（hover_hitbox_count 等于命中总数），
     /// 从而绕过坐标 hit-test 的错位问题。
+    ///
+    /// 只有被 `.id()` 标记的元素才会写 `data-gpui-id`，因此 key 链覆盖不到「没有
+    /// 显式 id 的子组件」自身的 hitbox（例如 TabBar 里的 Tab）。`hitbox.is_hovered`
+    /// 依赖这份命中结果，漏掉的 hitbox 会表现为：hover 无高亮、按下无按下态、
+    /// `on_click` 永远不触发（点页签没反应）。这里把坐标命中一并并入，让这类
+    /// 未被打标记的 hitbox 也能拿到 hover 资格。
     #[cfg(feature = "dom-backend")]
-    fn dom_keys_hit_test(&self, keys: &[crate::DomNodeKey]) -> HitTest {
+    fn dom_keys_hit_test(
+        &self,
+        keys: &[crate::DomNodeKey],
+        layout_offset: Point<Pixels>,
+    ) -> HitTest {
         let mut ids = SmallVec::<[HitboxId; 8]>::new();
         for key in keys {
             if let Some(hitbox_ids) = self.rendered_frame.dom_key_hitboxes.get(key) {
@@ -5997,6 +6426,21 @@ impl Window {
                         ids.push(*hitbox_id);
                     }
                 }
+            }
+        }
+        // 坐标命中用于补齐「没有 data-gpui-id 的 hitbox」（例如 TabBar 里的 Tab，
+        // 指针实际落在它内部的绝对定位背景层上，只有坐标能命中它自己）。
+        //
+        // DOM 模式下 hitbox 停在布局坐标上（见 `Div::paint` 的 `paint_offset`），
+        // 所以必须先把视口坐标加上目标元素所有滚动祖先的 scrollLeft/Top，
+        // 换算回布局坐标。否则原生滚动过的容器里坐标会落到「滚动前」的另一个
+        // 元素，同一次点击被算到两个元素头上，表现为「点 A 打开 B / 索引错乱」。
+        let coordinate_hit_test = self
+            .rendered_frame
+            .hit_test(self.mouse_position() + layout_offset);
+        for hitbox_id in coordinate_hit_test.ids.iter() {
+            if !ids.contains(hitbox_id) {
+                ids.push(*hitbox_id);
             }
         }
         HitTest {
@@ -6483,8 +6927,10 @@ impl Window {
 
     /// 请求操作系统引起对此窗口的注意。
     ///
-    /// 目前只有 X11 真正实现；Wayland / Windows / macOS 是空操作。需要跨端
-    /// 提示用户时请改用 `App::show_notification`。
+    /// - X11：`WM_HINTS` urgency 位；Windows：任务栏/标题栏闪烁一次；
+    ///   macOS：Dock 图标弹跳；Wayland 无对应协议，为空操作。
+    /// - 窗口已激活时不会打扰用户。需要跨端文字提示时请改用
+    ///   `App::show_notification`。
     pub fn request_attention(&self) {
         self.platform_window.request_attention();
     }
@@ -7158,6 +7604,12 @@ impl Window {
                 instance: id.instance_id,
                 parent,
                 bounds,
+                text: self
+                    .rendered_frame
+                    .inspector_tree_nodes
+                    .get(id)
+                    .and_then(|node| node.text.clone())
+                    .map(|text| text.to_string()),
             }
         };
 
@@ -7249,7 +7701,11 @@ impl Window {
     /// 仅检查器打开且元素带 `inspector_id` 时记录；调用方需在
     /// prepaint 返回后以同一 id 调用 [`Self::pop_inspector_tree`] 弹栈。
     #[cfg(any(feature = "inspector", debug_assertions))]
-    pub(crate) fn push_inspector_tree(&mut self, id: &crate::InspectorElementId) -> bool {
+    pub(crate) fn push_inspector_tree(
+        &mut self,
+        id: &crate::InspectorElementId,
+        text: Option<SharedString>,
+    ) -> bool {
         self.invalidator.debug_assert_paint_or_prepaint();
         if self.inspector.is_none() || self.inspector_tree_suspended {
             return false;
@@ -7260,6 +7716,10 @@ impl Window {
             .inspector_tree_nodes
             .entry(id.clone())
             .or_default();
+        // 文本只由承载它的元素提供一次；同一元素重挂时不覆盖已有值。
+        if entry.text.is_none() {
+            entry.text = text;
+        }
         // 同一元素跨不同父级复用（如 deferred 重挂）时保留首次父级，
         // 避免子节点被重复追加。
         if let Some(parent) = parent.clone()
@@ -7278,6 +7738,7 @@ impl Window {
                     crate::InspectorTreeNode {
                         parent: None,
                         children: vec![id.clone()],
+                        text: None,
                     },
                 );
                 if !self.next_frame.inspector_tree_roots.contains(&parent) {
@@ -7289,6 +7750,32 @@ impl Window {
         }
         self.inspector_tree_stack.push(id.clone());
         true
+    }
+
+    /// 把没有独立节点的文本挂到最近的已记录祖先节点上。
+    ///
+    /// 文本元素（`div().child("…")` 里的那段字）没有源码位置，因此拿不到
+    /// `InspectorElementId`、不会单独成节点；把内容上提到最近祖先，
+    /// 导出时才知道这个容器里写的是什么。只在检查器打开时生效。
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub(crate) fn attach_inspector_text(&mut self, text: Option<SharedString>) {
+        let Some(text) = text else {
+            return;
+        };
+        if self.inspector.is_none() || self.inspector_tree_suspended {
+            return;
+        }
+        let Some(parent) = self.inspector_tree_stack.last().cloned() else {
+            return;
+        };
+        let entry = self
+            .next_frame
+            .inspector_tree_nodes
+            .entry(parent)
+            .or_default();
+        if entry.text.is_none() {
+            entry.text = Some(text);
+        }
     }
 
     /// 与 [`Self::push_inspector_tree`] 配对的弹栈。
@@ -7401,14 +7888,23 @@ impl Window {
                 } else {
                     ""
                 };
+                // 文本元素把内容带出来，导出即是「页面写了什么」，不必靠截图。
+                let text = self
+                    .rendered_frame
+                    .inspector_tree_nodes
+                    .get(&id)
+                    .and_then(|node| node.text.as_ref())
+                    .map(|text| format!(" = {:?}", text.as_ref()))
+                    .unwrap_or_default();
                 _ = writeln!(
                     lines,
-                    "{}- {} #{} [{}] {}{}",
+                    "{}- {} #{} [{}] {}{}{}",
                     "  ".repeat(depth),
                     id.short_label(),
                     id.instance_id,
                     id.source_label(),
                     bounds_of(&id),
+                    text,
                     mark,
                 );
             }
@@ -8273,12 +8769,91 @@ mod tests {
         rc::Rc,
     };
 
+    use super::{InputModality, input_modality_for};
     use crate::{
         AppContext as _, BackgroundTag, BorderStyle, Bounds, BoxShadow, Context, Corners, Edges,
-        FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement, Pixels, Quad,
-        Render, Shadow, Styled, TestAppContext, Window, WindowOptions, canvas, div, fill, outline,
-        point, px, quad, size, transparent_black,
+        FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
+        Modifiers, ParentElement, Pixels, PlatformInput, Quad, Render, Shadow, Styled,
+        TestAppContext, Window, WindowOptions, canvas, div, fill, outline, point, px, quad, size,
+        transparent_black,
     };
+
+    fn key_down(modifiers: Modifiers, prefer_character_input: bool) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: "x".into(),
+                key_char: Some("x".into()),
+            },
+            is_held: false,
+            prefer_character_input,
+        })
+    }
+
+    #[test]
+    fn test_command_shortcut_keeps_current_input_modality() {
+        assert_eq!(
+            input_modality_for(
+                &key_down(
+                    Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    false
+                ),
+                InputModality::Mouse
+            ),
+            InputModality::Mouse
+        );
+        assert_eq!(
+            input_modality_for(
+                &key_down(
+                    Modifiers {
+                        platform: true,
+                        ..Default::default()
+                    },
+                    false
+                ),
+                InputModality::Mouse
+            ),
+            InputModality::Mouse
+        );
+    }
+
+    #[test]
+    fn test_plain_and_character_keys_switch_to_keyboard_modality() {
+        assert_eq!(
+            input_modality_for(&key_down(Modifiers::default(), false), InputModality::Mouse),
+            InputModality::Keyboard
+        );
+        assert_eq!(
+            input_modality_for(
+                &key_down(
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                    false
+                ),
+                InputModality::Mouse
+            ),
+            InputModality::Keyboard
+        );
+        assert_eq!(
+            input_modality_for(
+                &key_down(
+                    Modifiers {
+                        control: true,
+                        alt: true,
+                        ..Default::default()
+                    },
+                    true
+                ),
+                InputModality::Mouse
+            ),
+            InputModality::Keyboard
+        );
+    }
 
     struct EmptyView;
 
@@ -8785,5 +9360,55 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// 重建视图腾空的旧区域必须并入本帧脏区：把一段指向上一帧图元的
+    /// `paint_range` 交给 `note_rebuilt_bounds`，新帧脏区应覆盖那块区域。
+    /// 这是增量重画（颜色 Load + scissor）不留残影的前提。
+    #[test]
+    fn note_rebuilt_bounds_marks_vacated_old_area_dirty() {
+        let mut test_app = TestAppContext::single();
+        let handle = test_app.add_window(|_, _| EmptyView);
+        let any_window = handle.into();
+
+        test_app
+            .update_window(any_window, |_, window, cx| {
+                // 先画一帧，让 rendered_frame 里有场景图元。
+                window.draw(cx).clear(cx);
+
+                // 在上一帧场景里插入一个位于角落、与窗口背景不重合的图元，
+                // 并构造指向它的 paint 区间。
+                let scaled = |p: Pixels| crate::ScaledPixels(p.0);
+                let old_scaled = Bounds {
+                    origin: point(scaled(px(20.)), scaled(px(30.))),
+                    size: size(scaled(px(40.)), scaled(px(50.))),
+                };
+                let start = window.rendered_frame.scene.len();
+                window.rendered_frame.scene.insert_primitive(Quad {
+                    bounds: old_scaled,
+                    content_mask: crate::ContentMask { bounds: old_scaled },
+                    ..Quad::default()
+                });
+                let end = window.rendered_frame.scene.len();
+
+                let paint_range = crate::PaintIndex {
+                    scene_index: start,
+                    ..crate::PaintIndex::default()
+                }..crate::PaintIndex {
+                    scene_index: end,
+                    ..crate::PaintIndex::default()
+                };
+
+                // 新帧从零开始，此时脏区为空。
+                window.next_frame.scene.clear();
+                assert_eq!(window.next_frame.scene.damage().area(), 0);
+
+                window.note_rebuilt_bounds(paint_range);
+                assert!(
+                    window.next_frame.scene.damage().area() >= 40 * 50,
+                    "重建腾空的旧区域未标脏，增量重画会残留"
+                );
+            })
+            .unwrap();
     }
 }

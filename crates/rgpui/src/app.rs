@@ -70,11 +70,11 @@ pub use visual_test_context::*;
 use crate::InspectorElementRegistry;
 use crate::{
     Action, ActionBuildError, ActionRegistry, Any, AnyView, AnyWindowHandle, AppContext, Arena,
-    ArenaBox, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem, CursorStyle,
-    DispatchPhase, DisplayId, EventEmitter, FocusHandle, FocusMap, FocusedWindowInfo,
-    ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, Menu,
-    MenuItem, NetworkStatus, OsInfo, OwnedMenu, PathPromptOptions, PermissionStatus,
-    PermissionType, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    ArenaBox, Asset, AssetSource, BackgroundExecutor, BatteryStatus, Bounds, ClipboardItem,
+    CursorStyle, DispatchPhase, DisplayId, EventEmitter, FocusHandle, FocusMap, FocusedWindowInfo,
+    ForegroundExecutor, Global, ImagePickOptions, KeyBinding, KeyContext, Keymap, Keystroke,
+    LayoutId, Menu, MenuItem, NetworkStatus, OsInfo, OwnedMenu, PathPromptOptions,
+    PermissionStatus, PermissionType, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformKeyboardMapper, Point, PowerSaveBlocker, PowerSaveBlockerKind, Priority, PromptBuilder,
     PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
     Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
@@ -766,7 +766,7 @@ impl SystemWindowTabController {
     }
 }
 
-pub(crate) enum GpuiMode {
+pub(crate) enum RgpuiMode {
     #[cfg(any(test, feature = "test-support"))]
     Test {
         skip_drawing: bool,
@@ -774,10 +774,10 @@ pub(crate) enum GpuiMode {
     Production,
 }
 
-impl GpuiMode {
+impl RgpuiMode {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test() -> Self {
-        GpuiMode::Test {
+        RgpuiMode::Test {
             skip_drawing: false,
         }
     }
@@ -786,8 +786,8 @@ impl GpuiMode {
     pub(crate) fn skip_drawing(&self) -> bool {
         match self {
             #[cfg(any(test, feature = "test-support"))]
-            GpuiMode::Test { skip_drawing } => *skip_drawing,
-            GpuiMode::Production => false,
+            RgpuiMode::Test { skip_drawing } => *skip_drawing,
+            RgpuiMode::Production => false,
         }
     }
 }
@@ -808,6 +808,8 @@ pub struct App {
     pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
+    /// 平台不上报活动窗口时的回退（Android 单窗恒返回 None）：最近创建/激活的窗口。
+    active_window_fallback: Cell<Option<WindowId>>,
     pub(crate) focus_handles: Arc<FocusMap>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
@@ -884,7 +886,7 @@ pub struct App {
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
 
     pub(crate) window_update_stack: Vec<WindowId>,
-    pub(crate) mode: GpuiMode,
+    pub(crate) mode: RgpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
     /// 应用是否已通过 [`App::set_reduce_motion`] 显式指定过减少动态效果。
@@ -940,7 +942,7 @@ impl App {
                 platform: platform.clone(),
                 text_system,
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
-                mode: GpuiMode::Production,
+                mode: RgpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 flushing_effects: false,
                 pending_updates: 0,
@@ -959,6 +961,7 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
+                active_window_fallback: Cell::new(None),
                 focus_handles: Arc::new(RwLock::new(SlotMap::with_key())),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 keyboard_layout,
@@ -1095,6 +1098,7 @@ impl App {
 
         self.windows.clear();
         self.window_handles.clear();
+        self.active_window_fallback.set(None);
         self.flush_effects();
         self.quitting = true;
 
@@ -1380,8 +1384,28 @@ impl App {
     }
 
     /// 返回当前在平台级别获得焦点的窗口的句柄（如果存在）。
+    ///
+    /// 平台不上报活动窗口（Android 单窗恒为 None）时，回退到最近创建/激活且
+    /// 仍存活的窗口，避免依赖 `active_window()` 的动作、焦点与状态查询静默失效
+    /// 或落到旧窗口上。
     pub fn active_window(&self) -> Option<AnyWindowHandle> {
-        self.platform.active_window()
+        self.platform.active_window().or_else(|| {
+            self.active_window_fallback
+                .get()
+                .and_then(|id| self.window_handles.get(&id).copied())
+        })
+    }
+
+    /// 记录最近创建/激活的窗口，供平台不上报活动窗口时回退。
+    pub(crate) fn note_window_active(&mut self, id: WindowId) {
+        self.active_window_fallback.set(Some(id));
+    }
+
+    /// 窗口关闭后清掉回退指向（若指向的是该窗口）。
+    fn forget_window_active(&mut self, id: WindowId) {
+        if self.active_window_fallback.get() == Some(id) {
+            self.active_window_fallback.set(None);
+        }
     }
 
     /// 使用给定选项和给定函数返回的根视图打开一个新窗口。
@@ -1424,6 +1448,7 @@ impl App {
                     clear.clear(cx);
 
                     cx.window_handles.insert(id, window.handle);
+                    cx.note_window_active(id);
                     invariant(cx.windows.get_mut(id), "window id must be registered")
                         .replace(Box::new(window));
                     Ok(handle)
@@ -1484,6 +1509,14 @@ impl App {
             .iter()
             .find(|display| display.id() == id)
             .cloned()
+    }
+
+    /// 枚举当前系统可用的物理 GPU，供建窗前按能力选卡。
+    ///
+    /// 顺序不保证稳定，调用方应按 [`crate::GpuDeviceId`] 而非下标匹配。
+    /// 离屏 / 测试平台返回空列表，调用方据此走软件渲染降级。
+    pub fn available_gpus(&self) -> Vec<crate::GpuDeviceInfo> {
+        self.platform.available_gpus()
     }
 
     /// 返回系统当前的热状态。
@@ -1596,6 +1629,16 @@ impl App {
         self.platform.open_url(url);
     }
 
+    /// 触发一次短振动（移动端触觉反馈；桌面端无操作）。
+    pub fn vibrate(&self, duration_ms: u64) {
+        self.platform.vibrate(duration_ms);
+    }
+
+    /// 读取电池状态（移动端实装；桌面端恒为未知）。
+    pub fn battery_status(&self) -> BatteryStatus {
+        self.platform.battery_status()
+    }
+
     /// 注册给定的 URL scheme（例如 `rgpui` 用于 `rgpui://` URL）以由当前应用打开。
     ///
     /// 在某些平台（例如 macOS）上，你可以在应用分发时注册 URL scheme，
@@ -1626,26 +1669,37 @@ impl App {
     /// 显示用于选择路径的平台模态框。
     ///
     /// 当选择一个或多个路径时，它们将通过返回的 oneshot 通道异步中继。
+    /// 返回 [`PickedPath`]，本地路径可直接使用；Android SAF 无法映射的目录 URI
+    /// 会以 `content://` 形式返回。
     /// 如果取消，则中继 `None`。
     /// 在 Linux 上，如果无法打开文件选择器，可能返回错误。
     pub fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<crate::PickedPath>>>> {
         self.platform.prompt_for_paths(options)
     }
 
-    /// 显示用于选择新路径的平台模态框，文件可以保存到该路径。
+    /// 打开图片选择/拍照流程（移动端优先）。
+    pub fn prompt_for_images(
+        &self,
+        options: ImagePickOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<crate::PickedPath>>>> {
+        self.platform.prompt_for_images(options)
+    }
+
+    /// 显示用于选择新路径的平台模态框，文件可以保存到该目标。
     ///
-    /// 提供的目录将用于设置初始位置。
-    /// 当选择路径时，它将通过返回的 oneshot 通道异步中继。
+    /// 提供的目录将用于设置初始位置。调用方应写入 [`SavePath::path`]，
+    /// 完成后调用 [`SavePath::commit`]；普通路径 `commit` 为 no-op，SAF 等
+    /// 目标会在 `commit` 时导出。
     /// 如果取消，则中继 `None`。
     /// 在 Linux 上，如果无法打开文件选择器，可能返回错误。
     pub fn prompt_for_new_path(
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<crate::SavePath>>> {
         self.platform.prompt_for_new_path(directory, suggested_name)
     }
 
@@ -1676,6 +1730,28 @@ impl App {
     /// 使用系统默认应用程序打开指定路径。
     pub fn open_with_system(&self, path: &Path) {
         self.platform.open_with_system(path)
+    }
+
+    /// 列出目录条目。支持本地路径；Android 上也支持 `content://` tree/document URI。
+    pub fn list_directory(
+        &self,
+        path: &Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<crate::DirectoryEntry>>> {
+        self.platform.list_directory(path)
+    }
+
+    /// 读取文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    pub fn read_file(&self, path: &Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        self.platform.read_file(path)
+    }
+
+    /// 写入文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    pub fn write_file(
+        &self,
+        path: &Path,
+        contents: Vec<u8>,
+    ) -> oneshot::Receiver<anyhow::Result<()>> {
+        self.platform.write_file(path, contents)
     }
 
     /// 返回用户是否在平台级别配置了滚动条自动隐藏。
@@ -1952,6 +2028,7 @@ impl App {
                 if window.removed {
                     cx.window_handles.remove(&id);
                     cx.windows.remove(id);
+                    cx.forget_window_active(id);
                     if let Some(tracked) = cx.tracked_entities.remove(&id) {
                         for entity_id in tracked {
                             if let Some(windows) =
@@ -2785,6 +2862,26 @@ impl App {
         self.platform.os_info()
     }
 
+    /// 是否运行在 Wayland。
+    pub fn is_wayland(&self) -> bool {
+        self.platform.is_wayland()
+    }
+
+    /// Wayland 键盘快捷键抑制能力是否可用。
+    pub fn keyboard_shortcuts_inhibit_available(&self) -> bool {
+        self.platform.keyboard_shortcuts_inhibit_available()
+    }
+
+    /// 启用/关闭键盘快捷键抑制（Wayland 聚焦 surface）；返回是否生效。
+    pub fn set_keyboard_shortcuts_inhibited(&self, inhibited: bool) -> bool {
+        self.platform.set_keyboard_shortcuts_inhibited(inhibited)
+    }
+
+    /// 设置下次窗口激活要消费的外部 activation token（一次性）。
+    pub fn set_next_activation_token(&self, token: String) {
+        self.platform.set_next_activation_token(token);
+    }
+
     /// 返回系统空闲时长（自上次用户输入以来），无法判定时为 `None`。
     pub fn system_idle_time(&self) -> Option<Duration> {
         self.platform.system_idle_time()
@@ -3305,11 +3402,11 @@ impl AppContext for App {
         })
     }
 
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> RgpuiBorrow<'a, T>
     where
         T: 'static,
     {
-        GpuiBorrow::new(handle.clone(), self)
+        RgpuiBorrow::new(handle.clone(), self)
     }
 
     fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
@@ -3516,12 +3613,12 @@ impl HttpClient for NullHttpClient {
 }
 
 /// 对 RGPUI 拥有的实体的可变引用
-pub struct GpuiBorrow<'a, T> {
+pub struct RgpuiBorrow<'a, T> {
     inner: Option<Lease<T>>,
     app: &'a mut App,
 }
 
-impl<'a, T: 'static> GpuiBorrow<'a, T> {
+impl<'a, T: 'static> RgpuiBorrow<'a, T> {
     fn new(inner: Entity<T>, app: &'a mut App) -> Self {
         app.start_update();
         let lease = app.entities.lease(&inner);
@@ -3532,41 +3629,41 @@ impl<'a, T: 'static> GpuiBorrow<'a, T> {
     }
 }
 
-impl<'a, T: 'static> std::borrow::Borrow<T> for GpuiBorrow<'a, T> {
+impl<'a, T: 'static> std::borrow::Borrow<T> for RgpuiBorrow<'a, T> {
     fn borrow(&self) -> &T {
-        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        // 借用期内实体必然存在（Lease 借用后由 RgpuiBorrow 持有）。
         let lease: &Lease<T> = invariant(self.inner.as_ref(), "borrow must be alive");
         lease
     }
 }
 
-impl<'a, T: 'static> std::borrow::BorrowMut<T> for GpuiBorrow<'a, T> {
+impl<'a, T: 'static> std::borrow::BorrowMut<T> for RgpuiBorrow<'a, T> {
     fn borrow_mut(&mut self) -> &mut T {
-        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        // 借用期内实体必然存在（Lease 借用后由 RgpuiBorrow 持有）。
         let lease: &mut Lease<T> = invariant(self.inner.as_mut(), "borrow must be alive");
         lease
     }
 }
 
-impl<'a, T: 'static> std::ops::Deref for GpuiBorrow<'a, T> {
+impl<'a, T: 'static> std::ops::Deref for RgpuiBorrow<'a, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        // 借用期内实体必然存在（Lease 借用后由 RgpuiBorrow 持有）。
         let lease: &Lease<T> = invariant(self.inner.as_ref(), "borrow must be alive");
         lease
     }
 }
 
-impl<'a, T: 'static> std::ops::DerefMut for GpuiBorrow<'a, T> {
+impl<'a, T: 'static> std::ops::DerefMut for RgpuiBorrow<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // 借用期内实体必然存在（Lease 借用后由 GpuiBorrow 持有）。
+        // 借用期内实体必然存在（Lease 借用后由 RgpuiBorrow 持有）。
         let lease: &mut Lease<T> = invariant(self.inner.as_mut(), "borrow must be alive");
         lease
     }
 }
 
-impl<'a, T> Drop for GpuiBorrow<'a, T> {
+impl<'a, T> Drop for RgpuiBorrow<'a, T> {
     fn drop(&mut self) {
         let lease = invariant(self.inner.take(), "borrow must be alive");
         self.app.notify(lease.id);

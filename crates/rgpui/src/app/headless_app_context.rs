@@ -13,7 +13,7 @@ use crate::{
     Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
     PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TestPlatform, TextSystem,
     Window, WindowBounds, WindowHandle, WindowOptions,
-    app::{GpuiBorrow, GpuiMode},
+    app::{RgpuiBorrow, RgpuiMode},
 };
 use anyhow::Result;
 use image::RgbaImage;
@@ -93,7 +93,7 @@ impl HeadlessAppContext {
         let http_client = Arc::new(crate::http_client::BlockedHttpClient::new())
             as Arc<dyn crate::http_client::HttpClient>;
         let app = App::new_app(platform, asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        app.borrow_mut().mode = RgpuiMode::test();
 
         Self {
             app,
@@ -173,6 +173,16 @@ impl HeadlessAppContext {
         app.update_window(window, |_, window, _| window.render_to_image())?
     }
 
+    /// 主动释放指定无头窗口渲染器持有的 GPU context。
+    ///
+    /// 截图完成后调用可让设备/队列/图集纹理在上下文析构前就释放，
+    /// 而不是依赖作用域结束时的隐式 drop。重复调用安全（内部 take 后为空操作）。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn release_headless_renderer(&mut self, window: AnyWindowHandle) -> Result<()> {
+        let mut app = self.app.borrow_mut();
+        app.update_window(window, |_, window, _| window.release_headless_renderer())
+    }
+
     /// 返回文本系统。
     pub fn text_system(&self) -> &Arc<TextSystem> {
         &self.text_system
@@ -225,7 +235,7 @@ impl AppContext for HeadlessAppContext {
         app.update_entity(handle, update)
     }
 
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> RgpuiBorrow<'a, T>
     where
         T: 'static,
     {

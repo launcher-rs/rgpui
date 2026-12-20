@@ -14,33 +14,55 @@ workspace = true
 path = "src/rgpui_platform.rs"
 
 [features]
+# 桌面后端默认开启以保持既有行为；TUI-only 构建用
+# `--no-default-features --features tui`，不会拉起任何 GUI / GPU 平台依赖。
+default = ["desktop", "font-kit", "web-bundled-fonts", "svg", "svg-raster-images"]
+desktop = [
+    "dep:rgpui-macos",
+    "dep:rgpui-windows",
+    "dep:rgpui-linux",
+    "rgpui/wayland",
+    "rgpui/x11",
+    "rgpui/windows-manifest",
+]
+multithreaded = ["rgpui-web/multithreaded"]
 # macOS 后端没有 font-kit 时会静默退化成 NoopTextSystem —— 窗口能开但所有文字为空，
 # 而默认日志级别看不到那条 warn。这里默认开启，保证只依赖 rgpui-platform 的下游
 # 在 macOS 上也能正常渲染文字；该 feature 只在 macOS 目标上转发给 rgpui-macos。
-default = ["font-kit", "web-bundled-fonts", "svg-raster-images"]
-multithreaded = ["rgpui-web/multithreaded"]
-font-kit = ["rgpui-macos/font-kit"]
+font-kit = ["desktop", "rgpui-macos/font-kit"]
 # Browser apps can opt out when they register their own font set.
 web-bundled-fonts = ["rgpui-web/bundled-fonts"]
+# SVG 光栅化：转发给核心的 `rgpui/svg`，默认开启；纯 TUI 用 `--no-default-features` 关闭。
+svg = ["rgpui/svg"]
 # Preserve the core crate's default SVG behavior for apps using the platform facade.
-svg-raster-images = ["rgpui/svg-raster-images"]
+svg-raster-images = ["svg", "rgpui/svg-raster-images"]
 # test-support 要把各平台 crate 一起带上：平台侧的 render_to_image 等窗口方法
 # 挂在各自 crate 的同名 feature 上，只转发 rgpui/test-support 会让「核心要、平台没编进来」
-test-support = ["rgpui/test-support", "rgpui-macos/test-support", "rgpui-windows/test-support", "rgpui-linux/test-support"]
-screen-capture = ["rgpui/screen-capture", "rgpui-macos/screen-capture", "rgpui-windows/screen-capture", "rgpui-linux/screen-capture"]
-runtime_shaders = ["rgpui-macos/runtime_shaders"]
-wayland = ["rgpui-linux/wayland"]
-x11 = ["rgpui-linux/x11"]
+test-support = ["desktop", "rgpui/test-support", "rgpui-macos/test-support", "rgpui-windows/test-support", "rgpui-linux/test-support"]
+screen-capture = ["desktop", "rgpui/screen-capture", "rgpui-macos/screen-capture", "rgpui-windows/screen-capture", "rgpui-linux/screen-capture"]
+runtime_shaders = ["desktop", "rgpui-macos/runtime_shaders"]
+wayland = ["desktop", "rgpui-linux/wayland"]
+x11 = ["desktop", "rgpui-linux/x11"]
+# 终端（TUI）后端：默认保留全部图形协议，兼容既有 `--features tui` 用法。
+tui = [
+    "dep:rgpui-tui",
+    "rgpui-tui/kgp",
+    "rgpui-tui/iterm2",
+    "rgpui-tui/sixel",
+]
+# 纯文本 TUI：只编入 ANSI 真字符/半块字符路径，不拉 KGP/iTerm2/Sixel 依赖。
+tui-text = ["dep:rgpui-tui"]
 
 [dependencies]
 rgpui.workspace = true
+# 平台门面默认关闭 rgpui-tui 的图形协议；完整形态由 `tui` feature 显式开启。
+rgpui-tui = { workspace = true, optional = true, default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rgpui-macos.workspace = true
+rgpui-macos = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-rgpui-windows.workspace = true
-rgpui = { workspace = true, features = ["windows-manifest"] }
+rgpui-windows = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # 必须显式开启 rgpui-linux 的窗口后端：workspace 依赖声明了 default-features = false，
@@ -49,12 +71,19 @@ rgpui = { workspace = true, features = ["windows-manifest"] }
 # 读不到 DISPLAY/WAYLAND_DISPLAY 而恒返回 "Headless"。
 #
 # 注意：这里**强制双后端全开**，因此本 crate 的 `wayland` / `x11` feature 在 Linux
-# 上目前只是转发标记，不能真正裁剪后端（关掉 x11 仍会编进来）。这是上一轮审计
-# （docs/linux-platform-audit.md §2.1）为杜绝静默 Headless 做的中央修复，刻意保留。
+# 上目前只是转发标记，不能真正裁剪后端（关掉 x11 仍会编进来）。这是为杜绝静默
+# Headless 做的中央修复，刻意保留。
 # 要真正按部署场景裁剪需要同时改这里和 feature 默认值，并逐一验证组合。
-rgpui-linux = { workspace = true, features = ["wayland", "x11"] }
-rgpui = { workspace = true, features = ["wayland", "x11"] }
+rgpui-linux = { workspace = true, features = ["wayland", "x11"], optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 rgpui-web = { workspace = true, default-features = false }
 console_error_panic_hook.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+rgpui-android.workspace = true
+
+[[example]]
+name = "platform_switch"
+path = "examples/platform_switch.rs"
+required-features = ["tui"]

@@ -63,9 +63,8 @@ pub(crate) struct LayoutFrameStats {
 
 pub struct TaffyLayoutEngine {
     taffy: TaffyTree<NodeContext>,
-    absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
-    /// 每个节点未舍入的绝对边框框左上角设备像素坐标。
-    absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
+    /// 每个节点的绝对布局（像素对齐 bounds 与未舍入 origin 同条缓存）。
+    absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
     /// 槽位 → 保留节点（跨帧常驻；`end_frame` 释放无人认领者）。
@@ -89,6 +88,15 @@ pub struct TaffyLayoutEngine {
     layout_nodes_allocated: u64,
 }
 
+/// 节点在窗口坐标中的最终位置，由祖先布局递推得到。
+#[derive(Clone, Copy)]
+struct AbsoluteLayout {
+    /// 逻辑像素下像素对齐的边界。
+    bounds: Bounds<Pixels>,
+    /// 未舍入的边框框左上角（设备像素），子元素据此定位。
+    origin: Point<f32>,
+}
+
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
 
 /// taffy 布局操作的结果：节点 id 失效等属框架内部不变量被破坏，必须立刻暴露。
@@ -104,24 +112,13 @@ fn taffy_invariant<T>(result: Result<T, taffy::TaffyError>, message: &str) -> T 
     }
 }
 
-/// 内部不变量：值为 `None` 说明框架状态被破坏（缓存未建立等），必须立刻暴露。
-#[inline]
-#[allow(clippy::panic)] // 不变量断言：失败即框架被破坏，必须立刻暴露
-fn invariant<T>(value: Option<T>, message: &str) -> T {
-    match value {
-        Some(value) => value,
-        None => panic!("{message}"),
-    }
-}
-
 impl TaffyLayoutEngine {
     pub fn new() -> Self {
         let mut taffy = TaffyTree::new();
         taffy.disable_rounding();
         TaffyLayoutEngine {
             taffy,
-            absolute_layout_bounds: FxHashMap::default(),
-            absolute_outer_origins: FxHashMap::default(),
+            absolute_layouts: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
             retained: FxHashMap::default(),
@@ -143,8 +140,7 @@ impl TaffyLayoutEngine {
         self.occurrences.clear();
         self.claimed_nodes.clear();
         self.computed_layouts.clear();
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
+        self.absolute_layouts.clear();
         self.layout_nodes_reused = 0;
         self.layout_nodes_rewritten = 0;
         self.layout_nodes_allocated = 0;
@@ -535,8 +531,7 @@ impl TaffyLayoutEngine {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
-                self.absolute_layout_bounds.remove(&id);
-                self.absolute_outer_origins.remove(&id);
+                self.absolute_layouts.remove(&id);
                 stack.extend(
                     taffy_invariant(self.taffy.children(id.into()), EXPECT_MESSAGE)
                         .into_iter()
@@ -682,39 +677,41 @@ impl TaffyLayoutEngine {
     // 1dp residual into descendants.
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
-            return layout;
+        self.absolute_layout(id, scale_factor).bounds
+    }
+
+    /// 返回节点的绝对布局。递归直接拿父节点的 origin，无需像旧实现那样
+    /// 先 `layout_bounds(parent)` 再回查一张独立的 origin map（那次回查
+    /// 的 `expect` 曾在真实环境里偶发触发）。两张 map 合并为一条缓存后，
+    /// 每次 cache miss 少一次查找与一次插入，布局结果保持不变。
+    fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
+        if let Some(layout) = self.absolute_layouts.get(&id) {
+            return *layout;
         }
 
         let layout = taffy_invariant(self.taffy.layout(id.into()), EXPECT_MESSAGE);
-        let layout_location = layout.location;
-        let layout_size = layout.size;
-        let parent = self.taffy.parent(id.0);
+        let layout_location = Point::from(layout.location);
+        let layout_size = Size::from(layout.size);
 
-        let absolute_outer_origin = match parent {
+        let origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
-                let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = invariant(
-                    self.absolute_outer_origins.get(&parent_id).copied(),
-                    "parent absolute outer origin should be cached",
-                );
-                parent_origin + Point::from(layout_location)
+                self.absolute_layout(parent_id.into(), scale_factor).origin + layout_location
             }
-            None => Point::from(layout_location),
+            None => layout_location,
         };
-        self.absolute_outer_origins
-            .insert(id, absolute_outer_origin);
 
-        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
+        let far = origin + Point::from(layout_size);
         let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
+            origin.map(round_half_toward_zero),
+            far.map(round_half_toward_zero),
         );
 
-        let bounds = (snapped_bounds / scale_factor).map(Pixels);
-        self.absolute_layout_bounds.insert(id, bounds);
-        bounds
+        let absolute = AbsoluteLayout {
+            bounds: (snapped_bounds / scale_factor).map(Pixels),
+            origin,
+        };
+        self.absolute_layouts.insert(id, absolute);
+        absolute
     }
 }
 

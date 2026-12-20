@@ -3,8 +3,8 @@
 //! 提供可堆叠、自动消失的 Toast 通知组件
 
 use crate::{
-    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement, Pixels,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
+    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement, Render,
+    Role, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use std::time::Duration;
 
@@ -134,36 +134,36 @@ impl ToastStack {
     pub fn is_empty(&self) -> bool {
         self.toasts.is_empty()
     }
-
-    /// 计算 Toast 堆栈的偏移位置
-    fn offset_for_index(&self, index: usize) -> Pixels {
-        // 每个 Toast 高度约 80px，间距 8px
-        px(88.0 * index as f32)
-    }
 }
 
 impl Render for ToastStack {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let position = self.position;
 
-        // 创建容器 div
-        let mut container = div().absolute().flex().flex_col().gap_2().p_4();
+        // 容器本身绝对定位到目标角落，Toast 走正常 flex 流自上而下堆叠。
+        // 不能把单条 Toast 也设成 absolute：那样它相对容器左上角定位（left=0），
+        // 会把 320px 宽的卡片推到容器右边界之外，浏览器里表现为卡片贴着窗口
+        // 右边被裁掉，只剩一条黑边。
+        let mut container = div()
+            .absolute()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .w(px(352.0));
 
-        // 根据位置设置容器定位
         container = match position {
             ToastPosition::TopRight => container.top_0().right_0(),
             ToastPosition::BottomRight => container.bottom_0().right_0(),
-            ToastPosition::TopCenter => container.top_0().left(px(50.0)).ml(-px(100.0)),
+            // 居中不需要猜测半宽：容器撑满父级，再让子项居中。
+            ToastPosition::TopCenter => container.top_0().left_0().right_0().items_center(),
         };
 
-        // 添加所有 Toast
         let toasts: Vec<AnyElement> = self
             .toasts
             .iter()
             .enumerate()
-            .map(|(index, entry)| {
-                render_toast(&entry.toast, index, position, self.offset_for_index(index))
-            })
+            .map(|(index, entry)| render_toast(&entry.toast, index))
             .collect();
 
         container.children(toasts)
@@ -171,12 +171,7 @@ impl Render for ToastStack {
 }
 
 /// 渲染单个 Toast 通知
-fn render_toast(
-    toast: &Toast,
-    index: usize,
-    position: ToastPosition,
-    offset: Pixels,
-) -> AnyElement {
+fn render_toast(toast: &Toast, index: usize) -> AnyElement {
     let mut toast_div = div()
         // 有 ID 才会进无障碍树；同一条位置复用 ID，内容变化即成为一次实时播报。
         .id(ElementId::Name(format!("toast-{index}").into()))
@@ -185,7 +180,7 @@ fn render_toast(
         .role(Role::Status)
         .aria_live(accesskit::Live::Polite)
         .aria_label(toast.title.clone())
-        .absolute()
+        .flex_shrink_0()
         .w(px(320.0))
         .rounded_lg()
         .shadow_md()
@@ -204,12 +199,6 @@ fn render_toast(
                 .child(body.clone()),
         );
     }
-
-    // 根据位置设置偏移
-    toast_div = match position {
-        ToastPosition::TopRight | ToastPosition::TopCenter => toast_div.top(offset),
-        ToastPosition::BottomRight => toast_div.bottom(offset),
-    };
 
     toast_div.into_any_element()
 }

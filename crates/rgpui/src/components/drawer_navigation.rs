@@ -201,6 +201,7 @@ impl RenderOnce for DrawerNavigation {
                     this.child(
                         div()
                             .id("drawer-backdrop")
+                            .occlude()
                             .absolute()
                             .inset_0()
                             .bg(hsla(0.0, 0.0, 0.0, 0.5))

@@ -2,8 +2,8 @@
 
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, BackgroundExecutor, BorrowAppContext,
-    Entity, EntityId, EventEmitter, Focusable, ForegroundExecutor, Global, GpuiBorrow,
-    PromptButton, PromptLevel, Render, Reservation, Result, Subscription, Task, VisualContext,
+    Entity, EntityId, EventEmitter, Focusable, ForegroundExecutor, Global, PromptButton,
+    PromptLevel, Render, Reservation, Result, RgpuiBorrow, Subscription, Task, VisualContext,
     Window, WindowHandle,
 };
 use anyhow::{Context as _, bail};
@@ -114,7 +114,7 @@ impl AppContext for AsyncApp {
     }
 
     #[allow(clippy::panic)] // API 误用：异步上下文中不能直接可变借用，必须立刻暴露
-    fn as_mut<'a, T>(&'a mut self, _handle: &Entity<T>) -> GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, _handle: &Entity<T>) -> RgpuiBorrow<'a, T>
     where
         T: 'static,
     {
@@ -196,6 +196,47 @@ impl AsyncApp {
         let app = self.app();
         let mut lock = app.borrow_mut();
         lock.refresh_windows();
+    }
+
+    /// 列出目录条目。支持本地路径；Android 上也支持 `content://` tree/document URI。
+    pub fn list_directory(
+        &self,
+        path: &std::path::Path,
+    ) -> oneshot::Receiver<anyhow::Result<Vec<crate::DirectoryEntry>>> {
+        self.app().borrow().list_directory(path)
+    }
+
+    /// 读取文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    pub fn read_file(&self, path: &std::path::Path) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
+        self.app().borrow().read_file(path)
+    }
+
+    /// 写入文件字节。支持本地路径；Android 上也支持 `content://` URI。
+    pub fn write_file(
+        &self,
+        path: &std::path::Path,
+        contents: Vec<u8>,
+    ) -> oneshot::Receiver<anyhow::Result<()>> {
+        self.app().borrow().write_file(path, contents)
+    }
+
+    /// 打开文件选择对话框，返回用户选择的路径列表。
+    pub fn prompt_for_paths(
+        &self,
+        options: crate::PathPromptOptions,
+    ) -> oneshot::Receiver<anyhow::Result<Option<Vec<crate::PickedPath>>>> {
+        self.app().borrow().prompt_for_paths(options)
+    }
+
+    /// 打开文件保存对话框，返回用户指定的保存目标。
+    pub fn prompt_for_new_path(
+        &self,
+        directory: &std::path::Path,
+        suggested_name: Option<&str>,
+    ) -> oneshot::Receiver<anyhow::Result<Option<crate::SavePath>>> {
+        self.app()
+            .borrow()
+            .prompt_for_new_path(directory, suggested_name)
     }
 
     /// 获取可用于在后台生成 future 的执行器。
@@ -484,7 +525,7 @@ impl AppContext for AsyncWindowContext {
     }
 
     #[allow(clippy::panic)] // API 误用：异步上下文中不能直接可变借用，必须立刻暴露
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> GpuiBorrow<'a, T>
+    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> RgpuiBorrow<'a, T>
     where
         T: 'static,
     {

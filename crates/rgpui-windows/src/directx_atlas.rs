@@ -351,37 +351,17 @@ fn etagere_point_to_device(value: etagere::Point) -> Point<DevicePixels> {
     }
 }
 
-#[cfg(test)]
+/// 本模块测试依赖 WARP 建设备，统一收进 `gpu-tests` feature（见 TODO S10）。
+#[cfg(all(test, feature = "gpu-tests"))]
 mod tests {
     use super::*;
+    use crate::gpu_test_support::warp_device_or_skip;
     use rgpui::{ImageId, RenderImageParams};
     use std::borrow::Cow;
-    use windows::Win32::{
-        Foundation::HMODULE,
-        Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_WARP,
-            Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
-        },
-    };
 
-    fn create_atlas() -> Option<DirectXAtlas> {
-        let mut device: Option<ID3D11Device> = None;
-        let mut device_context: Option<ID3D11DeviceContext> = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut device_context),
-            )
-        }
-        .ok()?;
-        Some(DirectXAtlas::new(&device?, &device_context?))
+    fn create_atlas(test_name: &str) -> Option<DirectXAtlas> {
+        let (device, device_context) = warp_device_or_skip(test_name)?;
+        Some(DirectXAtlas::new(&device, &device_context))
     }
 
     fn make_image_key(image_id: usize) -> AtlasKey {
@@ -403,7 +383,7 @@ mod tests {
 
     #[test]
     fn test_remove_deallocates_tile_space_for_reuse() {
-        let Some(atlas) = create_atlas() else {
+        let Some(atlas) = create_atlas("test_remove_deallocates_tile_space_for_reuse") else {
             return;
         };
 

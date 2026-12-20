@@ -38,7 +38,7 @@ pub(crate) fn matching_closer(open: char) -> Option<char> {
 }
 
 /// 给定字符找它作为右括号时的左括号。
-fn matching_opener(close: char) -> Option<char> {
+pub(crate) fn matching_opener(close: char) -> Option<char> {
     PAIRS.iter().find(|(_, c)| *c == close).map(|(o, _)| *o)
 }
 
@@ -64,16 +64,35 @@ pub(crate) fn handle_typed_char(
     let cursor = state.cursor();
     let next = state.core.text.slice(cursor..).chars().next();
 
-    // 有选区时用括号环绕选区。
+    // 有选区时按开关决定是否环绕；关闭时只替换选区内容，不自动补右括号。
     if !sel.is_empty()
         && let Some(close) = matching_closer(typed)
     {
-        let selected = state.core.text.slice(sel.clone()).to_string();
-        let replacement = format!("{typed}{selected}{close}");
-        state.replace_text_in_range_raw(Some(state.range_to_utf16(&sel)), &replacement, window, cx);
-        let end = sel.start + replacement.len();
-        state.core.selected_range = (end..end).into();
-        state.core.selection_reversed = false;
+        if state.surround_selection {
+            let selected = state.core.text.slice(sel.clone()).to_string();
+            let replacement = format!("{typed}{selected}{close}");
+            state.replace_text_in_range_raw(
+                Some(state.range_to_utf16(&sel)),
+                &replacement,
+                window,
+                cx,
+            );
+            // 保持内层内容被选中，而不是把光标放到末尾。
+            let inner_start = sel.start + typed.len_utf8();
+            let inner_end = inner_start + selected.len();
+            state.core.selected_range = (inner_start..inner_end).into();
+            state.core.selection_reversed = false;
+        } else {
+            state.replace_text_in_range_raw(
+                Some(state.range_to_utf16(&sel)),
+                &typed.to_string(),
+                window,
+                cx,
+            );
+            let end = sel.start + typed.len_utf8();
+            state.core.selected_range = (end..end).into();
+            state.core.selection_reversed = false;
+        }
         cx.notify();
         return true;
     }
@@ -198,7 +217,32 @@ mod tests {
         type_text!(state, cx, "(");
         assert_eq!(
             state.read_with(cx, |state, _| (state.value().to_string(), state.cursor())),
-            ("(ab)".to_string(), 4)
+            ("(ab)".to_string(), 3)
+        );
+        assert_eq!(state.read_with(cx, |state, _| state.selected_range()), 1..3);
+    }
+
+    #[rgpui::test]
+    fn surround_selection_can_be_disabled(cx: &mut crate::TestAppContext) {
+        cx.update(crate::input_ui::init);
+        cx.update(crate::theme::init);
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .multi_line(true)
+                    .surround_selection(false)
+            });
+            state.update(cx, |state, cx| state.replace("ab", window, cx));
+            Probe { state }
+        });
+        let state = probe.read_with(cx, |probe, _| probe.state.clone());
+        cx.update(|_, cx| {
+            state.update(cx, |state, cx| state.set_selected_range(0..2, cx));
+        });
+        type_text!(state, cx, "(");
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value().to_string()),
+            "("
         );
     }
 

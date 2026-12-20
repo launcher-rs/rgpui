@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use rgpui::ResultExt;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HANDLE, HWND},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -102,6 +102,12 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    /// 外部共享纹理表面：复用多色精灵的采样着色器（`t_sprite` + `s_sprite`），
+    /// 但用独立实例缓冲，避免与场景里的图集精灵混在同一批。
+    surface_sprites: PipelineState<PolychromeSprite>,
+    /// 双平面 YUV surface：Y/UV 两平面采样 + 逐帧矩阵转 RGB。
+    /// 实例结构与多色精灵一致（bounds/corner SDF 复用），仅 fragment 不同。
+    surface_yuv: PipelineState<PolychromeSprite>,
     /// anti-overdraw 不透明通道：着色器 + 无混合 + 写深度态。
     /// 实例数据直接读 `quad_pipeline` 的全量缓冲视图，不另设缓冲。
     opaque_quads: OpaqueQuadPipeline,
@@ -163,6 +169,8 @@ struct OpaqueQuadPipeline {
 
 struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
+    /// YUV surface 的逐帧转换矩阵（b1）。单份复用：draw_surfaces 逐帧上传后绘制。
+    yuv_to_rgb_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
 }
 
@@ -182,6 +190,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            ..
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -245,6 +254,46 @@ fn upload_scene_buffers_into(
     }
 
     Ok(())
+}
+
+/// 在 D3D11 设备上打开 D3D12 共享 fence 并等待到 `value`。
+///
+/// 生产者在另一 API（通常是 D3D12 视频解码）写入纹理后对共享 fence `Signal(value)`，
+/// D3D11 用 `ID3D11Device5::OpenSharedFence` 打开同一 NT 句柄，`ID3D11DeviceContext4::Wait`
+/// 等待到值后再采样，避免读到写入中的纹理。任何一步失败都返回 `false`（安全降级），
+/// 句柄由生产者持有、可能在等待前已失效，不能 panic 也不能让整帧渲染失败。
+/// 抽成自由函数是为了脱离 `BatchRenderer` 的其余依赖做真机单测。
+fn wait_on_shared_fence(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    fence_handle: isize,
+    value: u64,
+) -> bool {
+    // D3D11.3（Windows 10+）才支持跨 API 共享 fence；老设备降级跳过。
+    let Ok(device5) = device.cast::<ID3D11Device5>() else {
+        log::debug!("skip surface: device does not support ID3D11Device5");
+        return false;
+    };
+    let mut fence: Option<ID3D11Fence> = None;
+    if let Err(error) = unsafe {
+        device5.OpenSharedFence(HANDLE(fence_handle as *mut core::ffi::c_void), &mut fence)
+    } {
+        log::debug!("skip surface: OpenSharedFence failed: {error:?}");
+        return false;
+    }
+    let Some(fence) = fence else {
+        log::debug!("skip surface: OpenSharedFence returned null");
+        return false;
+    };
+    let Ok(context4) = context.cast::<ID3D11DeviceContext4>() else {
+        log::debug!("skip surface: device context does not support ID3D11DeviceContext4");
+        return false;
+    };
+    if let Err(error) = unsafe { context4.Wait(&fence, value) } {
+        log::debug!("skip surface: fence wait failed: {error:?}");
+        return false;
+    }
+    true
 }
 
 /// 批绘制的依赖打包：渲染器与 D4c 像素对拍测试共用同一份绘制代码，
@@ -533,9 +582,207 @@ impl BatchRenderer<'_> {
         )
     }
 
-    fn draw_surfaces(&self, surfaces: &[PaintSurface]) -> Result<()> {
+    /// 在采样外部帧前等待显式跨 API fence。
+    ///
+    /// 生产者在另一 API（通常是 D3D12 视频解码）写入纹理后对共享 fence `Signal(value)`，
+    /// 本渲染器是 D3D11，用 `ID3D11Device5::OpenSharedFence` 打开同一句柄、
+    /// `ID3D11DeviceContext4::Wait(fence, value)` 等待到值后再采样，避免读到写入中的纹理。
+    /// 任何一步失败都返回 `false`（安全跳过该帧）：句柄由生产者持有，可能在等待前已失效，
+    /// 不能 panic 也不能让整帧渲染失败。`fence_value == 0` 表示生产者用隐式同步，直接通过。
+    fn wait_for_fence(&self, frame: &rgpui::SharedTextureFrame) -> bool {
+        if frame.fence_value == 0 {
+            return true;
+        }
+        if frame.fence_handle == 0 {
+            log::debug!(
+                "skip surface: fence value {} has no shared handle",
+                frame.fence_value
+            );
+            return false;
+        }
+        wait_on_shared_fence(
+            self.device,
+            self.context,
+            frame.fence_handle,
+            frame.fence_value,
+        )
+    }
+
+    /// 导入一帧外部共享纹理，返回绑定了整幅纹理的精灵实例与 SRV。
+    ///
+    /// 失败时返回 `None` 并跳过这一帧：外部句柄由生产者持有，可能在渲染前已失效
+    /// （播放结束、设备丢失、生产者销毁），此时不能 panic 也不能让整帧渲染失败。
+    /// 把一个纹理句柄导入成可建 SRV 的 `ID3D11Texture2D`。
+    ///
+    /// - `local`：纹理已由生产者在渲染器同一设备上创建，handle 是 IUnknown 指针，
+    ///   借用后立即 clone 成强引用，省掉跨设备 `OpenSharedResource`。
+    /// - 非 local：legacy DXGI 共享句柄，走 `OpenSharedResource`。
+    ///
+    /// 借用是 unsafe：指针必须指向有效且 vtable 匹配的纹理；生产者违约时安全降级。
+    fn import_texture(&self, handle: isize, local: bool) -> Option<ID3D11Texture2D> {
+        if handle == 0 {
+            return None;
+        }
+        if local {
+            let raw = handle as *mut core::ffi::c_void;
+            let borrowed = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) };
+            let Some(borrowed) = borrowed else {
+                log::debug!("skip surface: null local texture pointer");
+                return None;
+            };
+            Some(borrowed.clone())
+        } else {
+            let mut imported: Option<ID3D11Texture2D> = None;
+            let result = unsafe {
+                self.device
+                    .OpenSharedResource(HANDLE(handle as *mut core::ffi::c_void), &mut imported)
+            };
+            if let Err(error) = result {
+                log::debug!("skip surface: OpenSharedResource failed: {error:?}");
+                return None;
+            }
+            imported
+        }
+    }
+
+    /// 从纹理建一个全幅 tile 的 SRV（单平面路径）。
+    fn make_srv(&self, texture: &ID3D11Texture2D) -> Option<ID3D11ShaderResourceView> {
+        let mut srv = None;
+        if let Err(error) = unsafe {
+            self.device
+                .CreateShaderResourceView(texture, None, Some(&mut srv))
+        } {
+            log::debug!("skip surface: CreateShaderResourceView failed: {error:?}");
+            return None;
+        }
+        srv
+    }
+
+    /// 构造把整张纹理当一块 tile 的精灵实例（bounds/corner SDF 走默认）。
+    fn surface_sprite(&self, surface: &PaintSurface, size: Size<DevicePixels>) -> PolychromeSprite {
+        PolychromeSprite {
+            order: surface.order,
+            pad: 0,
+            grayscale: false,
+            opacity: 1.0,
+            bounds: surface.bounds,
+            content_mask: surface.content_mask,
+            corner_radii: Corners::default(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Polychrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(DevicePixels(0), DevicePixels(0)),
+                    size,
+                },
+            },
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    fn import_surface(
+        &self,
+        surface: &PaintSurface,
+    ) -> Option<(PolychromeSprite, ID3D11ShaderResourceView)> {
+        // 非 SharedTexture（如 wgpu 同设备纹理）不走 D3D11 导入路径。
+        let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source else {
+            return None;
+        };
+        if !self.wait_for_fence(frame) {
+            return None;
+        }
+        let texture = self.import_texture(frame.handle, frame.is_local_texture())?;
+        let srv = self.make_srv(&texture)?;
+        Some((self.surface_sprite(surface, frame.size), srv))
+    }
+
+    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
         if surfaces.is_empty() {
             return Ok(());
+        }
+
+        // 每个 surface 有自己的纹理句柄，SRV/矩阵一次只能绑一份，故逐个绘制
+        // （surface 数量很少）。逐帧重新导入拿到 COM 强引用，帧末释放，不跨帧缓存——
+        // 句柄所有权与生命周期始终在生产者手里（见 SharedTextureFrame）。
+        for surface in surfaces {
+            // 非 SharedTexture（如 wgpu 同设备纹理）不走 D3D11 导入路径。
+            let rgpui::SurfaceSource::SharedTexture(frame) = &surface.source else {
+                continue;
+            };
+            if !self.wait_for_fence(frame) {
+                continue;
+            }
+
+            // 双平面 YUV：Y(t0) + UV(t2) 两平面，逐帧矩阵经 b1 上传。
+            if frame.is_bi_planar()
+                && matches!(
+                    frame.format_kind,
+                    SurfaceFormatKind::Nv12 | SurfaceFormatKind::P010
+                )
+            {
+                // local=true 走同设备指针；false 走 OpenSharedResource（跨设备解码器）。
+                let local = frame.is_local_texture();
+                let Some(y_texture) = self.import_texture(frame.handle, local) else {
+                    continue;
+                };
+                let Some(uv_texture) = self.import_texture(frame.uv_handle, local) else {
+                    continue;
+                };
+                let (Some(srv_y), Some(srv_uv)) =
+                    (self.make_srv(&y_texture), self.make_srv(&uv_texture))
+                else {
+                    continue;
+                };
+                let Some(yuv_to_rgb_buffer) = self.globals.yuv_to_rgb_buffer.as_ref() else {
+                    log::warn!("skip YUV surface: yuv_to_rgb_buffer 未创建");
+                    continue;
+                };
+                let sprite = self.surface_sprite(surface, frame.size);
+                let params: YuvToRgbParams = frame.color_space.to_rgb().into();
+                update_buffer(self.context, yuv_to_rgb_buffer, slice::from_ref(&params))?;
+                self.pipelines.surface_yuv.update_buffer(
+                    self.device,
+                    self.context,
+                    slice::from_ref(&sprite),
+                )?;
+                self.pipelines.surface_yuv.draw_range_with_yuv(
+                    self.device,
+                    self.context,
+                    slice::from_ref(&Some(srv_y)),
+                    slice::from_ref(&Some(srv_uv)),
+                    slice::from_ref(&self.globals.yuv_to_rgb_buffer),
+                    slice::from_ref(&self.viewport),
+                    slice::from_ref(&self.globals.global_params_buffer),
+                    slice::from_ref(&self.globals.sampler),
+                    0,
+                    1,
+                )?;
+                continue;
+            }
+
+            // 单平面 RGBA：复用多色精灵采样着色器，整张纹理当一块 tile，UV 覆盖 0..1。
+            let Some((sprite, srv)) = self.import_surface(surface) else {
+                continue;
+            };
+            self.pipelines.surface_sprites.update_buffer(
+                self.device,
+                self.context,
+                slice::from_ref(&sprite),
+            )?;
+            self.pipelines.surface_sprites.draw_range_with_texture(
+                self.device,
+                self.context,
+                slice::from_ref(&Some(srv)),
+                slice::from_ref(&self.viewport),
+                slice::from_ref(&self.globals.global_params_buffer),
+                slice::from_ref(&self.globals.sampler),
+                0,
+                1,
+            )?;
         }
         Ok(())
     }
@@ -571,8 +818,12 @@ impl DirectXRenderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
-                .context("Creating DirectComposition")?;
+            let dxgi_device = devices
+                .dxgi_device
+                .as_ref()
+                .context("DirectComposition 需要 DXGI 设备")?;
+            let composition =
+                DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
             composition
                 .set_swap_chain(&resources.swap_chain)
                 .context("Setting swap chain for DirectComposition")?;
@@ -600,6 +851,21 @@ impl DirectXRenderer {
     /// 获取纹理图集
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    /// 借出底层 D3D11 设备与即时上下文（类型擦除后交给外部渲染器）。
+    ///
+    /// `devices` 为 `None` 表示设备丢失或尚未初始化，返回可恢复错误；不 panic。
+    /// COM 引用计数 clone 由调用方持有，窗口关闭后依然有效。
+    pub(crate) fn borrowed_render_device(&self) -> Result<WindowsRenderDevice> {
+        let devices = self
+            .devices
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("D3D11 设备不可用（设备丢失或尚未初始化）"))?;
+        Ok(WindowsRenderDevice {
+            device: devices.device.clone(),
+            device_context: devices.device_context.clone(),
+        })
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4], quad_count: usize) -> Result<()> {
@@ -715,8 +981,11 @@ impl DirectXRenderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition =
-                DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
+            let dxgi_device = devices
+                .dxgi_device
+                .as_ref()
+                .context("DirectComposition 需要 DXGI 设备")?;
+            let composition = DirectComposition::new(dxgi_device, self.hwnd)?;
             composition.set_swap_chain(&resources.swap_chain)?;
             Some(composition)
         };
@@ -1013,7 +1282,13 @@ impl DirectXRenderer {
         .context("Failed to get gpu driver info")
         .log_err()
         .unwrap_or("Unknown Driver".to_string());
+        // 稳定身份取 DXGI LUID，不用设备名字（同名 OEM 卡 / 改名都会让名字失准）。
+        let adapter_luid = desc.AdapterLuid;
         Ok(GpuSpecs {
+            device_id: GpuDeviceId::WindowsLuid {
+                low: adapter_luid.LowPart,
+                high: adapter_luid.HighPart,
+            },
             is_software_emulated,
             device_name,
             driver_name,
@@ -1184,6 +1459,22 @@ impl DirectXRenderPipelines {
             ShaderModule::PolychromeSprite,
             16,
             create_blend_state(device)?,
+            non_quad_depth_state.clone(),
+        )?;
+        let surface_sprites = PipelineState::new(
+            device,
+            "surface_sprite_pipeline",
+            ShaderModule::PolychromeSprite,
+            16,
+            create_blend_state(device)?,
+            non_quad_depth_state.clone(),
+        )?;
+        let surface_yuv = PipelineState::new(
+            device,
+            "surface_yuv_pipeline",
+            ShaderModule::SurfaceYuv,
+            16,
+            create_blend_state(device)?,
             non_quad_depth_state,
         )?;
 
@@ -1197,6 +1488,8 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surface_sprites,
+            surface_yuv,
             opaque_quads,
         })
     }
@@ -1240,6 +1533,19 @@ impl DirectXGlobalElements {
             buffer
         };
 
+        let yuv_to_rgb_buffer = unsafe {
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<YuvToRgbParams>() as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let mut buffer = None;
+            device.CreateBuffer(&desc, None, Some(&mut buffer))?;
+            buffer
+        };
+
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -1260,6 +1566,7 @@ impl DirectXGlobalElements {
 
         Ok(Self {
             global_params_buffer,
+            yuv_to_rgb_buffer,
             sampler,
         })
     }
@@ -1276,6 +1583,30 @@ struct GlobalParams {
     /// 不透明通道反向索引用的全局 quad 数。
     quad_count: u32,
     _pad: [u32; 2],
+}
+
+/// YUV → RGB 转换系数（HLSL `YuvToRgbParams` cbuffer 的逐字节镜像）。
+///
+/// 每行一个 float4：xyz 是该行的 3 个矩阵系数，w 是该通道 bias。
+/// 由核心 [`rgpui::YuvToRgb`] 推导，逐帧上传（b1）。
+#[derive(Debug, Default, Clone, Copy)]
+#[repr(C)]
+struct YuvToRgbParams {
+    row0: [f32; 4],
+    row1: [f32; 4],
+    row2: [f32; 4],
+}
+
+impl From<rgpui::YuvToRgb> for YuvToRgbParams {
+    fn from(value: rgpui::YuvToRgb) -> Self {
+        let m = value.matrix;
+        let b = value.bias;
+        Self {
+            row0: [m[0], m[1], m[2], b[0]],
+            row1: [m[3], m[4], m[5], b[1]],
+            row2: [m[6], m[7], m[8], b[2]],
+        }
+    }
 }
 
 struct PipelineState<T> {
@@ -1401,6 +1732,48 @@ impl<T> PipelineState<T> {
             device_context.PSSetSamplers(0, Some(sampler));
             device_context.VSSetShaderResources(0, Some(texture));
             device_context.PSSetShaderResources(0, Some(texture));
+            device_context.DrawInstanced(4, instance_count, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// 绘制双平面 YUV surface：在 `set_pipeline_state` 之后绑定 Y(t0)/UV(t2)
+    /// 两平面与转换矩阵(b1)，实例缓冲仍在 t1（由 `set_pipeline_state` 绑定）。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_range_with_yuv(
+        &self,
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        y_texture: &[Option<ID3D11ShaderResourceView>],
+        uv_texture: &[Option<ID3D11ShaderResourceView>],
+        yuv_params: &[Option<ID3D11Buffer>],
+        viewport: &[D3D11_VIEWPORT],
+        global_params: &[Option<ID3D11Buffer>],
+        sampler: &[Option<ID3D11SamplerState>],
+        first_instance: u32,
+        instance_count: u32,
+    ) -> Result<()> {
+        let view = create_buffer_view_range(device, &self.buffer, first_instance, instance_count)?;
+        set_pipeline_state(
+            device_context,
+            slice::from_ref(&view),
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            viewport,
+            &self.vertex,
+            &self.fragment,
+            global_params,
+            &self.blend_state,
+            &self.depth_state,
+        );
+        unsafe {
+            device_context.PSSetSamplers(0, Some(sampler));
+            // to_tile_position 在顶点着色器里用 t_sprite.GetDimensions 归一化坐标，
+            // 因此 VS 的 t0 也必须绑到 Y 纹理，否则取到未绑定尺寸会让画面平铺。
+            device_context.VSSetShaderResources(0, Some(y_texture));
+            // t0 = Y，t2 = UV；t1 已被 set_pipeline_state 绑为实例缓冲。
+            device_context.PSSetShaderResources(0, Some(y_texture));
+            device_context.PSSetShaderResources(2, Some(uv_texture));
+            device_context.PSSetConstantBuffers(1, Some(yuv_params));
             device_context.DrawInstanced(4, instance_count, 0, 0);
         }
         Ok(())
@@ -1613,7 +1986,7 @@ fn create_render_target_and_its_view(
 }
 
 /// 创建离屏渲染目标（与交换链同格式，默认用途，可作渲染目标）。
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, feature = "gpu-tests")))]
 #[inline]
 fn create_offscreen_render_target(
     device: &ID3D11Device,
@@ -1645,7 +2018,7 @@ fn create_offscreen_render_target(
 /// 默认用途的纹理不能直接 `Map`：先 `CopyResource` 到
 /// `D3D11_USAGE_STAGING` + `CPU_ACCESS_READ` 的副本，再按行（行跨度是 `RowPitch`，
 /// 通常大于 `width * 4`）拷进紧密排布的像素缓冲。
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, feature = "gpu-tests")))]
 fn read_render_target(
     device: &ID3D11Device,
     device_context: &ID3D11DeviceContext,
@@ -1948,12 +2321,35 @@ pub(crate) mod shader_resources {
 
     #[cfg(debug_assertions)]
     use windows::{
-        Win32::Graphics::Direct3D::{
-            Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompileFromFile},
-            ID3DBlob,
+        Win32::Graphics::{
+            Direct3D::{
+                Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION},
+                ID3DBlob,
+            },
+            Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
         },
-        core::{HSTRING, PCSTR},
+        core::Interface,
     };
+
+    // 直接绑定 `d3dcompiler_47.dll` 的 `D3DCompileFromFile`。
+    //
+    // windows-rs 的包装函数要求 `&ID3DInclude`，而标准 include handler 是哨兵地址 1，
+    // 无法构造合法引用；这里按原始 ABI 传指针，避免为哨兵值创建非法引用（UB）。
+    #[cfg(debug_assertions)]
+    #[link(name = "d3dcompiler_47", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn D3DCompileFromFile(
+            pszfilename: *const u16,
+            pdefines: *const core::ffi::c_void,
+            pinclude: *mut core::ffi::c_void,
+            pentrypoint: *const u8,
+            ptarget: *const u8,
+            flags1: u32,
+            flags2: u32,
+            ppcode: *mut *mut core::ffi::c_void,
+            pperrormsgs: *mut *mut core::ffi::c_void,
+        ) -> i32;
+    }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum ShaderModule {
@@ -1965,6 +2361,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        SurfaceYuv,
         EmojiRasterization,
     }
 
@@ -2039,6 +2436,10 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
                 },
+                ShaderModule::SurfaceYuv => match target {
+                    ShaderTarget::Vertex => SURFACE_YUV_VERTEX_BYTES,
+                    ShaderTarget::Fragment => SURFACE_YUV_FRAGMENT_BYTES,
+                },
                 ShaderModule::EmojiRasterization => match target {
                     ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
                     ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
@@ -2051,10 +2452,6 @@ pub(crate) mod shader_resources {
     #[cfg(debug_assertions)]
     pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
         unsafe {
-            use windows::Win32::Graphics::{
-                Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
-            };
-
             let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
                 "color_text_raster.hlsl"
             } else {
@@ -2074,44 +2471,45 @@ pub(crate) mod shader_resources {
                 ShaderTarget::Fragment => "ps_4_1\0",
             };
 
-            let mut compile_blob = None;
-            let mut error_blob = None;
+            let mut compile_blob: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut error_blob: *mut core::ffi::c_void = std::ptr::null_mut();
             let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join(&format!("src/{}", shader_name))
                 .canonicalize()?;
+            let wide_path: Vec<u16> = shader_path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
 
-            let entry_point = PCSTR::from_raw(entry.as_ptr());
-            let target_cstr = PCSTR::from_raw(target.as_ptr());
-
-            // D3D_COMPILE_STANDARD_FILE_INCLUDE 是 windows-rs 中的 usize 常量（哨兵值 (usize)-1），
-            // 需要 transmute 为 ID3DInclude 后取引用，作为 D3DCompileFromFile 的 include handler。
-            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
-                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
-            );
-
+            // 标准 include handler 是哨兵地址 1（`D3D_COMPILE_STANDARD_FILE_INCLUDE`）。
             let ret = D3DCompileFromFile(
-                &HSTRING::from(shader_path.to_str().unwrap()),
-                None,
-                include_handler,
-                entry_point,
-                target_cstr,
+                wide_path.as_ptr(),
+                std::ptr::null(),
+                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize as *mut core::ffi::c_void,
+                entry.as_ptr(),
+                target.as_ptr(),
                 D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION,
                 0,
                 &mut compile_blob,
-                Some(&mut error_blob),
+                &mut error_blob,
             );
-            if ret.is_err() {
-                let Some(error_blob) = error_blob else {
-                    return Err(anyhow::anyhow!("{ret:?}"));
-                };
-
-                let error_string =
+            if ret < 0 {
+                let message = if error_blob.is_null() {
+                    format!("D3DCompileFromFile failed: 0x{ret:08x}")
+                } else {
+                    let error_blob = ID3DBlob::from_raw(error_blob);
                     std::ffi::CStr::from_ptr(error_blob.GetBufferPointer() as *const i8)
-                        .to_string_lossy();
-                log::error!("Shader compile error: {}", error_string);
-                return Err(anyhow::anyhow!("Compile error: {}", error_string));
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                log::error!("Shader compile error: {message}");
+                return Err(anyhow::anyhow!("Compile error: {message}"));
             }
-            Ok(compile_blob.unwrap())
+            if compile_blob.is_null() {
+                anyhow::bail!("D3DCompileFromFile succeeded but returned a null blob");
+            }
+            Ok(ID3DBlob::from_raw(compile_blob))
         }
     }
 
@@ -2130,6 +2528,7 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
+                ShaderModule::SurfaceYuv => "surface_yuv",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",
             }
         }
@@ -2327,45 +2726,151 @@ mod dxgi {
     }
 }
 
+/// `SharedTextureFrame` 的标志语义是纯核心逻辑、不依赖 GPU，
+/// 单独成模块以免随 `gpu-tests` feature 一起被门控掉（见 TODO S10）。
 #[cfg(test)]
+mod shared_texture_frame_flag_tests {
+    /// 标志是显式选择的：默认构造保持 legacy 共享句柄语义，只有 new_local_texture 置位。
+    /// 纯 core 逻辑、不需要 GPU，反证「改动破坏 legacy 默认路径」。
+    #[test]
+    fn shared_texture_frame_local_flag_is_explicit() {
+        use rgpui::{DevicePixels, SharedTextureFrame, size};
+        let sz = size(DevicePixels(4), DevicePixels(4));
+
+        let legacy = SharedTextureFrame::new(123, sz, 42);
+        assert!(
+            !legacy.is_local_texture(),
+            "new() 必须保持 legacy 共享句柄语义"
+        );
+        assert!(!legacy.local_texture);
+        assert_eq!(legacy.handle, 123);
+        assert_eq!(legacy.size, sz);
+        assert_eq!(legacy.format, 42);
+        assert_eq!(legacy.fence_value, 0);
+
+        let local = SharedTextureFrame::new_local_texture(456, sz, 42);
+        assert!(local.is_local_texture(), "new_local_texture() 必须置位");
+        assert!(local.local_texture);
+        assert_eq!(local.handle, 456);
+        assert_eq!(local.size, sz);
+        assert_eq!(local.format, 42);
+
+        let fenced = local.with_fence(7);
+        assert!(fenced.is_local_texture(), "with_fence 应保留 local 标志");
+        assert_eq!(fenced.fence_value, 7);
+    }
+}
+
+#[cfg(all(test, feature = "gpu-tests"))]
 mod readback_tests {
     use super::{
         BatchRenderer, DirectXGlobalElements, DirectXRenderPipelines, GlobalParams,
         create_depth_stencil_and_view, create_offscreen_render_target, read_render_target,
         set_rasterizer_state, set_viewport, update_buffer, upload_scene_buffers_into,
+        wait_on_shared_fence,
     };
     use crate::fast::partial::Drawer as _;
+    use crate::gpu_test_support::warp_device_or_skip;
     use anyhow::Result;
     use rgpui::{PaintedPath, Quad, Scene, Underline};
     use std::slice;
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use windows::Win32::Foundation::{GENERIC_ALL, HMODULE};
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CLEAR_DEPTH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
         ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
     };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FENCE_FLAG_SHARED, D3D12CreateDevice, ID3D12Device, ID3D12Fence,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory6,
+    };
     use windows::core::Interface as _;
 
-    /// 用 WARP 软件设备跑测试：CI 的 Windows runner 没有独立显卡也能工作，
-    /// 连 WARP 都建不起来（极少数环境）就跳过，不把环境问题变成回归噪声。
-    fn create_warp_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-        let mut device: Option<ID3D11Device> = None;
-        let mut device_context: Option<ID3D11DeviceContext> = None;
-        unsafe {
+    /// 跨 API fence 等待：D3D12 生产者 signal 的共享 fence 能被 D3D11 渲染器等待。
+    ///
+    /// S3① 的真机机械验证。关键点：shared fence 的 NT 句柄**要求两端在同一 adapter**
+    /// （诊断实测：D3D12 硬件 adapter + D3D11 WARP 时 `OpenSharedFence` 返回 E_INVALIDARG
+    /// 0x80070057）。所以这里枚举 software adapter，D3D11 与 D3D12 都用同一个 adapter 建设备。
+    /// 生产者在 D3D12 上建共享 fence → Signal(7) → 导出 NT 句柄，D3D11 侧
+    /// `OpenSharedFence` + `Wait(7)` 立即通过（fence 已完成）。
+    /// 负向：无效句柄返回 false（安全降级，不 panic）；值 0 由上层短路，这里不测。
+    #[test]
+    fn d3d12_shared_fence_is_waited_by_d3d11() {
+        const TEST: &str = "d3d12_shared_fence_is_waited_by_d3d11";
+
+        // 1) 找一个 software adapter（Microsoft Basic Render Driver）。
+        let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory1() }.unwrap_or_else(|e| {
+            crate::gpu_test_support::report_skip(TEST, &format!("CreateDXGIFactory1 失败: {e:?}"));
+            panic!("DXGI factory 应能创建");
+        });
+        let adapter = (0..8)
+            .filter_map(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+            .find(|a| {
+                unsafe { a.GetDesc1() }
+                    .map(|d| d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0)
+                    .unwrap_or(false)
+            });
+        let Some(adapter): Option<IDXGIAdapter1> = adapter else {
+            crate::gpu_test_support::report_skip(TEST, "找不到 software adapter");
+            return;
+        };
+
+        // 2) 同一 adapter 上建 D3D11（D3D_DRIVER_TYPE_UNKNOWN + 显式 adapter）与 D3D12 设备。
+        let mut d3d11: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let created = unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
-                Some(&mut device),
+                Some(&mut d3d11),
                 None,
-                Some(&mut device_context),
+                Some(&mut context),
             )
+        };
+        let (Ok(()), Some(device), Some(context)) = (created, d3d11, context) else {
+            crate::gpu_test_support::report_skip(TEST, "software adapter 上建 D3D11 设备失败");
+            return;
+        };
+        let mut d3d12: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d3d12) }.is_err() {
+            crate::gpu_test_support::report_skip(TEST, "software adapter 上建 D3D12 设备失败");
+            return;
         }
-        .ok()?;
-        Some((device?, device_context?))
+        let Some(d3d12) = d3d12 else {
+            crate::gpu_test_support::report_skip(TEST, "D3D12CreateDevice 返回空设备");
+            return;
+        };
+
+        // 3) D3D12 建共享 fence → Signal(7) → 导出 NT 句柄。
+        let fence: ID3D12Fence = unsafe {
+            d3d12
+                .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
+                .expect("共享 fence 应能创建")
+        };
+        unsafe { fence.Signal(7) }.expect("fence signal 应成功");
+        let handle = unsafe {
+            d3d12
+                .CreateSharedHandle(&fence, None, GENERIC_ALL.0, None)
+                .expect("共享句柄应能导出")
+        };
+
+        // 4) D3D11 侧等待已完成的值：应立即通过（不阻塞）。
+        assert!(
+            wait_on_shared_fence(&device, &context, handle.0 as isize, 7),
+            "同 adapter 上 D3D11 应能打开并等待 D3D12 signal 过的共享 fence"
+        );
+
+        // 5) 负向：无效句柄安全降级为 false，而不是 panic。
+        assert!(
+            !wait_on_shared_fence(&device, &context, 0, 7),
+            "无效 fence 句柄应安全跳过"
+        );
     }
 
     /// 离屏目标读回：通道顺序（BGRA -> RGBA）与尺寸都要对。
@@ -2374,7 +2879,9 @@ mod readback_tests {
     /// 用纯红做断言可以顺便验出「忘了交换 R / B」的错误 —— 绿色是对称的，测不出来。
     #[test]
     fn offscreen_target_reads_back_bgra_as_rgba() {
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("offscreen_target_reads_back_bgra_as_rgba")
+        else {
             return;
         };
 
@@ -2410,7 +2917,9 @@ mod readback_tests {
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
         use windows::Win32::Graphics::Direct3D11::D3D11_CLEAR_DEPTH;
 
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("opaque_channel_occludes_and_blended_channel_culls_opaque_rects")
+        else {
             return;
         };
 
@@ -2540,7 +3049,9 @@ mod readback_tests {
         };
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 
-        let Some((device, device_context)) = create_warp_device() else {
+        let Some((device, device_context)) =
+            warp_device_or_skip("path_tile_pipeline_fills_triangle_with_winding")
+        else {
             return;
         };
 
@@ -2805,7 +3316,8 @@ mod readback_tests {
     fn opaque_quad_occludes_earlier_underline() {
         use rgpui::{Bounds, ContentMask, ScaledPixels, hsla, point, size, solid_background};
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) = warp_device_or_skip("opaque_quad_occludes_earlier_underline")
+        else {
             return;
         };
         let mut drawer = SceneDrawer::new(&device, &context, (16.0, 16.0));
@@ -2850,7 +3362,9 @@ mod readback_tests {
             Bounds, ContentMask, Corners, ScaledPixels, Shadow, hsla, point, size, solid_background,
         };
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) =
+            warp_device_or_skip("shadow_halo_overlaps_earlier_opaque_quad_in_paint_order")
+        else {
             return;
         };
         let mut drawer = SceneDrawer::new(&device, &context, (80.0, 64.0));
@@ -2909,7 +3423,9 @@ mod readback_tests {
             Bounds, ContentMask, Corners, ScaledPixels, Shadow, hsla, point, size, solid_background,
         };
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) =
+            warp_device_or_skip("drop_shadow_does_not_darken_its_shape_interior")
+        else {
             return;
         };
         let mut drawer = SceneDrawer::new(&device, &context, (80.0, 64.0));
@@ -2964,7 +3480,9 @@ mod readback_tests {
     fn multiple_drop_shadows_share_element_clip() {
         use rgpui::{Bounds, ContentMask, Corners, ScaledPixels, Shadow, hsla, point, size};
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) =
+            warp_device_or_skip("multiple_drop_shadows_share_element_clip")
+        else {
             return;
         };
         let mut drawer = SceneDrawer::new(&device, &context, (80.0, 64.0));
@@ -3085,7 +3603,9 @@ mod readback_tests {
     fn partial_redraw_reproduces_full_frame_pixels() {
         use crate::fast::partial::Partial;
 
-        let Some((device, context)) = create_warp_device() else {
+        let Some((device, context)) =
+            warp_device_or_skip("partial_redraw_reproduces_full_frame_pixels")
+        else {
             return;
         };
         let context1 = context
@@ -3167,5 +3687,523 @@ mod readback_tests {
             }
             panic!("帧 B：partial 与整帧像素不一致（未定位到首处差异）");
         }
+    }
+
+    /// 外部共享纹理导入端到端（WARP）：
+    /// 建一张带已知红色像素的 DXGI 共享纹理，走 `OpenSharedResource` 导入 + 精灵采样
+    /// 绘到离屏目标，读回断言像素确实是红色。覆盖 S3 Windows 导入/采样的机械路径。
+    /// 显式 fence 同步（fence_value > 0）尚未接入，不在本测试范围（见 TODO S5）。
+    #[test]
+    fn shared_texture_surface_imports_and_draws() {
+        use rgpui::{
+            Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, SharedTextureFrame,
+            SurfaceSource, point, size,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+            D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+            ID3D11ShaderResourceView, ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIResource;
+
+        let Some((device, device_context)) =
+            warp_device_or_skip("shared_texture_surface_imports_and_draws")
+        else {
+            return;
+        };
+
+        // 1) 建一张 4x4 的 BGRA 共享纹理，全部填成不透明红色。
+        //    DEFAULT 用途的纹理不能直接 Map，先用 STAGING 写再 CopySubresourceRegion。
+        let shared_desc = D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: super::RENDER_TARGET_FORMAT,
+            SampleDesc: super::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+        let mut shared = None;
+        unsafe { device.CreateTexture2D(&shared_desc, None, Some(&mut shared)) }
+            .expect("共享纹理应能创建");
+        let shared: ID3D11Texture2D = shared.expect("共享纹理不能为空");
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32 | D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..shared_desc
+        };
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("staging 纹理应能创建");
+        let staging: ID3D11Texture2D = staging.expect("staging 纹理不能为空");
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            device_context
+                .Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .expect("staging 应能 Map 写入");
+        }
+        for row in 0..4usize {
+            let dest = unsafe { (mapped.pData as *mut u8).add(row * mapped.RowPitch as usize) };
+            for col in 0..4usize {
+                // BGRA: 源像素红色 = B0 G0 R255 A255。
+                unsafe {
+                    let px = dest.add(col * 4);
+                    *px = 0;
+                    *px.add(1) = 0;
+                    *px.add(2) = 255;
+                    *px.add(3) = 255;
+                }
+            }
+        }
+        unsafe {
+            device_context.Unmap(&staging, 0);
+            device_context.CopySubresourceRegion(&shared, 0, 0, 0, 0, &staging, 0, None);
+        }
+
+        // 2) 拿到 legacy DXGI 共享句柄，构造一帧 PaintSurface。
+        let dxgi: IDXGIResource = shared.cast().expect("共享纹理应能转 IDXGIResource");
+        let handle = unsafe { dxgi.GetSharedHandle().expect("应能拿到共享句柄") };
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(4.0), ScaledPixels(4.0)),
+        };
+        let surface = PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            source: SurfaceSource::SharedTexture(SharedTextureFrame::new(
+                handle.0 as isize,
+                size(DevicePixels(4), DevicePixels(4)),
+                super::RENDER_TARGET_FORMAT.0 as u32,
+            )),
+        };
+
+        // 3) 走真实 BatchRenderer 导入 + 绘制到离屏目标。
+        let mut pipelines = DirectXRenderPipelines::new(&device).expect("管线应能创建");
+        let globals = DirectXGlobalElements::new(&device).expect("全局参数应能创建");
+        update_buffer(
+            &device_context,
+            globals.global_params_buffer.as_ref().unwrap(),
+            &[GlobalParams {
+                gamma_ratios: [1.0, 0.0, 0.0, 0.0],
+                viewport_size: [4.0, 4.0],
+                grayscale_enhanced_contrast: 0.0,
+                subpixel_enhanced_contrast: 0.0,
+                is_bgr: 0,
+                quad_count: 0,
+                _pad: [0; 2],
+            }],
+        )
+        .expect("全局参数应能上传");
+
+        let target = create_offscreen_render_target(&device, 4, 4).expect("离屏目标应能创建");
+        let mut view = None;
+        unsafe { device.CreateRenderTargetView(&target, None, Some(&mut view)) }
+            .expect("渲染目标视图应能创建");
+        let view = view.expect("渲染目标视图不能为空");
+        let dsv = create_depth_stencil_and_view(&device, 4, 4)
+            .expect("深度视图应能创建")
+            .expect("深度视图不能为空");
+        let mut viewport = set_viewport(&device_context, 4.0, 4.0);
+        // surface 走非 quad 深度态（Greater 测试）：深度钉在 quad 游标中点 0.5，
+        // 大于清屏的 0.0 才能通过深度测试（与 draw_scene 的设法一致）。
+        viewport.MinDepth = 0.5;
+        viewport.MaxDepth = 0.5;
+        let rtv_slot = Some(view.clone());
+        unsafe {
+            device_context.OMSetRenderTargets(Some(slice::from_ref(&rtv_slot)), Some(&dsv));
+            device_context.ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0]);
+            device_context.ClearDepthStencilView(
+                &dsv,
+                windows::Win32::Graphics::Direct3D11::D3D11_CLEAR_DEPTH.0,
+                0.0,
+                0,
+            );
+        }
+        set_rasterizer_state(&device, &device_context).expect("光栅化状态应能设置");
+
+        let atlas_views = |_| -> Option<[Option<ID3D11ShaderResourceView>; 1]> { None };
+        let mut renderer = BatchRenderer {
+            device: &device,
+            context: &device_context,
+            pipelines: &mut pipelines,
+            globals: &globals,
+            viewport,
+            atlas_views: &atlas_views,
+        };
+        renderer
+            .draw_surfaces(slice::from_ref(&surface))
+            .expect("surface 绘制应成功");
+
+        // 4) 读回：像素应是从外部纹理采样出的红色，而非清屏的黑色。
+        let image = read_render_target(&device, &device_context, &target, 4, 4)
+            .expect("离屏目标应能读回像素");
+        for pixel in image.pixels() {
+            assert_eq!(pixel.0, [255, 0, 0, 255], "导入的外部纹理应采样成红色");
+        }
+    }
+
+    /// 建一张 4x4 BGRA8 纹理并全部填成不透明红色。
+    /// shared=true 带 MISC_SHARED（legacy 导入用）；false 是普通同设备纹理（快路径用）。
+    fn create_red_texture(
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        shared: bool,
+    ) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+            D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: super::RENDER_TARGET_FORMAT,
+            SampleDesc: super::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: if shared {
+                D3D11_RESOURCE_MISC_SHARED.0 as u32
+            } else {
+                0
+            },
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+            .expect("红色纹理应能创建");
+        let texture = texture.expect("纹理不能为空");
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32 | D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("staging 纹理应能创建");
+        let staging = staging.expect("staging 纹理不能为空");
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            device_context
+                .Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .expect("staging 应能 Map 写入");
+        }
+        for row in 0..4usize {
+            let dest = unsafe { (mapped.pData as *mut u8).add(row * mapped.RowPitch as usize) };
+            for col in 0..4usize {
+                // BGRA: B0 G0 R255 A255 = 不透明红。
+                unsafe {
+                    let px = dest.add(col * 4);
+                    *px = 0;
+                    *px.add(1) = 0;
+                    *px.add(2) = 255;
+                    *px.add(3) = 255;
+                }
+            }
+        }
+        unsafe {
+            device_context.Unmap(&staging, 0);
+            device_context.CopySubresourceRegion(&texture, 0, 0, 0, 0, &staging, 0, None);
+            device_context.Flush();
+        }
+        texture
+    }
+
+    /// 建一张 4x4 单/双通道纹理，每个像素填 `bytes`（长度须等于通道数）。
+    fn create_filled_texture(
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        bytes: &[u8],
+    ) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING,
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: super::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+            .expect("YUV 平面纹理应能创建");
+        let texture = texture.expect("纹理不能为空");
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("staging 应能创建");
+        let staging = staging.expect("staging 不能为空");
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            device_context
+                .Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .expect("staging 应能 Map");
+        }
+        for row in 0..4usize {
+            let dest = unsafe { (mapped.pData as *mut u8).add(row * mapped.RowPitch as usize) };
+            for col in 0..4usize {
+                for (ch, byte) in bytes.iter().enumerate() {
+                    unsafe { *dest.add(col * bytes.len() + ch) = *byte };
+                }
+            }
+        }
+        unsafe {
+            device_context.Unmap(&staging, 0);
+            device_context.CopySubresourceRegion(&texture, 0, 0, 0, 0, &staging, 0, None);
+            device_context.Flush();
+        }
+        texture
+    }
+
+    /// 把 surface 走真实 BatchRenderer 画到 4x4 离屏目标并读回像素。
+    fn draw_surface_to_image(
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        surface: &rgpui::PaintSurface,
+    ) -> image::RgbaImage {
+        use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
+
+        let mut pipelines = DirectXRenderPipelines::new(device).expect("管线应能创建");
+        let globals = DirectXGlobalElements::new(device).expect("全局参数应能创建");
+        update_buffer(
+            device_context,
+            globals.global_params_buffer.as_ref().unwrap(),
+            &[GlobalParams {
+                gamma_ratios: [1.0, 0.0, 0.0, 0.0],
+                viewport_size: [4.0, 4.0],
+                grayscale_enhanced_contrast: 0.0,
+                subpixel_enhanced_contrast: 0.0,
+                is_bgr: 0,
+                quad_count: 0,
+                _pad: [0; 2],
+            }],
+        )
+        .expect("全局参数应能上传");
+
+        let target = create_offscreen_render_target(device, 4, 4).expect("离屏目标应能创建");
+        let mut view = None;
+        unsafe { device.CreateRenderTargetView(&target, None, Some(&mut view)) }
+            .expect("渲染目标视图应能创建");
+        let view = view.expect("渲染目标视图不能为空");
+        let dsv = create_depth_stencil_and_view(device, 4, 4)
+            .expect("深度视图应能创建")
+            .expect("深度视图不能为空");
+        let mut viewport = set_viewport(device_context, 4.0, 4.0);
+        viewport.MinDepth = 0.5;
+        viewport.MaxDepth = 0.5;
+        let rtv_slot = Some(view.clone());
+        unsafe {
+            device_context.OMSetRenderTargets(Some(slice::from_ref(&rtv_slot)), Some(&dsv));
+            device_context.ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0]);
+            device_context.ClearDepthStencilView(&dsv, D3D11_CLEAR_DEPTH.0, 0.0, 0);
+        }
+        set_rasterizer_state(device, device_context).expect("光栅化状态应能设置");
+
+        let atlas_views = |_| -> Option<[Option<ID3D11ShaderResourceView>; 1]> { None };
+        let mut renderer = BatchRenderer {
+            device,
+            context: device_context,
+            pipelines: &mut pipelines,
+            globals: &globals,
+            viewport,
+            atlas_views: &atlas_views,
+        };
+        renderer
+            .draw_surfaces(slice::from_ref(surface))
+            .expect("surface 绘制应成功");
+        read_render_target(device, device_context, &target, 4, 4).expect("离屏目标应能读回像素")
+    }
+
+    /// 双平面 YUV surface 的端到端转色（WARP）：Y=128、UV=(128,128) 中性灰，
+    /// full-range BT.601，读回应为中性灰（三通道相等且接近 0.5）。
+    ///
+    /// 强反证：若渲染器仍走单平面 RGBA 精灵采样，t0 会把 R8 当 BGRA 读、UV 不参与，
+    /// 读回不会是中性灰；若矩阵没上传（b1 全 0）则输出全黑。两种都能让本测试失败。
+    #[test]
+    fn bi_planar_yuv_surface_converts_to_rgb() {
+        use rgpui::{
+            Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, SharedTextureFrame,
+            SurfaceFormatKind, SurfaceSource, TransferFunction, YuvColorSpace, YuvMatrix, YuvRange,
+            point, size,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+        };
+
+        let Some((device, device_context)) =
+            warp_device_or_skip("bi_planar_yuv_surface_converts_to_rgb")
+        else {
+            return;
+        };
+        let y_texture =
+            create_filled_texture(&device, &device_context, DXGI_FORMAT_R8_UNORM, &[128]);
+        let uv_texture = create_filled_texture(
+            &device,
+            &device_context,
+            DXGI_FORMAT_R8G8_UNORM,
+            &[128, 128],
+        );
+        let frame = SharedTextureFrame::new_bi_planar(
+            y_texture.as_raw() as isize,
+            uv_texture.as_raw() as isize,
+            size(DevicePixels(4), DevicePixels(4)),
+            DXGI_FORMAT_R8_UNORM.0 as u32,
+            DXGI_FORMAT_R8G8_UNORM.0 as u32,
+        )
+        .with_color_space(YuvColorSpace::new(
+            YuvMatrix::Bt601,
+            YuvRange::Full,
+            TransferFunction::Srgb,
+        ));
+        assert_eq!(frame.format_kind, SurfaceFormatKind::Nv12);
+
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(4.0), ScaledPixels(4.0)),
+        };
+        let surface = PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            source: SurfaceSource::SharedTexture(frame),
+        };
+        let image = draw_surface_to_image(&device, &device_context, &surface);
+        let pixel = image.get_pixel(1, 1).0;
+        // 中性灰：三通道接近且约 128（0.5 * 255），容差覆盖采样/量化误差。
+        assert!(
+            (pixel[0] as i32 - 128).abs() <= 24
+                && (pixel[1] as i32 - 128).abs() <= 24
+                && (pixel[2] as i32 - 128).abs() <= 24,
+            "Y=128/UV 中性应转出中性灰，实际 {pixel:?}"
+        );
+    }
+
+    /// S3② 同设备快路径：纹理**不带 MISC_SHARED**，标为 local 后必须能直接采样。
+    /// 强反证：若实现仍走 OpenSharedResource，非共享纹理导入必然失败、读回清屏黑，
+    /// 本测试就会失败——所以读回红色真正证明了快路径绕过了跨设备往返。
+    #[test]
+    fn same_device_texture_fastpath_draws_red() {
+        use rgpui::{
+            Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, SharedTextureFrame,
+            SurfaceSource, point, size,
+        };
+
+        let Some((device, device_context)) =
+            warp_device_or_skip("same_device_texture_fastpath_draws_red")
+        else {
+            return;
+        };
+        let texture = create_red_texture(&device, &device_context, false);
+        let texture_ptr = texture.as_raw() as isize;
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(4.0), ScaledPixels(4.0)),
+        };
+        let surface = PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            source: SurfaceSource::SharedTexture(SharedTextureFrame::new_local_texture(
+                texture_ptr,
+                size(DevicePixels(4), DevicePixels(4)),
+                super::RENDER_TARGET_FORMAT.0 as u32,
+            )),
+        };
+
+        let image = draw_surface_to_image(&device, &device_context, &surface);
+        for pixel in image.pixels() {
+            assert_eq!(pixel.0, [255, 0, 0, 255], "同设备快路径应采样出不透明红色");
+        }
+    }
+
+    /// S2 生产者侧 + C18 渲染侧端到端：借用设备生产者写出的帧能被 `draw_surfaces`
+    /// 真正采样。强反证：若把产出帧误当 legacy 句柄走 OpenSharedResource，普通纹理
+    /// 没有共享句柄，导入失败后读回清屏黑，本测试即失败。
+    #[test]
+    fn borrowed_device_producer_frame_draws_through_local_fastpath() {
+        use crate::{BorrowedTextureVideoProducer, WindowsRenderDevice};
+        use rgpui::{
+            Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, SurfaceProducer,
+            SurfaceSource, point, size,
+        };
+
+        let Some((device, device_context)) =
+            warp_device_or_skip("borrowed_device_producer_frame_draws_through_local_fastpath")
+        else {
+            return;
+        };
+        let mut producer =
+            BorrowedTextureVideoProducer::new(16, 16, 30.0).expect("借用设备生产者应能构造");
+        let mut handle = WindowsRenderDevice {
+            device: device.clone(),
+            device_context: device_context.clone(),
+        };
+        let erased: &mut dyn std::any::Any = &mut handle;
+        let Some(SurfaceSource::SharedTexture(frame)) = producer.next_frame_with_device(erased)
+        else {
+            panic!("借到设备后应产出首帧");
+        };
+        assert!(frame.is_local_texture(), "产出帧必须携带 local 标志");
+        assert_eq!(
+            frame.size,
+            size(DevicePixels(16), DevicePixels(16)),
+            "帧的物理尺寸应与生产者配置一致"
+        );
+
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(4.0), ScaledPixels(4.0)),
+        };
+        let surface = PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            source: SurfaceSource::SharedTexture(frame),
+        };
+        let image = draw_surface_to_image(&device, &device_context, &surface);
+        assert!(
+            image.pixels().any(|pixel| pixel.0 != [0, 0, 0, 255]),
+            "local 帧应被采样出真实彩条，而不是清屏黑"
+        );
     }
 }

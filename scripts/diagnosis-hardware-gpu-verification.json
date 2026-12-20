@@ -1,0 +1,72 @@
+{
+  "case_id": "hardware-gpu-verification-2026-12-13",
+  "source_hash": "06067fa1d4caa5a5bc34f6acbbf05eb24ef08dbb01621d4f85caa1410d3ae677",
+  "anchor": {
+    "path": "crates/rgpui-windows/src/directx_devices.rs",
+    "symbol": "enumerate_gpus() 及其现有测试 enumerated_gpu_ids_are_stable_and_known / software_adapters_are_marked",
+    "note": "source_hash 取修复前 whole-file sha256；行号会漂移，以 hash 为准。锚定的是「框架 GPU 枚举能力」这一事实，不是行号。"
+  },
+  "facts": [
+    {
+      "observation": "Win32_VideoController 报告两块硬件显示控制器：NVIDIA GeForce GTX 1050 Ti（驱动 32.0.15.7261）与 Intel(R) UHD Graphics 630（驱动 27.20.100.8729，当前显示器 1920x1080 跑在其上）",
+      "evidence": "PowerShell: Get-CimInstance Win32_VideoController | Select Name,AdapterCompatibility,DriverVersion"
+    },
+    {
+      "observation": "框架 enumerate_gpus() 在本机枚举出 3 条：LUID low=57821 software=false、low=56698 software=false、low=57745 software=true",
+      "evidence": "临时注入 probe_enumerate_real_gpus 测试，cargo test -p rgpui-windows --lib probe_enumerate_real_gpus -- --nocapture 输出 [probe] gpu[0..2]；跑完已还原，grep probe count=0"
+    },
+    {
+      "observation": "现有 S3 跨设备证据 cross_device_readback_sees_producer_pixels 用两个 WARP 软件设备；S5 现有测试只验枚举稳定性与软件标记，未验按 LUID 在指定硬件 adapter 上建设备；S3 draw_surfaces 仍跳过 fence_value>0 且无同设备快路径",
+      "evidence": "crates/rgpui-windows/src/shared_texture_producer.rs::cross_device_readback_sees_producer_pixels 与 directx_devices.rs::tests、directx_renderer.rs::draw_surfaces 源码"
+    },
+    {
+      "observation": "此前本代理在 TODO 与回复中把 S2/S3/S5 残留项标为「需真机 GPU 验证，本机只有 WARP」",
+      "evidence": "docs/TODO.md S3/S5 段落「三者都要真机 GPU 验证」「需要多 GPU 真机验证」及 2026-12-13 之前会话回复"
+    },
+    {
+      "observation": "真机实验：按硬件 LUID 在指定 adapter 建 D3D11 设备，反查 IDXGIDevice::GetAdapter 的 LUID 与枚举值一致；两块不同卡得两个不同 LUID —— hardware_gpu_selection_matches_enumerated_luid 通过",
+      "evidence": "cargo test -p rgpui-windows --lib hardware_gpu_selection_matches_enumerated_luid：1 passed"
+    },
+    {
+      "observation": "真机实验：两块不同厂商硬件卡之间 legacy DXGI shared handle 导入在 OpenSharedResource 处返回 HRESULT 0x80070057（E_INVALIDARG）",
+      "evidence": "cargo test -p rgpui-windows --lib hardware_cross_device_shared_texture_import（初版）panicked at OpenSharedResource: Error { code: HRESULT(0x80070057), message: \"参数错误。\" }"
+    },
+    {
+      "observation": "真机实验：同一块硬件卡上两个独立设备，未 Flush 时 OpenSharedResource 成功但读回 BGRA=(0,0,0,0) 全 0；写入端补 Flush 是跨设备读回正确的硬约束（与 SharedTextureVideoProducer 第 190 行同款）",
+      "evidence": "临时注入同卡双设备对照实验：读回 BGRA=(0,0,0,0)，断言失败；directx_devices.rs write_red_shared_texture 补 context.Flush()"
+    }
+  ],
+  "inferences": [
+    {
+      "judgment": "「本机只有 WARP」是误判：WARP 是测试代码主动创建的软件设备，不代表物理机没有硬件卡；本机实为双硬件 GPU + WARP 环境",
+      "from_facts": [0, 1, 3],
+      "confidence": "high"
+    },
+    {
+      "judgment": "S5「按身份选卡」与 S3「跨硬件设备共享纹理导入」的底层机制现在具备真机验证条件，不必再以「无真机」为由挂起",
+      "from_facts": [1, 2],
+      "confidence": "high"
+    },
+    {
+      "judgment": "S3 的 D3D12 fence 显式同步与同设备快路径仍是代码缺口，真机环境只解决验证侧，不等于代码已实现；Linux dma-buf 与 macOS registry ID 与本机无关",
+      "from_facts": [2],
+      "confidence": "high"
+    },
+    {
+      "judgment": "legacy DXGI shared handle 跨不同物理 adapter 被 WDDM 拒绝（E_INVALIDARG），是驱动层能力边界而非框架缺陷；框架的既有处理（draw_surfaces 跳过该帧而非 panic）正确，S3 跨设备链路可真机收口的部分是同一硬件卡上的跨设备导入",
+      "from_facts": [5, 6, 7],
+      "confidence": "high"
+    }
+  ],
+  "falsifier": "若按枚举到的硬件 LUID 在指定 adapter 上建出的 D3D11 设备，反查其 IDXGIDevice::GetAdapter LUID 与枚举值不一致，则「可按身份选卡」结论被推翻；若同一硬件卡上两个设备经 Flush 后导入读回的像素仍非源红色，则「硬件跨设备导入可用」结论被推翻。两者均应让对应测试失败，而不是跳过。",
+  "reproduction": "1) PowerShell 查 Win32_VideoController 确认双硬件卡；2) 临时在 directx_devices.rs tests 注入打印 enumerate_gpus() 的测试并 cargo test -- --nocapture，应见 2 条 software=false + 1 条 software=true；3) 跑本轮新增的 hardware_gpu_selection_matches_enumerated_luid 与 hardware_cross_device_shared_texture_import，真机上应真执行并通过。",
+  "status": "fixed",
+  "_status_values": ["open", "fixed", "wontfix"],
+  "verify": {
+    "_note": "第 4 步 verify：case_gone 与 audit_rule_cleared 分开判；本 diagnose 是误判纠正，audit_rule 指「TODO 里误标无真机」的表述",
+    "audit_rule_cleared": true,
+    "case_gone": false,
+    "reanchored": true,
+    "evidence": "TODO S3/S5 段落已更正「本机只有 WARP」并补真机验证说明；锚点文件合法重写（三条 hardware_* 测试 + write_red_shared_texture 补 Flush），重算 sha256=8a09e03020ad4c3fd843037927d4dfd27ef2a6c051ed2a867a1200327e8335a6，源码仍在且承载修复。cargo test -p rgpui-windows --lib hardware_ -- --nocapture：3 passed（选卡/同卡跨设备导入/跨卡边界），其中同卡导入读回 (0,0,255,255)。原误判表述被事实推翻而非靠删代码消失，故 case_gone=false。"
+  }
+}

@@ -213,6 +213,30 @@ pub(super) fn guide_sections() -> Vec<Section> {
                 ]
             ),
             guide!(
+                "编辑器输入 EditorInput",
+                "对应 rgpui-book 第 18 章：Word / Markdown / Excel 文档内联编辑专用，静态态与编辑态共用一份度量。",
+                "docs/rgpui-book/18-editor-input.md、docs/editor-input-guide.md",
+                &[
+                    block(
+                        "和 Input 的区别",
+                        "Input 是通用输入框，度量由调用方在样式与 InputState 两条链上分别设置；EditorInput 把字号、行高、光标宽度、折行宽度、内边距与行数收进一个 EditorMetrics，渲染时同时写入状态与 widget，结构上保证一致，且度量相同时去重不触发重绘。",
+                    ),
+                    code(
+                        "最小用法",
+                        "静态段落与编辑态使用同一组 font_size / line_height / padding；点击进入编辑时由 EditorInput 渲染，位置不变。",
+                        "use rgpui::input_ui::{EditorInput, EditorMetrics};\n\nlet metrics = EditorMetrics {\n    font_size: px(20.0),\n    line_height: Some(px(32.0)),\n    wrap_inset: px(0.0),\n    ..Default::default()\n};\n\n// 状态侧：一次性写入（去重）\nmetrics.apply_to(&state, window, cx);\n\n// 渲染侧：同一份度量画 widget\nEditorInput::new(&state, metrics)\n    .show_context_menu(false)\n    .w_full()",
+                    ),
+                    block(
+                        "什么时候用",
+                        "只有存在静态显示态、点击进入编辑且要求文字位置严丝合缝（段落、单元格、PDF 文字）时才用 EditorInput；普通表单、搜索框、对话框继续用 Input。font_size 与 line_height 必须和静态渲染来自同一处计算。",
+                    ),
+                    block(
+                        "演示与示例",
+                        "交互文档「基础组件 → 编辑器输入 EditorInput」可点击对比 EditorInput 与普通 Input；可运行示例见 showcase 的 form_gallery「文档内联编辑」段。",
+                    ),
+                ]
+            ),
+            guide!(
                 "窗口管理",
                 "对应 rgpui-book 第 7 章：窗口选项、标题栏与多窗口。",
                 "docs/rgpui-book/07-window-management.md",
@@ -401,6 +425,256 @@ pub(super) fn skill_sections() -> Vec<Section> {
                     block(
                         "怎么查",
                         "实现具体功能前先在 SKILL.md 表里按关键词找到 reference，再按 reference 里的模式写代码；本交互文档只做摘要，细节以 reference 和源码为准。",
+                    ),
+                ]
+            ),
+        ],
+    }]
+}
+
+/// 1.9.0 新能力：默认状态、用法、代价与演示入口。
+///
+/// MCP、Android、TUI、热更新、外部 Surface 依赖真实终端/设备/调试器，无法在文档站里
+/// 点一下演示，因此以「专题文档 + 本地命令 + 示例工程」为主，这里给出摘要与入口。
+pub(super) fn release_sections() -> Vec<Section> {
+    vec![Section {
+        title: "1.9.0 新特性",
+        pages: vec![
+            guide!(
+                "MCP 与控制通道",
+                "把命令注册表暴露给脚本、编辑器插件与 AI 客户端；默认关闭，命令默认不暴露。",
+                "docs/mcp.md",
+                &[
+                    block(
+                        "默认状态",
+                        "mcp / control_channel 模块由 control-channel feature 门控，核心 crate 的 default 不包含它；运行期也没有自动启动，必须显式调用 start_control_channel 或 McpServer::start_stdio。命令默认 RemoteExposure::Hidden，不进 tools/list，tools/call 按未知工具拒绝；必须显式标 Allowed 或 Confirm 才暴露。",
+                    ),
+                    block(
+                        "好处",
+                        "复用命令注册表：一条 CommandDescriptor 就是一个 MCP 工具，描述与参数 Schema 自动生成；默认安全（Hidden 默认、Confirm 需显式确认、TCP 只绑回环并带密钥）；请求统一回主线程执行；MCP 走 stdio 不开端口、不分发密钥。",
+                    ),
+                    block(
+                        "代价与风险",
+                        "启用 MCP 后 stdout 只能输出 JSON-RPC，日志必须改走 stderr/文件；只实现 initialize / tools/list / tools/call 最小子集，结果只有文本；读线程逐行阻塞、一次一个请求，耗时命令会卡住会话与 UI；Confirm 只检查 params.confirm == true，不是用户授权，恶意客户端可以自己带上；没有审计；control-channel 隐含 tokio 依赖。",
+                    ),
+                    code(
+                        "启动与暴露命令",
+                        "启动 MCP 服务端并持有句柄；命令用 with_remote_exposure 声明级别。注意 confirm 放在 tools/call 的 params 顶层，不是 arguments 里。",
+                        "use rgpui::mcp::McpServer;\n\nlet _mcp = McpServer::start_stdio(cx)?; // 持有句柄；stdout 只留 JSON-RPC\n\nCommandDescriptor::new(\"automation_demo::Increment\", \"增加\")\n    .with_description(\"把计数器加一\")\n    .with_remote_exposure(RemoteExposure::Allowed)",
+                    ),
+                    block(
+                        "如何关闭 / 收窄",
+                        "彻底不编译：不启用 control-channel feature；不启动：不调用 start_stdio（示例不传 --mcp）；运行中停止：drop 句柄，读线程通常要等客户端关闭 stdin 才退出；只关部分命令：保持默认 Hidden，只给必要命令标 Allowed，破坏性命令标 Confirm 或不暴露。",
+                    ),
+                    code(
+                        "演示",
+                        "suite_gallery 的 automation demo 注册了 Increment / Decrement / Reset 三条 Allowed 命令，窗口计数器随调用变化；终端打印控制通道地址与密钥。",
+                        "cargo run -p showcase --bin suite_gallery -- automation\ncargo run -p showcase --bin suite_gallery -- automation --mcp",
+                    ),
+                ]
+            ),
+            guide!(
+                "终端后端 rgpui-tui",
+                "把终端当帧缓冲：Scene 在 CPU 光栅化成 RGBA，经图形协议或真字符输出，同一套 rgpui 代码跑在终端里。",
+                "docs/tui-backend.md",
+                &[
+                    block(
+                        "默认状态",
+                        "rgpui-tui 是独立 crate；rgpui-platform 的 tui feature 默认关闭，默认构建不引入终端依赖；TUI 是运行时输出模式而非 OS 平台，框架不会按 target_os 自动替换 GUI 后端，必须显式选择 tui_application() / tui_platform()。",
+                    ),
+                    block(
+                        "好处",
+                        "一份代码多端运行；不需要 GPU，适合 SSH、容器、CI；六种输出模式按终端能力降级，Hybrid 把 KGP 像素层与真字符文本层同屏叠加，兼顾视觉与可选中复制；终端原生可用性完整（鼠标、焦点、bracketed paste、OSC 52 写入、panic 恢复）；KGP 模式有脏矩形 tile 缓存，静态帧零输出。",
+                    ),
+                    block(
+                        "代价与局限",
+                        "图形协议取决于终端：tmux / screen / Windows Terminal 默认 Text，Hybrid 需显式开启；字符格尺寸默认 10×20，建议用 RGPUI_TUI_CELL 指定；iTerm2 / Sixel 无 z-order 只能整帧重画；Text 模式无像素精度；多窗口同屏、Scene::Surfaces 光栅化、OSC 52 读取、IME 未实现；没有窗口关闭按钮。",
+                    ),
+                    code(
+                        "接入",
+                        "通过 rgpui-platform 的 tui feature 暴露 tui_application；open_window 与 Render 代码与桌面端完全一致。",
+                        "rgpui_platform::tui_application().run(|cx: &mut rgpui::App| {\n    rgpui::theme::init(cx);\n    cx.open_window(Default::default(), |window, cx| {\n        cx.new(|cx| HelloView::new(window, cx))\n    })\n    .unwrap();\n});",
+                    ),
+                    block(
+                        "模式与环境变量",
+                        "RGPUI_TUI_MODE 可选 kitty / hybrid / iterm2 / sixel / text / ansi；RGPUI_TUI_CELL 指定字符格像素；RGPUI_TUI_FONT 指定字体；RGPUI_TUI_SUBPIXEL 开启亚像素；RGPUI_TUI_ALTERNATE=1 进入备用屏；RGPUI_TUI_AUTO_QUIT_MS 用于自动退出验收。程序内用 detected_render_mode() 查询实际模式。",
+                    ),
+                    code(
+                        "演示与关闭",
+                        "不启用 tui feature 即不引入终端依赖；不调用 tui_application 仍走桌面后端；运行时可用 RGPUI_TUI_MODE=text 强制纯字符。统一 CLI 的 rgpui tui 提供 doctor / mode / examples / example / run，run 注入 RGPUI_BACKEND=tui 与 RGPUI_TUI_* 环境变量。",
+                        "rgpui tui doctor\nrgpui tui mode\nrgpui tui examples\nrgpui tui example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200\nrgpui tui run --package rgpui-tui --example hello",
+                    ),
+                ]
+            ),
+            guide!(
+                "Android 移动端",
+                "同一套 rgpui 应用构建成 Android APK 跑在真机；iOS 只做结构预留。",
+                "docs/mobile/android-guide.md",
+                &[
+                    block(
+                        "默认状态与好处",
+                        "移动端代码在 rgpui-android / rgpui-ios 平台 crate 中，按 target_os 条件编译，桌面构建不受影响；Android 需要宿主工程与 NDK 工具链。触摸优先适配（44pt、无 hover、安全区）、无障碍 API 30+ / API 28 降级、PlatformView 独立 PopupWindow、通知 / SAF、frame_pacer 与热更新链路均已真机验收。",
+                    ),
+                    block(
+                        "代价与边界",
+                        "环境门槛高（JDK、SDK、NDK、target、cargo-ndk、llvm-strip、真机），先用 rgpui doctor android 体检；debug .so 约 511MB，需 llvm-strip --strip-debug 降到约 75MB；中文 IME 组合串与删除边界待联调；升级 rgpui 后用 rgpui android sync 同步框架胶水 Java（会覆盖胶水文件）；热更新不支持 iOS；不同厂商 ROM 可能有差异。",
+                    ),
+                    code(
+                        "用 CLI 上手",
+                        "rgpui 覆盖环境检查、生成骨架、构建、安装、运行与配置；项目根目录需同时有 Cargo.toml 与 android/。",
+                        "cargo install --path crates/rgpui-cli\nrgpui doctor android\nrgpui new my_app\nrgpui android run\nrgpui android sync --dry-run",
+                    ),
+                    block(
+                        "演示与关闭",
+                        "最小工程 examples/hello_mobile；跨端基础能力实验室 examples/mobile_lab（桌面与 Android 共用一份源码）；只构建桌面时不安装 CLI、不启用 Android 目标即可，不会链接移动端代码。",
+                    ),
+                    block(
+                        "详细文档",
+                        "环境、Manifest、Gradle、签名、编译、底层 API、FAQ 见 docs/mobile/android-guide.md；CLI 命令与 rgpui.toml 见 docs/cli.md 与 docs/mobile/cli-guide.md；触摸 UI 规则见 rgpui-book 第 12 章。",
+                    ),
+                ]
+            ),
+            guide!(
+                "热更新 Hot Reload",
+                "框架级热更新：subsecond 补丁 dylib + devserver 推送 + 自动重绘，改函数体不重启且保留状态。",
+                "docs/hot-reload.md",
+                &[
+                    block(
+                        "默认状态",
+                        "hot-reload feature 默认关闭，仅调试构建生效；非调试构建、未开 feature、无 devserver 环境变量时 connect() 是空操作，可以长期留在代码里。Windows / Linux / Android 链路已打通，iOS 明确不支持。",
+                    ),
+                    code(
+                        "应用侧两处改动",
+                        "connect() 必须在 open_window 之前显式调用；feature 只走 [features] 转发，不要直接写进 [dependencies]，否则 release 也甩不掉。",
+                        "rgpui::hot_reload::connect(); // 在 open_window 之前\n\n[features]\nhot-reload = [\"rgpui/hot-reload\"]",
+                    ),
+                    block(
+                        "启动方式",
+                        "仓库示例用 scripts/rgpui-dev.sh <bin> [port]；不依赖 dx 时用 rgpui dev serve / rgpui dev watch；Android 真机下发用 rgpui android dev；自有 server 可用 connect_at 或 RGPUI_DEVSERVER_ADDR 指定地址。",
+                    ),
+                    block(
+                        "边界",
+                        "只 patch tip crate；结构体改动由编辑守卫拦截并自动重启；macOS 仍缺重绘钩子；已知问题 P1–P13（如补丁延迟、失败可观测性弱）与实测数据见 docs/hot-reload.md。",
+                    ),
+                ]
+            ),
+            guide!(
+                "自适应应用骨架",
+                "布局断点按窗口可用宽度与运行时输入形态决定，不按设备类型；一套导航数据自动切换底栏 / rail / 抽屉。",
+                "examples/mobile_lab/src/lib.rs",
+                &[
+                    block(
+                        "断点与输入形态",
+                        "WindowSizeClass：compact < 600、medium 600–839、expanded ≥ 840 逻辑像素；InputModality：touch / mouse / keyboard，由窗口事件自动更新。触摸命中区 44pt、鼠标 32pt，用 mobile::touch_target() 读取；IS_MOBILE 只保留给系统栏/平台 API，不参与布局分支。",
+                    ),
+                    block(
+                        "组件",
+                        "AppShell 应用壳按档位切底栏 / 图标 rail / 常驻抽屉；AppBar 统一顶栏（标题、副标题、动作、底部附加行、顶部安全区）；NavRail / BottomNav / DrawerNavigation 消费同一个 NavDestination；StyleFamily 提供 Material / Cupertino 两套度量与形状，由主题与平台选择。",
+                    ),
+                    code(
+                        "AppShell 最小用法",
+                        "业务只声明目的地和页面内容，不需要维护两套组件树。",
+                        "use rgpui::components::app_shell::AppShell;\nuse rgpui::components::bottom_nav::BottomNavItem;\n\nAppShell::new(\"shell\")\n    .destinations([\n        BottomNavItem::new(\"system\", IconName::Info, \"系统\"),\n        BottomNavItem::new(\"files\", IconName::Folder, \"文件\"),\n    ])\n    .selected(selected)\n    .on_select(on_select)\n    .title(\"Mobile Lab\")\n    .content(content)",
+                    ),
+                    block(
+                        "规则与演示",
+                        "触摸优先的完整规则（44pt 命中区、无 hover 替代通道、窄屏布局）见 rgpui-book 第 12 章；示例 examples/mobile_lab 用一份源码同时跑桌面与 Android。AppShell 负责主导航形态，页面内部布局仍需按 WindowSizeClass 自己分支。",
+                    ),
+                ]
+            ),
+            guide!(
+                "外部 Surface 与视频",
+                "把不属于本进程渲染的帧贴进窗口：Linux dma-buf、Windows D3D12 共享纹理、macOS CoreVideo 统一到 SurfaceSource。",
+                "crates/rgpui/src/elements/surface/mod.rs",
+                &[
+                    block(
+                        "组成",
+                        "SurfaceSource 描述外部帧来源与格式类别（Rgba8 / Bgra8 / Nv12 / P010 / I420）；SurfaceFramePool 用租约管理 3 槽帧池与 present 延迟归还；SurfaceProducer / StaticSurfaceProducer 是生产者 seam；PlaybackClock 提供墙钟节拍；SurfaceInputMapper 映射输入；format_kind / color_space / to_rgb 表达逐帧色彩语义。",
+                    ),
+                    block(
+                        "平台能力",
+                        "Windows：DXGI 共享纹理导入 + 同设备快路径 + D3D12 fence 跨 API 同步 + NV12/P010 GPU 转色（surface_yuv 着色器）；Linux：wgpu 同设备纹理与单平面 dma-buf 零拷贝导入；元素侧用 window.paint_surface(bounds, source) 把帧贴进窗口。",
+                    ),
+                    code(
+                        "演示",
+                        "media_gallery 的 video_texture / video_texture_borrowed 页用 SurfaceProducer seam 跑合成彩条动画，演示跨设备导入与绘制。",
+                        "cargo run -p showcase --bin media_gallery",
+                    ),
+                    block(
+                        "边界",
+                        "明确不做：多平面 dmabuf、macOS / Web / Android 的设备借出、macOS 设备身份、guest 模式；TUI 后端尚未光栅化 Scene::Surfaces。",
+                    ),
+                ]
+            ),
+            guide!(
+                "编辑器长行与宿主钩子",
+                "无软换行等宽长行只 shape 可见横向窗口，并为宿主提供更多编辑器接入点。",
+                "docs/editor-input-guide.md",
+                &[
+                    block(
+                        "长行优化",
+                        "LongLineIndex + 缓存让无软换行等宽长行只 shape 可见横向窗口；tab、宽字符、RTL、比例字体、软换行按回退规则走常规排版，避免超长行拖慢整个文档。",
+                    ),
+                    block(
+                        "新宿主钩子",
+                        "按字节范围读 style runs、可见行样式提供者、宿主搜索匹配器与补全插入处理器、固定行 sticky scroll、缩进引导线、hover 开关、离屏编辑入口、surround_selection 与配对规则探针。",
+                    ),
+                    code(
+                        "演示与选型",
+                        "tools_gallery 的 editor 页展示行操作、多光标、粘性顶栏、搜索面板、LSP 等；EditorInput / EditorMetrics 用于 Word / Markdown / Excel 文档内联编辑，可点击对比见「基础组件 → 编辑器输入 EditorInput」，选型详见 docs/editor-input-guide.md 与 rgpui-book 第 18 章。",
+                        "cargo run -p showcase --bin tools_gallery\ncargo run -p showcase --bin form_gallery",
+                    ),
+                ]
+            ),
+            guide!(
+                "无头工具链与 CLI",
+                "编辑守卫、无头自检并入统一 CLI；检查器元素树带出可见文本，无头导出可替代截图排查内容。",
+                "skills/rgpui/references/tooling.md",
+                &[
+                    block(
+                        "CLI 变化",
+                        "编辑守卫并入 rgpui dev（serve / watch / jump），原独立 rgpui-hot-guard 与 dx 启动器移除；无头自检并入 rgpui scene，转发 --scene/--snap/--tree/--script/--trace 给 rgpui-tooling；场景注册表仍由应用自己提供，rgpui-tooling 保留为库。",
+                    ),
+                    code(
+                        "常用命令",
+                        "工具链不进入应用默认构建；先安装 rgpui CLI。",
+                        "cargo install --path crates/rgpui-cli\nrgpui scene --tree\nrgpui scene --snap\nrgpui dev serve",
+                    ),
+                    block(
+                        "检查器文本",
+                        "新增 Element::inspector_text()（Text / &'static str / SharedString），没有独立节点的文本上提到最近的已记录祖先；SnapshotNode 增加 text 字段（None 不序列化），inspector_tree_text 每行附 = \"内容\"；rgpui-tooling --tree 导出前调用 Window::force_a11y_active_for_test，无头下 a11y 不再恒为 null。",
+                    ),
+                    block(
+                        "怎么读页面",
+                        "读页面的正确顺序、当前拿不到什么、与 Inspector 的分工见 skills/rgpui/references/tooling.md；inspector 在 debug_assertions 下启用。",
+                    ),
+                ]
+            ),
+            guide!(
+                "rgpui CLI 使用指南",
+                "独立开发工具：环境体检、项目生成、多平台构建运行、配置、热更新与无头场景入口；不安装就不参与。",
+                "docs/cli.md",
+                &[
+                    block(
+                        "默认状态与安装",
+                        "rgpui-cli 是独立工具 crate，不进入应用依赖图，不安装就不存在；没有守护进程，只有手动执行才运行。安装：cargo install --path crates/rgpui-cli，产出命令 rgpui（另有内部链接垫片 rgpui-linker）。旧文档里的 cargo rgpui 需要额外的 cargo-rgpui 可执行文件，本 crate 不提供，请直接执行 rgpui。",
+                    ),
+                    block(
+                        "好处",
+                        "一个二进制覆盖 doctor / new / config / dev / scene 与平台子命令；失败项给出修复建议；平台能力用 Platform trait + 注册表扩展；scene 透传退出码并关闭 stdin，适合 CI；不侵入应用，卸载后项目仍是普通 Cargo 工程。",
+                    ),
+                    block(
+                        "代价与风险",
+                        "依赖外部工具链（Android 需 JDK/SDK/NDK/cargo-ndk/llvm-strip/Gradle/adb；桌面需 Rust 与系统工具链）；android init --force 与 android sync 会覆盖框架管理文件或胶水 Java；build 调 cargo ndk 与 gradlew 可能联网下载依赖，dev serve 监听本地端口并启停应用；热更新只 patch tip crate；doctor 有失败项也返回退出码 0；iOS 只有 doctor，build/run 报错。",
+                    ),
+                    code(
+                        "命令总览与上手",
+                        "顶层命令 + 平台子命令；Android install 只安装已构建 APK，run 才是构建+安装+启动+logcat。",
+                        "cargo install --path crates/rgpui-cli\nrgpui doctor android\nrgpui new my_app && cd my_app\nrgpui android run\nrgpui config show\nrgpui scene --list\nrgpui dev serve --bin hello",
+                    ),
+                    block(
+                        "配置与关闭",
+                        "优先级：CLI 参数 > 项目 ./rgpui.toml > 全局 <config-dir>/rgpui/config.toml > 内置默认；配置分 [project] / [android] / [scene] 三段。关闭即不运行或不安装：cargo uninstall rgpui-cli，删除项目 rgpui.toml 与全局配置即可，不影响应用构建与运行。",
                     ),
                 ]
             ),

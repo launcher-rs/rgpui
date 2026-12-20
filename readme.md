@@ -5,7 +5,7 @@
 [![Docs.rs](https://docs.rs/rgpui/badge.svg)](https://docs.rs/rgpui)
 [![License](https://img.shields.io/crates/l/rgpui)](https://github.com/launcher-rs/rgpui/blob/main/LICENSE)
 
-rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、Linux（X11/Wayland）和 Web/WASM。macOS 平台代码保留在仓库中，但项目暂无 macOS 设备，未做真机验证，暂不承诺 macOS 支持。
+rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、Linux（X11/Wayland）、Web/WASM 与 Android 移动端，并提供不依赖 GPU 的终端渲染后端 `rgpui-tui`。macOS 平台代码保留在仓库中，但项目暂无 macOS 设备，未做真机验证，暂不承诺 macOS 支持。
 
 ## 功能特性
 
@@ -19,13 +19,13 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 
 ### 组件库
 - **基础**：Button、Checkbox、Radio、Switch、Toggle、Slider、Spinner、Badge、Tag、Separator、Tooltip、Icon、Avatar、Alert、Card、Typography
-- **表单**：Form、Field、Input、MaskedInput、NumberInput、PasswordInput、TextArea
+- **表单**：Form、Field、Input、EditorInput（配套 `EditorMetrics`，Word / Markdown / Excel 文档内联编辑，与静态排版对齐）、MaskedInput、NumberInput、PasswordInput、TextArea
 - **菜单**：PopupMenu（含 danger 样式）、ContextMenu、DropdownMenu、MenuBar、HoverCard、Notification、Toast、Popconfirm、NativeMenu（OS 原生弹出菜单，Linux 自动回退自绘菜单）
 - **对话框**：Dialog（按标识关闭 `DialogId`）、AlertDialog、遮罩可见性控制
 - **列表/表格**：List、VirtualList、DataTable
-- **标签页**：Tab、TabBar、无状态 Tabs（值驱动，v1.3）、Accordion、TabDragDrop（拖拽排序）
+- **标签页**：Tab、TabBar、无状态 Tabs（值驱动）、Accordion、TabDragDrop（拖拽排序）
 - **滚动**：Scrollable、Scrollbar、ScrollHandle、VirtualScroll
-- **状态栏**：StatusBar（v1.3 数据驱动重写，纯值驱动无实体）
+- **状态栏**：StatusBar（数据驱动，纯值驱动无实体）
 - **搜索**：SearchPanelState
 - **聊天**：ChatView、Bubble、MessageScroller、Marker、Prompts、Suggestion、ThoughtChain
 - **侧边栏**：Sidebar、SidebarSection
@@ -57,15 +57,7 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 - **Vim 模式**：normal/insert/visual 三态
 - **CodeLens**：行上透镜 + 点击回调
 - **标尺 + 括号彩虹**、搜索弹窗、Gutter 菜单化
-
-### 检查器（Inspector，v1.3）
-- **两行启用**：`App::enable_default_inspector()` + F12 开关
-- **完整元素树**：逐节点折叠/展开，点击选中画布区域并高亮
-- **盒模型展示**：margin/border/padding 四边值 + 已指定样式列表
-- **运行卡**：帧率/CPU/内存/GPU 实时监控
-- **崩溃快照**：`InspectorSnapshot` + `last.json` 滚动落盘 + panic 日志钩子
-- **面板插槽化**：Header/Section 可覆盖，支持自定义面板
-- **AI 可读**：`Window::inspector_tree_text` 导出 Markdown 缩进树
+- **文档内联编辑**：`EditorInput` + `EditorMetrics`（`rgpui::input_ui::{EditorInput, EditorMetrics}`），把字号、行高、光标宽度、折行内边距、行数一次性写进 `InputState`，让编辑态与静态排版对齐，点击进入编辑不抖动
 
 ### 终端（rgpui-term）
 - **仿真内核**：Alacritty `Term` + `vte` 状态机，VT100/xterm、256 色与 TrueColor、同步输出
@@ -93,23 +85,30 @@ rgpui 是一个独立演进的 GPU 加速跨平台 UI 框架，支持 Windows、
 ### 平台特有
 - **Windows**：Mica/Acrylic 毛玻璃、鼠标穿透（NCHITTEST）、自动启动、窗口扩展样式
 - **macOS**（代码保留，暂无设备验证）：标签页管理、红绿灯按钮、Dock 徽标、系统字符面板
-- **Linux**：X11/Wayland 双后端、CSD、layer-shell。下游应经 `rgpui_platform::application()` 启动（或显式开启 `rgpui` 的 `wayland`/`x11` feature），否则会静默退化成无头后端；构建需 `libwebkit2gtk-4.1-dev` / `libgtk-3-dev` / `libglib2.0-dev`（见 AGENTS.md）。平台能力差异见 [Linux 审计清单](docs/linux-api-parity-audit.md)。
+- **Linux**：X11/Wayland 双后端、CSD、layer-shell。下游应经 `rgpui_platform::application()` 启动（或显式开启 `rgpui` 的 `wayland`/`x11` feature），否则会静默退化成无头后端；构建需 `libwebkit2gtk-4.1-dev` / `libgtk-3-dev` / `libglib2.0-dev`（见 AGENTS.md）。
+- **Android 移动端**（`rgpui-android` / `rgpui-ios`）：同一套 `Render` / 元素 / 状态代码构建 APK 跑真机，触摸优先适配（44pt 命中区、无 hover 替代通道、安全区）、无障碍 API 30+（API 28 优雅降级）、`PlatformView`、通知 / SAF 文件链路、热更新；宿主工程与 NDK 工具链由 `rgpui` CLI 管理（iOS 仅结构占位）
+- **终端渲染后端 `rgpui-tui`**：不依赖 GPU，把 `Scene` 在 CPU 光栅化后经 Kitty / iTerm2 / Sixel / Hybrid / ANSI / 纯字符六种模式输出，同一套 rgpui 代码可跑在 SSH / 容器 / CI 中
 - **Web/WASM**：Canvas 渲染、DOM 覆盖层（文本选择/复制）、tokio 集成
 
 ## 项目结构
 
 ```
 crates/
-├── rgpui/              # 核心 UI 框架（组件库、动画、手势、滚动物理、检查器、编辑器）
+├── rgpui/              # 核心 UI 框架（组件库、动画、手势、滚动物理、编辑器）
 ├── rgpui-3d/           # 3D 渲染支持
+├── rgpui-android/      # Android 平台实现
 ├── rgpui-character/    # 字符/文本处理
+├── rgpui-cli/          # 统一 CLI（doctor / new / config / dev / scene / 平台子命令）
 ├── rgpui-dom/          # Web DOM 后端
-├── rgpui-linux/        # Linux 平台实现
-├── rgpui-macos/        # macOS 平台实现
+├── rgpui-ios/          # iOS 接线占位
+├── rgpui-linux/        # Linux 平台实现（X11 / Wayland）
+├── rgpui-macos/        # macOS 平台实现（代码保留，暂未验证）
 ├── rgpui-macros/       # 过程宏
 ├── rgpui-markdown/     # Markdown 渲染（pulldown-cmark）
-├── rgpui-platform/     # 平台选择入口
+├── rgpui-platform/     # 平台选择入口（桌面 / Android / TUI）
 ├── rgpui-term/         # 终端组件
+├── rgpui-tooling/      # 无头场景导出与检查器工具库
+├── rgpui-tui/          # 终端渲染后端（六种输出模式）
 ├── rgpui-web/          # Web/WASM 平台实现
 ├── rgpui-wgpu/         # wgpu 渲染后端
 └── rgpui-windows/      # Windows 平台实现
@@ -143,14 +142,22 @@ cargo run -p showcase --bin <名称>   # 运行核心示例（见 examples/READM
 
 ## 文档
 
-- [8 章教程](docs/rgpui-book/)
-- [1.2 → 1.3 迁移指南](docs/migration-guide-1.2-to-1.3.md)
+- [教程](docs/rgpui-book/)（18 章）：快速入门 → 实体系统 → 订阅 → 快捷键 → 异步任务 → 元素系统 → 窗口管理 → 组件库 → 元素检查器 → 组件速查 → 常用功能 → 触摸优先 → 控制通道/MCP → TUI → Android → 1.9.0 新特性 → CLI 使用指南 → 文档内联编辑 EditorInput
+- [交互组件文档](docs/rgpui-docs/)：用 rgpui 自身渲染的在线画廊，支持桌面与 WASM，可点击预览并复制代码
+- [组件速查](docs/rgpui-book/10-component-picker.md)：按意图找组件
+- [1.9.0 新能力指南](docs/1.9.0-new-features.md)：默认状态、用法、演示与验收索引
+- [MCP 与控制通道](docs/mcp.md)：好处、代价、启停方式、命令暴露级别与安全清单
+- [rgpui CLI 使用指南](docs/cli.md)：安装、全部子命令、多平台构建、配置、热更新/无头入口、代价风险与卸载
+- [终端渲染后端 rgpui-tui](docs/tui-backend.md)：六种输出模式、接入方式、环境变量与已知限制
+- [Android 接入指南](docs/mobile/android-guide.md)：宿主工程、NDK 工具链、Gradle、签名、真机能力与边界
+- [文档内联编辑 EditorInput](docs/rgpui-book/18-editor-input.md)：与 `Input` 的区别、`EditorMetrics` 度量字段、点击进入编辑与对齐要点（另见[编辑器输入指南](docs/editor-input-guide.md)）
+- [保留模式](docs/retained-mode.md)：行为变化、实测收益与应用层契约
+- [框架级热更新](docs/hot-reload.md)：用法、实测数据、硬边界与已知问题
+- [UTF-8 切片安全](docs/utf8-slice-safety.md)：中文输入导致的 panic 与规范
 - [Web DOM 后端用法](docs/web-dom-backend-usage.md)
-- [UTF-8 切片安全](docs/utf8-slice-safety.md)
-- [开发指南](AGENTS.md)
-- [Linux / macOS 平台契约审计](docs/linux-api-parity-audit.md)
-- [Linux 平台历史审计](docs/linux-platform-audit.md)
-- [贡献指南](CONTRIBUTING.md)
+- [从 rgpui-component 迁移](docs/migration-guide-from-rgpui-component.md)：旧 `rgpui-component` / `rgpui-tokio` / `rgpui-ui` 用户
+- [变更日志](CHANGELOG.md)：各版本已完成工作（原任务状态板已归档至此）
+- [开发指南](AGENTS.md) · [贡献指南](CONTRIBUTING.md)
 
 ## 许可证
 

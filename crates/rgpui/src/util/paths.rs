@@ -71,7 +71,8 @@ pub trait PathExt {
             use tendril::fmt::{Format, WTF8};
             WTF8::validate(bytes)
                 .then(|| {
-                    // Safety: bytes are valid WTF-8 sequence.
+                    // SAFETY: `WTF8::validate` 已确认 `bytes` 是合法 WTF-8 序列，
+                    // 满足 `OsStr::from_encoded_bytes_unchecked` 的前置条件。
                     Self::from(Path::new(unsafe {
                         OsStr::from_encoded_bytes_unchecked(bytes)
                     }))
@@ -215,6 +216,8 @@ pub fn strip_path_suffix<'a>(base: &'a Path, suffix: &Path) -> Option<&'a Path> 
             .last()
             .is_none_or(|last_byte| std::path::is_separator(*last_byte as char))
         {
+            // SAFETY: `remainder` 来自 `as_encoded_bytes()` 的子切片，去掉末尾的路径分隔符
+            // 后仍是合法编码字节序列（分隔符是单个 ASCII 字节，不会切到多字节字符中间）。
             let os_str = unsafe {
                 OsStr::from_encoded_bytes_unchecked(
                     &remainder[0..remainder.len().saturating_sub(1)],
@@ -242,12 +245,12 @@ impl SanitizedPath {
     }
 
     pub fn unchecked_new<T: AsRef<Path> + ?Sized>(path: &T) -> &Self {
-        // safe because `Path` and `SanitizedPath` have the same repr and Drop impl
+        // SAFETY: `SanitizedPath` 是 `#[repr(transparent)]` 包装 `Path`，两者布局与析构行为一致。
         unsafe { mem::transmute::<&Path, &Self>(path.as_ref()) }
     }
 
     pub fn from_arc(path: Arc<Path>) -> Arc<Self> {
-        // safe because `Path` and `SanitizedPath` have the same repr and Drop impl
+        // SAFETY: `SanitizedPath` 与 `Path` 布局和析构行为一致，`Arc` 胖指针布局相同。
         #[cfg(not(target_os = "windows"))]
         return unsafe { mem::transmute::<Arc<Path>, Arc<Self>>(path) };
 
@@ -255,7 +258,7 @@ impl SanitizedPath {
         {
             let simplified = dunce::simplified(path.as_ref());
             if simplified == path.as_ref() {
-                // safe because `Path` and `SanitizedPath` have the same repr and Drop impl
+                // SAFETY: `SanitizedPath` 与 `Path` 布局和析构行为一致，`Arc` 胖指针布局相同。
                 unsafe { mem::transmute::<Arc<Path>, Arc<Self>>(path) }
             } else {
                 Self::unchecked_new(simplified).into()
@@ -268,12 +271,12 @@ impl SanitizedPath {
     }
 
     pub fn cast_arc(path: Arc<Self>) -> Arc<Path> {
-        // safe because `Path` and `SanitizedPath` have the same repr and Drop impl
+        // SAFETY: `SanitizedPath` 与 `Path` 布局和析构行为一致，`Arc` 胖指针布局相同。
         unsafe { mem::transmute::<Arc<Self>, Arc<Path>>(path) }
     }
 
     pub fn cast_arc_ref(path: &Arc<Self>) -> &Arc<Path> {
-        // safe because `Path` and `SanitizedPath` have the same repr and Drop impl
+        // SAFETY: `SanitizedPath` 与 `Path` 布局和析构行为一致，`Arc` 胖指针布局相同。
         unsafe { mem::transmute::<&Arc<Self>, &Arc<Path>>(path) }
     }
 
@@ -329,7 +332,7 @@ impl Display for SanitizedPath {
 impl From<&SanitizedPath> for Arc<SanitizedPath> {
     fn from(sanitized_path: &SanitizedPath) -> Self {
         let path: Arc<Path> = sanitized_path.0.into();
-        // safe because `Path` and `SanitizedPath` have the same repr and Drop impl
+        // SAFETY: `SanitizedPath` 与 `Path` 布局和析构行为一致，`Arc` 胖指针布局相同。
         unsafe { mem::transmute(path) }
     }
 }

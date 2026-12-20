@@ -342,6 +342,7 @@ Error: Running rgpui as root or via sudo is unsupported.
 
 #[cfg(unix)]
 fn load_shell_from_passwd() -> Result<()> {
+    // SAFETY: `sysconf` 只查询系统常量，无指针参数，调用无前置条件。
     let buflen = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
         n if n < 0 => 1024,
         n => n as usize,
@@ -351,7 +352,10 @@ fn load_shell_from_passwd() -> Result<()> {
     let mut pwd: std::mem::MaybeUninit<libc::passwd> = std::mem::MaybeUninit::uninit();
     let mut result: *mut libc::passwd = std::ptr::null_mut();
 
+    // SAFETY: `getuid` 无参数且不会失败。
     let uid = unsafe { libc::getuid() };
+    // SAFETY: `buffer` 容量为 `buflen` 且调用期间不会移动，`pwd`/`result` 均指向栈上有效内存；
+    // `getpwuid_r` 最多写入 `buflen` 字节，成功时把条目写入 `pwd` 并由 `result` 指向它。
     let status = unsafe {
         libc::getpwuid_r(
             uid,
@@ -361,17 +365,16 @@ fn load_shell_from_passwd() -> Result<()> {
             &mut result,
         )
     };
-    anyhow::ensure!(!result.is_null(), "passwd entry for uid {} not found", uid);
-
-    // SAFETY: If `getpwuid_r` doesn't error, we have the entry here.
-    let entry = unsafe { pwd.assume_init() };
-
     anyhow::ensure!(
         status == 0,
         "call to getpwuid_r failed. uid: {}, status: {}",
         uid,
         status
     );
+    anyhow::ensure!(!result.is_null(), "passwd entry for uid {} not found", uid);
+
+    // SAFETY：`getpwuid_r` 返回 0 且 `result` 非空，说明 `pwd` 已写入完整条目。
+    let entry = unsafe { pwd.assume_init() };
     anyhow::ensure!(
         entry.pw_uid == uid,
         "passwd entry has different uid ({}) than getuid ({}) returned",
@@ -380,6 +383,8 @@ fn load_shell_from_passwd() -> Result<()> {
     );
 
     // passwd 的 shell 字段非 UTF-8 属环境数据错误，转 Err 由调用方 log_err 记录
+    // SAFETY: `entry` 由 `getpwuid_r` 成功填充，`pw_shell` 指向 `buffer` 内以 NUL 结尾的
+    // 字符串，且 `buffer` 在 `entry` 使用期间保持存活。
     let shell = unsafe { std::ffi::CStr::from_ptr(entry.pw_shell).to_str() }
         .map_err(|_| anyhow::anyhow!("shell path must be valid UTF-8"))?;
     let should_set_shell = std::env::var("SHELL").map_or(true, |shell_env| {
@@ -391,6 +396,8 @@ fn load_shell_from_passwd() -> Result<()> {
             "updating SHELL environment variable to value from passwd entry: {:?}",
             shell,
         );
+        // SAFETY: 仅在进程启动初始化阶段调用，调用方保证此时不存在与其它线程并发
+        // 读写环境变量的情况（`std::env::set_var` 的安全前提）。
         unsafe { std::env::set_var("SHELL", shell) };
     }
 
@@ -484,6 +491,8 @@ pub async fn load_login_shell_environment() -> Result<()> {
         if name == "SHLVL" {
             continue;
         }
+        // SAFETY: 与 `load_shell_from_passwd` 相同，只在进程启动初始化阶段调用，
+        // 不存在与其它线程并发读写环境变量的情况。
         unsafe { std::env::set_var(&name, &value) };
     }
 
@@ -502,8 +511,8 @@ pub async fn load_login_shell_environment() -> Result<()> {
 pub fn set_pre_exec_to_start_new_session(
     command: &mut std::process::Command,
 ) -> &mut std::process::Command {
-    // safety: code in pre_exec should be signal safe.
-    // https://man7.org/linux/man-pages/man7/signal-safety.7.html
+    // SAFETY: `pre_exec` 闭包只调用 async-signal-safe 的 `setsid`，不分配内存、不加锁；
+    // 其余约束见 https://man7.org/linux/man-pages/man7/signal-safety.7.html
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;

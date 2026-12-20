@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- rgpui 自适应图标背景：青蓝 → 蓝 → 紫线性渐变。
+     用 <shape> 的 gradient 而非 <vector> 的 <gradient>：部分厂商启动器（如三星 One UI
+     在 API 28）不渲染 vector 里的 gradient，会把背景压成黑色；shape gradient 兼容性
+     更好。渐变端点与配色照搬官方 logo（unlimited-svg.svg）。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <gradient
+        android:type="linear"
+        android:angle="315"
+        android:startColor="#00A5F8"
+        android:centerColor="#4914FF"
+        android:endColor="#9010F5" />
+</shape>

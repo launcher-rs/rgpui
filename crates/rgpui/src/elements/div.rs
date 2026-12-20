@@ -713,6 +713,14 @@ impl Interactivity {
         self.hitbox_behavior = HitboxBehavior::BlockMouseExceptScroll;
     }
 
+    /// 移动端触摸此元素时保持软键盘与当前输入焦点，不触发默认的「点按收键盘」。
+    ///
+    /// 适用于软键盘展开时仍要直接点击的编辑工具栏/快捷条；桌面端无效果。
+    /// [`InteractiveElement::keep_soft_keyboard`] 的命令式 API 等价物。
+    pub fn keep_soft_keyboard(&mut self) {
+        self.keep_soft_keyboard = true;
+    }
+
     fn has_pinch_listeners(&self) -> bool {
         !self.pinch_listeners.is_empty()
     }
@@ -1205,6 +1213,14 @@ pub trait InteractiveElement: Sized {
     /// 参见 [`Hitbox::is_hovered`] 了解详情。
     fn block_mouse_except_scroll(mut self) -> Self {
         self.interactivity().block_mouse_except_scroll();
+        self
+    }
+
+    /// 移动端触摸此元素时保持软键盘与当前输入焦点，不触发默认的「点按收键盘」。
+    ///
+    /// 适用于软键盘展开时仍要直接点击的编辑工具栏/快捷条；桌面端无效果。
+    fn keep_soft_keyboard(mut self) -> Self {
+        self.interactivity().keep_soft_keyboard();
         self
     }
 
@@ -2191,6 +2207,8 @@ pub struct Interactivity {
     pub(crate) tooltip_show_delay: Option<Duration>,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
+    /// 触摸命中此元素时保持软键盘与输入焦点（移动端）。
+    pub(crate) keep_soft_keyboard: bool,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
     pub(crate) tab_stop: bool,
@@ -2380,7 +2398,11 @@ impl Interactivity {
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
                             let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                Some(window.insert_hitbox_with_flags(
+                                    bounds,
+                                    self.hitbox_behavior,
+                                    self.keep_soft_keyboard,
+                                ))
                             } else {
                                 None
                             };
@@ -2404,6 +2426,7 @@ impl Interactivity {
         #[cfg(not(any(feature = "inspector", debug_assertions)))]
         let inspector_active = window.is_inspector_picking(cx);
         self.hitbox_behavior != HitboxBehavior::Normal
+            || self.keep_soft_keyboard
             || inspector_active
             || self.window_control.is_some()
             || style.mouse_cursor.is_some()
@@ -2793,7 +2816,12 @@ impl Interactivity {
                     && hitbox.is_hovered(window)
                     && !window.default_prevented()
                 {
-                    window.focus(&focus_handle, cx);
+                    // 标记「保持软键盘」的控件（编辑工具栏/快捷条）不抢走输入焦点，
+                    // 否则焦点离开文字输入后软键盘仍会被收起；同时阻止外层可聚焦
+                    // 祖先（如编辑器根容器）接管焦点。
+                    if !hitbox.keep_soft_keyboard {
+                        window.focus(&focus_handle, cx);
+                    }
                     // If there is a parent that is also focusable, prevent it
                     // from transferring focus because we already did so.
                     window.prevent_default();
@@ -2970,8 +2998,9 @@ impl Interactivity {
                             && (event.button == MouseButton::Left || has_aux_click_listeners)
                             && hitbox.is_hovered(window)
                         {
+                            // 不再在此 refresh：pending press 本身不改变任何已绘内容。
+                            // active 样式的按下反馈由下面的 ActiveRedraw 负责局部重绘。
                             *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
                         }
                     }
                 });
@@ -3086,7 +3115,6 @@ impl Interactivity {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                             if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
                                 captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
                             } else if pending_mouse_down.is_some() {
                                 // Clear the pending mouse down event (without firing click handlers)
                                 // if the hitbox is not being hovered.
@@ -3094,8 +3122,10 @@ impl Interactivity {
                                 // immediately after being clicked.
                                 // See https://github.com/zed-industries/zed/issues/24600 for more details
                                 pending_mouse_down.take();
-                                window.refresh();
                             }
+                            // pending press 的清理不绘任何内容；active 样式的按下态
+                            // 由 ActiveRedraw 在按下/释放时局部重绘。hover 的恢复由
+                            // resync_hover_on_release 负责，无需整窗 refresh。
                         }
                         // Fire click handlers during the bubble phase.
                         DispatchPhase::Bubble => {
@@ -3158,6 +3188,7 @@ impl Interactivity {
                 window.on_mouse_event({
                     let update_hover = update_hover.clone();
                     let hitbox = hitbox.clone();
+                    let has_mouse_down = has_mouse_down.clone();
                     move |_: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble {
                             let is_hovered = has_mouse_down.borrow().is_none()
@@ -3170,11 +3201,24 @@ impl Interactivity {
 
                 // The pointer can leave the window without a final MouseMove, so also
                 // clear hover on MouseExited.
-                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble {
-                        update_hover(false, window, cx);
+                window.on_mouse_event({
+                    let update_hover = update_hover.clone();
+                    move |_: &MouseExitEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            update_hover(false, window, cx);
+                        }
                     }
                 });
+
+                // 原先靠按下/释放后的整窗重绘，在 paint 期重跑一次 hover 检查，
+                // 把按住期间被报成 false 的 hover 在释放后恢复。改为在释放捕获阶段
+                // 显式通知，避免为一次点击重建整个窗口。
+                crate::fast::press::resync_hover_on_release(
+                    window,
+                    &has_mouse_down,
+                    &hitbox,
+                    update_hover,
+                );
             }
 
             if let Some(tooltip_builder) = self.tooltip_builder.take() {
@@ -3246,13 +3290,19 @@ impl Interactivity {
                 .clicked_state
                 .get_or_insert_with(Default::default)
                 .clone();
+            // 只有带 active/group_active 样式的元素，其外观才依赖按下态；这类元素
+            // 变化时只重绘自身 view，其余元素不因一次点击重建整个窗口。
+            let active_redraw = crate::fast::press::ActiveRedraw::new(
+                self.active_style.is_some() || self.group_active_style.is_some(),
+                window,
+            );
 
             {
                 let active_state = active_state.clone();
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, cx| {
                     if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
                         *active_state.borrow_mut() = ElementClickedState::default();
-                        window.refresh();
+                        crate::fast::press::ActiveRedraw::redraw(&active_redraw, cx);
                     }
                 });
             }
@@ -3263,7 +3313,7 @@ impl Interactivity {
                     .as_ref()
                     .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
                 let hitbox = hitbox.clone();
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble && !window.default_prevented() {
                         let group_hovered = active_group_hitbox
                             .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
@@ -3273,7 +3323,7 @@ impl Interactivity {
                                 group: group_hovered,
                                 element: element_hovered,
                             };
-                            window.refresh();
+                            crate::fast::press::ActiveRedraw::redraw(&active_redraw, cx);
                         }
                     }
                 });
@@ -4986,6 +5036,64 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
+    }
+
+    #[rgpui::test]
+    fn hover_resumes_after_release_without_a_full_window_redraw(cx: &mut TestAppContext) {
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let hover_transitions = hover_transitions.clone();
+            move |_, _| HoverListenerLayoutTestView {
+                target_left: px(0.),
+                hover_transitions,
+            }
+        });
+        let any_window = AnyWindowHandle::from(window);
+        let pos = point(px(10.), px(10.));
+
+        // 初始进入：hover=true。
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(pos, cx);
+        })
+        .unwrap();
+        assert_eq!(*hover_transitions.borrow(), [true]);
+
+        // 按下并在仍位于元素上的位置移动：按住期间 hover 被 suppress 成 false。
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: pos,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(pos, cx);
+        })
+        .unwrap();
+        assert_eq!(*hover_transitions.borrow(), [true, false]);
+
+        // 释放：resync_hover_on_release 在捕获阶段立即恢复 hover，
+        // 不再依赖按下/释放后的整窗重绘。此处刻意不 draw。
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: pos,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(*hover_transitions.borrow(), [true, false, true]);
     }
 
     #[test]

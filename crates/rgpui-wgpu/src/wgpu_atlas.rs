@@ -215,6 +215,7 @@ impl WgpuAtlasState {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -422,6 +423,9 @@ mod tests {
     }
 
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        // 与生产路径共用全局串行锁：并发 request_adapter 在无独显/软件适配器环境
+        // 会互相竞争挂起；拿到设备后立刻释放，不覆盖后续 atlas 测试逻辑。
+        let _gpu_init_guard = crate::gpu_init_guard();
         block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: test_backends(),
@@ -446,6 +450,7 @@ mod tests {
                     required_limits: wgpu::Limits::downlevel_defaults()
                         .using_resolution(adapter.limits())
                         .using_alignment(adapter.limits()),
+                    default_queue: wgpu::QueueDescriptor::default(),
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                     trace: wgpu::Trace::Off,
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -569,6 +574,7 @@ mod tests {
             format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let src: Vec<u8> = (0..width * height)
             .flat_map(|i| [i as u8, 0, 0, 255])

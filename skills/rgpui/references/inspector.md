@@ -68,8 +68,8 @@ fn main() {
 两个程序化入口，检查器**打开时**才返回 `Some`，未打开返回 `None`：
 
 ```rust
-// Markdown 缩进树：每行一节点，含名称/实例号/源码位置/实测边界，选中标 [*]。
-// 全量 DFS（不受面板折叠影响），超 max_nodes 截断并注总数。
+// Markdown 缩进树：每行一节点，含名称/实例号/源码位置/实测边界，
+// 文本节点带 `= "内容"`，选中标 [*]。
 if let Some(text) = window.inspector_tree_text(cx, 2000) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
@@ -84,6 +84,11 @@ if let Some(snapshot) = window.capture_inspector_snapshot(cx) {
 - `Window::capture_inspector_snapshot(&self, cx: &App) -> Option<InspectorSnapshot>`（`window.rs:6621`）
 - `InspectorSnapshot` 字段（`inspector.rs:373`）：`version`、`timestamp_millis`、
   `active`、`ancestors`、`tree_total`、`tree`（截断 2000）、`errors`、`viewport`。
+  每个 `SnapshotNode` 含 `key`/`label`/`source`/`instance`/`parent`/`bounds`，
+  以及 `text`（可见文本，只有承载文本的节点有）。
+- 文本进树的路径：`Element::inspector_text()`（默认 `None`，`Text` / `&'static str` /
+  `SharedString` 已实现）。文本元素没有 `source_location`、不单独成节点，
+  内容会挂到最近的已记录祖先（`Window::attach_inspector_text`）。
 - 树遍历：`inspector_tree_roots()`（`window.rs:6806`）、
   `inspector_tree_children(id)`（`:6812`）、`inspector_tree_parent(id)`（`:6825`）、
   `select_inspector_element(id, cx) -> bool`（`:6937`）。

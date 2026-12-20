@@ -30,6 +30,8 @@ mod indent;
 /// 表单输入子系统。
 mod input;
 mod layout;
+/// 长行等宽网格索引与横向窗口（见 `docs/TODO.md`）。
+pub(crate) mod long_line;
 mod movement;
 mod rope_ext;
 mod selection;
@@ -45,8 +47,8 @@ pub use display_map::{BufferPoint, DisplayMap, DisplayPoint, FoldRange, Wrapping
 pub use editor::{
     ChromeGeometry, CodeActionProvider, CodeLens, CodeLensOverlay, CodeLensProvider, EditEvent,
     EditHandler, Editor, EditorExtension, EditorExtensionFactory, EditorState, InlayHint,
-    InlayProvider, ResolvedCodeLens, StickyPosition, VimKey, VimMode, editor_extension,
-    register_editor_extension,
+    InlayProvider, ResolvedCodeLens, StickyLineProvider, StickyPosition, VimKey, VimMode,
+    editor_extension, register_editor_extension,
 };
 pub use history::*;
 pub use indent::TabSize;

@@ -16,6 +16,7 @@ use super::extensions::ExtensionsState;
 use super::inlay_hints::InlayState;
 use super::lsp_attach::LspAttach;
 use super::minimap::MinimapState;
+use super::search::SearchState;
 use super::semantic::SemanticState;
 use super::snippets::SnippetSession;
 use crate::highlight::{DocumentSymbol, Highlighter};
@@ -40,12 +41,19 @@ pub struct EditorState {
     pub(super) code_actions: CodeActionsState,
     /// 语义高亮接入状态（provider + 类型映射，见 `semantic.rs`）。
     pub(super) semantic: SemanticState,
+    /// 搜索匹配器与共享匹配结果（宿主自定义，见 `search.rs`）。
+    pub(super) search: SearchState,
+    /// 搜索匹配高亮装饰集合（与 `search` 共用同一份匹配）。
+    pub(super) search_decoration: Option<crate::input_ui::TextDecorationCollection>,
     /// 扩展表 + 变更订阅表运行时状态（见 `extensions.rs`，O7）。
     pub(super) extensions: ExtensionsState,
     /// 粘性滚动开关（默认开，见 `sticky_scroll.rs`）。
     pub(super) sticky_scroll: bool,
     /// 面包屑位置（默认顶部顶栏，见 `sticky_scroll.rs`）。
     pub(super) sticky_position: super::sticky_scroll::StickyPosition,
+    /// 固定行提供者（见 `sticky_scroll.rs`；`None` 时顶栏回退到光标大纲面包屑）。
+    pub(super) sticky_line_provider:
+        Option<std::rc::Rc<dyn super::sticky_scroll::StickyLineProvider>>,
     /// 当前语言（`set_language` 维护；未设置/已降级为 `None`）。
     language: Option<SharedString>,
     /// 编辑器字号覆盖（`None` 使用窗口默认；`Editor::font_size` 透传）。
@@ -82,9 +90,12 @@ impl EditorState {
             codelens: CodelensState::new(),
             code_actions: CodeActionsState::new(),
             semantic: SemanticState::new(),
+            search: SearchState::default(),
+            search_decoration: None,
             extensions: ExtensionsState::new(),
             sticky_scroll: true,
             sticky_position: super::sticky_scroll::StickyPosition::Top,
+            sticky_line_provider: None,
             language: None,
             font_size: None,
         };
@@ -325,6 +336,64 @@ impl EditorState {
             state.set_highlighter(highlighter, window, cx);
         });
         self.refresh_outline(cx);
+    }
+
+    /// 按字节范围读取高亮 style runs，供 minimap 等周边视图着色。
+    pub fn syntax_styles(
+        &self,
+        range: std::ops::Range<usize>,
+        cx: &App,
+    ) -> Vec<(std::ops::Range<usize>, crate::HighlightStyle)> {
+        self.input
+            .read_with(cx, |state, cx| state.syntax_styles(range, cx))
+    }
+
+    /// 设置可见行样式提供者：布局期仅对可见行调用，样式叠加在语法/语义样式之上。
+    pub fn set_visible_line_style_provider(
+        &mut self,
+        provider: Option<
+            std::rc::Rc<
+                dyn Fn(
+                    usize,
+                    std::ops::Range<usize>,
+                ) -> Vec<(std::ops::Range<usize>, crate::HighlightStyle)>,
+            >,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |state, cx| {
+            state.visible_line_style_provider = provider;
+            cx.notify();
+        });
+    }
+
+    /// 折叠候选版本号，缓存据此判断是否需要刷新。
+    pub fn fold_candidates_version(&self, cx: &App) -> u64 {
+        self.input
+            .read_with(cx, |state, _| state.fold_candidates_version())
+    }
+
+    /// 程序化应用一组编辑，整组作为一次撤销单元（离屏编辑器亦可）。
+    pub fn apply_edits(
+        &mut self,
+        edits: &[(std::ops::Range<usize>, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input
+            .update(cx, |state, cx| state.apply_edits(edits, window, cx));
+    }
+
+    /// 公开撤销入口（离屏编辑器亦可）。
+    pub fn undo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |state, cx| state.undo_edit(window, cx));
+    }
+
+    /// 公开重做入口（离屏编辑器亦可）。
+    pub fn redo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |state, cx| state.redo_edit(window, cx));
     }
 
     /// 设置语言（查注册表 + 高亮/大纲联动；未注册静默降级为纯文本）。

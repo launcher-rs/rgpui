@@ -35,7 +35,7 @@ use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::sync::Arc;
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 use std::{any::type_name, fmt};
 pub use url::{Host, Url};
 
@@ -126,7 +126,7 @@ pub trait HttpClient: 'static + Send + Sync {
         }
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::panic)] // API 误用：非测试替身上调用 as_fake，必须立刻暴露
     fn as_fake(&self) -> &FakeHttpClient {
         panic!("called as_fake on {}", type_name::<Self>())
@@ -174,7 +174,7 @@ impl HttpClient for HttpClientWithProxy {
         self.proxy.as_ref()
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     fn as_fake(&self) -> &FakeHttpClient {
         self.client.as_fake()
     }
@@ -307,7 +307,7 @@ impl HttpClient for HttpClientWithUrl {
         self.client.proxy.as_ref()
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     fn as_fake(&self) -> &FakeHttpClient {
         self.client.as_fake()
     }
@@ -365,14 +365,14 @@ impl HttpClient for BlockedHttpClient {
         None
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::panic)] // API 误用：非测试替身上调用 as_fake，必须立刻暴露
     fn as_fake(&self) -> &FakeHttpClient {
         panic!("called as_fake on {}", type_name::<Self>())
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 type FakeHttpHandler = Arc<
     dyn Fn(Request<AsyncBody>) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>>
         + Send
@@ -380,13 +380,13 @@ type FakeHttpHandler = Arc<
         + 'static,
 >;
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub struct FakeHttpClient {
     handler: Mutex<Option<FakeHttpHandler>>,
     user_agent: HeaderValue,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl FakeHttpClient {
     pub fn create<Fut, F>(handler: F) -> Arc<HttpClientWithUrl>
     where
@@ -440,14 +440,14 @@ impl FakeHttpClient {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl fmt::Debug for FakeHttpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FakeHttpClient").finish()
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl HttpClient for FakeHttpClient {
     fn send(
         &self,

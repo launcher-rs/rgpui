@@ -10,7 +10,10 @@ autobins = false
 
 [dependencies]
 rgpui = { workspace = true, features = ["reqwest"] }
-rgpui-platform.workspace = true
+# showcase 是纯 GUI 示例集合，8 个 gallery bin 都调用 application()，必须显式启用
+# desktop：workspace 根把 rgpui-platform 设为 default-features = false，`--all-features`
+# 只开 showcase 自己的 feature，不会带出依赖的 desktop，缺它则 application() 被 cfg 掉。
+rgpui-platform = { workspace = true, features = ["desktop"] }
 rgpui-markdown.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
@@ -21,6 +24,14 @@ futures.workspace = true
 rand.workspace = true
 hdrhistogram = { workspace = true, optional = true }
 lsp-types = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# video_texture demo 的真实共享纹理生产者（DXGI 共享句柄）；非 Windows 平台不引入。
+rgpui-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# video_texture_borrowed demo 的 Linux wgpu 同设备借设备生产者（S2/S3）。
+rgpui-wgpu.workspace = true
 
 [features]
 # 默认开启套件基座，保证 workspace 的 check/test 会编译这些模块。
@@ -54,6 +65,8 @@ editor = [
     "dep:lsp-types",
 ]
 inspector = ["rgpui/inspector"]
+# 框架级热更新（实验性）：透传给 rgpui 核心，配合 dx 使用。
+hot-reload = ["rgpui/hot-reload"]
 
 # ---------- 8 个 gallery bin ----------
 [[bin]]
