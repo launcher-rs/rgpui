@@ -22,8 +22,10 @@ rustc-hash.workspace = true
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 web-sys = { workspace = true, features = [
+    "console",
     "CssStyleDeclaration",
     "Document",
+    "DomRect",
     "Element",
     "Event",
     "EventInit",
@@ -41,4 +43,5 @@ web-sys = { workspace = true, features = [
     "Text",
     "WheelEvent",
     "WheelEventInit",
+    "Window",
 ] }

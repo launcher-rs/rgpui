@@ -55,6 +55,35 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// 让 DOM 覆盖层宿主精确覆盖 canvas 的视口矩形。
+///
+/// 覆盖层节点与 canvas 共用应用布局坐标，宿主必须与 canvas 完全重合。
+/// 若宿主固定在视口 `inset:0`，而 canvas 因页面上方元素（例如文档站横幅）
+/// 整体下移，DOM 视觉位置与指针命中坐标就会相差这段偏移，表现为所有点击
+/// 落到相邻元素上（点不中/错位）。这里改用 `position:fixed` + canvas 的
+/// `getBoundingClientRect()` 定位，保证两者同原点同尺寸。
+fn sync_host_to_canvas(host: &Element, document: &Document) {
+    let Some(style) = host.dyn_ref::<web_sys::HtmlElement>().map(|el| el.style()) else {
+        return;
+    };
+    if let Ok(Some(canvas)) = document.query_selector("canvas") {
+        let rect = canvas.get_bounding_client_rect();
+        let _ = style.set_property("position", "fixed");
+        let _ = style.set_property("left", &format!("{}px", rect.left()));
+        let _ = style.set_property("top", &format!("{}px", rect.top()));
+        let _ = style.set_property("width", &format!("{}px", rect.width()));
+        let _ = style.set_property("height", &format!("{}px", rect.height()));
+    } else {
+        let _ = style.set_property("position", "absolute");
+        let _ = style.set_property("left", "0");
+        let _ = style.set_property("top", "0");
+        let _ = style.set_property("width", "100%");
+        let _ = style.set_property("height", "100%");
+    }
+    let _ = style.set_property("pointer-events", "auto");
+    let _ = style.set_property("overflow", "hidden");
+}
+
 /// 读取节点的 `data-gpui-id` 属性。
 ///
 /// web-sys 在 wasm 与宿主（非 wasm 的 check/test）下返回类型不同：
@@ -97,6 +126,8 @@ pub struct WebDomBackend {
     _scroll_forwarder: Option<Closure<dyn FnMut(Event)>>,
     /// 复制监听闭包（需持有以保活）。
     _copy_handler: Option<Closure<dyn FnMut(Event)>>,
+    /// 窗口尺寸变化时重新对齐宿主的监听闭包（需持有以保活）。
+    _host_resize_sync: Option<Closure<dyn FnMut(Event)>>,
 }
 
 impl WebDomBackend {
@@ -118,6 +149,7 @@ impl WebDomBackend {
             _forwarder: None,
             _scroll_forwarder: None,
             _copy_handler: None,
+            _host_resize_sync: None,
         };
         backend.inject_font_faces();
         backend.install_event_forwarder();
@@ -143,7 +175,29 @@ impl WebDomBackend {
             .expect("没有 body")
             .append_child(&host)
             .expect("挂载覆盖层宿主失败");
-        Self::new(host)
+        let mut backend = Self::new(host);
+        // 宿主对齐 canvas：canvas 不在视口原点时（如页面上方有横幅）覆盖层
+        // 仍与 canvas 重合，避免 DOM 视觉与命中坐标整体偏移。
+        sync_host_to_canvas(&backend.host, &backend.document);
+        backend.install_host_resize_sync();
+        backend
+    }
+
+    /// 监听窗口尺寸变化，重新把宿主对齐到 canvas。
+    ///
+    /// canvas 的 CSS 尺寸随视口变化，宿主必须同步跟随，否则窗口缩放后覆盖层
+    /// 仍停在旧尺寸/旧位置，点击与视觉再次错位。
+    fn install_host_resize_sync(&mut self) {
+        let host = self.host.clone();
+        let document = self.document.clone();
+        let closure = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+            sync_host_to_canvas(&host, &document);
+        });
+        if let Some(window) = web_sys::window() {
+            let _ =
+                window.add_event_listener_with_callback("resize", closure.as_ref().unchecked_ref());
+        }
+        self._host_resize_sync = Some(closure);
     }
 
     /// 把应用注册的内嵌字体注入为 `@font-face`，使覆盖层文本与 canvas 使用同一字面。
