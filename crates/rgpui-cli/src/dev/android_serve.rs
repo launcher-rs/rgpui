@@ -68,6 +68,16 @@ pub struct Options {
     pub interval: Duration,
     /// 只起服务、不自动 `am start`（手动起应用时用）。
     pub no_spawn: bool,
+    /// 跳过开头的自动构建 + 安装 debug APK（复用设备上已装的包）。
+    ///
+    /// 默认每次启动都先跑一遍 `android build --profile dev --features <features>` + `install`，
+    /// 保证设备里的 APK 与这次编译的基线 so 同源，改完代码直接重跑 `android dev` 也能热更新。
+    pub no_install: bool,
+    /// 是否保留 debug 调试符号（对应 `[android] debug_symbols`）。
+    ///
+    /// 默认 false 时与 `rgpui android build` 一致地传 `CARGO_PROFILE_DEV_DEBUG=0`，
+    /// 保证基线 so 与已安装 APK 里的 so 代码布局完全一致（否则跳板表地址全错位）。
+    pub debug_symbols: bool,
 }
 
 pub fn run(opts: Options) -> Result<()> {
@@ -76,6 +86,26 @@ pub fn run(opts: Options) -> Result<()> {
     std::fs::create_dir_all(&state).with_context(|| format!("建不了 {}", state.display()))?;
 
     preflight(&opts)?;
+
+    // 先把设备里的 debug 包装成「当前源码」：热更新的跳板表地址来自这次编译的基线 so，
+    // 若设备里装的 APK 来自旧源码，地址会整体错位（日志说装载成功但界面不变）。
+    // 默认自动构建安装，等价于先跑 `android build --profile dev --features <features>` +
+    // `android install`；只想秒起服务时用 `--no-install` 复用已装包。
+    if !opts.no_install {
+        let (mut cfg, _) = crate::config::load(&root)?;
+        // 与后面基线 so 用同一组 ABI / platform_api：-P 不同会让 cargo 判成另一份产物，
+        // 既多编一遍又可能让基线 so 与 APK 内的 so 代码布局不一致。
+        cfg.android.abis = Some(vec![opts.abi.clone()]);
+        cfg.android.platform_api = Some(opts.api);
+        println!(
+            "[android-dev] 构建并安装 debug APK（profile=dev, features={}）……",
+            opts.features
+        );
+        crate::build::run(false, &cfg, Some(&opts.features), Some("dev"))
+            .context("android dev 自动构建 debug APK 失败（可加 --no-install 复用已安装的包）")?;
+        crate::install::run(false)
+            .context("android dev 自动安装 debug APK 失败（可加 --no-install 复用已安装的包）")?;
+    }
 
     // 先建设备目录、转发端口、写好地址文件，再起应用：应用只探测一次地址。
     if !adb::run_adb(&["shell", "mkdir", "-p", DEVICE_DIR])? {
@@ -204,8 +234,8 @@ pub fn run(opts: Options) -> Result<()> {
                 );
             }
             println!(
-                "[android-dev] 结构改动不能热补丁：停止本命令，重新 `rgpui android build && \
-                 rgpui android install`，再跑 `rgpui android dev`。"
+                "[android-dev] 结构改动不能热补丁：停止本命令后重新运行 `rgpui android dev` \
+                 （会自动重装 debug APK 并重启应用）。"
             );
             continue;
         }
@@ -244,6 +274,31 @@ fn start_app(package: &str) -> Result<()> {
 /// `<state>/<tag>/<abi>/lib<pkg>.so`；用扫描代替拼名字，避免 `-`/`_` 差异。
 fn build_so(opts: &Options, state: &Path, tag: &str) -> Result<PathBuf> {
     let out = state.join(tag);
+    let args = build_so_args(opts, &out);
+
+    // 与 `rgpui android build` 保持同一套 dev 编译参数：不生成 DWARF、只编 --lib，
+    // 这样 cargo 会复用同一产物，基线 so 与已装 APK 内 so 的函数地址才对得上。
+    let mut cmd = Command::new("cargo");
+    cmd.args(&args);
+    if !opts.debug_symbols {
+        cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
+    }
+    let status = cmd
+        .status()
+        .context("cargo ndk 启动失败（需要安装 cargo-ndk）")?;
+    if !status.success() {
+        bail!("cargo ndk build 失败（tag={tag}）");
+    }
+    find_so_in(&out.join(&opts.abi))
+        .with_context(|| format!("{} 下没找到 .so（cargo ndk 产物）", out.display()))
+}
+
+/// 组装 `cargo ndk build` 参数。
+///
+/// 必须带 `--lib`：Android 应用入口在 cdylib 的 `android_main`，而 bin target 的占位
+/// `fn main` 会与 `rgpui-android` 导出的 ASLR 锚点 `main` 冲突导致链接失败（新模板
+/// 同时生成 bin 与 lib，不带 `--lib` 必现）。
+fn build_so_args(opts: &Options, out: &Path) -> Vec<String> {
     let mut args = vec![
         "ndk".to_string(),
         "-t".to_string(),
@@ -253,23 +308,20 @@ fn build_so(opts: &Options, state: &Path, tag: &str) -> Result<PathBuf> {
         "-o".to_string(),
         out.to_string_lossy().to_string(),
         "build".to_string(),
+        "--lib".to_string(),
     ];
-    if let Some(package) = &opts.package {
+    // 与 `android build --profile dev` 用同一个 -p（当前 crate），cargo 才会复用同一份产物。
+    let package = opts
+        .package
+        .clone()
+        .or_else(|| crate::install::crate_name().ok());
+    if let Some(package) = package {
         args.push("-p".to_string());
-        args.push(package.clone());
+        args.push(package);
     }
     args.push("--features".to_string());
     args.push(opts.features.clone());
-
-    let status = Command::new("cargo")
-        .args(&args)
-        .status()
-        .context("cargo ndk 启动失败（需要安装 cargo-ndk）")?;
-    if !status.success() {
-        bail!("cargo ndk build 失败（tag={tag}）");
-    }
-    find_so_in(&out.join(&opts.abi))
-        .with_context(|| format!("{} 下没找到 .so（cargo ndk 产物）", out.display()))
+    args
 }
 
 fn find_so_in(dir: &Path) -> Option<PathBuf> {
@@ -399,12 +451,13 @@ fn commit_fingerprints(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEVICE_PATCH, find_so_in};
+    use super::{DEVICE_PATCH, Options, find_so_in};
     use crate::dev::jump;
     use crate::dev::serve::payload;
     use crate::dev::symbols::SymbolTable;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     #[test]
     fn find_so_picks_the_only_shared_object() {
@@ -415,6 +468,31 @@ mod tests {
         let _ = std::fs::write(dir.join("not-a-so.txt"), b"x");
         assert_eq!(find_so_in(&dir), Some(expected));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `android dev` 构建基线/patch so 必须只编 lib：带 bin 会与 ASLR 锚点 `main` 重复符号。
+    #[test]
+    fn build_so_args_only_build_lib() {
+        let opts = Options {
+            package: Some("demo".into()),
+            app_id: None,
+            abi: "arm64-v8a".into(),
+            api: 26,
+            features: "hot-reload".into(),
+            port: 9898,
+            src: Vec::new(),
+            interval: Duration::from_millis(250),
+            no_spawn: true,
+            no_install: true,
+            debug_symbols: false,
+        };
+        let args = super::build_so_args(&opts, Path::new("out"));
+        assert!(
+            args.windows(2).any(|w| w == ["build", "--lib"]),
+            "cargo ndk 必须带 --lib：{args:?}"
+        );
+        assert!(args.windows(2).any(|w| w == ["-p", "demo"]));
+        assert!(args.windows(2).any(|w| w == ["--features", "hot-reload"]));
     }
 
     /// 锁住整个下发链路最关键的一条契约：subsecond 在**设备上** read `table.lib`，

@@ -7,6 +7,7 @@ use crate::platform::{BuildOpts, Platform};
 /// 构建完整命令树。平台子命令由注册表生成，新增平台无需改这里。
 pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
     let mut cmd = Command::new("rgpui")
+        .bin_name("rgpui")
         .version(env!("CARGO_PKG_VERSION"))
         .about("rgpui 统一开发 CLI：多平台构建/部署 + 热更新")
         .long_about(
@@ -51,10 +52,10 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
                         .help("包名前缀"),
                 )
                 .arg(
-                    Arg::new("branch")
-                        .long("branch")
-                        .value_name("B")
-                        .help("rgpui git 分支"),
+                    Arg::new("version")
+                        .long("version")
+                        .value_name("V")
+                        .help("rgpui 发布版本号（默认与当前 CLI 同版本，从 crates.io 拉取）"),
                 ),
         )
         .subcommand(
@@ -112,7 +113,82 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
         cmd = cmd.subcommand(sub);
     }
 
-    cmd
+    localize(cmd)
+}
+
+/// 将 clap 命令树的内置帮助文案本地化为中文。
+///
+/// clap 没有内置 i18n：`Usage:` / `Commands:` / `Arguments:` / `Options:`、
+/// 内置 `-h/--help` / `-V/--version` 与 `help` 子命令的说明都是写死的英文。
+/// 先 `build()` 让内置参数与 help 子树生成出来，再逐级改写文案与 help_template。
+fn localize(mut cmd: Command) -> Command {
+    cmd.build();
+    localize_built(cmd)
+}
+
+fn localize_built(mut cmd: Command) -> Command {
+    // 按 action 判定内置参数，避免误改业务自定义的同名参数（如 new --version <V>）。
+    let help_ids: Vec<String> = cmd
+        .get_arguments()
+        .filter(|a| {
+            matches!(
+                a.get_action(),
+                ArgAction::Help | ArgAction::HelpShort | ArgAction::HelpLong
+            )
+        })
+        .map(|a| a.get_id().as_str().to_owned())
+        .collect();
+    if !cmd.is_disable_help_flag_set() {
+        for id in help_ids {
+            cmd = cmd.mut_arg(id, |a| {
+                a.help("打印帮助信息（--help 查看完整说明）")
+                    .long_help("打印帮助信息（-h 查看简要说明）")
+            });
+        }
+    }
+    let version_ids: Vec<String> = cmd
+        .get_arguments()
+        .filter(|a| matches!(a.get_action(), ArgAction::Version))
+        .map(|a| a.get_id().as_str().to_owned())
+        .collect();
+    for id in version_ids {
+        cmd = cmd.mut_arg(id, |a| a.help("显示版本号"));
+    }
+
+    // help 子命令的 about 与位置参数说明。
+    if cmd.get_subcommands().any(|s| s.get_name() == "help") {
+        cmd = cmd.mut_subcommand("help", |mut h| {
+            h = h.about("打印本帮助或指定子命令的帮助");
+            let sub_ids: Vec<String> = h
+                .get_arguments()
+                .filter(|a| matches!(a.get_action(), ArgAction::Append))
+                .map(|a| a.get_id().as_str().to_owned())
+                .collect();
+            for id in sub_ids {
+                h = h.mut_arg(id, |a| a.help("打印指定子命令的帮助信息"));
+            }
+            h
+        });
+    }
+
+    // 不用 {all-args}（其区块标题写死英文），按实际存在的区块拼中文标题。
+    let has_pos = cmd.get_positionals().next().is_some();
+    let has_opts = cmd.get_arguments().any(|a| !a.is_positional());
+    let has_subs = cmd.has_subcommands();
+    let mut template = String::from("{before-help}{about-with-newline}\n用法：{usage}");
+    if has_subs {
+        template.push_str("\n\n命令：\n{subcommands}");
+    }
+    if has_pos {
+        template.push_str("\n\n参数：\n{positionals}");
+    }
+    if has_opts {
+        template.push_str("\n\n选项：\n{options}");
+    }
+    template.push_str("{after-help}");
+    cmd = cmd.help_template(template);
+
+    cmd.mut_subcommands(localize_built)
 }
 
 /// build / run 共用的参数（release / target / bin / no-strip）。
@@ -284,8 +360,8 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
             if let Some(p) = m.get_one::<String>("package-prefix") {
                 cfg.project.package_prefix = Some(p.clone());
             }
-            if let Some(b) = m.get_one::<String>("branch") {
-                cfg.project.branch = Some(b.clone());
+            if let Some(v) = m.get_one::<String>("version") {
+                cfg.project.version = Some(v.clone());
             }
             crate::new::run(name, &cfg)
         }
@@ -421,5 +497,100 @@ mod tests {
             panic!("应有 plugin 子命令");
         };
         assert!(!pm.get_flag("strict"));
+    }
+
+    /// `new` 默认使用发布版本，`--version` 可覆盖版本号；不再暴露 git/branch 选项。
+    #[test]
+    fn new_parses_release_version_and_has_no_git_branch_options() {
+        let cmd = build(&[]);
+        let matches = cmd
+            .clone()
+            .try_get_matches_from(["rgpui", "new", "demo", "--version", "1.8.6"])
+            .expect("--version 是合法参数");
+        let Some(("new", m)) = matches.subcommand() else {
+            panic!("应有 new 子命令");
+        };
+        assert_eq!(
+            m.get_one::<String>("version").map(String::as_str),
+            Some("1.8.6")
+        );
+        assert!(
+            cmd.try_get_matches_from(["rgpui", "new", "demo", "--branch", "main"])
+                .is_err(),
+            "new 不应再接受 --branch"
+        );
+    }
+
+    /// clap 内置提示语（Usage/Commands/Options/Arguments/Print help 等）必须全部中文化，
+    /// 覆盖顶层命令与各类子命令的 `--help` 输出。
+    #[test]
+    fn help_output_is_localized_to_chinese() {
+        let mut root = build(&crate::platforms::registry());
+        let mut texts = vec![
+            ("rgpui -h".to_string(), root.render_help().to_string()),
+            (
+                "rgpui --help".to_string(),
+                root.render_long_help().to_string(),
+            ),
+        ];
+        let paths: &[&[&str]] = &[
+            &["new"],
+            &["config"],
+            &["doctor"],
+            &["doctor", "plugin"],
+            &["dev"],
+            &["scene"],
+            &["android"],
+            &["android", "sync"],
+            &["android", "dev"],
+            &["tui"],
+            &["web"],
+            &["ios"],
+        ];
+        for path in paths {
+            let mut sub = root.clone();
+            let mut target = &mut sub;
+            for name in *path {
+                target = target
+                    .find_subcommand_mut(name)
+                    .unwrap_or_else(|| panic!("缺少子命令 {}", path.join(" ")));
+            }
+            texts.push((
+                format!("rgpui {} --help", path.join(" ")),
+                target.render_long_help().to_string(),
+            ));
+        }
+        for (label, text) in texts {
+            for forbidden in [
+                "Usage:",
+                "Commands:",
+                "Options:",
+                "Arguments:",
+                "Print help",
+                "Print version",
+                "Print this message",
+                "Print help for",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "{label} 仍含英文提示 {forbidden:?}:\n{text}"
+                );
+            }
+            assert!(text.contains("用法："), "{label} 缺少中文用法标题:\n{text}");
+        }
+    }
+
+    /// `scene` 自行接管 `--help`（disable_help_flag），本地化不应给它硬塞 clap 的 help 参数。
+    #[test]
+    fn scene_help_remains_self_managed() {
+        let mut root = build(&crate::platforms::registry());
+        let scene = root.find_subcommand_mut("scene").expect("应有 scene");
+        assert!(scene.is_disable_help_flag_set());
+        let matches = scene
+            .clone()
+            .try_get_matches_from(["scene", "--help"])
+            .expect("--help 应被转发参数收集");
+        let args: Vec<&String> = matches.get_many::<String>("args").unwrap().collect();
+        assert_eq!(args, vec!["--help"]);
     }
 }

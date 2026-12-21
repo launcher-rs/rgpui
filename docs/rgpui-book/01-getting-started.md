@@ -23,9 +23,9 @@ cd my_rgpui_app
 [dependencies]
 rgpui = { path = "../path/to/rgpui" }
 rgpui-platform = { path = "../path/to/rgpui/crates/rgpui-platform" }
-# 或者使用 git 依赖
-# rgpui = { git = "https://github.com/launcher-rs/rgpui.git" }
-# rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git" }
+# 或者使用 crates.io 发布版本（以 crates.io 最新版为准）
+# rgpui = "1.9.0"
+# rgpui-platform = "1.9.0"
 ```
 
 Linux 上还需要系统库（用于 webview 示例，影响 `cargo check --workspace`）：

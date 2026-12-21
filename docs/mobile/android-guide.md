@@ -183,12 +183,20 @@ Gradle 8.7 发行版（约 130MB，需联网）。本机另装了一份 Gradle
 
 ## 6. 图标
 
-示例已内置**纯 XML 自适应图标**（无 PNG，开箱即用）：
+示例与 `rgpui new` / `rgpui android init` 生成的工程都内置**纯 XML 自适应图标**
+（无 PNG，开箱即用），使用 rgpui 官方 logo（青蓝→蓝→紫渐变 + 白色连笔 R）：
 
-- `res/values/colors.xml`：背景色 `#101418`。
-- `res/drawable/ic_launcher_foreground.xml`：矢量前景（占位 R 形）。
-- `res/mipmap-anydpi-v26/ic_launcher.xml` / `ic_launcher_round.xml`：组装前后景。
+- `res/drawable/ic_launcher_background.xml`：全屏线性渐变背景（`<shape>` gradient，
+  兼容不渲染 vector 渐变的厂商启动器）。
+- `res/drawable/ic_launcher_foreground.xml`：白色 R 字标矢量前景（1024 视口，位于安全区）。
+- `res/mipmap-anydpi-v26/ic_launcher.xml` / `ic_launcher_round.xml`：组装背景、前景与
+  `monochrome` 层（Android 12+ 主题图标复用该前景着色）。
 - manifest 里 `android:icon` + `android:roundIcon` 已引用。
+
+> 如果你之前用旧版 CLI 生成过工程：旧模板是蓝色菱形占位 + 纯色 `#101418` 背景，且缺少
+> `ic_launcher_background.xml`。`android init --force` 只补齐缺失文件、不覆盖已有图标；
+> 请删掉工程里的 `res/drawable/ic_launcher_*.xml` 与 `mipmap-anydpi-v26/ic_launcher*.xml`
+> 后重新运行 `rgpui android init --force`，或直接参照 `examples/hello_mobile/android/app/src/main/res/` 替换。
 
 正式图标两条路：
 
@@ -348,7 +356,7 @@ CLI 一条命令完成「按 opts 构建 → 安装 → 强制停旧实例 → �
 ```powershell
 rgpui android run                    # debug：cargo ndk build + Gradle + adb install + am start + logcat
 rgpui android run --release          # release 版本，同样自动构建/安装/启动
-rgpui android run --features hot-reload   # 构建参数透传，用于热更新调试
+rgpui android run --profile dev --features hot-reload   # debug 包，用于热更新调试
 rgpui android build                  # 只构建，不安装
 rgpui android install                # 只安装已构建的 APK
 ```
@@ -626,14 +634,32 @@ dex 报 `Duplicate class`。`rgpui android doctor` 会检查这些依赖并在�
 - **转屏黑屏？** 先确认 manifest 的 `configChanges` 含 `orientation|screenSize`；
   M1 无渲染所以是正常现象，M2 的 `TERM/INIT` 保图集逻辑落地后再验。
 
-## 13. 开发提速与“热更新”调研
+## 13. 开发提速与热更新
 
 ### 13.1 结论
 
-- **Rust/NativeActivity 没有 Flutter 式原生代码热重载。** Rust 编译为 native `.so`，运行时没有 Dart VM 那种可替换字节码/组件树的机制；改 Rust 代码后需要重新编译 `.so`、重新打包/安装 APK。
-- **也不建议期待通用“热更新 so”方案。** Android 上动态替换正在运行的 native 库有 ABI、符号、状态一致性、签名/安全策略限制，工程风险高，不适合作为 rgpui 开发流程。
+- 常规改代码：仍要重编 `.so`、重新打包/安装 APK。
+- rgpui 提供**实验性函数级热更新**（subsecond 机器码补丁）：只覆盖函数体、常量与字符串字面量等「内容改动」；改类型、结构体字段、函数签名、`static` 等结构改动仍需重装 APK。它依赖 debug 构建（`debug_assertions`），release / `size` 档下为空实现。
+- 真机链路走 `rgpui android dev`，完整边界与原理见 [`docs/hot-reload.md`](../hot-reload.md)。
 
-### 13.2 可行的提速手段
+### 13.2 真机热更新工作流
+
+新项目模板已内置热更新接线（`[features] hot-reload = ["rgpui/hot-reload"]`、`android_main` 的 ASLR 锚点/重绘钩子/`connect()`、桌面入口的 `connect()`）。已有旧项目需按 [`docs/hot-reload.md`](../hot-reload.md) §3 补齐。
+
+```powershell
+# 开发只需这一条：自动构建并安装带 hot-reload 的 debug 包 → 启动应用 → 盯源码
+rgpui android dev
+# 修改 src/lib.rs 里的字符串/常量并保存，界面下一帧自动更新（进程不重启、状态保留）
+```
+
+`android dev` 开头会自动执行 `android build --profile dev --features hot-reload` + `android install`
+（固定用 dev 档，不受 `rgpui.toml` 默认 `profile=size` 影响），所以无需先手动 build / install；
+改完代码直接保存，或停掉后重跑 `rgpui android dev` 会自动重装最新 debug 包。已有与当前源码一致的已装包时，
+可加 `--no-install` 跳过开头的构建安装。`rgpui android run` 是构建+安装+启动的配置档打包流程，不是热更新。
+`rgpui android dev` 默认从 `android/app/build.gradle.kts` 读取 debug 包名启动；如果手动起应用或改过包名，
+用 `--no-spawn` / `--app-id` 指定。
+
+### 13.3 可行的提速手段
 
 | 手段 | 效果 | 说明 |
 |------|------|------|
@@ -646,7 +672,7 @@ dex 报 `Duplicate class`。`rgpui android doctor` 会检查这些依赖并在�
 | 日志优先排查 | 中 | UI/布局问题先看 `adb logcat`、检查点日志、确定性复现，再决定是否重编。 |
 | 发布/验证分离 | 小 | 日常用 debug；release 只在性能/体积/签名验证时做。 |
 
-### 13.3 推荐开发循环
+### 13.4 推荐开发循环
 
 ```powershell
 # 1. 只构建受影响的 .so（示例：x86_64 模拟器）
@@ -663,7 +689,7 @@ adb shell monkey -p <applicationId> -c android.intent.category.LAUNCHER 1
 adb logcat -d | Select-String 'rukit|rgpui|FATAL|panic'
 ```
 
-### 13.4 后续可研究方向
+### 13.5 后续可研究方向
 
 - **布局/资源热更新**：若未来把部分 UI 描述做成数据驱动（如 RON/JSON/脚本），可实现“资源级热更新”；但这不是 Rust 代码热更新。
 - **桌面优先调 UI**：能在 Windows/Linux 桌面复现的布局问题，先桌面快速迭代，再到 Android 验证平台差异。

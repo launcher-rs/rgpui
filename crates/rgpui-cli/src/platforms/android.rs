@@ -65,7 +65,7 @@ impl Platform for Android {
                     Arg::new("app-id")
                         .long("app-id")
                         .value_name("ID")
-                        .help("Android 应用包名/applicationId（用于 am start，默认同 --package）"),
+                        .help("Android 应用包名/applicationId（用于 am start，默认读 Gradle debug 包名）"),
                 )
                 .arg(
                     Arg::new("abi")
@@ -77,7 +77,7 @@ impl Platform for Android {
                     Arg::new("api")
                         .long("api")
                         .value_name("API")
-                        .help("Android API level（传给 cargo ndk -P，默认 26）"),
+                        .help("Android API level（传给 cargo ndk -P，默认取配置 [android] platform_api）"),
                 )
                 .arg(
                     Arg::new("features")
@@ -108,6 +108,12 @@ impl Platform for Android {
                     Arg::new("no-spawn")
                         .long("no-spawn")
                         .help("不自动 am start（手动起应用时用）")
+                        .action(clap::ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("no-install")
+                        .long("no-install")
+                        .help("跳过自动构建/安装 debug APK（复用设备上已装的包）")
                         .action(clap::ArgAction::SetTrue),
                 ),
             Command::new("install")
@@ -214,9 +220,14 @@ impl Platform for Android {
                     .get_many::<String>("src")
                     .map(|values| values.map(PathBuf::from).collect())
                     .unwrap_or_default();
+                let app_id = matches.get_one::<String>("app-id").cloned().or_else(|| {
+                    // 热更新只支持 debug 构建（debug_assertions），默认按 Gradle debug 包名启动
+                    // （模板带 applicationIdSuffix = ".debug"）；读不到时回退 crate 名。
+                    crate::install::package_name(&cfg, false).ok()
+                });
                 crate::dev::android_serve::run(crate::dev::android_serve::Options {
                     package: matches.get_one::<String>("package").cloned(),
-                    app_id: matches.get_one::<String>("app-id").cloned(),
+                    app_id,
                     abi: matches
                         .get_one::<String>("abi")
                         .cloned()
@@ -226,7 +237,7 @@ impl Platform for Android {
                         .map(|value| value.parse())
                         .transpose()
                         .context("--api 必须是合法整数")?
-                        .unwrap_or(26),
+                        .unwrap_or_else(|| cfg.platform_api()),
                     features: matches
                         .get_one::<String>("features")
                         .cloned()
@@ -247,6 +258,8 @@ impl Platform for Android {
                             .unwrap_or(250),
                     ),
                     no_spawn: matches.get_flag("no-spawn"),
+                    no_install: matches.get_flag("no-install"),
+                    debug_symbols: cfg.debug_symbols(),
                 })
             }
             "install" => {

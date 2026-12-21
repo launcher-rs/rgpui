@@ -60,7 +60,7 @@ CLI 使用 `rgpui.toml`，优先级从高到低：
 CLI 参数 > 项目 ./rgpui.toml > 全局 <config-dir>/rgpui/config.toml > 内置默认
 ```
 
-`rgpui new` 会把本次生效配置写入新项目的 `rgpui.toml`；`rgpui config init` 在当前目录生成带注释的默认模板。
+`rgpui new` 默认依赖 crates.io 上与本 CLI 同版本的 rgpui 发布版（可用 `--version` 覆盖），并把本次生效配置写入新项目的 `rgpui.toml`；`rgpui config init` 在当前目录生成带注释的默认模板。
 
 ## 详细文档
 

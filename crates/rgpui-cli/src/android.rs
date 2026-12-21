@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 use crate::new::{
     ANDROID_GITIGNORE, COLORS_XML, FILE_PATHS_XML, GLUE_JAVA_FILES, GRADLE_PROPERTIES,
-    GRADLE_WRAPPER_PROPERTIES, IC_LAUNCHER_FOREGROUND_XML, IC_LAUNCHER_ROUND_XML, IC_LAUNCHER_XML,
-    KEYSTORE_PROPERTIES_EXAMPLE, SPLASH_WINDOW_XML, STYLES_XML, android_manifest, app_build_gradle,
-    copy_file, root_build_gradle, settings_gradle, template_android_dir, write_file,
+    GRADLE_WRAPPER_PROPERTIES, IC_LAUNCHER_BACKGROUND_XML, IC_LAUNCHER_FOREGROUND_XML,
+    IC_LAUNCHER_ROUND_XML, IC_LAUNCHER_XML, KEYSTORE_PROPERTIES_EXAMPLE, SPLASH_WINDOW_XML,
+    STYLES_XML, android_manifest, app_build_gradle, copy_file, root_build_gradle, settings_gradle,
+    template_android_dir, write_file,
 };
 
 /// `rgpui android init` - 给已有项目补齐 Android 目标目录。
@@ -90,6 +91,10 @@ pub fn init(cfg: &Config, force: bool, splash: bool, fix_cargo: bool) -> Result<
     write_file(
         &project_dir.join("android/app/src/main/res/drawable/rgpui_splash_window.xml"),
         SPLASH_WINDOW_XML,
+    )?;
+    write_file_if_missing(
+        &project_dir.join("android/app/src/main/res/drawable/ic_launcher_background.xml"),
+        IC_LAUNCHER_BACKGROUND_XML,
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/src/main/res/drawable/ic_launcher_foreground.xml"),
@@ -850,9 +855,8 @@ fn fix_cargo_for_android(project_dir: &Path, lib_name: &str, cfg: &Config) -> Re
     }
     if !text.contains("rgpui-android") {
         let dep = format!(
-            "\n[target.'cfg(target_os = \"android\")'.dependencies]\nrgpui-android = {{ git = \"{}\", branch = \"{}\" }}\nandroid-activity = {{ version = \"0.6\", features = [\"native-activity\"] }}\nandroid_logger = \"0.15\"\nlog = \"0.4\"\n",
-            cfg.git(),
-            cfg.branch()
+            "\n[target.'cfg(target_os = \"android\")'.dependencies]\nrgpui-android = {}\nandroid-activity = {{ version = \"0.6\", features = [\"native-activity\"] }}\nandroid_logger = \"0.15\"\nlog = \"0.4\"\n",
+            cfg.dependency_spec()
         );
         text.push_str(&dep);
         changes.push("Android 目标依赖");

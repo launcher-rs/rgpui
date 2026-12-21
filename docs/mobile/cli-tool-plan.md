@@ -20,7 +20,7 @@
 
 ```bash
 rgpui doctor [platform]              # 环境检查；不指定平台则检查全部（android/ios/windows/linux/macos）
-rgpui new <name> [--package-prefix P] [--branch B]  # 创建项目
+rgpui new <name> [--package-prefix P] [--version V]  # 创建项目
 rgpui config show                    # 显示生效配置
 rgpui config init                    # 生成 rgpui.toml
 rgpui dev <子命令>                   # 桌面热更新（serve / patch / symbols / jump ...，见 docs/own-cli.md）

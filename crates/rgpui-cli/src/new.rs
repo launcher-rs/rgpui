@@ -76,6 +76,10 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         SPLASH_WINDOW_XML,
     )?;
     write_file(
+        &project_dir.join("android/app/src/main/res/drawable/ic_launcher_background.xml"),
+        IC_LAUNCHER_BACKGROUND_XML,
+    )?;
+    write_file(
         &project_dir.join("android/app/src/main/res/drawable/ic_launcher_foreground.xml"),
         IC_LAUNCHER_FOREGROUND_XML,
     )?;
@@ -109,11 +113,10 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         KEYSTORE_PROPERTIES_EXAMPLE,
     )?;
 
-    // 生成项目级 rgpui.toml（把本次生效配置固化下来，便于后续自定义）
+    // 生成项目级 rgpui.toml（把本次生效配置固化下来，便于后续自定义）。
     let project_cfg = Config {
         project: crate::config::ProjectConfig {
-            git: Some(cfg.git().to_string()),
-            branch: Some(cfg.branch().to_string()),
+            version: Some(cfg.version().to_string()),
             package_prefix: Some(cfg.package_prefix().to_string()),
             edition: Some(cfg.edition().to_string()),
         },
@@ -300,8 +303,7 @@ fn validate_project(
 // ── 模板内容 ────────────────────────────────────────────────────────────────
 
 fn cargo_toml(name: &str, cfg: &Config) -> String {
-    let git = cfg.git();
-    let branch = cfg.branch();
+    let dep = cfg.dependency_spec();
     let edition = cfg.edition();
     // Cargo 的 [lib] 目标名不能带连字符，且必须与 bin 名错开（trunk 按 target.name
     // 区分 wasm artifact）：`demo-app` 的 cdylib 是 libdemo_app_lib.so。
@@ -327,14 +329,19 @@ name = "{name}"
 path = "src/main.rs"
 
 [dependencies]
-rgpui = {{ git = "{git}", branch = "{branch}" }}
-rgpui-platform = {{ git = "{git}", branch = "{branch}" }}
+rgpui = {dep}
+rgpui-platform = {dep}
 log = "0.4"
 
 [target.'cfg(target_os = "android")'.dependencies]
-rgpui-android = {{ git = "{git}", branch = "{branch}" }}
+rgpui-android = {dep}
 android-activity = {{ version = "0.6", features = ["native-activity"] }}
 android_logger = "0.15"
+
+[features]
+# 热更新：转发到 rgpui 的补丁通道（`rgpui android dev` / `rgpui dev serve`）。
+# 未开启或 release 构建下 connect() 是空实现，正常打包不受影响。
+hot-reload = ["rgpui/hot-reload"]
 
 # 装机包体积优先：LTO + 单 codegen unit + strip。
 # 新项目 rgpui.toml 默认 `[android] profile = "size"`，`rgpui android build` 直接走 size 档。
@@ -419,6 +426,21 @@ fn android_main(app: android_activity::AndroidApp) {{
             .with_tag("{lib_name}"),
     );
     install_panic_hook();
+    log::info!("{name}: android_main entered");
+
+    // 热更新接入：补丁在 devserver 回调线程装载，注册跨线程帧请求让下一帧可见。
+    // 未开 hot-reload feature / release 构建下这些 API 是空实现，不影响正常打包。
+    #[cfg(debug_assertions)]
+    rgpui::hot_reload::set_redraw_hook(rgpui_android::request_frame_from_any_thread);
+
+    // ASLR 锚点必须先于 connect() 就位：握手时 devtools 会读取 aslr_reference。
+    #[cfg(debug_assertions)]
+    {{
+        let anchor = rgpui_android::aslr_anchor::ensure_aslr_anchor();
+        if anchor == 0 {{
+            log::warn!("{name}: ASLR 锚点为 0，热补丁会被 devserver 拒绝");
+        }}
+    }}
 
     let _platform = init_platform(&app);
     let shared = match shared_platform() {{
@@ -426,6 +448,8 @@ fn android_main(app: android_activity::AndroidApp) {{
         None => return,
     }};
     Application::with_platform(shared.into_rc()).run(|cx| {{
+        // 连接 devserver（无 devserver 地址时为空操作，可长期保留）。
+        rgpui::hot_reload::connect();
         open_main_window(cx);
     }});
 }}
@@ -451,6 +475,9 @@ fn main() {{
     rgpui_platform::web_init();
 
     rgpui_platform::application().run(|cx: &mut rgpui::App| {{
+        // 热更新接入：桌面 `rgpui dev serve` / `rgpui android dev` 靠它连上 devserver；
+        // 未开 hot-reload feature / release 构建下为空操作。
+        rgpui::hot_reload::connect();
         {lib_name}::open_main_window(cx);
     }});
 }}
@@ -745,29 +772,50 @@ pub(crate) const FILE_PATHS_XML: &str = r##"<?xml version="1.0" encoding="utf-8"
 </paths>
 "##;
 
+/// 自适应图标背景：青蓝 → 蓝 → 紫线性渐变。
+///
+/// 用 `<shape>` 的 gradient 而非 `<vector>` 的 `<gradient>`：部分厂商启动器
+/// （如三星 One UI 在 API 28）不渲染 vector 内嵌渐变，会把背景压成黑色。
+pub(crate) const IC_LAUNCHER_BACKGROUND_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<!-- rgpui 自适应图标背景：青蓝 → 蓝 → 紫线性渐变。
+     用 <shape> 的 gradient 而非 <vector> 的 <gradient>：部分厂商启动器（如三星 One UI
+     在 API 28）不渲染 vector 里的 gradient，会把背景压成黑色；shape gradient 兼容性
+     更好。渐变端点与配色照搬官方 logo（unlimited-svg.svg）。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <gradient
+        android:type="linear"
+        android:angle="315"
+        android:startColor="#00A5F8"
+        android:centerColor="#4914FF"
+        android:endColor="#9010F5" />
+</shape>"##;
+
+/// 自适应图标前景：官方 logo 的白色连笔 R（右下腿卷出 u 环），1024 视口。
 pub(crate) const IC_LAUNCHER_FOREGROUND_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<!-- rgpui 默认 logo：白色连笔 R（右下腿卷出 u 环），直接取自官方 logo SVG 的 lettermark。
+     自适应图标前景，视口与源 SVG 一致（1024），图形位于中心安全区内，不自带底框。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
     <path
-        android:fillColor="#3B82F6"
-        android:pathData="M30,54 L54,30 L78,54 L54,78 Z" />
-</vector>
-"##;
+        android:fillColor="#FFFFFF"
+        android:pathData="M362 343H598C670 343 725 390 729 455 732 527 672 591 598 591H543L642 689C661 708 684 718 706 716 722 715 729 706 725 693 722 682 713 673 708 664 701 653 703 641 711 632 721 621 737 618 751 626 776 640 791 666 788 696 784 747 739 778 674 778 618 778 577 761 540 722L450 631C439 620 431 615 422 615L399 727C393 759 376 775 344 775H295L327 614C337 557 383 514 444 514H575C605 514 626 498 626 475C626 452 607 436 579 436H444C404 436 369 443 339 457L357 351C358 346 359 343 362 343Z" />
+</vector>"##;
 
+/// 自适应图标组装：渐变背景 + R 前景，monochrome 复用前景供 Android 12+ 主题图标着色。
 pub(crate) const IC_LAUNCHER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@color/ic_launcher_background" />
+    <background android:drawable="@drawable/ic_launcher_background" />
     <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_foreground" />
 </adaptive-icon>
 "#;
 
 pub(crate) const IC_LAUNCHER_ROUND_XML: &str = IC_LAUNCHER_XML;
 
-/// Gradle 全局属性：useAndroidX 是 AGP 8.x 硬性要求（缺失则 checkDebugAarMetadata 失败），
-/// JVM 堆给足避免大工程 dex/LTO 阶段 OOM。依赖下载源由 settings.gradle.kts 的镜像处理。
 pub(crate) const GRADLE_PROPERTIES: &str = r#"# 由 rgpui CLI 生成
 # AGP 8.x 强制要求：胶水 Java 依赖 androidx.core/fragment/biometric/media。
 android.useAndroidX=true
@@ -847,7 +895,8 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        FILE_PATHS_XML, GRADLE_PROPERTIES, PROJECT_GITIGNORE, STYLES_XML, TRUNK_TOML,
+        FILE_PATHS_XML, GRADLE_PROPERTIES, IC_LAUNCHER_BACKGROUND_XML, IC_LAUNCHER_FOREGROUND_XML,
+        IC_LAUNCHER_ROUND_XML, IC_LAUNCHER_XML, PROJECT_GITIGNORE, STYLES_XML, TRUNK_TOML,
         android_manifest, app_build_gradle, cargo_toml, index_html, lib_rs, main_rs,
         root_build_gradle, settings_gradle,
     };
@@ -1088,5 +1137,89 @@ mod tests {
             gradle.contains("applicationIdSuffix = \".debug\""),
             "debug 仍应保留包名后缀"
         );
+    }
+
+    /// 默认生成工程应依赖 crates.io 发布版本，不包含 git 依赖。
+    #[test]
+    fn generated_cargo_defaults_to_released_version() {
+        let cfg = Config::default();
+        let manifest = cargo_toml("demo", &cfg);
+        let version = crate::config::DEFAULT_VERSION;
+        for line in [
+            format!("rgpui = \"{version}\""),
+            format!("rgpui-platform = \"{version}\""),
+            format!("rgpui-android = \"{version}\""),
+        ] {
+            assert!(
+                manifest.contains(&line),
+                "默认模板应使用发布版本依赖（缺少 {line}）：\n{manifest}"
+            );
+        }
+        assert!(
+            !manifest.contains("git = "),
+            "默认模板不应再写 git 依赖：\n{manifest}"
+        );
+    }
+
+    /// 显式指定 version 时覆盖默认发布版本号。
+    #[test]
+    fn generated_cargo_can_override_release_version() {
+        let mut cfg = Config::default();
+        cfg.project.version = Some("1.8.6".into());
+        let manifest = cargo_toml("demo", &cfg);
+        assert!(manifest.contains("rgpui = \"1.8.6\""));
+        assert!(manifest.contains("rgpui-android = \"1.8.6\""));
+    }
+
+    /// 新项目模板必须自带热更新接线：feature 转发 + connect() + Android 锚点/重绘钩子。
+    #[test]
+    fn generated_project_wires_hot_reload() {
+        let cfg = Config::default();
+        let manifest = cargo_toml("demo", &cfg);
+        assert!(
+            manifest.contains("hot-reload = [\"rgpui/hot-reload\"]"),
+            "Cargo.toml 应转发 hot-reload feature：\n{manifest}"
+        );
+        let lib = lib_rs("demo", "demo_lib");
+        for needle in [
+            "rgpui::hot_reload::connect()",
+            "set_redraw_hook(rgpui_android::request_frame_from_any_thread)",
+            "ensure_aslr_anchor()",
+        ] {
+            assert!(
+                lib.contains(needle),
+                "lib.rs 模板缺少热更新接线 {needle}：\n{lib}"
+            );
+        }
+        let main = main_rs("demo_lib");
+        assert!(
+            main.contains("rgpui::hot_reload::connect()"),
+            "main.rs 桌面入口应调用 connect()：\n{main}"
+        );
+    }
+
+    /// 默认 Android 图标必须是设计好的渐变底 + 白色 R 前景，不能退回占位菱形。
+    #[test]
+    fn generated_android_icon_uses_designed_r_logo() {
+        assert!(
+            IC_LAUNCHER_BACKGROUND_XML.contains("<shape"),
+            "背景应为 shape gradient（避免厂商启动器不渲染 vector 渐变）"
+        );
+        assert!(IC_LAUNCHER_BACKGROUND_XML.contains("#00A5F8"));
+        assert!(IC_LAUNCHER_BACKGROUND_XML.contains("#9010F5"));
+        assert!(
+            IC_LAUNCHER_FOREGROUND_XML.contains("M362 343H598")
+                && IC_LAUNCHER_FOREGROUND_XML.contains("#FFFFFF"),
+            "前景应为设计的白色 R 字标路径"
+        );
+        assert!(
+            !IC_LAUNCHER_FOREGROUND_XML.contains("M30,54 L54,30"),
+            "不应再是占位菱形"
+        );
+        for icon in [IC_LAUNCHER_XML, IC_LAUNCHER_ROUND_XML] {
+            assert!(icon.contains("@drawable/ic_launcher_background"));
+            assert!(icon.contains("@drawable/ic_launcher_foreground"));
+            assert!(icon.contains("<monochrome"));
+        }
     }
 }

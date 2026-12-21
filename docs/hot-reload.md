@@ -81,13 +81,17 @@ dynsym 会让补丁整体偏移）。Android 的 sentinel 就是 `main`，so 不
 **CLI 下发也已接通**（阶段 1 第三关，最后一关）：
 
 ```bash
-# 在项目根（rgpui.toml / Cargo.toml 所在目录），设备已连、装了同版本调试包
+# 在项目根（rgpui.toml / Cargo.toml 所在目录）
+# 开发只需这一条：自动构建并安装带 hot-reload 的 debug 包 → 启动应用 → 盯源码
 rgpui android dev --package hello_mobile --abi arm64-v8a
-# 手动起应用时加 --no-spawn；盯别的目录用 --src；改端口用 --port
+# 已装包与当前源码一致时加 --no-install 跳过构建安装；手动起应用时加 --no-spawn；
+# 盯别的目录用 --src；改端口用 --port
 ```
 
-一条命令做四件事：
+这条命令依次做这些事：
 
+0. 自动执行 `android build --profile dev --features <features>` + `android install`，把设备里的 debug APK
+   更新到当前源码（`--no-install` 跳过）。基线 so 必须与设备里跑的 so 同源，否则跳板表地址错位。
 1. `adb reverse tcp:<port> tcp:<port>`：设备上的 `127.0.0.1:<port>` 转发到主机 devserver，
    并把地址 push 到 `/data/local/tmp/rgpui/devserver.addr`。Android 应用进程拿不到 CLI 的
    环境变量，所以 app 侧 `hot_reload::endpoint_from_env()` 在 Android 上会读这个文件
@@ -97,7 +101,7 @@ rgpui android dev --package hello_mobile --abi arm64-v8a
 3. 保存源码后用指纹判定（与桌面同一套 syn 双指纹）：只改函数体/常量值时重新
    `cargo ndk build` 出 patch so → `adb push` 到 `/data/local/tmp/rgpui/patch.so` → 生成
    ELF 跳板表 → WebSocket 下发；**结构改动**（签名/字段/`static`/增删条目）打印提示并要求
-   重装 APK，不硬送补丁（Android 没有桌面的「杀进程树重启」通道）。
+   停掉后重跑 `rgpui android dev` 重装 APK，不硬送补丁（Android 没有桌面的「杀进程树重启」通道）。
 4. `jump_table.lib` 写成**设备路径**——这是 Android 与桌面最本质的差别：`subsecond` 的
    `android_memmap_dlopen` 在**应用进程里** `std::fs::read(table.lib)` 读文件写 memfd，
    `dlopen` 的也是设备上的 so，主机路径必然读不到。dx 同样 push 到 `/data/local/tmp/dx/`。

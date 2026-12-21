@@ -3,10 +3,10 @@ use console::style;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// rgpui 依赖仓库地址默认值。
-pub const DEFAULT_GIT: &str = "https://github.com/launcher-rs/rgpui.git";
-/// rgpui 依赖分支默认值（1.9.0 开发期；发布后应改为 main）。
-pub const DEFAULT_BRANCH: &str = "feat/1.9.0";
+/// rgpui 发布版本默认值：与当前 CLI 同版本，从 crates.io 拉取。
+///
+/// 新项目统一依赖发布版本，不再支持 git / branch 依赖，保证生成工程可复现、下载更快。
+pub const DEFAULT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 包名前缀默认值。
 pub const DEFAULT_PACKAGE_PREFIX: &str = "com.example.";
 
@@ -30,10 +30,8 @@ pub struct Config {
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProjectConfig {
-    /// rgpui git 仓库地址。
-    pub git: Option<String>,
-    /// rgpui git 分支（或 tag / commit）。
-    pub branch: Option<String>,
+    /// rgpui 发布版本号（默认与当前 CLI 同版本，从 crates.io 拉取）。
+    pub version: Option<String>,
     /// 生成项目的 applicationId 前缀，如 `com.example.`。
     pub package_prefix: Option<String>,
     /// 生成项目的 Rust edition。
@@ -91,14 +89,14 @@ pub struct SceneConfig {
 }
 
 impl Config {
-    /// rgpui git 仓库地址。
-    pub fn git(&self) -> &str {
-        self.project.git.as_deref().unwrap_or(DEFAULT_GIT)
+    /// rgpui 发布版本号（`[project].version`，缺省为当前 CLI 版本）。
+    pub fn version(&self) -> &str {
+        self.project.version.as_deref().unwrap_or(DEFAULT_VERSION)
     }
 
-    /// rgpui git 分支。
-    pub fn branch(&self) -> &str {
-        self.project.branch.as_deref().unwrap_or(DEFAULT_BRANCH)
+    /// 生成 Cargo.toml 时使用的 rgpui 依赖值（等号右侧）：`"1.9.0"`。
+    pub fn dependency_spec(&self) -> String {
+        format!("\"{}\"", self.version())
     }
 
     /// 包名前缀。
@@ -189,9 +187,8 @@ impl Config {
     /// 展示生效配置（`config show` 子命令）。
     pub fn print_effective(&self, sources: &[(&'static str, bool)]) {
         println!("{}", style("生效配置：").bold().cyan());
-        let rows: [(&str, String); 20] = [
-            ("project.git", self.git().to_string()),
-            ("project.branch", self.branch().to_string()),
+        let rows: [(&str, String); 19] = [
+            ("project.version", self.version().to_string()),
             ("project.package_prefix", self.package_prefix().to_string()),
             ("project.edition", self.edition().to_string()),
             ("android.abis", self.abis().join(", ")),
@@ -259,8 +256,7 @@ impl Config {
                 }
             };
         }
-        merge_opt!(self.project.git, other.project.git);
-        merge_opt!(self.project.branch, other.project.branch);
+        merge_opt!(self.project.version, other.project.version);
         merge_opt!(self.project.package_prefix, other.project.package_prefix);
         merge_opt!(self.project.edition, other.project.edition);
         merge_opt!(self.android.abis, other.android.abis);
@@ -325,10 +321,8 @@ pub fn default_config_toml() -> String {
 # 优先级：CLI 参数 > 本文件 > 全局 ~/.config/rgpui/config.toml > 内置默认
 
 [project]
-# rgpui 依赖仓库地址
-git = "{git}"
-# rgpui 依赖分支（发布后改为 main）
-branch = "{branch}"
+# rgpui 发布版本号（默认与当前 CLI 同版本，从 crates.io 拉取）
+version = "{version}"
 # 生成项目的 applicationId 前缀
 package_prefix = "{prefix}"
 # 生成项目的 Rust edition
@@ -362,8 +356,34 @@ debug_symbols = false
 package = "rgpui-tooling"
 bin = "scene_tool_demo"
 "##,
-        git = DEFAULT_GIT,
-        branch = DEFAULT_BRANCH,
+        version = DEFAULT_VERSION,
         prefix = DEFAULT_PACKAGE_PREFIX,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, DEFAULT_VERSION};
+
+    /// 默认配置模板必须走发布版本。
+    #[test]
+    fn default_config_uses_released_version() {
+        let text = super::default_config_toml();
+        let cfg: Config = toml::from_str(&text).expect("默认配置模板应可解析");
+        assert_eq!(cfg.version(), DEFAULT_VERSION);
+        assert_eq!(cfg.dependency_spec(), format!("\"{DEFAULT_VERSION}\""));
+        assert!(
+            !text.contains("git = "),
+            "默认配置不应再出现 git 配置：\n{text}"
+        );
+    }
+
+    /// 配置 version 可覆盖默认发布版本号。
+    #[test]
+    fn release_version_can_be_overridden() {
+        let mut cfg = Config::default();
+        cfg.project.version = Some("1.8.6".into());
+        assert_eq!(cfg.version(), "1.8.6");
+        assert_eq!(cfg.dependency_spec(), "\"1.8.6\"");
+    }
 }

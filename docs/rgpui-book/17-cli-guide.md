@@ -116,8 +116,9 @@ rgpui config show                   # 显示合并后的生效值、已加载来
 ```
 
 优先级：`CLI 参数 > 项目 ./rgpui.toml > 全局 <config-dir>/rgpui/config.toml > 内置默认`。
-`[project]` 控制 `new` 生成的仓库/分支/包名前缀/edition，`[android]` 控制 ABI 与 SDK 版本，
-`[scene]` 指定 `rgpui scene` 转发到的场景工具（`bin_path` 或 `package` + `bin`）。
+`[project]` 控制 `new` 生成的 rgpui 发布版本号/包名前缀/edition，`[android]` 控制 ABI 与 SDK 版本，
+`[scene]` 指定 `rgpui scene` 转发到的场景工具（`bin_path` 或 `package` + `bin`）。完整字段与默认值见
+[`docs/cli.md`](../cli.md) 第 3 节；旧版配置里的 `git` / `branch` 已废弃，解析时会被忽略，删除并改用 `version` 即可。
 
 ### 无头场景自检 `rgpui scene`
 

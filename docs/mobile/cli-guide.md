@@ -74,20 +74,20 @@ rgpui doctor android        # 也可写 rgpui android doctor / rgpui android
 ```bash
 rgpui new my_app
 rgpui new my_app --package-prefix com.mycompany.   # 覆盖包名前缀
-rgpui new my_app --branch main                       # 覆盖 rgpui git 分支
+rgpui new my_app --version 1.9.0                   # 覆盖 rgpui 发布版本号
 ```
 
 参数：
 
 - `<name>`：项目名（建议 kebab-case，如 `my-app`）。
 - `--package-prefix <P>`：生成项目的 `applicationId` 前缀，默认 `com.example.`。
-- `--branch <B>`：生成项目依赖 rgpui 的 git 分支，默认 `feat/1.9.0`。
+- `--version <V>`：生成项目依赖的 rgpui 发布版本号（crates.io），默认与当前 CLI 同版本。
 
 生成内容（模板随实现演进，以 `crates/rgpui-cli/src/templates/android/` 为准）：
 
 ```text
 my_app/
-├── Cargo.toml                       # rgpui + android 依赖（git 分支）
+├── Cargo.toml                       # rgpui + android 依赖（crates.io 发布版本）
 ├── src/
 │   ├── lib.rs                       # 共享 UI + android_main 入口
 │   └── main.rs                      # 桌面入口
@@ -125,10 +125,9 @@ rgpui config show    # 显示合并后的生效值、配置来源与优先级
 
 ```toml
 [project]
-git = "https://github.com/launcher-rs/rgpui.git"  # 依赖仓库
-branch = "feat/1.9.0"                              # 依赖分支/tag/commit
-package_prefix = "com.example."                    # applicationId 前缀
-edition = "2024"                                   # 生成项目的 Rust edition
+version = "1.9.0"              # rgpui 依赖版本（crates.io 发布版，默认同 CLI 版本）
+package_prefix = "com.example." # applicationId 前缀
+edition = "2024"               # 生成项目的 Rust edition
 
 [android]
 abis = ["arm64-v8a"]   # 目标 ABI（第一个为主 ABI，控制 cargo-ndk -t）
@@ -140,6 +139,8 @@ strip = true           # 打包前 strip .so（显著减小 APK）
 ```
 
 各字段缺省值即上表所示；`config show` 会标注哪些配置来源实际加载成功。
+
+> 旧版配置里的 `git` / `branch` 已废弃并被忽略，删除这两行即可；`version` 不写时默认跟随当前 CLI 版本。
 
 ## 4. `android build` — 构建
 
@@ -206,13 +207,29 @@ rgpui android run [--release] [--target <abi>] [--no-strip]
 ```bash
 rgpui android dev [--package P] [--app-id ID] [--abi arm64-v8a] [--api 26]
                   [--features hot-reload] [--port 9898] [--src <目录>]...
-                  [--interval 250] [--no-spawn]
+                  [--interval 250] [--no-spawn] [--no-install]
 ```
 
 构建带 `hot-reload` 的 app so → `adb push` 到 `/data/local/tmp/rgpui/` → WebSocket 下发跳板表。
-前置：设备已装同版本 APK、`cargo-ndk` 可用、应用在 `open_window` 前调用了 `rgpui::hot_reload::connect()`。
-改函数体/常量值即生效；结构改动需重装 APK。默认端口 `9898`、ABI 取配置主 ABI（默认 `arm64-v8a`）、
-API 26、轮询 250ms；`--no-spawn` 不自动 `am start`。
+改函数体/常量/字符串字面量即生效；结构改动需重装 APK。
+
+前置条件（`rgpui new` 新项目已内置；旧项目需补齐）：
+
+1. `Cargo.toml` 有 `[features] hot-reload = ["rgpui/hot-reload"]`；
+2. `android_main` 在 `connect()` 前调 `ensure_aslr_anchor()`、注册 `set_redraw_hook`，并在 `open_window` 前调 `rgpui::hot_reload::connect()`；
+3. 设备已连接、`cargo-ndk` 可用。
+
+```bash
+# 开发只需这一条：自动构建并安装带 hot-reload 的 debug 包（profile=dev）→ 启动 → 盯源码
+rgpui android dev
+# 已有与当前源码一致的已装包时，可用 --no-install 跳过构建安装
+rgpui android dev --no-install
+```
+
+`android dev` 开头会自动执行 `android build --profile dev --features <features>` + `android install`
+（热更新依赖 `debug_assertions`，`rgpui.toml` 默认 `profile=size` 也不影响，这里固定用 `dev`）。
+默认端口 `9898`、ABI 取配置主 ABI（默认 `arm64-v8a`）、API 取配置 `[android] platform_api`（可用 `--api` 覆盖）、轮询 250ms；
+`--no-spawn` 不自动 `am start`；`--app-id` 默认从 `android/app/build.gradle.kts` 读取 debug 包名（含 `.debug` 后缀）。
 
 ## 典型工作流
 

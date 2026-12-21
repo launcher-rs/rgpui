@@ -214,13 +214,15 @@ README 三处平台矩阵一致、`full` 必有 evidence 且文件存在、源�
 
 ```bash
 rgpui new my_app
-rgpui new my_app --package-prefix com.mycompany. --branch main
+rgpui new my_app --package-prefix com.mycompany.
+rgpui new my_app --version 1.9.0
 ```
 
 - `<name>` 只允许小写字母、数字、`_`、`-`；目标目录已存在则拒绝覆盖。
-- `--package-prefix` 覆盖 `applicationId` 前缀（默认 `com.example.`）；`--branch` 覆盖依赖的 rgpui git 分支
-  （默认值见 `config.rs`，当前为 `feat/1.9.0`）。
-- 生成 `Cargo.toml`、`src/lib.rs`（共享 UI + `android_main` 入口）、`src/main.rs`（桌面 / Web 入口）、
+- `--package-prefix` 覆盖 `applicationId` 前缀（默认 `com.example.`）；`--version` 覆盖 rgpui 发布版本号
+  （默认与当前 CLI 同版本，从 crates.io 拉取）。
+- 生成 `Cargo.toml`（依赖 crates.io 上的 rgpui 发布版本）、`src/lib.rs`（共享 UI + `android_main` 入口）、
+  `src/main.rs`（桌面 / Web 入口）、
   `index.html` + `trunk.toml`（Web/WASM 入口）、完整 `android/` 宿主（Gradle、Manifest、资源、
   `gradlew`、框架胶水 Java）以及 `rgpui.toml`（固化本次生效配置）。
   `[lib].name` 默认为 `<包名>_lib`，桌面 / Web 入口按该 crate 名引用，避免 trunk 同名 artifact 冲突。
@@ -247,10 +249,9 @@ macOS 为 `~/Library/Application Support`。
 
 ```toml
 [project]
-git = "https://github.com/launcher-rs/rgpui.git"   # 生成项目的 rgpui 依赖仓库
-branch = "feat/1.9.0"                              # 依赖分支 / tag / commit
-package_prefix = "com.example."                    # applicationId 前缀
-edition = "2024"                                   # 生成项目的 Rust edition
+version = "1.9.0"               # rgpui 依赖版本（crates.io 发布版，默认与当前 CLI 同版本）
+package_prefix = "com.example." # applicationId 前缀
+edition = "2024"                # 生成项目的 Rust edition
 
 [android]
 abis = ["arm64-v8a"]   # 目标 ABI，第一个为主 ABI（控制 cargo-ndk -t 与 gradle abiFilters）
@@ -267,6 +268,9 @@ strip = true           # 打包前 llvm-strip --strip-debug
 package = "rgpui-tooling"
 bin = "scene_tool_demo"
 ```
+
+> 旧版 `rgpui.toml` 里的 `[project].git` / `[project].branch` 已废弃（新项目统一依赖 crates.io 发布版本）：
+> 当前 CLI 解析时会忽略这两个字段，建议直接删除；如需固定版本写 `version = "1.9.0"`，不写则默认跟随当前 CLI 版本。
 
 ### 3.4 `scene` — 无头场景自检入口
 
@@ -371,7 +375,8 @@ rgpui android dev [选项]
 **包名**：模板 `app/build.gradle.kts` 的 debug buildType 已设 `applicationIdSuffix = ".debug"`，
 所以 debug 包名为 `<applicationId>.debug`、release 为 `<applicationId>`，两者可在同一设备共存，
 不会互相覆盖数据。`android install/run --release` 会读 release 包名（不带后缀），
-debug 读带后缀的包名；`android dev` 的 `--app-id` 要按对应 suffix 传。一般**无需改包名策略**。
+debug 读带后缀的包名；`android dev` 默认按 debug 包名启动，改过包名或用 `--no-spawn` 时可显式 `--app-id`。
+一般**无需改包名策略**。
 
 **桌面名称**：模板 manifest 用 `android:label="${appLabel}"`，gradle 的 `defaultConfig`
 设为应用本名、debug buildType 覆盖为 `Debug <名称>`。这样同一设备上两个包在桌面/启动器里
@@ -496,12 +501,26 @@ rgpui dev watch       [--src <目录>]... [--interval <ms>] [--once]
 ```bash
 rgpui android dev [--package P] [--app-id ID] [--abi arm64-v8a] [--api 26]
                   [--features hot-reload] [--port 9898] [--src <目录>]...
-                  [--interval 250] [--no-spawn]
+                  [--interval 250] [--no-spawn] [--no-install]
 ```
 
 流程与桌面 `dev serve` 一致，但补丁产物是 Android `.so`：构建带 `hot-reload` 的 app so → `adb push` 到
-`/data/local/tmp/rgpui/` → WebSocket 下发跳板表。前置：设备已装同版本 APK、`cargo-ndk` 可用、应用调用了
-`connect()`。改函数体/常量值即生效；结构改动需重装 APK。`--no-spawn` 不自动 `am start`。
+`/data/local/tmp/rgpui/` → WebSocket 下发跳板表。改函数体/常量/字符串字面量即生效；结构改动需重装 APK。
+
+前置：`cargo-ndk` 可用、设备已连接；应用已接入热更新（`[features] hot-reload = ["rgpui/hot-reload"]`、
+`android_main` 的锚点/重绘钩子/`connect()`，`rgpui new` 模板已内置）。
+
+**日常开发只需要一条命令**：`rgpui android dev` 开头会自动 `android build --profile dev --features <features>`
++ `android install` 装一遍 debug APK（保证设备里的 so 与本次基线同源），然后启动应用并盯源码；改完代码直接保存，
+或停掉后重跑 `rgpui android dev` 即可，不必再手动 build / install。只想秒起服务、复用设备上已装包时加 `--no-install`：
+
+```bash
+rgpui android dev                 # 自动构建安装 debug 包 → 启动应用 → 盯源码热更新
+rgpui android dev --no-install    # 跳过构建安装（应用与当前源码一致时用）
+```
+
+`--app-id` 默认从 `android/app/build.gradle.kts` 读取 debug 包名，读不到回退 `--package`/crate 名；
+`--no-spawn` 不自动 `am start`。
 
 ## 6. 好处与代价
 
@@ -527,8 +546,8 @@ rgpui android dev [--package P] [--app-id ID] [--abi arm64-v8a] [--api 26]
   Linux/Android 走 ELF；macOS 重绘钩子未完成；iOS 明确不支持。`dev` 的符号探测是启发式的，以 `serve`
   的「补丁已下发」为准。
 - **doctor 退出码恒为 0**：有失败项也返回成功，不能只靠 `$?` 判定 CI 是否通过（`doctor plugin --strict` 例外）。
-- **默认值可能滞后**：`new` 的默认分支/仓库地址来自 `config.rs` 常量（当前为 `feat/1.9.0`），
-  升级到新版本后建议在 `rgpui.toml` 或 `--branch` 里显式指定。
+- **默认发布版本跟随 CLI**：`new` 生成的工程默认依赖当前 CLI 同版本的 crates.io 发布版
+  （可用 `--version` 或 `rgpui.toml` 的 `[project].version` 覆盖）；升级 CLI 后生成新工程即可自动对齐。
 - **iOS 未闭环**：只有 `doctor`，`build`/`run` 直接报错。
 - **TUI 不会自动切换后端**：`rgpui tui run` 只注入环境变量并转发 `cargo run`；应用必须在代码里选择
   `tui_application()` / `tui_platform()` 或读取 `RGPUI_BACKEND`，否则仍按自身入口启动。
