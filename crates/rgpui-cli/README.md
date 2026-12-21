@@ -28,7 +28,7 @@ cargo install --path crates/rgpui-cli
 
 | 命令 | 作用 |
 |------|------|
-| `rgpui`（无参数，TTY） / `rgpui tui` | 进入 TUI 交互控制台：首页 + Android / 桌面热更新面板（`r` 立即热更新 / `R` 重启 / `q` 返回）+ 构建 Android APK 任务面板（后台 `android build`，`r` 重跑 / `t` 切换 Debug·Release）+ doctor 环境检查面板（后台检查、可滚动结果、`r` 重新检查）+ 配置屏（生效配置查看、`i` 生成默认 rgpui.toml）+ 新建项目向导（输入名称后台创建、回显日志），支持鼠标点击/滚轮 |
+| `rgpui`（无参数，TTY） / `rgpui tui` | 进入 TUI 交互控制台：首页 + Android / 桌面热更新面板（`r` 立即热更新 / `R` 重启 / `q` 返回）+ 构建 Android APK 任务面板（后台 `android build`，`r` 重跑 / `t` 切换 Debug·Release）+ 场景自检面板（编辑 `rgpui scene` 参数后 Enter 后台运行、`e` 改参数 / `r` 重跑 / `q` 返回，输出逐行回显）+ doctor 环境检查面板（后台检查、可滚动结果、`r` 重新检查）+ 配置屏（生效配置查看、`i` 生成默认 rgpui.toml）+ 新建项目向导（输入名称后台创建、回显日志），支持鼠标点击/滚轮 |
 | `rgpui doctor [PLATFORM]` | 检查全部或指定平台环境 |
 | `rgpui new <name>` | 生成新的 rgpui 项目骨架（Cargo.toml + src + android/ + rgpui.toml） |
 | `rgpui config show` / `config init` | 显示合并后的生效配置 / 在当前目录生成 `rgpui.toml` |

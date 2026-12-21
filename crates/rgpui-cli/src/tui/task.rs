@@ -195,7 +195,7 @@ mod tests {
 
     impl TaskScreen {
         /// 阻塞等后台线程发完 `Ended`（测试不靠 sleep 轮询）。
-        fn wait_until_done(&mut self) {
+        pub(crate) fn wait_until_done(&mut self) {
             while self.running() {
                 let event = self
                     .rx

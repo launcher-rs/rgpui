@@ -93,7 +93,7 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 只做两件事：把内核事件画出来，把按键/鼠标点击转成指令；业务逻辑都在后台线程的内核里。
 
 - **首页**：显示当前目录项目信息与快捷动作（`Android 热更新开发` / `桌面热更新开发（dev serve）` / `构建 Android APK` /
-  `环境检查（doctor）` / `配置（查看 / 初始化）` / `新建项目` / `退出控制台`）。
+  `场景自检（scene）` / `环境检查（doctor）` / `配置（查看 / 初始化）` / `新建项目` / `退出控制台`）。
   `↑↓` / `j k` / 滚轮选择，`Enter` 执行，鼠标左键点击，`q` / `Esc` 退出；终端太矮时动作列表随选中项滚动并提示上下剩余项数。
   非 rgpui 项目目录下进入开发/构建面板会提示先切到项目根目录。
 - **Android 热更新面板**：状态条（阶段 + 设备连接摘要）、可滚动日志区（`↑↓` / `PgUp PgDn` / `g G` / 滚轮）、
@@ -108,6 +108,12 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
   日志区实时回显构建步骤与子进程输出，状态条显示 `运行中 / 成功 / 失败`。`r` 重新构建（清空旧日志重跑），
   `t` 切换 Debug / Release 档位并重新开始构建（运行中不可切换，只提示），`q` / `Esc` 返回首页。
   返回后若构建仍在后台进行，首页底部提示「后台会话仍在运行」，完成前不能开启新的热更新 / 构建会话。
+- **场景自检（scene）面板**：顶部参数输入卡（默认 `--list`，对应 `rgpui scene` 之后的部分；
+  空格分隔、含空格用单/双引号包住、反斜杠原样保留）处于输入态时，键入字符 / `Backspace` 修改，
+  `Enter` 在后台线程跑与 `rgpui scene` 相同的内核（子进程 stdout/stderr 逐行进入日志区，`--help` 帮助也按行回显），
+  `Esc` 返回首页。运行或结束后 `e` 回到输入态改参数、`r` 用上次参数重跑（清空旧日志，运行中拒绝并提示）、
+  `q` / `Esc` 返回；日志区滚动同任务面板（`↑↓` / `j k` / `PgUp PgDn` / `g G` / 滚轮），
+  顶部状态条显示 `编辑参数 / 运行中 / 成功 / 失败`，子进程非零退出码以失败结束并显示在日志区。
 - **配置屏**：展示当前目录生效的配置项（与 `rgpui config show` 同源，含 `已加载` 来源与优先级说明），
   顶部状态条区分「已读取 rgpui.toml」与「使用默认配置」；`i`（或点击按钮）生成默认 `rgpui.toml`
   （已存在则拒绝覆盖并在底栏提示），`r` 重新读取，`q` / `Esc` 返回；`↑↓` / `j k` / `PgUp PgDn` / `g G` / 滚轮滚动。
@@ -123,7 +129,8 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 - **非终端行为**：无参数且 stdin/stdout 不是 TTY 时打印帮助；`rgpui tui` 显式调用且非终端时直接报错。
 - **自动化钩子**：`RGPUI_TUI_AUTO_QUIT_MS=<ms>` 定时退出；`RGPUI_TUI_ALLOW_NON_TTY=1` 允许非 TTY 下
   跑出帧（跳过 raw mode，输出重定向即可验收）；`RGPUI_TUI_AUTO_DEV=1` 启动即进入热更新面板；
-  `RGPUI_TUI_AUTO_BUILD=1` 启动即进入构建任务面板；`RGPUI_TUI_AUTO_DOCTOR=1` 启动即进入 doctor 检查面板；
+  `RGPUI_TUI_AUTO_BUILD=1` 启动即进入构建任务面板；`RGPUI_TUI_AUTO_SCENE[=<参数>]` 启动即进入场景自检面板
+  并按给定参数（空或 `1` 用默认 `--list`）立即运行；`RGPUI_TUI_AUTO_DOCTOR=1` 启动即进入 doctor 检查面板；
   `RGPUI_TUI_AUTO_CONFIG=1` 启动即进入配置屏；`RGPUI_TUI_AUTO_NEW=<name>` 启动即自动
   以 `<name>` 走新建项目流程（在空目录里跑可验收生成的项目骨架）。
 
@@ -343,6 +350,8 @@ CLI 自己消费的转发选项：
 其余参数原样交给场景工具，常见有 `--scene <name>`、`--snap <png>`、`--tree <json>`、
 `--script <json>`、`--trace <jsonl>`、`--width/--height`、`--at <seconds>`、`--list`。
 子进程的 stdin 被设为 null（避免无头/CI 卡在交互提示），**退出码原样透传**给调用方。
+控制台里的「场景自检（scene）」面板走同一执行内核：参数输入后后台运行，子进程输出按行进入日志区，
+失败以「场景工具退出码 N」显示在日志区（不终止控制台进程）。
 
 ## 4. 平台子命令
 
@@ -624,14 +633,14 @@ cargo uninstall rgpui-cli             # 卸载 rgpui 与 rgpui-linker
 | `src/cli.rs` | clap 命令树：顶层命令（含 `tui` 控制台与 `term` 终端后端）+ 按平台注册表动态生成的子命令 |
 | `src/platform.rs` | `Platform` trait、`BuildOpts`、`Check`、桌面通用 `cargo build/run` |
 | `src/platforms/{android,ios,windows,linux,macos,term}.rs` | 各平台 `doctor` 与特有子命令；`term.rs` 含终端探测与 `rgpui-tui` 示例入口 |
-| `src/tui/` | 交互控制台（`rgpui` / `rgpui tui`）：`console.rs` 首页（动作列表小终端滚动）/热更新面板/任务面板/doctor 面板/配置屏/新建向导布局与按键鼠标；`logbuf.rs` 共用日志缓冲；`task.rs` 一次性任务屏后台线程；`config_screen.rs` 配置屏读取与生成默认文件；`doctor.rs` 后台检查事件与行模型；`new_project.rs` 后台创建事件与输入状态；`theme.rs` 共用配色与行高 |
+| `src/tui/` | 交互控制台（`rgpui` / `rgpui tui`）：`console.rs` 首页（动作列表小终端滚动）/热更新面板/任务面板/场景自检面板/doctor 面板/配置屏/新建向导布局与按键鼠标；`logbuf.rs` 共用日志缓冲；`task.rs` 一次性任务屏后台线程；`scene.rs` 场景自检屏（参数编辑 + 拆分 + 复用任务屏）；`config_screen.rs` 配置屏读取与生成默认文件；`doctor.rs` 后台检查事件与行模型；`new_project.rs` 后台创建事件与输入状态；`widgets.rs` 共用标题栏/状态徽标/底栏/按钮组件；`theme.rs` 共用配色与行高 |
 | `src/output.rs` | 输出抽象：`Output` trait、行式 `PlainOutput`、事件通道 `ChannelOutput`、`DevEvent`/`Stage`、`run_command`、ANSI 清理 |
 | `src/platforms/mod.rs` | `registry()`：顺序即帮助顺序；新增平台 = 加模块 + 注册一行 |
 | `src/doctor.rs` / `src/render.rs` | Android 检查项与 doctor 输出渲染 |
 | `src/new.rs` / `src/android.rs` | 项目骨架、`android init`、`android sync`、胶水 Java 列表 |
 | `src/build.rs` / `src/install.rs` / `src/run.rs` | Android 构建三步、安装、启动与 logcat |
 | `src/dev/` | 热更新：`serve`、`watch`、`guard`、`fat`、`thin`、`jump`、`shim`、`stub`、`android_serve` |
-| `src/scene.rs` | `rgpui scene` 参数解析与转发 |
+| `src/scene.rs` | `rgpui scene` 参数解析与转发（行式 `run` / 控制台 `run_with` 共用执行内核） |
 | `src/config.rs` | 三层配置加载、合并与默认模板 |
 | `src/templates/android/` | Android 宿主模板（`gradlew`、wrapper jar、胶水 Java） |
 

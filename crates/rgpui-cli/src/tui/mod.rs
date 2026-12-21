@@ -9,6 +9,7 @@
 //! 对应内核的 [`crate::dev::DevCommand`]；任务面板在后台跑一次性命令（如构建
 //! Android APK）并展示日志；环境检查（doctor）把后台检查结果以可滚动列表展示
 //! （`r` 重新检查 / `q` 返回）；配置屏展示生效配置并可生成默认 `rgpui.toml`；
+//! 场景自检面板可编辑 `scene` 参数并在后台运行、日志逐行回显；
 //! 新建项目向导在后台生成工程骨架并把日志逐行展示。
 
 mod config_screen;
@@ -16,6 +17,7 @@ mod console;
 mod doctor;
 mod logbuf;
 mod new_project;
+mod scene;
 mod task;
 mod theme;
 mod widgets;

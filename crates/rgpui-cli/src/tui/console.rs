@@ -1,5 +1,6 @@
 //! 控制台界面：首页（项目总览 + 快捷动作）、Android / 桌面热更新面板、
-//! 一次性任务面板（如构建 Android APK）、doctor 检查面板、配置屏与新建项目向导。
+//! 一次性任务面板（如构建 Android APK）、场景自检面板（可编辑参数运行 `scene`）、
+//! doctor 检查面板、配置屏与新建项目向导。
 //!
 //! 界面只做两件事：把内核事件画出来、把按键/鼠标转成指令。构建、补丁与状态机
 //! 都在 [`crate::dev::android_serve::run_with`] / [`crate::dev::serve::run_with`] 里；
@@ -25,6 +26,7 @@ use super::config_screen::ConfigScreen;
 use super::doctor::{DoctorScreen, RowKind};
 use super::logbuf::{LineKind, LogBuffer, LogLine};
 use super::new_project::NewProjectScreen;
+use super::scene::{self as scene_screen, SceneScreen};
 use super::task::{TaskRecipe, TaskScreen, TaskState};
 use super::theme::{
     LINE_H, accent_fg, amber_fg, bg_base, border_color, bright_fg, green_fg, muted_fg, panel_bg,
@@ -56,9 +58,11 @@ const HOME_CONTENT_GAP: f32 = 8.0;
 const HOME_ACTION_H: f32 = 48.0;
 /// 首页快捷动作之间的间距（像素）。
 const HOME_ACTION_GAP: f32 = 8.0;
+/// 场景自检面板顶部参数输入卡高度（像素，含与日志区的间距；渲染与滚动行数共用）。
+const SCENE_INPUT_H: f32 = 68.0;
 
 /// 首页快捷动作（标题, 说明）。顺序即列表顺序，`home_activate` 按索引分派。
-const HOME_ACTIONS: [(&str, &str); 7] = [
+const HOME_ACTIONS: [(&str, &str); 8] = [
     (
         "Android 热更新开发",
         "构建并安装 debug APK → 启动应用 → 监看源码；面板里 r 立即热更新 / R 重启 / q 返回",
@@ -70,6 +74,10 @@ const HOME_ACTIONS: [(&str, &str); 7] = [
     (
         "构建 Android APK",
         "后台跑 rgpui android build（需项目根目录）；面板里 r 重新构建 / t 切换 Debug·Release / q 返回",
+    ),
+    (
+        "场景自检（scene）",
+        "输入参数（默认 --list 列出场景）后台跑 rgpui scene 自检；面板里 Enter 运行 / e 改参数 / r 重跑 / q 返回",
     ),
     (
         "环境检查（doctor）",
@@ -94,6 +102,8 @@ enum Screen {
     Dev(DevScreen),
     /// 一次性任务面板（如构建 Android APK）。
     Task(TaskScreen),
+    /// 场景自检面板（可编辑参数 + 后台运行 scene）。
+    Scene(SceneScreen),
     /// doctor 环境检查结果面板。
     Doctor(DoctorScreen),
     /// 配置屏：生效配置查看 / 生成默认 rgpui.toml。
@@ -123,6 +133,14 @@ pub fn run() -> Result<()> {
 fn view_rows(window: &Window) -> usize {
     let viewport_h = window.viewport_size().height.as_f32();
     ((((viewport_h - 96.0).max(0.0)) / LINE_H).floor().max(1.0)) as usize
+}
+
+/// 场景自检面板日志区能放下的行数：在 [`view_rows`] 基础上再扣掉顶部参数输入卡。
+fn scene_log_rows(window: &Window) -> usize {
+    let viewport_h = window.viewport_size().height.as_f32();
+    ((((viewport_h - 96.0 - SCENE_INPUT_H).max(0.0)) / LINE_H)
+        .floor()
+        .max(1.0)) as usize
 }
 
 /// 给定视口高度时首页快捷动作最多能完整显示几项（至少 1 项、至多全部）。
@@ -370,12 +388,22 @@ impl Console {
             build_release: false,
         };
         // 自动化验收钩子：`RGPUI_TUI_AUTO_DEV=1` / `RGPUI_TUI_AUTO_BUILD=1` /
-        // `RGPUI_TUI_AUTO_DOCTOR=1` / `RGPUI_TUI_AUTO_CONFIG=1` 启动即进入对应面板
-        // （配合 AUTO_QUIT / ALLOW_NON_TTY 在无交互环境里验证面板渲染）。
+        // `RGPUI_TUI_AUTO_SCENE[=<args>]` / `RGPUI_TUI_AUTO_DOCTOR=1` / `RGPUI_TUI_AUTO_CONFIG=1`
+        // 启动即进入对应面板（配合 AUTO_QUIT / ALLOW_NON_TTY 在无交互环境里验证面板渲染）。
         if std::env::var_os("RGPUI_TUI_AUTO_DEV").is_some() {
             console.try_start_dev(cx);
         } else if std::env::var_os("RGPUI_TUI_AUTO_BUILD").is_some() {
             console.try_start_build(cx);
+        } else if let Ok(args) = std::env::var("RGPUI_TUI_AUTO_SCENE") {
+            console.try_start_scene(cx);
+            if let Screen::Scene(screen) = &mut console.screen {
+                let args = args.trim();
+                // 值非空且不是 `1` 时当作要传给 scene 的参数；`1` / 空串沿用默认 `--list`。
+                if !args.is_empty() && args != "1" {
+                    screen.set_args(args);
+                }
+                screen.run();
+            }
         } else if std::env::var_os("RGPUI_TUI_AUTO_DOCTOR").is_some() {
             console.try_start_doctor(cx);
         } else if std::env::var_os("RGPUI_TUI_AUTO_CONFIG").is_some() {
@@ -396,6 +424,7 @@ impl Console {
         let changed = match &mut self.screen {
             Screen::Dev(dev) => dev.drain(),
             Screen::Task(task) => task.drain(),
+            Screen::Scene(scene) => scene.drain(),
             Screen::Doctor(doc) => doc.drain(),
             Screen::NewProject(form) => form.drain(),
             Screen::Config(_) | Screen::Home => false,
@@ -414,6 +443,8 @@ impl Console {
             self.dev_key(key, window, cx);
         } else if matches!(self.screen, Screen::Task(_)) {
             self.task_key(key, window, cx);
+        } else if matches!(self.screen, Screen::Scene(_)) {
+            self.scene_key(event, window, cx);
         } else if matches!(self.screen, Screen::Doctor(_)) {
             self.doctor_key(key, window, cx);
         } else if matches!(self.screen, Screen::Config(_)) {
@@ -456,6 +487,10 @@ impl Console {
                 task.scroll_by(log_delta);
                 cx.notify();
             }
+            Screen::Scene(scene) => {
+                scene.scroll_by(log_delta);
+                cx.notify();
+            }
             Screen::Doctor(doc) => {
                 doc.scroll_by(-log_delta, rows);
                 cx.notify();
@@ -492,10 +527,11 @@ impl Console {
             0 => self.try_start_dev(cx),
             1 => self.try_start_desktop(cx),
             2 => self.try_start_build(cx),
-            3 => self.try_start_doctor(cx),
-            4 => self.try_start_config(cx),
-            5 => self.try_start_new(cx),
-            6 => cx.quit(),
+            3 => self.try_start_scene(cx),
+            4 => self.try_start_doctor(cx),
+            5 => self.try_start_config(cx),
+            6 => self.try_start_new(cx),
+            7 => cx.quit(),
             _ => {}
         }
     }
@@ -597,6 +633,18 @@ impl Console {
         let task = TaskScreen::start(title, recipe, busy.clone());
         self.last_busy = Some(busy);
         self.screen = Screen::Task(task);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 进入场景自检面板：先停在参数输入态（默认 `--list`），Enter 才启动后台运行。
+    fn try_start_scene(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        let screen = SceneScreen::new();
+        self.last_busy = Some(screen.busy());
+        self.screen = Screen::Scene(screen);
         self.home_note = None;
         cx.notify();
     }
@@ -845,6 +893,119 @@ impl Console {
             self.home_note = None;
             cx.notify();
         }
+    }
+
+    /// 场景自检面板按键：输入态收字符 / Backspace / Enter 运行 / Esc 返回；
+    /// 运行或结束后 `e` 改参数、`r` 重跑、`q` / Esc 返回，滚动同任务面板。
+    fn scene_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let editing = match &self.screen {
+            Screen::Scene(scene) => scene.editing(),
+            _ => return,
+        };
+        if editing {
+            match key {
+                "escape" => self.scene_leave(cx),
+                "enter" => self.scene_run(cx),
+                "backspace" => {
+                    if let Screen::Scene(scene) = &mut self.screen {
+                        scene.backspace();
+                    }
+                    cx.notify();
+                }
+                "space" => {
+                    if let Screen::Scene(scene) = &mut self.screen {
+                        scene.push_char(' ');
+                    }
+                    cx.notify();
+                }
+                _ => {
+                    // 只收单个可打印字符：方向键等命名键（"left" 等）长度 > 1，直接忽略。
+                    let mut chars = key.chars();
+                    if let (Some(ch), None) = (chars.next(), chars.next())
+                        && !ch.is_control()
+                    {
+                        if let Screen::Scene(scene) = &mut self.screen {
+                            scene.push_char(ch);
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+        let rows = scene_log_rows(window);
+        match key {
+            "e" => self.scene_edit(cx),
+            "r" => self.scene_rerun(cx),
+            "q" | "escape" => self.scene_leave(cx),
+            "up" | "k" => self.scene_scroll(1, cx),
+            "down" | "j" => self.scene_scroll(-1, cx),
+            "pageup" => self.scene_scroll(rows.saturating_sub(1).max(1) as isize, cx),
+            "pagedown" => self.scene_scroll(-(rows.saturating_sub(1).max(1) as isize), cx),
+            "g" | "home" => self.scene_scroll_top(cx),
+            "G" | "end" => self.scene_scroll_bottom(cx),
+            _ => {}
+        }
+    }
+
+    /// 场景面板在输入态按 Enter：用当前参数启动后台运行。
+    fn scene_run(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Scene(scene) = &mut self.screen {
+            scene.run();
+        }
+        cx.notify();
+    }
+
+    /// 场景面板 `e`：回到参数输入态（运行中拒绝并在日志区提示）。
+    fn scene_edit(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Scene(scene) = &mut self.screen {
+            scene.edit();
+        }
+        cx.notify();
+    }
+
+    /// 场景面板 `r`：用上次参数重跑（运行中只提示，不打断当前任务）。
+    fn scene_rerun(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Scene(scene) = &mut self.screen
+            && !scene.rerun()
+        {
+            scene.notice(LogLevel::Warn, "场景工具运行中：完成后再重新运行（r）");
+        }
+        cx.notify();
+    }
+
+    /// 场景面板 `q` / Esc：返回首页（运行中返回则任务继续在后台收尾，busy 保持到结束）。
+    fn scene_leave(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.screen, Screen::Scene(_)) {
+            self.screen = Screen::Home;
+            self.home_note = None;
+            cx.notify();
+        }
+    }
+
+    /// 场景面板滚动若干行（正数向上翻旧日志）。
+    fn scene_scroll(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Screen::Scene(scene) = &mut self.screen {
+            scene.scroll_by(delta);
+        }
+        cx.notify();
+    }
+
+    /// 场景面板回到日志顶部。
+    fn scene_scroll_top(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Scene(scene) = &mut self.screen {
+            scene.scroll_to_top();
+        }
+        cx.notify();
+    }
+
+    /// 场景面板回到底部（跟随最新）。
+    fn scene_scroll_bottom(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Scene(scene) = &mut self.screen {
+            scene.scroll_to_bottom();
+        }
+        cx.notify();
     }
 
     /// doctor 面板按键：滚动、`r` 重跑、`q` 返回。
@@ -1407,6 +1568,185 @@ impl Console {
             .into_any_element()
     }
 
+    /// 场景自检面板视图：参数输入卡 + 可滚动日志区 + 底部按钮。
+    fn render_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let rows = scene_log_rows(window);
+        let (editing, args, state, back, log_rows) = {
+            let Screen::Scene(scene) = &self.screen else {
+                return div().size_full().into_any_element();
+            };
+            let log_rows: Vec<AnyElement> = match scene.task() {
+                Some(task) => {
+                    let (start, end) = task.logs().visible_range(rows);
+                    task.logs()
+                        .lines()
+                        .iter()
+                        .skip(start)
+                        .take(end.saturating_sub(start))
+                        .map(log_row)
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            (
+                scene.editing(),
+                scene.args().to_string(),
+                scene.task().map(|task| task.state().clone()),
+                scene.task().map(|task| task.logs().back()).unwrap_or(0),
+                log_rows,
+            )
+        };
+        let (status_text, status_color) = if editing {
+            ("编辑参数", accent_fg())
+        } else {
+            match state {
+                Some(TaskState::Running) => ("运行中…", accent_fg()),
+                Some(TaskState::Succeeded) => ("成功", green_fg()),
+                Some(TaskState::Failed(_)) => ("失败", red_fg()),
+                None => ("未运行", muted_fg()),
+            }
+        };
+        let input_border = if editing { accent_fg() } else { border_color() };
+        let input_fg = if editing { bright_fg() } else { text_fg() };
+        let args_display = args_display(editing, &args);
+        let empty_hint = if editing {
+            "按 Enter 运行场景工具（默认 --list 列出已注册场景）"
+        } else {
+            "等待场景工具输出……"
+        };
+        let hints = if editing {
+            "输入参数（空格分隔；含空格用引号）· Backspace 删除 · Enter 运行 · Esc 返回"
+        } else {
+            "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮"
+        };
+        let actions = if editing {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(widgets::button(
+                    "Esc",
+                    "返回",
+                    ButtonKind::Warn,
+                    cx.listener(|this, _, _, cx| this.scene_leave(cx)),
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(widgets::button(
+                    "e",
+                    "编辑参数",
+                    ButtonKind::Secondary,
+                    cx.listener(|this, _, _, cx| this.scene_edit(cx)),
+                ))
+                .child(widgets::button(
+                    "r",
+                    "重新运行",
+                    ButtonKind::Primary,
+                    cx.listener(|this, _, _, cx| this.scene_rerun(cx)),
+                ))
+                .child(widgets::button(
+                    "q",
+                    "返回",
+                    ButtonKind::Warn,
+                    cx.listener(|this, _, _, cx| this.scene_leave(cx)),
+                ))
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(widgets::header(
+                scene_screen::TITLE,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(back > 0, |el| {
+                        el.child(widgets::scroll_hint(format!("上翻 {back} 行 · G 回到底部")))
+                    })
+                    .child(widgets::status(status_color, status_text)),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .bg(surface_bg())
+                            .border_1()
+                            .border_color(border_color())
+                            .rounded(px(4.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div().h(px(14.0)).flex().items_center().child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg())
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(SharedString::from(
+                                            "参数（rgpui scene 之后的部分）",
+                                        )),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(28.0))
+                                    .bg(bg_base())
+                                    .border_1()
+                                    .border_color(input_border)
+                                    .rounded(px(3.0))
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .text_color(input_fg)
+                                            .whitespace_nowrap()
+                                            .child(SharedString::from(args_display)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .overflow_hidden()
+                            .px(px(2.0))
+                            .flex()
+                            .flex_col()
+                            .when(log_rows.is_empty(), |el| {
+                                el.child(widgets::empty_state(empty_hint))
+                            })
+                            .children(log_rows),
+                    ),
+            )
+            .child(widgets::footer(hints, muted_fg(), actions))
+            .into_any_element()
+    }
+
     /// 配置屏视图：生效配置列表 + 生成 / 重读 / 返回按钮。
     fn render_config(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let rows_per_page = view_rows(window);
@@ -1773,6 +2113,8 @@ impl Render for Console {
             self.render_dev(window, cx)
         } else if matches!(self.screen, Screen::Task(_)) {
             self.render_task(window, cx)
+        } else if matches!(self.screen, Screen::Scene(_)) {
+            self.render_scene(window, cx)
         } else if matches!(self.screen, Screen::Doctor(_)) {
             self.render_doctor(window, cx)
         } else if matches!(self.screen, Screen::Config(_)) {
@@ -1804,6 +2146,23 @@ fn stage_color(stage: Stage) -> Rgba {
 /// 把一条日志渲染成定高单行（超宽省略，不换行，保证滚动行数稳定）。
 fn log_row(line: &LogLine) -> AnyElement {
     styled_log_row(line.kind, &line.text)
+}
+
+/// 场景参数输入框显示文本：输入态过长时保留末尾并加省略号，保证光标可见；
+/// 非输入态原样显示（超宽由输入框裁剪）。
+fn args_display(editing: bool, args: &str) -> String {
+    const MAX_CHARS: usize = 48;
+    let count = args.chars().count();
+    let mut shown = if editing && count > MAX_CHARS {
+        let tail: String = args.chars().skip(count - (MAX_CHARS - 1)).collect();
+        format!("…{tail}")
+    } else {
+        args.to_string()
+    };
+    if editing {
+        shown.push('▏');
+    }
+    shown
 }
 
 /// 配置屏的一行：key 定宽 + 生效值自适应省略。
@@ -2063,5 +2422,18 @@ mod tests {
     fn wheel_up_scrolls_toward_older_lines() {
         assert_eq!(wheel_log_delta(3.0), WHEEL_STEP as isize);
         assert_eq!(wheel_log_delta(-3.0), -(WHEEL_STEP as isize));
+    }
+
+    /// 场景参数过长时输入态只保留末尾（带省略号与光标），非输入态原样返回。
+    #[test]
+    fn args_display_keeps_tail_and_cursor_while_editing() {
+        assert_eq!(super::args_display(true, "--list"), "--list▏");
+        assert_eq!(super::args_display(false, "--list"), "--list");
+        let long = format!("--scene hello {}", "x".repeat(60));
+        let shown = super::args_display(true, &long);
+        assert!(shown.starts_with('…'), "过长应加省略号：{shown}");
+        assert!(shown.ends_with("▏"), "输入态应带光标：{shown}");
+        assert_eq!(shown.chars().count(), 49, "省略号 + 47 字符 + 光标");
+        assert!(shown.contains("xxxx"), "应保留参数末尾");
     }
 }
