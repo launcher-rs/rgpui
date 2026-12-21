@@ -18,6 +18,7 @@ mod logbuf;
 mod new_project;
 mod task;
 mod theme;
+mod widgets;
 
 use std::io::IsTerminal as _;
 

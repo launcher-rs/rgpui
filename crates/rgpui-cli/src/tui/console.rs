@@ -27,9 +27,10 @@ use super::logbuf::{LineKind, LogBuffer, LogLine};
 use super::new_project::NewProjectScreen;
 use super::task::{TaskRecipe, TaskScreen, TaskState};
 use super::theme::{
-    LINE_H, accent_fg, amber_fg, bg_base, bright_fg, green_fg, header_bg, muted_fg, panel_bg,
-    red_fg, selected_bg, text_fg,
+    LINE_H, accent_fg, amber_fg, bg_base, border_color, bright_fg, green_fg, muted_fg, panel_bg,
+    red_fg, selected_bg, surface_bg, text_fg,
 };
+use super::widgets::{self, ButtonKind};
 use crate::config::Config;
 use crate::dev::{DevCommand, android_serve, serve};
 use crate::output::{ChannelOutput, DevEvent, LogLevel, Output, Stage};
@@ -976,16 +977,16 @@ impl Console {
                 let bg = if active { selected_bg() } else { panel_bg() };
                 let title_fg = if active { bright_fg() } else { text_fg() };
                 let desc_fg = if active { bright_fg() } else { muted_fg() };
-                let marker = if active { "▸ " } else { "  " };
                 div()
                     .w_full()
                     .h(px(HOME_ACTION_H))
                     .bg(bg)
-                    .px(px(12.0))
+                    .when(active, |el| el.border_1().border_color(accent_fg()))
+                    .rounded(px(4.0))
+                    .px(px(10.0))
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(2.0))
+                    .items_center()
+                    .gap(px(8.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -995,21 +996,43 @@ impl Console {
                     )
                     .child(
                         div()
+                            .w(px(10.0))
                             .text_base()
-                            .font_weight(if active {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(title_fg)
-                            .child(SharedString::from(format!("{marker}{title}"))),
+                            .text_color(if active { bright_fg() } else { accent_fg() })
+                            .child(SharedString::from(if active { "▸" } else { "•" })),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(desc_fg)
-                            .child(SharedString::from(*desc)),
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(if active {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(title_fg)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(SharedString::from(*title)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(desc_fg)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(SharedString::from(*desc)),
+                            ),
                     )
+                    .when(active, |el| el.child(widgets::keycap("Enter", bright_fg())))
                     .into_any_element()
             })
             .collect();
@@ -1028,41 +1051,35 @@ impl Console {
             .as_ref()
             .filter(|busy| busy.load(Ordering::SeqCst))
             .map(|_| "后台会话仍在运行…");
+        let footer_msg = note.or_else(|| busy_hint.map(str::to_string));
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(
+            .child(widgets::header(
+                "rgpui 控制台",
                 div()
-                    .h(px(HOME_HEADER_H))
-                    .w_full()
-                    .bg(header_bg())
-                    .px(px(12.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(bright_fg())
-                            .child(SharedString::from("rgpui 控制台")),
-                    )
+                    .gap(px(8.0))
+                    .child(widgets::status(
+                        accent_fg(),
+                        format!("v{}", env!("CARGO_PKG_VERSION")),
+                    ))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(bright_fg())
-                            .child(SharedString::from(format!(
-                                "v{} · 无参数即控制台，带参数走 CLI",
-                                env!("CARGO_PKG_VERSION")
-                            ))),
+                            .text_color(muted_fg())
+                            .whitespace_nowrap()
+                            .child(SharedString::from("无参数即控制台，带参数走 CLI")),
                     ),
-            )
+            ))
             .child(
                 div()
                     .flex_1()
                     .p(px(HOME_CONTENT_PAD))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(HOME_CONTENT_GAP))
@@ -1070,28 +1087,70 @@ impl Console {
                         div()
                             .w_full()
                             .h(px(HOME_CARD_H))
-                            .bg(panel_bg())
+                            .bg(surface_bg())
+                            .border_1()
+                            .border_color(border_color())
+                            .rounded(px(4.0))
                             .px(px(12.0))
                             .flex()
-                            .flex_col()
-                            .justify_center()
-                            .gap(px(4.0))
+                            .items_center()
+                            .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(text_fg())
-                                    .child(SharedString::from(format!(
-                                        "项目：{}",
-                                        self.project.dir_name
-                                    ))),
+                                    .w(px(3.0))
+                                    .h(px(34.0))
+                                    .rounded(px(1.5))
+                                    .bg(accent_fg()),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(muted_fg())
-                                    .child(SharedString::from(self.project.config_note.clone())),
-                            ),
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg())
+                                            .child(SharedString::from("当前项目")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(bright_fg())
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(SharedString::from(
+                                                self.project.dir_name.clone(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg())
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(SharedString::from(
+                                                self.project.config_note.clone(),
+                                            )),
+                                    ),
+                            )
+                            .child(widgets::status(
+                                if self.project.has_project {
+                                    green_fg()
+                                } else {
+                                    amber_fg()
+                                },
+                                if self.project.has_project {
+                                    "Cargo 项目"
+                                } else {
+                                    "非项目目录"
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -1106,14 +1165,7 @@ impl Console {
                                     .text_color(muted_fg())
                                     .child(SharedString::from("快捷动作")),
                             )
-                            .when(!more.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg())
-                                        .child(SharedString::from(more)),
-                                )
-                            }),
+                            .when(!more.is_empty(), |el| el.child(widgets::scroll_hint(more))),
                     )
                     .child(
                         div()
@@ -1128,30 +1180,35 @@ impl Console {
                 div()
                     .h(px(HOME_FOOTER_H))
                     .w_full()
+                    .flex_none()
                     .bg(panel_bg())
+                    .border_t_1()
+                    .border_color(border_color())
                     .px(px(12.0))
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(2.0))
-                    .when(note.is_some() || busy_hint.is_some(), |el| {
-                        let msg = note
-                            .clone()
-                            .or_else(|| busy_hint.map(str::to_string))
-                            .unwrap_or_default();
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(amber_fg())
-                                .child(SharedString::from(msg)),
-                        )
-                    })
+                    .gap(px(3.0))
+                    .child(div().h(px(14.0)).flex().items_center().when(
+                        footer_msg.is_some(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(amber_fg())
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(SharedString::from(footer_msg.unwrap_or_default())),
+                            )
+                        },
+                    ))
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted_fg())
                             .child(SharedString::from(
-                                "↑↓ / j k 选择 · Enter 执行 · 滚轮/鼠标点击 · q 退出",
+                                "↑↓ / j k 选择 · Enter 执行 · 鼠标点击 · q 退出",
                             )),
                     ),
             )
@@ -1180,45 +1237,39 @@ impl Console {
         let title = dev.title.clone();
 
         let stage_text = stage.label();
+        let (log_hints, hints_color) = if ended {
+            ("会话已结束 · 按 q 返回首页", amber_fg())
+        } else {
+            (
+                "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮",
+                muted_fg(),
+            )
+        };
+        let conn_color = if connected.is_some() {
+            green_fg()
+        } else {
+            muted_fg()
+        };
+        let conn_text = match &connected {
+            Some(summary) => summary.clone(),
+            None => "未连接".to_string(),
+        };
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(
+            .child(widgets::header(
+                title,
                 div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(header_bg())
-                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(bright_fg())
-                            .child(SharedString::from(title)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .when(back > 0, |el| {
-                                el.child(div().text_xs().text_color(amber_fg()).child(
-                                    SharedString::from(format!("上翻 {back} 行（G 回到底部）")),
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(stage_color(stage))
-                                    .child(SharedString::from(format!("● {}", stage_text))),
-                            ),
-                    ),
-            )
+                    .gap(px(8.0))
+                    .when(back > 0, |el| {
+                        el.child(widgets::scroll_hint(format!("上翻 {back} 行 · G 回到底部")))
+                    })
+                    .child(widgets::status(stage_color(stage), stage_text)),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1229,114 +1280,37 @@ impl Console {
                     .flex()
                     .flex_col()
                     .when(log_rows.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_sm()
-                                .text_color(muted_fg())
-                                .child(SharedString::from("等待内核事件……")),
-                        )
+                        el.child(widgets::empty_state("等待内核事件……"))
                     })
                     .children(log_rows),
             )
-            .child(
+            .child(widgets::footer(
+                log_hints,
+                hints_color,
                 div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(panel_bg())
-                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if connected.is_some() {
-                                        green_fg()
-                                    } else {
-                                        muted_fg()
-                                    })
-                                    .child(SharedString::from(match &connected {
-                                        Some(summary) => format!("● {summary}"),
-                                        None => "○ 未连接".to_string(),
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if ended { amber_fg() } else { muted_fg() })
-                                    .child(SharedString::from(if ended {
-                                        "会话已结束 · 按 q 返回首页"
-                                    } else {
-                                        "↑↓ 滚日志 · g/G 首尾 · r 热更新 · R 重启 · q 返回"
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(selected_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.dev_reload(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(bright_fg())
-                                            .child(SharedString::from("r 热更新")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(panel_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.dev_restart(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(text_fg())
-                                            .child(SharedString::from("R 重启")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(panel_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.dev_leave(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(amber_fg())
-                                            .child(SharedString::from("q 返回")),
-                                    ),
-                            ),
-                    ),
-            )
+                    .gap(px(6.0))
+                    .child(widgets::status(conn_color, conn_text))
+                    .child(widgets::button(
+                        "r",
+                        "热更新",
+                        ButtonKind::Primary,
+                        cx.listener(|this, _, _, cx| this.dev_reload(cx)),
+                    ))
+                    .child(widgets::button(
+                        "R",
+                        "重启",
+                        ButtonKind::Secondary,
+                        cx.listener(|this, _, _, cx| this.dev_restart(cx)),
+                    ))
+                    .child(widgets::button(
+                        "q",
+                        "返回",
+                        ButtonKind::Warn,
+                        cx.listener(|this, _, _, cx| this.dev_leave(cx)),
+                    )),
+            ))
             .into_any_element()
     }
 
@@ -1364,55 +1338,32 @@ impl Console {
             )
         };
         let (status_text, status_color) = match state {
-            TaskState::Running => ("● 运行中…".to_string(), accent_fg()),
-            TaskState::Succeeded => ("● 成功".to_string(), green_fg()),
-            TaskState::Failed(_) => ("● 失败".to_string(), red_fg()),
+            TaskState::Running => ("运行中…", accent_fg()),
+            TaskState::Succeeded => ("成功", green_fg()),
+            TaskState::Failed(_) => ("失败", red_fg()),
         };
         // 按钮文案写“按下去会切到的档位”，与标题里的当前档位区分开。
         let toggle_label = if self.build_release {
-            "t 切到 Debug"
+            "切到 Debug"
         } else {
-            "t 切到 Release"
+            "切到 Release"
         };
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(
+            .child(widgets::header(
+                title,
                 div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(header_bg())
-                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(bright_fg())
-                            .child(SharedString::from(title)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .when(back > 0, |el| {
-                                el.child(div().text_xs().text_color(amber_fg()).child(
-                                    SharedString::from(format!("上翻 {back} 行（G 回到底部）")),
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(status_color)
-                                    .child(SharedString::from(status_text)),
-                            ),
-                    ),
-            )
+                    .gap(px(8.0))
+                    .when(back > 0, |el| {
+                        el.child(widgets::scroll_hint(format!("上翻 {back} 行 · G 回到底部")))
+                    })
+                    .child(widgets::status(status_color, status_text)),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1423,93 +1374,36 @@ impl Console {
                     .flex()
                     .flex_col()
                     .when(log_rows.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_sm()
-                                .text_color(muted_fg())
-                                .child(SharedString::from("等待任务输出……")),
-                        )
+                        el.child(widgets::empty_state("等待任务输出……"))
                     })
                     .children(log_rows),
             )
-            .child(
+            .child(widgets::footer(
+                "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮",
+                muted_fg(),
                 div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(panel_bg())
-                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg())
-                            .child(SharedString::from(
-                                "↑↓ 滚日志 · g/G 首尾 · r 重新构建 · t 切换 Debug/Release · q 返回",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(selected_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.task_rerun(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(bright_fg())
-                                            .child(SharedString::from("r 重新构建")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(panel_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.task_toggle_profile(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(text_fg())
-                                            .child(SharedString::from(toggle_label)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(panel_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.task_leave(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(amber_fg())
-                                            .child(SharedString::from("q 返回")),
-                                    ),
-                            ),
-                    ),
-            )
+                    .gap(px(6.0))
+                    .child(widgets::button(
+                        "r",
+                        "重新构建",
+                        ButtonKind::Primary,
+                        cx.listener(|this, _, _, cx| this.task_rerun(cx)),
+                    ))
+                    .child(widgets::button(
+                        "t",
+                        toggle_label,
+                        ButtonKind::Secondary,
+                        cx.listener(|this, _, _, cx| this.task_toggle_profile(cx)),
+                    ))
+                    .child(widgets::button(
+                        "q",
+                        "返回",
+                        ButtonKind::Warn,
+                        cx.listener(|this, _, _, cx| this.task_leave(cx)),
+                    )),
+            ))
             .into_any_element()
     }
 
@@ -1535,55 +1429,31 @@ impl Console {
         let hidden_below = total.saturating_sub(top + rows_per_page);
         let row_els: Vec<AnyElement> = slice.into_iter().map(config_row).collect();
         let (status_text, status_color) = if has_file {
-            ("● 已读取 rgpui.toml".to_string(), green_fg())
+            ("已读取 rgpui.toml", green_fg())
         } else {
-            ("● 使用默认配置（无 rgpui.toml）".to_string(), amber_fg())
+            ("使用默认配置（无 rgpui.toml）", amber_fg())
         };
         let has_notice = notice.is_some();
-        let footer_text = notice.unwrap_or_else(|| {
-            "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮 · i 生成默认 · q 返回".to_string()
-        });
+        let footer_text = notice
+            .unwrap_or_else(|| "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮".to_string());
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(
+            .child(widgets::header(
+                "配置 · rgpui.toml",
                 div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(header_bg())
-                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(bright_fg())
-                            .child(SharedString::from("配置 · rgpui.toml")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .when(hidden_below > 0, |el| {
-                                el.child(div().text_xs().text_color(amber_fg()).child(
-                                    SharedString::from(format!(
-                                        "下方还有 {hidden_below} 行（G 到底）"
-                                    )),
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(status_color)
-                                    .child(SharedString::from(status_text)),
-                            ),
-                    ),
-            )
+                    .gap(px(8.0))
+                    .when(hidden_below > 0, |el| {
+                        el.child(widgets::scroll_hint(format!(
+                            "下方还有 {hidden_below} 行 · G 到底"
+                        )))
+                    })
+                    .child(widgets::status(status_color, status_text)),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1594,91 +1464,36 @@ impl Console {
                     .flex()
                     .flex_col()
                     .when(row_els.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_sm()
-                                .text_color(muted_fg())
-                                .child(SharedString::from("没有可显示的配置项")),
-                        )
+                        el.child(widgets::empty_state("没有可显示的配置项"))
                     })
                     .children(row_els),
             )
-            .child(
+            .child(widgets::footer(
+                footer_text,
+                if has_notice { amber_fg() } else { muted_fg() },
                 div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(panel_bg())
-                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if has_notice { amber_fg() } else { muted_fg() })
-                            .child(SharedString::from(footer_text)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(selected_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.config_init(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(bright_fg())
-                                            .child(SharedString::from("i 生成默认 rgpui.toml")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(panel_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.config_reload(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(text_fg())
-                                            .child(SharedString::from("r 重新读取")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(panel_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.config_leave(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(amber_fg())
-                                            .child(SharedString::from("q 返回")),
-                                    ),
-                            ),
-                    ),
-            )
+                    .gap(px(6.0))
+                    .child(widgets::button(
+                        "i",
+                        "生成默认 rgpui.toml",
+                        ButtonKind::Primary,
+                        cx.listener(|this, _, _, cx| this.config_init(cx)),
+                    ))
+                    .child(widgets::button(
+                        "r",
+                        "重新读取",
+                        ButtonKind::Secondary,
+                        cx.listener(|this, _, _, cx| this.config_reload(cx)),
+                    ))
+                    .child(widgets::button(
+                        "q",
+                        "返回",
+                        ButtonKind::Warn,
+                        cx.listener(|this, _, _, cx| this.config_leave(cx)),
+                    )),
+            ))
             .into_any_element()
     }
 
@@ -1712,13 +1527,13 @@ impl Console {
         };
         let (total_checks, failed) = summary;
         let (status_text, status_color) = if running {
-            ("● 检查中…".to_string(), accent_fg())
+            ("检查中…".to_string(), accent_fg())
         } else if aborted {
-            ("● 检查中断".to_string(), amber_fg())
+            ("检查中断".to_string(), amber_fg())
         } else if failed == 0 {
-            (format!("● 全部通过（{total_checks} 项）"), green_fg())
+            (format!("全部通过（{total_checks} 项）"), green_fg())
         } else {
-            (format!("● {failed}/{total_checks} 项未通过"), red_fg())
+            (format!("{failed}/{total_checks} 项未通过"), red_fg())
         };
         let hidden_below = total.saturating_sub(top + rows_per_page);
         let row_els: Vec<AnyElement> = slice.into_iter().map(doctor_row).collect();
@@ -1727,42 +1542,19 @@ impl Console {
             .size_full()
             .flex()
             .flex_col()
-            .child(
+            .child(widgets::header(
+                "环境检查 · doctor",
                 div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(header_bg())
-                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(bright_fg())
-                            .child(SharedString::from("环境检查 · doctor")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .when(hidden_below > 0, |el| {
-                                el.child(div().text_xs().text_color(amber_fg()).child(
-                                    SharedString::from(format!(
-                                        "下方还有 {hidden_below} 行（G 到底）"
-                                    )),
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(status_color)
-                                    .child(SharedString::from(status_text)),
-                            ),
-                    ),
-            )
+                    .gap(px(8.0))
+                    .when(hidden_below > 0, |el| {
+                        el.child(widgets::scroll_hint(format!(
+                            "下方还有 {hidden_below} 行 · G 到底"
+                        )))
+                    })
+                    .child(widgets::status(status_color, status_text)),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1772,68 +1564,31 @@ impl Console {
                     .py(px(4.0))
                     .flex()
                     .flex_col()
+                    .when(row_els.is_empty(), |el| {
+                        el.child(widgets::empty_state("等待检查结果……"))
+                    })
                     .children(row_els),
             )
-            .child(
+            .child(widgets::footer(
+                "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮",
+                muted_fg(),
                 div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(panel_bg())
-                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg())
-                            .child(SharedString::from(
-                                "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(selected_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.try_start_doctor(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(bright_fg())
-                                            .child(SharedString::from("r 重新检查")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .bg(panel_bg())
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.doctor_leave(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(amber_fg())
-                                            .child(SharedString::from("q 返回")),
-                                    ),
-                            ),
-                    ),
-            )
+                    .gap(px(6.0))
+                    .child(widgets::button(
+                        "r",
+                        "重新检查",
+                        ButtonKind::Primary,
+                        cx.listener(|this, _, _, cx| this.try_start_doctor(cx)),
+                    ))
+                    .child(widgets::button(
+                        "q",
+                        "返回",
+                        ButtonKind::Warn,
+                        cx.listener(|this, _, _, cx| this.doctor_leave(cx)),
+                    )),
+            ))
             .into_any_element()
     }
 
@@ -1869,13 +1624,13 @@ impl Console {
             .map(|(level, text)| styled_log_row(LineKind::Level(level), &text))
             .collect();
         let (status_text, status_color) = if editing {
-            ("● 输入项目名".to_string(), accent_fg())
+            ("输入项目名", accent_fg())
         } else if running {
-            ("● 创建中…".to_string(), accent_fg())
+            ("创建中…", accent_fg())
         } else if succeeded {
-            ("● 已创建".to_string(), green_fg())
+            ("已创建", green_fg())
         } else {
-            ("● 创建失败".to_string(), red_fg())
+            ("创建失败", red_fg())
         };
         let input_display = if editing {
             format!("{input}▏")
@@ -1889,34 +1644,33 @@ impl Console {
         } else {
             "Enter / q / Esc 返回首页"
         };
+        let input_border = if editing { accent_fg() } else { border_color() };
+        let action = if running {
+            div().into_any_element()
+        } else if editing {
+            widgets::button(
+                "Esc",
+                "取消",
+                ButtonKind::Warn,
+                cx.listener(|this, _, _, cx| this.new_leave(cx)),
+            )
+        } else {
+            widgets::button(
+                "q",
+                "返回",
+                ButtonKind::Warn,
+                cx.listener(|this, _, _, cx| this.new_leave(cx)),
+            )
+        };
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(header_bg())
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(bright_fg())
-                            .child(SharedString::from("新建项目 · rgpui new")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(status_color)
-                            .child(SharedString::from(status_text)),
-                    ),
-            )
+            .child(widgets::header(
+                "新建项目 · rgpui new",
+                widgets::status(status_color, status_text),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1930,8 +1684,11 @@ impl Console {
                     .child(
                         div()
                             .w_full()
-                            .bg(panel_bg())
-                            .px(px(12.0))
+                            .bg(surface_bg())
+                            .border_1()
+                            .border_color(border_color())
+                            .rounded(px(4.0))
+                            .px(px(10.0))
                             .py(px(8.0))
                             .flex()
                             .flex_col()
@@ -1947,9 +1704,12 @@ impl Console {
                             .child(
                                 div()
                                     .w_full()
+                                    .h(px(28.0))
                                     .bg(bg_base())
+                                    .border_1()
+                                    .border_color(input_border)
+                                    .rounded(px(3.0))
                                     .px(px(8.0))
-                                    .py(px(4.0))
                                     .flex()
                                     .items_center()
                                     .child(
@@ -1984,54 +1744,23 @@ impl Console {
                     .when(succeeded, |el| {
                         el.child(
                             div()
-                                .text_xs()
-                                .text_color(green_fg())
-                                .child(SharedString::from(format!(
-                                    "下一步：cd {} 后运行 rgpui（控制台）或 rgpui android dev",
-                                    created.clone().unwrap_or_default()
-                                ))),
+                                .w_full()
+                                .bg(surface_bg())
+                                .border_1()
+                                .border_color(border_color())
+                                .rounded(px(4.0))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .child(div().text_xs().text_color(green_fg()).child(
+                                    SharedString::from(format!(
+                                        "下一步：cd {} 后运行 rgpui（控制台）或 rgpui android dev",
+                                        created.clone().unwrap_or_default()
+                                    )),
+                                )),
                         )
                     }),
             )
-            .child(
-                div()
-                    .h(px(30.0))
-                    .w_full()
-                    .bg(panel_bg())
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg())
-                            .child(SharedString::from(hint)),
-                    )
-                    .when(editing || !running, |el| {
-                        let label = if editing { "Esc 取消" } else { "q 返回" };
-                        let fg = if editing { amber_fg() } else { bright_fg() };
-                        let bg = if editing { panel_bg() } else { selected_bg() };
-                        el.child(
-                            div()
-                                .h(px(24.0))
-                                .px(px(8.0))
-                                .bg(bg)
-                                .flex()
-                                .items_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.new_leave(cx)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(fg)
-                                        .child(SharedString::from(label)),
-                                ),
-                        )
-                    }),
-            )
+            .child(widgets::footer(hint, muted_fg(), action))
             .into_any_element()
     }
 }
@@ -2085,7 +1814,7 @@ fn config_row((key, value): (String, String)) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(10.0))
-        .px(px(2.0))
+        .px(px(4.0))
         .child(
             div()
                 .w(px(210.0))
@@ -2158,7 +1887,10 @@ fn doctor_row((kind, text): (RowKind, String)) -> AnyElement {
         .h(px(LINE_H))
         .flex()
         .items_center()
-        .px(px(2.0))
+        .when(kind == RowKind::Section, |el| {
+            el.bg(surface_bg()).px(px(6.0)).rounded(px(2.0))
+        })
+        .when(kind != RowKind::Section, |el| el.px(px(4.0)))
         .child(
             div()
                 .flex_1()
