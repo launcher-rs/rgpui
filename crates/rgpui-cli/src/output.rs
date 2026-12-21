@@ -35,7 +35,7 @@ pub enum Stage {
     InstallingApk,
     /// 启动 devserver、推送地址文件。
     StartingServer,
-    /// 构建基线 so。
+    /// 构建初始基线（Android: 基线 so；桌面: 基线 exe）。
     BuildingBaseline,
     /// 启动应用。
     StartingApp,
@@ -43,11 +43,11 @@ pub enum Stage {
     WaitingApp,
     /// 监视源码，等待保存。
     Watching,
-    /// 检测到结构改动：需要重装 APK，热补丁无法生效。
+    /// 检测到结构改动：热补丁无法生效，需要重建/重装并重启。
     NeedsRestart,
-    /// 重编译补丁 so。
+    /// 重编译补丁。
     Rebuilding,
-    /// 下发补丁到设备。
+    /// 下发补丁到应用（设备或本机进程）。
     Patching,
     /// 重启应用。
     Restarting,
@@ -65,12 +65,12 @@ impl Stage {
             Stage::BuildingApk => "构建 debug APK",
             Stage::InstallingApk => "安装 APK",
             Stage::StartingServer => "启动 devserver",
-            Stage::BuildingBaseline => "构建基线 so",
+            Stage::BuildingBaseline => "构建基线",
             Stage::StartingApp => "启动应用",
             Stage::WaitingApp => "等待应用连接",
             Stage::Watching => "监视源码 · 保存即热更新",
-            Stage::NeedsRestart => "结构改动：需重装 APK",
-            Stage::Rebuilding => "重编译补丁 so",
+            Stage::NeedsRestart => "结构改动：需重建重启",
+            Stage::Rebuilding => "重编译补丁",
             Stage::Patching => "下发补丁",
             Stage::Restarting => "重启应用",
             Stage::Stopped => "已停止",
@@ -234,12 +234,35 @@ pub fn strip_ansi(input: &str) -> String {
 /// 行式输出直接继承终端（保留 cargo/gradle 的进度与颜色）；TUI 模式下把
 /// stdout/stderr 按行转发给日志区，避免子进程输出冲毁整屏。
 pub fn run_command(cmd: &mut Command, out: &Arc<dyn Output>) -> std::io::Result<ExitStatus> {
+    run_command_io(cmd, out, true, true)
+}
+
+/// 按需捕获子进程的 stdout / stderr。
+///
+/// 行式模式：stdio 由调用方按旧行为配置好，这里直接等进程结束。
+/// TUI 模式：`true` 的那一路接管道逐行转发给日志区；`false` 的那一路接
+/// `Stdio::null()`——绝不能继承终端，否则 cargo/链接器输出会冲毁整屏界面。
+pub fn run_command_io(
+    cmd: &mut Command,
+    out: &Arc<dyn Output>,
+    capture_stdout: bool,
+    capture_stderr: bool,
+) -> std::io::Result<ExitStatus> {
     if !out.capture_child() {
+        // 行式模式：stdio 由调用方按旧行为配置好，这里不干预。
         return cmd.status();
     }
     cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    if capture_stdout {
+        cmd.stdout(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::null());
+    }
+    if capture_stderr {
+        cmd.stderr(Stdio::piped());
+    } else {
+        cmd.stderr(Stdio::null());
+    }
     let mut child = cmd.spawn()?;
     let stdout = child
         .stdout

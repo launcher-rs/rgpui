@@ -22,55 +22,109 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::dev::DevCommand;
 use crate::dev::devserver::{ClientInfo, Server};
 use crate::dev::fat::last_executable;
 use crate::dev::fingerprint::{Report, analyze, diff};
 use crate::dev::jump;
-use crate::dev::serve::{self, Options};
+use crate::dev::serve::{self, Options, WaitOutcome};
 use crate::dev::symbols::{self, SymbolTable};
 use crate::dev::watch::{self, Watcher};
+use crate::output::{LogLevel, Output, Stage};
 
-/// 整条 Linux 链路的入口。命令形状与 Windows 一致（`rgpui dev serve …`）。
+/// 日志来源前缀（行式输出显示为 `[linux-dev] ...`）。
+const SOURCE: &str = "linux-dev";
+
+/// 行式入口（Linux 桌面 `rgpui dev serve`）：事件直接打印，不响应交互指令。
 pub fn run(opts: Options) -> Result<()> {
+    run_with(opts, &crate::output::plain(), || None)
+}
+
+/// 内核入口：事件写 `out`，等待与监视循环轮询 `control`（`r`/`R`/`q` 语义同 Windows）。
+pub fn run_with(
+    opts: Options,
+    out: &Arc<dyn Output>,
+    mut control: impl FnMut() -> Option<DevCommand>,
+) -> Result<()> {
     let root = std::env::current_dir().context("读不到当前目录")?;
     let state = root.join(".rgpui").join("linux");
     std::fs::create_dir_all(&state).with_context(|| format!("建不了 {}", state.display()))?;
 
-    serve::preflight(&opts, &root);
+    out.stage(Stage::Preflight);
+    serve::preflight(&opts, &root, out);
 
     // 先起服务再起应用：connect() 只探测一次，服务没起来就直接放弃。
+    out.stage(Stage::StartingServer);
     let bind: SocketAddr = SocketAddr::from(([127, 0, 0, 1], opts.port));
     let server = Server::start(bind)?;
-    println!("[linux-dev] devserver 监听 ws://{}/_dioxus", server.addr());
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        &format!("devserver 监听 ws://{}/_dioxus", server.addr()),
+    );
 
-    let baseline = build_baseline(&opts, &state, false)?;
+    out.stage(Stage::BuildingBaseline);
+    let baseline = build_baseline(&opts, &state, false, out)?;
     let old = symbols::load_elf(&baseline)?;
     jump::main_elf_address(&baseline)
         .with_context(|| format!("基线 {} 不能当热更新基线", baseline.display()))?;
-    println!(
-        "[linux-dev] 基线：{} · {} 个符号",
-        baseline.display(),
-        old.symbols.len()
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        &format!(
+            "基线：{} · {} 个符号",
+            baseline.display(),
+            old.symbols.len()
+        ),
     );
 
     let mut app = if opts.no_spawn {
         None
     } else {
+        out.stage(Stage::StartingApp);
         Some(serve::spawn_app(&baseline, &server, &root)?)
     };
 
-    println!("[linux-dev] 等应用连接（桌面入口需调 hot_reload::connect()）……");
-    let client = serve::wait_for_client(&server, &mut app, Duration::from_secs(120), None);
+    out.stage(Stage::WaitingApp);
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        "等应用连接（桌面入口需调 hot_reload::connect()）……",
+    );
+    let client = match serve::wait_for_client_until(
+        &server,
+        &mut app,
+        Duration::from_secs(120),
+        None,
+        &mut control,
+    ) {
+        WaitOutcome::Quit => {
+            serve::stop_app(&mut app);
+            out.stage(Stage::Stopped);
+            return Ok(());
+        }
+        WaitOutcome::Client(client) => client,
+    };
     match &client {
-        Some(client) => println!("[linux-dev] 已接上：{}", client.summary()),
-        None => eprintln!(
-            "[linux-dev] 120 秒没等到应用。检查 main.rs 是否调了 connect()、\
-             RGPUI_DEVSERVER_ADDR 是否被覆盖、基线 exe 是否导出 main。"
+        Some(client) => {
+            out.connected(&client.summary());
+            out.log(
+                SOURCE,
+                LogLevel::Ok,
+                &format!("已接上：{}", client.summary()),
+            );
+        }
+        None => out.log(
+            SOURCE,
+            LogLevel::Warn,
+            "120 秒没等到应用。检查 main.rs 是否调了 connect()、\
+             RGPUI_DEVSERVER_ADDR 是否被覆盖、基线 exe 是否导出 main。",
         ),
     }
 
@@ -81,32 +135,87 @@ pub fn run(opts: Options) -> Result<()> {
     };
     let mut watcher = Watcher::new(dirs.clone())?;
     let mut fingerprints = serve::fingerprint_baseline(&dirs);
-    println!(
-        "[linux-dev] 盯 {} 个目录（{} 个源码文件）：{}",
-        dirs.len(),
-        fingerprints.len(),
-        dirs.iter()
-            .map(|dir| dir.display().to_string())
-            .collect::<Vec<_>>()
-            .join("、")
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        &format!(
+            "盯 {} 个目录（{} 个源码文件）：{}",
+            dirs.len(),
+            fingerprints.len(),
+            dirs.iter()
+                .map(|dir| dir.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、")
+        ),
     );
-    println!("[linux-dev] 保存源码即打补丁。Ctrl+C 退出（应用进程需手动关）。");
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        "保存源码即打补丁（r 立即补丁 / R 重启应用 / q 退出）。",
+    );
+    out.stage(Stage::Watching);
 
     loop {
-        std::thread::sleep(opts.interval);
+        // 间隔内每 25ms 看一眼指令：r/R/q 必须即时响应，不能等满整个轮询间隔。
+        let deadline = Instant::now() + opts.interval;
+        let mut pending = None;
+        while Instant::now() < deadline {
+            if let Some(command) = control() {
+                pending = Some(command);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
 
         if let Some(child) = app.as_mut()
             && let Some(status) = child.try_wait().context("查询应用进程状态失败")?
         {
-            eprintln!("[linux-dev] 应用已退出（{status}），停止监听");
+            out.log(
+                SOURCE,
+                LogLevel::Warn,
+                &format!("应用已退出（{status}），停止监听"),
+            );
             return Ok(());
+        }
+
+        match pending {
+            Some(DevCommand::Quit) => {
+                serve::stop_app(&mut app);
+                out.stage(Stage::Stopped);
+                return Ok(());
+            }
+            Some(DevCommand::Reload) => {
+                manual_reload(&opts, &state, &server, &old, out);
+                out.stage(Stage::Watching);
+                continue;
+            }
+            Some(DevCommand::Restart) => {
+                match restart_app(&opts, &state, &server, &root, &mut app, out, &mut control) {
+                    Ok(true) => {
+                        // 重启后运行的是已重新构建的基线代码，指纹要回到基线才能把此前的改动重新算进去。
+                        fingerprints = serve::fingerprint_baseline(&dirs);
+                        out.stage(Stage::Watching);
+                    }
+                    Ok(false) => {
+                        out.stage(Stage::Stopped);
+                        return Ok(());
+                    }
+                    Err(error) => out.log(
+                        SOURCE,
+                        LogLevel::Error,
+                        &format!("重启失败：{error:#}（下次保存会重试）"),
+                    ),
+                }
+                continue;
+            }
+            None => {}
         }
 
         let changed = watcher.tick();
         if changed.is_empty() {
             continue;
         }
-        // 编辑器一次保存常产生一串 mtime，等安静下来再动手。
+        // 去抖：编辑器一次保存常产生一串 mtime，等安静下来再动手。
         let mut changed = changed;
         loop {
             std::thread::sleep(Duration::from_millis(300));
@@ -117,7 +226,11 @@ pub fn run(opts: Options) -> Result<()> {
             changed.extend(more);
         }
 
-        println!("\n[linux-dev] 检测到改动：{}", watch::describe(&changed));
+        out.log(
+            SOURCE,
+            LogLevel::Info,
+            &format!("检测到改动：{}", watch::describe(&changed)),
+        );
         let mut report = Report::default();
         let mut updates = Vec::new();
         for path in &changed {
@@ -138,34 +251,88 @@ pub fn run(opts: Options) -> Result<()> {
         }
         if report.needs_restart() {
             for change in &report.structural {
-                println!(
-                    "  ↻ {}：{}（要重建，实体状态会丢）",
-                    change.slot.display(),
-                    change.verb
+                out.log(
+                    SOURCE,
+                    LogLevel::Info,
+                    &format!(
+                        "  ↻ {}：{}（要重建，实体状态会丢）",
+                        change.slot.display(),
+                        change.verb
+                    ),
                 );
             }
-            match restart_app(&opts, &state, &server, &root, &mut app) {
-                Ok(()) => serve::commit_fingerprints(&mut fingerprints, updates),
+            match restart_app(&opts, &state, &server, &root, &mut app, out, &mut control) {
+                Ok(true) => serve::commit_fingerprints(&mut fingerprints, updates),
+                Ok(false) => {
+                    out.stage(Stage::Stopped);
+                    return Ok(());
+                }
                 Err(error) => {
-                    eprintln!("[linux-dev] 重启失败：{error:#}（指纹保留，下次保存会重试）")
+                    out.log(
+                        SOURCE,
+                        LogLevel::Error,
+                        &format!("重启失败：{error:#}（指纹保留，下次保存会重试）"),
+                    );
                 }
             }
             continue;
         }
         if report.is_silent() {
-            println!("[linux-dev] 内容没变，跳过（多半是编辑器临时写入）");
+            out.log(
+                SOURCE,
+                LogLevel::Info,
+                "内容没变，跳过（多半是编辑器临时写入）",
+            );
             continue;
         }
         let Some(client) = server.patchable() else {
-            eprintln!("[linux-dev] 跳过：没有可补丁的应用（未连接，或 aslr_reference 为 0）");
+            out.log(
+                SOURCE,
+                LogLevel::Warn,
+                "跳过：没有可补丁的应用（未连接，或 aslr_reference 为 0）",
+            );
             continue;
         };
-        match rebuild_and_send(&opts, &state, &server, client, &old) {
-            Ok(()) => serve::commit_fingerprints(&mut fingerprints, updates),
+        match rebuild_and_send(&opts, &state, &server, client, &old, out) {
+            Ok(()) => {
+                serve::commit_fingerprints(&mut fingerprints, updates);
+                out.stage(Stage::Watching);
+            }
             Err(error) => {
-                eprintln!("[linux-dev] 补丁失败：{error:#}（指纹保留，下次保存会重试）")
+                out.log(
+                    SOURCE,
+                    LogLevel::Error,
+                    &format!("补丁失败：{error:#}（指纹保留，下次保存会重试）"),
+                );
+                out.stage(Stage::Watching);
             }
         }
+    }
+}
+
+/// 手动触发一次补丁（不依赖源码改动，TUI 的 `r`）。失败只记日志，不中断监视循环。
+fn manual_reload(
+    opts: &Options,
+    state: &Path,
+    server: &Server,
+    old: &SymbolTable,
+    out: &Arc<dyn Output>,
+) {
+    let Some(client) = server.patchable() else {
+        out.log(
+            SOURCE,
+            LogLevel::Warn,
+            "没有可补丁的应用（未连接 / aslr 为 0），等应用连上再试",
+        );
+        return;
+    };
+    out.log(SOURCE, LogLevel::Info, "手动触发：重编译并热更新");
+    if let Err(error) = rebuild_and_send(opts, state, server, client, old, out) {
+        out.log(
+            SOURCE,
+            LogLevel::Error,
+            &format!("补丁失败：{error:#}（下次保存会重试）"),
+        );
     }
 }
 
@@ -173,7 +340,12 @@ pub fn run(opts: Options) -> Result<()> {
 ///
 /// 必须用 `--export-dynamic` 把 `main` 放进 dynsym：`subsecond::aslr_reference()`
 /// 只做 `dlsym(RTLD_DEFAULT, "main")`，PIE 默认只把 main 留在 `.symtab`，锚点会是 0。
-fn build_baseline(opts: &Options, state: &Path, force_build: bool) -> Result<PathBuf> {
+fn build_baseline(
+    opts: &Options,
+    state: &Path,
+    force_build: bool,
+    out: &Arc<dyn Output>,
+) -> Result<PathBuf> {
     if let Some(exe) = &opts.exe
         && !force_build
     {
@@ -183,9 +355,13 @@ fn build_baseline(opts: &Options, state: &Path, force_build: bool) -> Result<Pat
         return Ok(baseline);
     }
 
-    println!(
-        "[linux-dev] {}构建基线 exe（--export-dynamic）……",
-        if force_build { "重新" } else { "首次" }
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        &format!(
+            "{}构建基线 exe（--export-dynamic）……",
+            if force_build { "重新" } else { "首次" }
+        ),
     );
     let mut cmd = Command::new("cargo");
     cmd.arg("build").arg("--message-format=json");
@@ -202,8 +378,7 @@ fn build_baseline(opts: &Options, state: &Path, force_build: bool) -> Result<Pat
     }
     cmd.env("CARGO_ENCODED_RUSTFLAGS", rustflags(false).join("\u{1f}"));
     cmd.env_remove("RUSTFLAGS");
-    cmd.stdout(Stdio::piped()); // stderr 透出，编译错误要看得见
-
+    // `.output()` 把 stdout（JSON 流）与 stderr（编译错误）都收进内存：TUI 下不会冲毁整屏。
     let output = cmd
         .output()
         .context("启动 cargo 失败（PATH 里有 cargo 吗）")?;
@@ -239,8 +414,7 @@ fn build_patch(opts: &Options, state: &Path) -> Result<PathBuf> {
     // feature，否则 crate disambiguator 变化会让 mangled 符号名对不上基线 exe。
     cmd.env("CARGO_ENCODED_RUSTFLAGS", rustflags(true).join("\u{1f}"));
     cmd.env_remove("RUSTFLAGS");
-    cmd.stdout(Stdio::piped());
-
+    // 同 build_baseline：检查 stdout 的 JSON，stderr 一并在内存里（不泄漏到终端）。
     let output = cmd.output().context("启动 cargo 失败")?;
     if !output.status.success() {
         bail!("补丁 .so 构建失败（exit status: {}）", output.status);
@@ -318,15 +492,18 @@ fn find_shared_lib(stdout: &str, package: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-/// 一次完整补丁：重编 .so → ELF 跳板表 → WebSocket 下发。
+/// 一次完整补丁：重编 .so → ELF 跳板表 → 下发。
 fn rebuild_and_send(
     opts: &Options,
     state: &Path,
     server: &Server,
     client: ClientInfo,
     old: &SymbolTable,
+    out: &Arc<dyn Output>,
 ) -> Result<()> {
+    out.stage(Stage::Rebuilding);
     let patch = build_patch(opts, state)?;
+    out.stage(Stage::Patching);
     let new = symbols::load_elf(&patch)?;
     let aslr_reference = jump::main_elf_address(&state.join("app"))?;
     let new_base_address = jump::main_elf_address(&patch)?;
@@ -336,13 +513,18 @@ fn rebuild_and_send(
     let _ = std::fs::write(state.join("last-jump.json"), &text);
 
     let sent = server.send_to(client.pid, &text);
-    println!(
-        "[linux-dev] 补丁已下发：跳板 {} 条 · so {} KB · {} · {sent} 个连接",
-        table.map.len(),
-        std::fs::metadata(&patch)
-            .map(|m| m.len() / 1024)
-            .unwrap_or(0),
-        patch.file_name().unwrap_or_default().to_string_lossy(),
+    out.log(
+        SOURCE,
+        LogLevel::Ok,
+        &format!(
+            "补丁已下发：跳板 {} 条 · so {} KB · {} · {} 个连接",
+            table.map.len(),
+            std::fs::metadata(&patch)
+                .map(|m| m.len() / 1024)
+                .unwrap_or(0),
+            patch.file_name().unwrap_or_default().to_string_lossy(),
+            sent
+        ),
     );
     if sent == 0 {
         bail!("没有一个连接收到补丁（应用刚断开？）");
@@ -351,36 +533,59 @@ fn rebuild_and_send(
 }
 
 /// 结构改动：杀应用 → 重编基线 → 起新应用 → 等它连上来。
+///
+/// 返回 `false` 表示等待期间收到 `Quit`（应用已停掉，调用方应结束会话）。
 fn restart_app(
     opts: &Options,
     state: &Path,
     server: &Server,
     root: &Path,
     app: &mut Option<std::process::Child>,
-) -> Result<()> {
+    out: &Arc<dyn Output>,
+    control: &mut dyn FnMut() -> Option<DevCommand>,
+) -> Result<bool> {
     let old_pid = app
         .as_ref()
         .map(|child| child.id())
         .or_else(|| server.patchable().and_then(|client| client.pid));
-    if let Some(child) = app.as_mut() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    *app = None;
+    serve::stop_app(app);
     if let Some(pid) = old_pid {
         server.forget(pid);
     }
 
-    let baseline = build_baseline(opts, state, true)?;
-    println!("[linux-dev] 新基线：{}", baseline.display());
+    out.stage(Stage::Restarting);
+    let baseline = build_baseline(opts, state, true, out)?;
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        &format!("新基线：{}", baseline.display()),
+    );
     if opts.no_spawn {
-        println!("[linux-dev] --no-spawn：请手动重启应用以接上新基线");
+        out.log(
+            SOURCE,
+            LogLevel::Info,
+            "--no-spawn：请手动重启应用以接上新基线",
+        );
     } else {
         *app = Some(serve::spawn_app(&baseline, server, root)?);
     }
-    match serve::wait_for_client(server, app, Duration::from_secs(120), old_pid) {
-        Some(client) => println!("[linux-dev] 已重启并接上：{}", client.summary()),
-        None => eprintln!("[linux-dev] 重启后 120 秒没等到应用连接"),
+    match serve::wait_for_client_until(server, app, Duration::from_secs(120), old_pid, control) {
+        WaitOutcome::Client(Some(client)) => {
+            out.connected(&client.summary());
+            out.log(
+                SOURCE,
+                LogLevel::Ok,
+                &format!("已重启并接上：{}", client.summary()),
+            );
+            Ok(true)
+        }
+        WaitOutcome::Client(None) => {
+            out.log(SOURCE, LogLevel::Warn, "重启后 120 秒没等到应用连接");
+            Ok(true)
+        }
+        WaitOutcome::Quit => {
+            serve::stop_app(app);
+            Ok(false)
+        }
     }
-    Ok(())
 }

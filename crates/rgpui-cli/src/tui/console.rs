@@ -1,9 +1,10 @@
-//! 控制台界面：首页（项目总览 + 快捷动作）、Android 热更新面板、doctor 检查面板与新建项目向导。
+//! 控制台界面：首页（项目总览 + 快捷动作）、Android / 桌面热更新面板、
+//! doctor 检查面板与新建项目向导。
 //!
 //! 界面只做两件事：把内核事件画出来、把按键/鼠标转成指令。构建、补丁与状态机
-//! 都在 [`crate::dev::android_serve::run_with`] 里；工作线程通过事件通道上报，
-//! 本模块用 60ms 的定时任务把通道里的 [`DevEvent`] 排空后刷新画面。
-//! doctor 检查同样在后台线程跑，事件由 [`DoctorScreen`] 消费。
+//! 都在 [`crate::dev::android_serve::run_with`] / [`crate::dev::serve::run_with`] 里；
+//! 工作线程通过事件通道上报，本模块用 60ms 的定时任务把通道里的 [`DevEvent`]
+//! 排空后刷新画面。doctor 检查同样在后台线程跑，事件由 [`DoctorScreen`] 消费。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -27,7 +28,7 @@ use super::theme::{
     LINE_H, accent_fg, amber_fg, bg_base, bright_fg, green_fg, header_bg, muted_fg, panel_bg,
     red_fg, selected_bg, text_fg,
 };
-use crate::dev::android_serve::{self, DevCommand, Options};
+use crate::dev::{DevCommand, android_serve, serve};
 use crate::output::{ChannelOutput, DevEvent, LogLevel, Output, Stage};
 
 /// 日志最多保留的行数，超出丢最旧的（长跑会话不至于无限涨内存）。
@@ -38,10 +39,14 @@ const WHEEL_STEP: usize = 3;
 const TICK_MS: u64 = 60;
 
 /// 首页快捷动作（标题, 说明）。顺序即列表顺序，`home_activate` 按索引分派。
-const HOME_ACTIONS: [(&str, &str); 4] = [
+const HOME_ACTIONS: [(&str, &str); 5] = [
     (
         "Android 热更新开发",
         "构建并安装 debug APK → 启动应用 → 监看源码；面板里 r 立即热更新 / R 重启 / q 返回",
+    ),
+    (
+        "桌面热更新开发（dev serve）",
+        "胖构建 → 启动桌面应用 → 监看源码并打补丁；面板里 r 立即补丁 / R 重启应用 / q 返回",
     ),
     (
         "环境检查（doctor）",
@@ -58,7 +63,7 @@ const HOME_ACTIONS: [(&str, &str); 4] = [
 enum Screen {
     /// 首页：项目信息 + 快捷动作。
     Home,
-    /// Android dev 热更新面板。
+    /// 热更新面板（Android 或桌面，标题区分）。
     Dev(DevScreen),
     /// doctor 环境检查结果面板。
     Doctor(DoctorScreen),
@@ -100,14 +105,19 @@ struct ProjectInfo {
     config_note: String,
 }
 
-/// 读取当前目录的项目概况（首页用；读不到也不报错，只体现在说明里）。
-fn load_project_info() -> ProjectInfo {
-    let cwd = std::env::current_dir().ok();
-    let dir_name = cwd
+/// 当前目录名（取不到时用 "."），面板标题与首页项目名共用。
+fn current_dir_name() -> String {
+    std::env::current_dir()
+        .ok()
         .as_deref()
         .and_then(|path| path.file_name())
         .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| ".".to_string());
+        .unwrap_or_else(|| ".".to_string())
+}
+
+/// 读取当前目录的项目概况（首页用；读不到也不报错，只体现在说明里）。
+fn load_project_info() -> ProjectInfo {
+    let dir_name = current_dir_name();
     let has_project = Path::new("Cargo.toml").is_file();
     let config_note = match crate::config::load(Path::new(".")) {
         Ok((cfg, _)) => format!(
@@ -150,7 +160,7 @@ fn visible_range(total: usize, rows: usize, back: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// 一个 Android dev 会话：事件通道 + 展示状态。
+/// 一个热更新开发会话（Android 或桌面）：事件通道 + 展示状态。
 struct DevScreen {
     rx: Receiver<DevEvent>,
     cmd_tx: Sender<DevCommand>,
@@ -161,11 +171,20 @@ struct DevScreen {
     scroll_back: usize,
     /// 内核是否已结束（结束后 r/R 无效，只能返回）。
     ended: bool,
+    /// 面板标题（「Android 热更新 · 目录」/「桌面热更新 · 目录」）。
+    title: String,
 }
 
 impl DevScreen {
     /// 起工作线程跑内核，返回界面侧的会话句柄。
-    fn start(opts: Options, busy: Arc<AtomicBool>) -> Self {
+    ///
+    /// `worker` 拿到事件输出与指令接收端：Android 与桌面两种内核套同一层界面
+    /// （阶段条 + 日志区 + `r`/`R`/`q` 按钮），只是标题与内核入口不同。
+    fn spawn(
+        title: String,
+        busy: Arc<AtomicBool>,
+        worker: impl FnOnce(Arc<dyn Output>, Receiver<DevCommand>) -> Result<()> + Send + 'static,
+    ) -> Self {
         let (ev_tx, ev_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         busy.store(true, Ordering::SeqCst);
@@ -174,7 +193,7 @@ impl DevScreen {
             .name("rgpui-dev-tui".into())
             .spawn(move || {
                 let out: Arc<dyn Output> = Arc::new(ChannelOutput::new(ev_tx.clone()));
-                let error = match android_serve::run_with(opts, &out, || cmd_rx.try_recv().ok()) {
+                let error = match worker(out, cmd_rx) {
                     Ok(()) => None,
                     Err(err) => Some(format!("{err:#}")),
                 };
@@ -193,6 +212,7 @@ impl DevScreen {
                 connected: None,
                 scroll_back: 0,
                 ended: true,
+                title,
             };
             screen.push_system(LogLevel::Error, &format!("无法启动内核线程：{error}"));
             return screen;
@@ -205,7 +225,24 @@ impl DevScreen {
             connected: None,
             scroll_back: 0,
             ended: false,
+            title,
         }
+    }
+
+    /// 起 Android 热更新会话（内核走 [`android_serve::run_with`]）。
+    fn start_android(opts: android_serve::Options, busy: Arc<AtomicBool>) -> Self {
+        let title = format!("Android 热更新 · {}", current_dir_name());
+        Self::spawn(title, busy, move |out, cmd_rx| {
+            android_serve::run_with(opts, &out, || cmd_rx.try_recv().ok())
+        })
+    }
+
+    /// 起桌面热更新会话（内核走 [`serve::run_with`]）。
+    fn start_desktop(opts: serve::Options, busy: Arc<AtomicBool>) -> Self {
+        let title = format!("桌面热更新 · {}", current_dir_name());
+        Self::spawn(title, busy, move |out, cmd_rx| {
+            serve::run_with(opts, &out, || cmd_rx.try_recv().ok())
+        })
     }
 
     /// 追加一条日志（多行文本按行拆开；超上限丢最旧）。
@@ -412,21 +449,24 @@ impl Console {
     fn home_activate(&mut self, cx: &mut Context<Self>) {
         match self.home_selected {
             0 => self.try_start_dev(cx),
-            1 => self.try_start_doctor(cx),
-            2 => self.try_start_new(cx),
-            3 => cx.quit(),
+            1 => self.try_start_desktop(cx),
+            2 => self.try_start_doctor(cx),
+            3 => self.try_start_new(cx),
+            4 => cx.quit(),
             _ => {}
         }
     }
 
-    /// 进入 Android 热更新面板：先检查项目与上一会话是否已收尾。
-    fn try_start_dev(&mut self, cx: &mut Context<Self>) {
+    /// 开发面板公共入口检查：上一会话收尾中 / 当前目录没有项目。
+    ///
+    /// 返回 `false` 表示已写入首页提示、不应进入面板。
+    fn can_start_dev(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(busy) = &self.last_busy
             && busy.load(Ordering::SeqCst)
         {
             self.home_note = Some("上一会话正在收尾（构建/安装可能需要几秒），稍候再试".into());
             cx.notify();
-            return;
+            return false;
         }
         if !self.project.has_project {
             self.home_note = Some(
@@ -434,6 +474,14 @@ impl Console {
                     .into(),
             );
             cx.notify();
+            return false;
+        }
+        true
+    }
+
+    /// 进入 Android 热更新面板：先检查项目与上一会话是否已收尾。
+    fn try_start_dev(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
             return;
         }
         let cfg = match crate::config::load(Path::new(".")) {
@@ -445,7 +493,30 @@ impl Console {
             }
         };
         let busy = Arc::new(AtomicBool::new(false));
-        let dev = DevScreen::start(Options::from_config(&cfg), busy.clone());
+        let dev = DevScreen::start_android(android_serve::Options::from_config(&cfg), busy.clone());
+        self.last_busy = Some(busy);
+        self.screen = Screen::Dev(dev);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 进入桌面热更新面板（`dev serve` 内核）。
+    ///
+    /// 补丁链路目前只在 Windows（MSVC 垫片 + thin 补丁）与 Linux（ELF .so 补丁）
+    /// 上实现，其它桌面平台给出提示而不是让内核必然失败。
+    fn try_start_desktop(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(any(target_os = "windows", target_os = "linux")) {
+            self.home_note = Some(
+                "桌面热更新面板当前仅支持 Windows / Linux；其它平台请用 `rgpui dev serve`".into(),
+            );
+            cx.notify();
+            return;
+        }
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        let busy = Arc::new(AtomicBool::new(false));
+        let dev = DevScreen::start_desktop(serve::Options::default(), busy.clone());
         self.last_busy = Some(busy);
         self.screen = Screen::Dev(dev);
         self.home_note = None;
@@ -838,7 +909,7 @@ impl Console {
         let connected = dev.connected.clone();
         let ended = dev.ended;
         let back = dev.scroll_back.min(total.saturating_sub(1));
-        let dir_name = self.project.dir_name.clone();
+        let title = dev.title.clone();
 
         let stage_text = stage.label();
 
@@ -860,7 +931,7 @@ impl Console {
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .text_color(bright_fg())
-                            .child(SharedString::from(format!("Android 热更新 · {dir_name}"))),
+                            .child(SharedString::from(title)),
                     )
                     .child(
                         div()
@@ -1477,6 +1548,7 @@ mod tests {
             connected: None,
             scroll_back: 0,
             ended: false,
+            title: "测试面板".into(),
         }
     }
 
@@ -1562,6 +1634,7 @@ mod tests {
             connected: None,
             scroll_back: 0,
             ended: false,
+            title: "测试面板".into(),
         };
         assert!(!screen.drain(), "没有事件时不应报告变化");
         ev_tx
@@ -1577,5 +1650,49 @@ mod tests {
         assert_eq!(screen.stage, Stage::Watching);
         assert_eq!(screen.logs.len(), 1);
         assert!(!screen.drain(), "事件只消费一次");
+    }
+
+    /// 通用会话层：内核闭包的事件经通道进日志区，界面发出的指令能送达内核，
+    /// 闭包正常返回后会话以 Ended(None) 收尾（桌面与 Android 面板共用这条链路）。
+    #[test]
+    fn spawn_worker_pipes_events_and_commands() {
+        use super::DevCommand;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut screen = DevScreen::spawn("测试会话".into(), busy, move |out, cmd_rx| {
+            out.stage(Stage::Watching);
+            out.log("test", LogLevel::Ok, "已接上");
+            let command = cmd_rx.recv().expect("应收到界面指令");
+            let _ = done_tx.send(command);
+            Ok(())
+        });
+        assert_eq!(screen.title, "测试会话");
+        screen.cmd_tx.send(DevCommand::Quit).expect("发送退出指令");
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("内核闭包应收到指令"),
+            DevCommand::Quit
+        );
+        // 直接阻塞等事件通道，不靠 sleep 轮询：日志、阶段与 Ended 都应按序到达。
+        loop {
+            let event = screen
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("会话应发结束事件");
+            screen.apply(event);
+            if screen.ended {
+                break;
+            }
+        }
+        assert_eq!(screen.stage, Stage::Stopped);
+        assert!(
+            screen.logs.iter().any(|line| line.text == "已接上"),
+            "内核日志应进入日志区：{:?}",
+            screen.logs
+        );
     }
 }

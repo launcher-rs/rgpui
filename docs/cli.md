@@ -92,13 +92,16 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 直接运行不带参数的 `rgpui`（或 `rgpui tui`）进入全屏控制台。控制台是跑在 `rgpui-tui` 上的普通 rgpui 应用，
 只做两件事：把内核事件画出来，把按键/鼠标点击转成指令；业务逻辑都在后台线程的内核里。
 
-- **首页**：显示当前目录项目信息与快捷动作（`Android 热更新开发` / `环境检查（doctor）` / `新建项目` / `退出控制台`）。
-  `↑↓` / `j k` 选择，`Enter` 执行，鼠标左键点击，`q` / `Esc` 退出。非 rgpui 项目目录下进入 Android 开发会提示先切到项目根目录。
+- **首页**：显示当前目录项目信息与快捷动作（`Android 热更新开发` / `桌面热更新开发（dev serve）` / `环境检查（doctor）` / `新建项目` / `退出控制台`）。
+  `↑↓` / `j k` 选择，`Enter` 执行，鼠标左键点击，`q` / `Esc` 退出。非 rgpui 项目目录下进入开发面板会提示先切到项目根目录。
 - **Android 热更新面板**：状态条（阶段 + 设备连接摘要）、可滚动日志区（`↑↓` / `PgUp PgDn` / `g G` / 滚轮）、
   底部按键与按钮：
   - `r`（或点击按钮）：立刻重编译并热更新（不等保存）；
   - `R`：重启应用并等它重连（重连后指纹回到基线，之前的改动可再次下发）；
   - `q` / `Esc`：结束本会话并返回首页。
+- **桌面热更新面板**：与 Android 面板同一套界面与按键（阶段条 + 日志区 + `r` 立即补丁 / `R` 重启应用 / `q` 退出），
+  内核就是 `rgpui dev serve`（Windows 走 MSVC 垫片 + thin 补丁，Linux 走 `cargo build --lib` + ELF `.so` 补丁）。
+  `q` 退出时结束本 CLI 启动的应用进程；面板当前仅支持 Windows / Linux，其它平台给出提示。
 - **环境检查（doctor）面板**：后台线程按平台跑全部环境检查，列表按 `━━ 平台 ━━` 分组，
   通过项显示 `✓`，未通过项显示 `✗` 并附一行 `→ 修复：...`；顶部状态条显示进度/汇总，
   下方还有内容时提示剩余行数。`↑↓` / `j k` / `PgUp PgDn` / `g G` / 滚轮滚动，
@@ -640,7 +643,7 @@ cargo uninstall rgpui-cli             # 卸载 rgpui 与 rgpui-linker
 - **`config` 改了不生效**：确认在项目根目录执行（项目配置是 `./rgpui.toml`），
   且 CLI 参数优先级最高；用 `rgpui config show` 看实际加载了哪些来源。
 - **`rgpui` 无参数没进控制台 / `rgpui tui` 报需要交互终端**：确认 stdin 与 stdout 都是 TTY（在 CI、管道或重定向里会打印帮助或报错）。
-- **控制台里 `r`/`R` 没反应**：会话已结束（日志区会提示）时需先 `q` 返回首页重新进入；`rgpui android dev` 子命令本身是纯行式输出，不响应交互按键。
+- **控制台里 `r`/`R` 没反应**：会话已结束（日志区会提示）时需先 `q` 返回首页重新进入；`rgpui android dev` / `rgpui dev serve` 子命令本身是纯行式输出，不响应交互按键（`r` 立即补丁 / `R` 重启应用只在控制台面板里生效）。
 - **`rgpui term run` 没有进入终端界面**：确认应用的入口使用 `rgpui-platform` 的 `tui` feature +
   `tui_application()`，或读取 `RGPUI_BACKEND=tui`；用 `rgpui term doctor` / `rgpui term mode` 查看终端能力与输出模式。
 - **`rgpui term example` 找不到包**：`example` 从当前目录转发 `cargo run -p rgpui-tui --example ...`，

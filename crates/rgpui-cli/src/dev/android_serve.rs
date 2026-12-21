@@ -110,16 +110,8 @@ impl Options {
     }
 }
 
-/// 交互界面发给开发内核的指令（行式 CLI 永远不发送）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DevCommand {
-    /// 不等保存，立刻重编译并下发补丁（TUI 的 `r`）。
-    Reload,
-    /// 重启应用并等它重连（TUI 的 `R`）。
-    Restart,
-    /// 结束会话（TUI 的 `q`）。
-    Quit,
-}
+/// 交互界面发给开发内核的指令（行式 CLI 永远不发送）；定义在 [`crate::dev`] 与桌面共用。
+pub use crate::dev::DevCommand;
 
 /// 行式入口（`rgpui android dev`）：事件直接打印，不响应交互指令。
 pub fn run(opts: Options) -> Result<()> {

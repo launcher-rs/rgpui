@@ -9,8 +9,11 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
+
+use crate::output::{LogLevel, Output};
 
 pub struct Options {
     pub package: Option<String>,
@@ -29,7 +32,7 @@ pub struct Artifact {
     pub pdb: Option<PathBuf>,
 }
 
-pub fn build(opts: &Options) -> Result<Artifact> {
+pub fn build(opts: &Options, out: &Arc<dyn Output>) -> Result<Artifact> {
     let mut cmd = Command::new("cargo");
     cmd.arg("build").arg("--message-format=json");
     if let Some(package) = &opts.package {
@@ -47,10 +50,15 @@ pub fn build(opts: &Options) -> Result<Artifact> {
     // 只看 stdout（JSON），stderr 直接透出——编译错误要让人看见。
     cmd.stdout(Stdio::piped());
 
-    println!(
-        "$ cargo build --profile {} --features {}",
-        opts.profile, opts.features
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!(
+            "$ cargo build --profile {} --features {}",
+            opts.profile, opts.features
+        ),
     );
+    // `.output()` 会把 stdout（JSON 流）与 stderr 一起收进内存，TUI 下不会污染整屏。
     let output = cmd
         .output()
         .context("启动 cargo 失败（PATH 里有 cargo 吗）")?;
