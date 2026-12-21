@@ -14,6 +14,7 @@
 //! 回显；新建项目向导在后台生成工程骨架并把日志逐行展示。
 
 mod android_tools;
+mod auto_keys;
 mod config_screen;
 mod console;
 mod doctor;

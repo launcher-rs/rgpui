@@ -8,6 +8,7 @@
 //! 工作线程通过事件通道上报，本模块用 60ms 的定时任务把通道里的 [`DevEvent`]
 //! 排空后刷新画面。doctor 检查同样在后台线程跑，事件由 [`DoctorScreen`] 消费。
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,12 +19,13 @@ use anyhow::Result;
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::{
     AnyElement, App, AppContext as _, Context, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Rgba, ScrollDelta,
-    ScrollWheelEvent, SharedString, Styled, Window, div, px,
+    IntoElement, KeyDownEvent, Modifiers, MouseButton, ParentElement, PlatformInput, Render, Rgba,
+    ScrollDelta, ScrollWheelEvent, SharedString, Styled, TouchPhase, Window, div, point, px,
 };
 use rgpui_tui::application;
 
 use super::android_tools::{AndroidToolsScreen, ToolAction};
+use super::auto_keys::{self, AutoStep};
 use super::config_screen::ConfigScreen;
 use super::doctor::{DoctorScreen, RowKind};
 use super::logbuf::{LineKind, LogBuffer, LogLine};
@@ -43,6 +45,10 @@ use crate::output::{ChannelOutput, DevEvent, LogLevel, Output, Stage};
 const WHEEL_STEP: usize = 3;
 /// 事件排空定时器间隔。
 const TICK_MS: u64 = 60;
+/// 自动化按键脚本：首键前的预热时间（等首帧和自动进入面板的初始化完成）。
+const AUTO_KEY_LEAD_MS: u64 = 160;
+/// 自动化按键脚本：相邻两步之间的默认间隔（让画面与焦点有机会刷新）。
+const AUTO_KEY_GAP_MS: u64 = 70;
 
 /// 首页标题栏高度（像素）。
 const HOME_HEADER_H: f32 = 34.0;
@@ -137,6 +143,94 @@ pub fn run() -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// 把按键归一成大小写敏感的名字：rgpui 会把 Shift+字母规范成
+/// `key = "r" + modifiers.shift = true`，而面板按钮文案写的是 `R` / `G`，
+/// 所以判定前先还原 Shift 大写，否则 `R 重启` 与 `G 滚到底` 永远不会触发。
+fn event_key(event: &KeyDownEvent) -> Cow<'_, str> {
+    let key = event.keystroke.key.as_str();
+    let is_letter = key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic();
+    if is_letter && event.keystroke.modifiers.shift {
+        Cow::Owned(key.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(key)
+    }
+}
+
+/// 自动化验收：按 `RGPUI_TUI_AUTO_KEYS` 解析出的步骤依次向窗口注入真实平台事件。
+///
+/// 与单元测试直接调用处理函数不同，这里走 `Window::dispatch_event` 的焦点路由、
+/// 帧刷新与后台线程，可端到端验证“首页 → 面板 → 按键 → 返回”的完整链路。
+fn spawn_auto_keys(cx: &mut Context<Console>, steps: Vec<AutoStep>) {
+    if steps.is_empty() {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(AUTO_KEY_LEAD_MS))
+            .await;
+        for step in steps {
+            let outcome = match step {
+                AutoStep::Wait(ms) => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ms))
+                        .await;
+                    Ok(())
+                }
+                AutoStep::Key(keystroke) => {
+                    let outcome = this.update_in(cx, |_console, window, cx| {
+                        // 不能在持有 Console 借用时直接派发：按键会同步重绘根视图并再次
+                        // 更新 Console（双重借用 panic）。`window.defer` 把派发推迟到
+                        // 本次更新结束、实体借用归还之后。
+                        window.defer(cx, move |window, cx| {
+                            window.dispatch_event(
+                                PlatformInput::KeyDown(KeyDownEvent {
+                                    keystroke,
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                        });
+                    });
+                    if outcome.is_ok() {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(AUTO_KEY_GAP_MS))
+                            .await;
+                    }
+                    outcome
+                }
+                AutoStep::Wheel(delta_y) => {
+                    let outcome = this.update_in(cx, |_console, window, cx| {
+                        let position = window.bounds().center();
+                        window.defer(cx, move |window, cx| {
+                            window.dispatch_event(
+                                PlatformInput::ScrollWheel(ScrollWheelEvent {
+                                    position,
+                                    delta: ScrollDelta::Lines(point(0.0, delta_y)),
+                                    modifiers: Modifiers::default(),
+                                    touch_phase: TouchPhase::Moved,
+                                }),
+                                cx,
+                            );
+                        });
+                    });
+                    if outcome.is_ok() {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(AUTO_KEY_GAP_MS))
+                            .await;
+                    }
+                    outcome
+                }
+            };
+            // 实体 / 窗口已关闭（脚本里已退出）：停止注入后续按键。
+            if outcome.is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 /// 扣掉标题栏、底栏与内边距后列表区能放下的行数（渲染与分页共用）。
@@ -437,6 +531,11 @@ impl Console {
                 screen.set_notice(message);
             }
         }
+        // 自动化验收：`RGPUI_TUI_AUTO_KEYS` 按键脚本（与上面的 AUTO_* 钩子配合，
+        // 通过真实窗口派发注入按键 / 滚轮，能自动走完“首页 → 面板 → 按键 → 返回”）。
+        if let Ok(script) = std::env::var("RGPUI_TUI_AUTO_KEYS") {
+            spawn_auto_keys(cx, auto_keys::parse(&script));
+        }
         console
     }
 
@@ -457,8 +556,12 @@ impl Console {
     }
 
     /// 键盘输入：各屏幕有各自的一套按键。
+    ///
+    /// `event_key` 会把 Shift+字母归一成大写（`R` / `G`），与面板按钮上的文案一致；
+    /// 需要原始字符的文本输入（场景参数、项目名）继续读 `event` 里的 `key_char`。
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
+        let key = event_key(event);
+        let key: &str = key.as_ref();
         if matches!(self.screen, Screen::Home) {
             self.home_key(key, cx);
         } else if matches!(self.screen, Screen::Dev(_)) {
@@ -1004,7 +1107,8 @@ impl Console {
     /// 场景自检面板按键：输入态收字符 / Backspace / Enter 运行 / Esc 返回；
     /// 运行或结束后 `e` 改参数、`r` 重跑、`q` / Esc 返回，滚动同任务面板。
     fn scene_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
+        let key = event_key(event);
+        let key: &str = key.as_ref();
         let editing = match &self.screen {
             Screen::Scene(scene) => scene.editing(),
             _ => return,
@@ -1019,18 +1123,22 @@ impl Console {
                     }
                     cx.notify();
                 }
-                "space" => {
-                    if let Screen::Scene(scene) = &mut self.screen {
-                        scene.push_char(' ');
-                    }
-                    cx.notify();
-                }
                 _ => {
-                    // 只收单个可打印字符：方向键等命名键（"left" 等）长度 > 1，直接忽略。
-                    let mut chars = key.chars();
-                    if let (Some(ch), None) = (chars.next(), chars.next())
-                        && !ch.is_control()
-                    {
+                    // 文本输入优先读 `key_char`：Shift 大写（`key` 字段恒为小写）与
+                    // 输入法结果都落在这里；控制字符（enter/tab 等）不作为可见字符插入。
+                    let ch = event
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .and_then(|text| {
+                            let mut chars = text.chars();
+                            match (chars.next(), chars.next()) {
+                                (Some(ch), None) => Some(ch),
+                                _ => None,
+                            }
+                        })
+                        .filter(|ch| !ch.is_control());
+                    if let Some(ch) = ch {
                         if let Screen::Scene(scene) = &mut self.screen {
                             scene.push_char(ch);
                         }
@@ -2719,6 +2827,25 @@ mod tests {
     fn wheel_up_scrolls_toward_older_lines() {
         assert_eq!(wheel_log_delta(3.0), WHEEL_STEP as isize);
         assert_eq!(wheel_log_delta(-3.0), -(WHEEL_STEP as isize));
+    }
+
+    /// Shift+字母要还原成 `R` / `G`：rgpui 的 `key` 字段恒为小写，
+    /// 否则面板里「R 重启」「G 滚到底」的按钮文案永远匹配不到真实按键。
+    #[test]
+    fn shifted_letters_normalize_to_uppercase_key_names() {
+        let event = |text: &str| rgpui::KeyDownEvent {
+            keystroke: rgpui::Keystroke::parse(text)
+                .expect("合法按键")
+                .with_simulated_ime(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(super::event_key(&event("r")).as_ref(), "r");
+        assert_eq!(super::event_key(&event("R")).as_ref(), "R");
+        assert_eq!(super::event_key(&event("shift-g")).as_ref(), "G");
+        assert_eq!(super::event_key(&event("enter")).as_ref(), "enter");
+        assert_eq!(super::event_key(&event("escape")).as_ref(), "escape");
+        assert_eq!(super::event_key(&event("space")).as_ref(), "space");
     }
 
     /// 场景参数过长时输入态只保留末尾（带省略号与光标），非输入态原样返回。

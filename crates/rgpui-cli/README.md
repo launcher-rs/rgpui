@@ -56,6 +56,12 @@ cd my_app
 rgpui android run
 ```
 
+控制台端到端冒烟（非 TTY 文本模式 + `RGPUI_TUI_AUTO_KEYS` 注入真实按键，在临时目录跑）：
+
+```bash
+python scripts/tui-smoke.py           # 加 --no-build 复用已构建的 target/debug/rgpui
+```
+
 ## 配置
 
 CLI 使用 `rgpui.toml`，优先级从高到低：

@@ -92,6 +92,10 @@ rgpui term run --bin my_tui_app      # 注入 RGPUI_BACKEND=tui 后 cargo run
 `RGPUI_TUI_*` 环境变量。应用需在入口选择 `tui_application()` / `tui_platform()`（或读取 `RGPUI_BACKEND`），
 CLI 不会把普通 GUI 应用自动变成 TUI；后端细节见第 14 章。
 
+交互控制台（`rgpui` / `rgpui tui`）的端到端冒烟见仓库根 `python scripts/tui-smoke.py`：
+用 `RGPUI_TUI_AUTO_KEYS` 按脚本经真实窗口派发注入按键与滚轮，在临时目录里跑首页/配置屏/场景自检/
+Android 工程维护/新建项目/doctor/热更新失败态等场景。
+
 ### Android
 
 ```bash

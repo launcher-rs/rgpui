@@ -141,7 +141,14 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
   `RGPUI_TUI_AUTO_SCENE[=<参数>]` 启动即进入场景自检面板
   并按给定参数（空或 `1` 用默认 `--list`）立即运行；`RGPUI_TUI_AUTO_DOCTOR=1` 启动即进入 doctor 检查面板；
   `RGPUI_TUI_AUTO_CONFIG=1` 启动即进入配置屏；`RGPUI_TUI_AUTO_NEW=<name>` 启动即自动
-  以 `<name>` 走新建项目流程（在空目录里跑可验收生成的项目骨架）。
+  以 `<name>` 走新建项目流程（在空目录里跑可验收生成的项目骨架）；
+  `RGPUI_TUI_AUTO_KEYS="<脚本>"` 在启动后按脚本顺序通过窗口派发注入真实按键 / 滚轮
+  （空白分隔：单字符或 `up` / `down` / `left` / `right` / `enter` / `escape` / `space` / `tab` /
+  `backspace` / `home` / `end` / `pageup` / `pagedown`（`esc` / `pgup` / `pgdn` 为别名）、
+  `wait:<ms>`、`type:<文本>`、`wheel-up` / `wheel-down`、`key:<组合键>`），
+  与上面的 `AUTO_*` 配合可自动走完「首页 → 面板 → 按键 → 返回」。
+  仓库脚本 `python scripts/tui-smoke.py` 用它在临时目录跑 9 个端到端场景
+  （首页翻页退出、场景自检输入与滚动、配置屏生成/拒绝覆盖、Android 工程维护、新建项目、doctor、热更新失败态）。
 
 ### 桌面平台（Windows / Linux / macOS）
 
@@ -642,7 +649,8 @@ cargo uninstall rgpui-cli             # 卸载 rgpui 与 rgpui-linker
 | `src/cli.rs` | clap 命令树：顶层命令（含 `tui` 控制台与 `term` 终端后端）+ 按平台注册表动态生成的子命令 |
 | `src/platform.rs` | `Platform` trait、`BuildOpts`、`Check`、桌面通用 `cargo build/run` |
 | `src/platforms/{android,ios,windows,linux,macos,term}.rs` | 各平台 `doctor` 与特有子命令；`term.rs` 含终端探测与 `rgpui-tui` 示例入口 |
-| `src/tui/` | 交互控制台（`rgpui` / `rgpui tui`）：`console.rs` 首页（动作列表小终端滚动）/热更新面板/任务面板/Android 工程维护面板/场景自检面板/doctor 面板/配置屏/新建向导布局与按键鼠标；`logbuf.rs` 共用日志缓冲；`task.rs` 一次性任务屏后台线程；`android_tools.rs` Android 工程维护屏（sync / init / install / keystore 动作菜单 + 复用任务屏）；`scene.rs` 场景自检屏（参数编辑 + 拆分 + 复用任务屏）；`config_screen.rs` 配置屏读取与生成默认文件；`doctor.rs` 后台检查事件与行模型；`new_project.rs` 后台创建事件与输入状态；`widgets.rs` 共用标题栏/状态徽标/底栏/按钮组件；`theme.rs` 共用配色与行高 |
+| `src/tui/` | 交互控制台（`rgpui` / `rgpui tui`）：`console.rs` 首页（动作列表小终端滚动）/热更新面板/任务面板/Android 工程维护面板/场景自检面板/doctor 面板/配置屏/新建向导布局与按键鼠标（含 `RGPUI_TUI_AUTO_KEYS` 按键脚本）；`auto_keys.rs` 自动化按键脚本解析（`wait:` / `type:` / 滚轮 / 单字符与命名键）；`logbuf.rs` 共用日志缓冲；`task.rs` 一次性任务屏后台线程；`android_tools.rs` Android 工程维护屏（sync / init / install / keystore 动作菜单 + 复用任务屏）；`scene.rs` 场景自检屏（参数编辑 + 拆分 + 复用任务屏）；`config_screen.rs` 配置屏读取与生成默认文件；`doctor.rs` 后台检查事件与行模型；`new_project.rs` 后台创建事件与输入状态；`widgets.rs` 共用标题栏/状态徽标/底栏/按钮组件；`theme.rs` 共用配色与行高 |
+| `scripts/tui-smoke.py`（仓库根） | 控制台端到端冒烟：临时目录跑 `rgpui tui` + `RGPUI_TUI_AUTO_KEYS` 注入按键，断言渲染文案与落盘结果 |
 | `src/output.rs` | 输出抽象：`Output` trait、行式 `PlainOutput`、事件通道 `ChannelOutput`、`DevEvent`/`Stage`、`run_command`、ANSI 清理 |
 | `src/platforms/mod.rs` | `registry()`：顺序即帮助顺序；新增平台 = 加模块 + 注册一行 |
 | `src/doctor.rs` / `src/render.rs` | Android 检查项与 doctor 输出渲染 |

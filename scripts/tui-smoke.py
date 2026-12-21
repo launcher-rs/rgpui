@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""tui-smoke —— 交互控制台（TUI）端到端冒烟：用 `RGPUI_TUI_AUTO_KEYS` 注入真实按键。
+
+每个场景在独立临时目录启动 `rgpui tui`（非 TTY 文本模式），按 `RGPUI_TUI_AUTO_KEYS`
+脚本依次注入方向键 / 文本输入 / 滚轮 / 等待，最后按 `q` 或回车显式退出：
+脚本走的是真实窗口派发链路（焦点、按键、鼠标滚轮、重绘、后台线程），
+断言画面里的关键文案与命令实际落盘结果。
+
+    python scripts/tui-smoke.py                     # 构建并跑全部场景
+    python scripts/tui-smoke.py --no-build          # 复用 target/debug/rgpui
+    python scripts/tui-smoke.py -s scene_help_scroll
+
+退出码：0 全部通过 / 1 有场景失败 / 2 用法或环境错误。
+失败场景的完整输出写到 `target/tui-smoke/<场景名>.log` 便于排查。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:  # noqa: BLE001 - 老版本 Python 没有 reconfigure
+    pass
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BIN = ROOT / "target" / "debug" / ("rgpui.exe" if os.name == "nt" else "rgpui")
+LOG_DIR = ROOT / "target" / "tui-smoke"
+# 脚本显式退出；给一个足够大的兜底定时，避免按键脚本失效时进程永远挂着。
+AUTO_QUIT_MS = 60000
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# 文本模式用空格/制表符定位，缺空格处会把底色填成框线字符；匹配文案时一并去掉。
+FILLER_RE = re.compile(r"[\s─│┌┐└┘├┤┬┴┼━┃╋═║╔╗╚╝╠╣╦╩╬]+")
+
+
+def strip_ansi(text: str) -> str:
+    """去掉 CSI 序列与 NUL，保留可读文本。"""
+    return ANSI_RE.sub("", text).replace("\x00", "")
+
+
+def squash(text: str) -> str:
+    """拼成连续串便于匹配被文本模式打散的文案。"""
+    return FILLER_RE.sub("", strip_ansi(text))
+
+
+def expect(sq: str, *needles: str) -> None:
+    """断言连续串里包含全部标记。"""
+    for needle in needles:
+        if needle not in sq:
+            raise AssertionError(f"画面 / 输出缺少标记：{needle!r}")
+
+
+def make_cargo_project(work: Path) -> None:
+    """建一个最小 Rust 项目（控制台据此放行热更新 / 构建 / 维护面板）。"""
+    (work / "src").mkdir(parents=True, exist_ok=True)
+    (work / "Cargo.toml").write_text(
+        '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (work / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+
+@dataclass
+class Scenario:
+    name: str
+    keys: str
+    check: Callable[[Path, str], None]
+    setup: Callable[[Path], None] | None = None
+    timeout: float = 20.0
+
+
+def check_home_paging(work: Path, sq: str) -> None:
+    """首页下移 8 项后进入「退出控制台」：能找到该动作并正常退出。"""
+    expect(sq, "退出控制台")
+    assert not (work / "rgpui.toml").exists()
+
+
+def check_scene_args_failure(work: Path, sq: str) -> None:
+    """场景面板里清空默认参数、键入含空格与大写的参数并按 Enter 运行。"""
+    expect(sq, "场景自检", "NoSuchToolXYZ", "启动场景工具失败", "失败", "重新运行")
+
+
+def check_scene_help_scroll(work: Path, sq: str) -> None:
+    """场景面板运行 `--help`，再用 `g` 到顶、`G` 回到底部。"""
+    expect(sq, "场景自检", "用法:", "成功", "上翻", "G回到底部")
+    hint = sq.rfind("上翻")
+    last_line = sq.rfind("--sceneform--treeout.json")
+    assert hint >= 0 and last_line > hint, (
+        f"G 应把日志滚回底部（上翻提示 {hint}，末行 {last_line}）"
+    )
+
+
+def check_config_screen(work: Path, sq: str) -> None:
+    """配置屏 `i` 生成默认 rgpui.toml；再次 `i` 拒绝覆盖。"""
+    cfg = work / "rgpui.toml"
+    assert cfg.is_file(), "i 应在当前目录生成 rgpui.toml"
+    assert "rgpui" in cfg.read_text(encoding="utf-8")
+    expect(sq, "配置", "已生成rgpui.toml", "拒绝覆盖", "已读取rgpui.toml")
+
+
+def check_config_refuse(work: Path, sq: str) -> None:
+    """r 重读后 q 返回首页，首页配置说明同步为已加载 rgpui.toml。"""
+    cfg = work / "rgpui.toml"
+    assert cfg.is_file()
+    before = cfg.read_text(encoding="utf-8")
+    expect(sq, "已生成rgpui.toml", "拒绝覆盖")
+    assert cfg.read_text(encoding="utf-8") == before, "再次 i 不应改写已有文件"
+
+
+def check_android_tools(work: Path, sq: str) -> None:
+    """维护面板：sync 失败 → 选中 init 成功 → r 重跑 init 失败（目录已存在）。"""
+    android = work / "android"
+    assert (android / "app" / "build.gradle.kts").is_file(), "init 应生成 android/ 工程"
+    assert (android / "app" / "src" / "main" / "AndroidManifest.xml").is_file()
+    assert (android / "app" / "src" / "main" / "java" / "launcher" / "rgpui" / "RgpuiInputActivity.java").is_file()
+    expect(
+        sq,
+        "Android工程维护",
+        "android/目录不存在",
+        "Android目标已初始化",
+        "android/目录已存在",
+        "失败",
+    )
+
+
+def check_new_project(work: Path, sq: str) -> None:
+    """新建项目向导键入名称 → 后台生成骨架 → 返回首页提示 cd。"""
+    app = work / "smoke-app"
+    for rel in (
+        "Cargo.toml",
+        "src/main.rs",
+        "rgpui.toml",
+        "android/app/build.gradle.kts",
+    ):
+        assert (app / rel).is_file(), f"新建项目应生成 {rel}"
+    expect(sq, "新建项目", "smoke-app", "已创建项目smoke-app")
+
+
+def check_doctor(work: Path, sq: str) -> None:
+    """doctor 面板后台检查并展示汇总（未通过项或全部通过）。"""
+    expect(sq, "环境检查", "重新检查")
+    assert re.search(r"(\d+/\d+|全部通过)", sq), "doctor 应展示检查汇总"
+
+
+def check_android_dev_failure(work: Path, sq: str) -> None:
+    """Android 热更新面板：空项目构建失败后停在失败态，R 键提示会话已结束。"""
+    expect(sq, "Android热更新", "预检", "失败", "会话已结束：按q返回首页后重新进入")
+
+
+SCENARIOS: list[Scenario] = [
+    Scenario(
+        name="home_paging_and_exit",
+        keys="down " * 8 + "enter",
+        check=check_home_paging,
+    ),
+    Scenario(
+        name="scene_args_failure",
+        setup=make_cargo_project,
+        keys=(
+            "down down down down enter wait:150 "
+            + "backspace " * 6
+            + "type:--exe space type:NoSuchToolXYZ enter wait:900 q wait:150 q"
+        ),
+        check=check_scene_args_failure,
+    ),
+    Scenario(
+        name="scene_help_scroll",
+        setup=make_cargo_project,
+        keys=(
+            "down down down down enter wait:150 "
+            + "backspace " * 6
+            + "type:--help enter wait:800 g wait:200 G wait:200 q wait:150 q"
+        ),
+        check=check_scene_help_scroll,
+    ),
+    Scenario(
+        name="config_init",
+        keys="down " * 6 + "enter wait:200 i wait:300 i wait:300 q wait:150 q",
+        check=check_config_screen,
+    ),
+    Scenario(
+        name="config_refuse",
+        keys="down " * 6 + "enter wait:200 i wait:300 i wait:300 r wait:200 q wait:150 q",
+        check=check_config_refuse,
+    ),
+    Scenario(
+        name="android_tools",
+        setup=make_cargo_project,
+        keys=(
+            "down down down enter wait:200 enter wait:700 down enter wait:1800 "
+            "r wait:700 q wait:150 q"
+        ),
+        check=check_android_tools,
+    ),
+    Scenario(
+        name="new_project",
+        keys=(
+            "down " * 7
+            + "enter wait:150 type:smoke-app wait:100 enter wait:2000 q wait:150 q"
+        ),
+        check=check_new_project,
+    ),
+    Scenario(
+        name="doctor",
+        keys="down " * 5 + "enter wait:7000 q wait:150 q",
+        check=check_doctor,
+        timeout=25.0,
+    ),
+    Scenario(
+        name="android_dev_failure",
+        setup=make_cargo_project,
+        keys="enter wait:3500 R wait:300 q wait:200 q",
+        check=check_android_dev_failure,
+        timeout=25.0,
+    ),
+]
+
+
+def build_binary(binary: Path) -> None:
+    """离线构建 rgpui 二进制（仅检查目标 crate）。"""
+    print("[build] cargo build --offline -q -p rgpui-cli --bin rgpui")
+    result = subprocess.run(
+        ["cargo", "build", "--offline", "-q", "-p", "rgpui-cli", "--bin", "rgpui"],
+        cwd=ROOT,
+    )
+    if result.returncode != 0:
+        raise SystemExit("构建 rgpui 失败")
+    if not binary.is_file():
+        raise SystemExit(f"未找到二进制：{binary}")
+
+
+def run_scenario(binary: Path, scenario: Scenario) -> tuple[bool, str]:
+    """在独立临时目录运行一个场景；返回 (是否通过, 失败说明)。"""
+    with tempfile.TemporaryDirectory(prefix=f"rgpui-tui-smoke-{scenario.name}-") as tmp:
+        work = Path(tmp)
+        if scenario.setup is not None:
+            scenario.setup(work)
+        env = os.environ.copy()
+        env.update(
+            {
+                "RGPUI_TUI_MODE": "text",
+                "RGPUI_TUI_ALLOW_NON_TTY": "1",
+                "RGPUI_TUI_AUTO_QUIT_MS": str(AUTO_QUIT_MS),
+                "RGPUI_TUI_AUTO_KEYS": scenario.keys,
+            }
+        )
+        try:
+            proc = subprocess.run(
+                [str(binary), "tui"],
+                cwd=work,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=scenario.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            output = exc.output or b""
+            return False, _dump_failure(scenario, output, f"未在 {scenario.timeout:g}s 内退出")
+        output = proc.stdout or b""
+        text = output.decode("utf-8", "replace")
+        squashed = squash(text)
+        if proc.returncode != 0:
+            return False, _dump_failure(
+                scenario, output, f"退出码 {proc.returncode}（预期 0）"
+            )
+        try:
+            scenario.check(work, squashed)
+        except AssertionError as error:
+            return False, _dump_failure(scenario, output, str(error))
+        return True, ""
+
+
+def _dump_failure(scenario: Scenario, output: bytes, reason: str) -> str:
+    """保存失败输出并生成简短的定位信息。"""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = LOG_DIR / f"{scenario.name}.log"
+    log_path.write_bytes(output)
+    plain = strip_ansi(output.decode("utf-8", "replace")).replace("\x00", "")
+    tail = plain[-400:].replace("\n", " ")
+    return f"{reason}（完整输出：{log_path}）\n    末尾：{tail}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="rgpui 交互控制台端到端冒烟")
+    parser.add_argument("--no-build", action="store_true", help="跳过 cargo build，直接用现有二进制")
+    parser.add_argument("--bin", type=Path, default=DEFAULT_BIN, help=f"rgpui 二进制路径（默认 {DEFAULT_BIN}）")
+    parser.add_argument(
+        "-s", "--scenario", action="append", default=[], help="只跑指定场景（可重复）"
+    )
+    parser.add_argument("-l", "--list", action="store_true", help="列出全部场景后退出")
+    args = parser.parse_args()
+
+    if args.list:
+        for scenario in SCENARIOS:
+            print(scenario.name)
+        return 0
+
+    selected = SCENARIOS
+    if args.scenario:
+        names = {scenario.name for scenario in SCENARIOS}
+        unknown = [name for name in args.scenario if name not in names]
+        if unknown:
+            print(f"未知场景：{', '.join(unknown)}；可用 --list 查看", file=sys.stderr)
+            return 2
+        selected = [s for s in SCENARIOS if s.name in set(args.scenario)]
+
+    binary = args.bin if args.bin.is_absolute() else ROOT / args.bin
+    if not args.no_build:
+        build_binary(binary)
+    elif not binary.is_file():
+        print(f"找不到二进制：{binary}（去掉 --no-build 先构建）", file=sys.stderr)
+        return 2
+
+    failed = 0
+    for scenario in selected:
+        ok, message = run_scenario(binary, scenario)
+        if ok:
+            print(f"[PASS] {scenario.name}")
+        else:
+            failed += 1
+            print(f"[FAIL] {scenario.name}: {message}")
+    print(f"\n{len(selected) - failed}/{len(selected)} 个场景通过")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
