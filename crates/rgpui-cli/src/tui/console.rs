@@ -50,62 +50,68 @@ const AUTO_KEY_LEAD_MS: u64 = 160;
 /// 自动化按键脚本：相邻两步之间的默认间隔（让画面与焦点有机会刷新）。
 const AUTO_KEY_GAP_MS: u64 = 70;
 
-/// 首页标题栏高度（像素）。
-const HOME_HEADER_H: f32 = 34.0;
-/// 首页底栏高度（像素）；固定高度让快捷动作的翻页容量在提示变化时也稳定。
-const HOME_FOOTER_H: f32 = 46.0;
-/// 首页项目卡高度（像素）。
-const HOME_CARD_H: f32 = 60.0;
-/// 首页「快捷动作」小标题高度（像素）。
-const HOME_LABEL_H: f32 = 16.0;
-/// 首页内容区内边距（像素）。
-const HOME_CONTENT_PAD: f32 = 12.0;
-/// 首页内容区子块间距（像素）。
-const HOME_CONTENT_GAP: f32 = 8.0;
-/// 首页单个快捷动作高度（像素）。
-const HOME_ACTION_H: f32 = 48.0;
-/// 首页快捷动作之间的间距（像素）。
-const HOME_ACTION_GAP: f32 = 8.0;
-/// 场景自检面板顶部参数输入卡高度（像素，含与日志区的间距；渲染与滚动行数共用）。
-const SCENE_INPUT_H: f32 = 68.0;
-/// Android 工程维护面板顶部动作菜单高度（像素，含上下内边距；渲染与滚动行数共用）。
-const TOOLS_MENU_H: f32 = 114.0;
+// 首页垂直节奏按文本模式默认字符格（10×20px）的整数倍设计：标题栏 1 行、
+// 项目卡 3 行、小标题 1 行、动作项各 2 行。这样每个块都落在整字符行上，
+// 切换选中项时高亮块与文字始终对齐同一组字符行，不会因像素相位不同而错位。
 
-/// 首页快捷动作（标题, 说明）。顺序即列表顺序，`home_activate` 按索引分派。
+/// 首页标题栏高度（像素，1 行字符格）。
+const HOME_HEADER_H: f32 = 20.0;
+/// 首页底栏高度（像素，2 行字符格）；固定高度让快捷动作的翻页容量在提示变化时也稳定。
+const HOME_FOOTER_H: f32 = 40.0;
+/// 首页项目卡高度（像素，3 行字符格：标签 / 项目名 / 配置说明）。
+const HOME_CARD_H: f32 = 60.0;
+/// 首页「快捷动作」小标题高度（像素，1 行字符格）。
+const HOME_LABEL_H: f32 = 20.0;
+/// 首页内容区内边距（像素，1 行字符格）。
+const HOME_CONTENT_PAD: f32 = 20.0;
+/// 首页内容区子块间距（像素，1 行字符格）：卡片 / 小标题 / 动作列表之间各空一行。
+const HOME_CONTENT_GAP: f32 = 20.0;
+/// 首页单个快捷动作高度（像素，2 行字符格：标题 / 说明）。
+const HOME_ACTION_H: f32 = 40.0;
+/// 首页快捷动作之间的间距（像素）：动作高已是字符格整数倍，项间无需再留缝。
+const HOME_ACTION_GAP: f32 = 0.0;
+/// 场景自检面板顶部参数输入卡高度（像素，含与日志区的间距；渲染与滚动行数共用）。
+const SCENE_INPUT_H: f32 = 72.0;
+/// Android 工程维护面板顶部动作菜单高度（像素，含上下内边距；渲染与滚动行数共用）。
+/// 4 个动作各占 1 行字符格（20px），上下各留 1 行内边距。
+const TOOLS_MENU_H: f32 = 120.0;
+
+/// 首页快捷动作（标题, 说明）。说明只描述做什么，快捷键进入面板后再看。
+/// 顺序即列表顺序，`home_activate` 按索引分派。
 const HOME_ACTIONS: [(&str, &str); 9] = [
     (
         "Android 热更新开发",
-        "构建并安装 debug APK → 启动应用 → 监看源码；面板里 r 立即热更新 / R 重启 / q 返回",
+        "构建并安装 debug APK → 启动应用 → 监看源码并热更新",
     ),
     (
         "桌面热更新开发（dev serve）",
-        "胖构建 → 启动桌面应用 → 监看源码并打补丁；面板里 r 立即补丁 / R 重启应用 / q 返回",
+        "胖构建 → 启动桌面应用 → 监看源码并打补丁",
     ),
     (
         "构建 Android APK",
-        "后台跑 rgpui android build（需项目根目录）；面板里 r 重新构建 / t 切换 Debug·Release / q 返回",
+        "后台跑 rgpui android build（需项目根目录）",
     ),
     (
         "Android 工程维护",
-        "sync / init / install / keystore 四个维护动作后台执行；面板里 ↑↓ 选择 / Enter 运行 / r 重跑 / q 返回",
+        "sync / init / install / keystore 四个维护动作后台执行",
     ),
     (
         "场景自检（scene）",
-        "输入参数（默认 --list 列出场景）后台跑 rgpui scene 自检；面板里 Enter 运行 / e 改参数 / r 重跑 / q 返回",
+        "输入参数（默认 --list 列出场景）后台跑 rgpui scene 自检",
     ),
     (
         "环境检查（doctor）",
-        "后台检查所有平台工具链与设备，结果列表展示；r 重新检查 / q 返回",
+        "后台检查所有平台工具链与设备，结果列表展示",
     ),
     (
         "配置（查看 / 初始化）",
-        "展示生效配置（与 rgpui config show 同源）；i 生成默认 rgpui.toml / r 重新读取 / q 返回",
+        "查看生效配置（与 rgpui config show 同源），可生成默认 rgpui.toml",
     ),
     (
         "新建项目",
         "输入项目名，在当前目录生成 Cargo.toml + src + android/ 工程骨架",
     ),
-    ("退出控制台", "回到 shell（q / Esc 同样退出）"),
+    ("退出控制台", "回到 shell"),
 ];
 
 /// 当前展示的屏幕。
@@ -234,15 +240,17 @@ fn spawn_auto_keys(cx: &mut Context<Console>, steps: Vec<AutoStep>) {
 }
 
 /// 扣掉标题栏、底栏与内边距后列表区能放下的行数（渲染与分页共用）。
+///
+/// 标题栏与底栏各占 1 个字符行（40px），再扣列表区上下内边距与余量 28px。
 fn view_rows(window: &Window) -> usize {
     let viewport_h = window.viewport_size().height.as_f32();
-    ((((viewport_h - 96.0).max(0.0)) / LINE_H).floor().max(1.0)) as usize
+    ((((viewport_h - 68.0).max(0.0)) / LINE_H).floor().max(1.0)) as usize
 }
 
 /// 场景自检面板日志区能放下的行数：在 [`view_rows`] 基础上再扣掉顶部参数输入卡。
 fn scene_log_rows(window: &Window) -> usize {
     let viewport_h = window.viewport_size().height.as_f32();
-    ((((viewport_h - 96.0 - SCENE_INPUT_H).max(0.0)) / LINE_H)
+    ((((viewport_h - 68.0 - SCENE_INPUT_H).max(0.0)) / LINE_H)
         .floor()
         .max(1.0)) as usize
 }
@@ -250,7 +258,7 @@ fn scene_log_rows(window: &Window) -> usize {
 /// Android 工程维护面板日志区能放下的行数：在 [`view_rows`] 基础上再扣掉顶部动作菜单。
 fn android_tools_log_rows(window: &Window) -> usize {
     let viewport_h = window.viewport_size().height.as_f32();
-    ((((viewport_h - 96.0 - TOOLS_MENU_H).max(0.0)) / LINE_H)
+    ((((viewport_h - 68.0 - TOOLS_MENU_H).max(0.0)) / LINE_H)
         .floor()
         .max(1.0)) as usize
 }
@@ -1363,15 +1371,18 @@ impl Console {
                 let bg = if active { selected_bg() } else { panel_bg() };
                 let title_fg = if active { bright_fg() } else { text_fg() };
                 let desc_fg = if active { bright_fg() } else { muted_fg() };
+                // 选中态只用整行背景高亮 + 加粗标题表达，不画四边框：文本模式下
+                // 边框字符会与文字争同一格，且随元素所在字符行相位时有时无。
+                // 动作项高 2 行字符格：标题与说明各占一行，顶部对齐让首行落在
+                // 第 1 个字符行、说明落在第 2 个字符行（居中会把首行挤到第 2 行）。
                 div()
                     .w_full()
                     .h(px(HOME_ACTION_H))
                     .bg(bg)
-                    .when(active, |el| el.border_1().border_color(accent_fg()))
                     .rounded(px(4.0))
-                    .px(px(10.0))
+                    .px(px(12.0))
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.0))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1383,6 +1394,9 @@ impl Console {
                     .child(
                         div()
                             .w(px(10.0))
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
                             .text_base()
                             .text_color(if active { bright_fg() } else { accent_fg() })
                             .child(SharedString::from(if active { "▸" } else { "•" })),
@@ -1392,7 +1406,6 @@ impl Console {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
                             .overflow_hidden()
                             .child(
                                 div()
@@ -1418,7 +1431,6 @@ impl Console {
                                     .child(SharedString::from(*desc)),
                             ),
                     )
-                    .when(active, |el| el.child(widgets::keycap("Enter", bright_fg())))
                     .into_any_element()
             })
             .collect();
@@ -1445,21 +1457,16 @@ impl Console {
             .flex_col()
             .child(widgets::header(
                 "rgpui 控制台",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(widgets::status(
-                        accent_fg(),
-                        format!("v{}", env!("CARGO_PKG_VERSION")),
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg())
-                            .whitespace_nowrap()
-                            .child(SharedString::from("无参数即控制台，带参数走 CLI")),
-                    ),
+                div().h(px(20.0)).flex().items_center().child(
+                    div()
+                        .text_xs()
+                        .text_color(accent_fg())
+                        .whitespace_nowrap()
+                        .child(SharedString::from(format!(
+                            "v{}",
+                            env!("CARGO_PKG_VERSION")
+                        ))),
+                ),
             ))
             .child(
                 div()
@@ -1470,73 +1477,71 @@ impl Console {
                     .flex_col()
                     .gap(px(HOME_CONTENT_GAP))
                     .child(
+                        // 项目概览卡：无边框，纯表面底色 + 三行整字符行文本。
+                        // 带边框会被字符层折成 `┌─` / `└─` 并把首末行文字顶到框线上。
                         div()
                             .w_full()
                             .h(px(HOME_CARD_H))
                             .bg(surface_bg())
-                            .border_1()
-                            .border_color(border_color())
                             .rounded(px(4.0))
                             .px(px(12.0))
                             .flex()
-                            .items_center()
-                            .gap(px(10.0))
+                            .flex_col()
                             .child(
                                 div()
-                                    .w(px(3.0))
-                                    .h(px(34.0))
-                                    .rounded(px(1.5))
-                                    .bg(accent_fg()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
+                                    .h(px(20.0))
+                                    .w_full()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .overflow_hidden()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(muted_fg())
+                                            .whitespace_nowrap()
                                             .child(SharedString::from("当前项目")),
                                     )
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(bright_fg())
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(SharedString::from(
-                                                self.project.dir_name.clone(),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted_fg())
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(SharedString::from(
-                                                self.project.config_note.clone(),
-                                            )),
-                                    ),
+                                    .child(widgets::status(
+                                        if self.project.has_project {
+                                            green_fg()
+                                        } else {
+                                            amber_fg()
+                                        },
+                                        if self.project.has_project {
+                                            "Cargo 项目"
+                                        } else {
+                                            "非项目目录"
+                                        },
+                                    )),
                             )
-                            .child(widgets::status(
-                                if self.project.has_project {
-                                    green_fg()
-                                } else {
-                                    amber_fg()
-                                },
-                                if self.project.has_project {
-                                    "Cargo 项目"
-                                } else {
-                                    "非项目目录"
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .h(px(20.0))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(bright_fg())
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(SharedString::from(self.project.dir_name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .h(px(20.0))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(muted_fg())
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(SharedString::from(self.project.config_note.clone())),
+                            ),
                     )
                     .child(
                         div()
@@ -1568,14 +1573,11 @@ impl Console {
                     .w_full()
                     .flex_none()
                     .bg(panel_bg())
-                    .border_t_1()
-                    .border_color(border_color())
                     .px(px(12.0))
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(3.0))
-                    .child(div().h(px(14.0)).flex().items_center().when(
+                    .child(div().h(px(20.0)).flex().items_center().when(
                         footer_msg.is_some(),
                         |el| {
                             el.child(
@@ -1590,12 +1592,17 @@ impl Console {
                         },
                     ))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg())
-                            .child(SharedString::from(
-                                "↑↓ / j k 选择 · Enter 执行 · 鼠标点击 · q 退出",
-                            )),
+                        div().h(px(20.0)).flex().items_center().child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg())
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(SharedString::from(
+                                    "↑↓ / j k 选择 · Enter 执行 · 鼠标点击 · q 退出",
+                                )),
+                        ),
                     ),
             )
             .into_any_element()
@@ -1627,7 +1634,7 @@ impl Console {
             ("会话已结束 · 按 q 返回首页", amber_fg())
         } else {
             (
-                "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮",
+                "r 热更新 · R 重启 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮",
                 muted_fg(),
             )
         };
@@ -1765,7 +1772,7 @@ impl Console {
                     .children(log_rows),
             )
             .child(widgets::footer(
-                "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮",
+                "r 重新构建 · t 切档位 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮",
                 muted_fg(),
                 div()
                     .flex()
@@ -1845,12 +1852,12 @@ impl Console {
                 let bg = if active { selected_bg() } else { panel_bg() };
                 let title_fg = if active { bright_fg() } else { text_fg() };
                 let desc_fg = if active { bright_fg() } else { muted_fg() };
+                // 动作行固定 1 行字符格高（20px），选中态用整行背景高亮；不用边框，
+                // 否则文本模式下边框字符会随行位置时有时无。
                 div()
                     .w_full()
-                    .h(px(22.0))
+                    .h(px(20.0))
                     .bg(bg)
-                    .border_1()
-                    .border_color(if active { accent_fg() } else { border_color() })
                     .rounded(px(4.0))
                     .px(px(8.0))
                     .flex()
@@ -1867,7 +1874,16 @@ impl Console {
                             .text_color(if active { bright_fg() } else { accent_fg() })
                             .child(SharedString::from(if active { "▸" } else { "•" })),
                     )
-                    .child(widgets::keycap(action.short(), title_fg))
+                    .child(
+                        div()
+                            .w(px(62.0))
+                            .flex_none()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if active { bright_fg() } else { accent_fg() })
+                            .whitespace_nowrap()
+                            .child(SharedString::from(action.short())),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -1896,7 +1912,7 @@ impl Console {
         let (hints, hints_color) = match notice {
             Some(note) => (note, amber_fg()),
             None => (
-                "↑↓ / j k 选动作 · Enter 运行 · PgUp PgDn 滚日志 · 滚轮".to_string(),
+                "↑↓ / j k 选动作 · Enter 运行 · r 重跑 · q 返回 · PgUp PgDn 滚日志".to_string(),
                 muted_fg(),
             ),
         };
@@ -1922,10 +1938,9 @@ impl Console {
                     .h(px(TOOLS_MENU_H))
                     .flex_none()
                     .px(px(10.0))
-                    .py(px(4.0))
+                    .py(px(20.0))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
                     .children(action_rows),
             )
             .child(
@@ -2020,7 +2035,7 @@ impl Console {
         let hints = if editing {
             "输入参数（空格分隔；含空格用引号）· Backspace 删除 · Enter 运行 · Esc 返回"
         } else {
-            "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮"
+            "e 改参数 · r 重跑 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮"
         };
         let actions = if editing {
             div()
@@ -2099,7 +2114,7 @@ impl Console {
                             .flex_col()
                             .gap(px(4.0))
                             .child(
-                                div().h(px(14.0)).flex().items_center().child(
+                                div().h(px(20.0)).flex().items_center().child(
                                     div()
                                         .text_xs()
                                         .text_color(muted_fg())
@@ -2177,8 +2192,9 @@ impl Console {
             ("使用默认配置（无 rgpui.toml）", amber_fg())
         };
         let has_notice = notice.is_some();
-        let footer_text = notice
-            .unwrap_or_else(|| "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮".to_string());
+        let footer_text = notice.unwrap_or_else(|| {
+            "i 生成 rgpui.toml · r 重新读取 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页".to_string()
+        });
 
         div()
             .size_full()
@@ -2313,7 +2329,7 @@ impl Console {
                     .children(row_els),
             )
             .child(widgets::footer(
-                "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮",
+                "r 重新检查 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾",
                 muted_fg(),
                 div()
                     .flex()
@@ -2812,11 +2828,11 @@ mod tests {
         );
     }
 
-    /// 首页快捷动作在小终端里只显示能放下的项数：80x24（480px 高）下为 5 项，
+    /// 首页快捷动作在小终端里只显示能放下的项数：80x24（480px 高）下为 6 项，
     /// 足够高时全部显示，窗口太矮至少留 1 项。
     #[test]
     fn home_actions_fitting_respects_viewport_height() {
-        assert_eq!(home_actions_fitting(480.0), 5);
+        assert_eq!(home_actions_fitting(480.0), 6);
         assert_eq!(home_actions_fitting(900.0), HOME_ACTIONS.len());
         assert_eq!(home_actions_fitting(120.0), 1);
     }

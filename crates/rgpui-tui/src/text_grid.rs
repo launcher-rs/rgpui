@@ -848,6 +848,53 @@ mod tests {
         assert_eq!(row2, "└┄┄┘");
     }
 
+    /// 只有 1 行高（≤1 字符格）的四边框矩形：上下边落在同一格行，只能画成一条横线，
+    /// 不能把左右竖边也塞进这一格拼成 `├──┤`。
+    #[test]
+    fn single_row_border_draws_one_line_instead_of_crossing_ends() {
+        let bounds = rgpui::Bounds {
+            origin: rgpui::Point::new(rgpui::ScaledPixels(0.0), rgpui::ScaledPixels(0.0)),
+            size: rgpui::size(rgpui::ScaledPixels(40.0), rgpui::ScaledPixels(20.0)),
+        };
+        let grid = rasterize_test_quad(
+            bordered_quad(
+                bounds,
+                text_grid_mask(40.0, 20.0),
+                rgpui::hsla(0.0, 0.0, 1.0, 1.0),
+            ),
+            4,
+            2,
+            true,
+        );
+        let row0: String = (0..4).map(|col| grid.cells[col].text()).collect();
+        let row1: String = (0..4).map(|col| grid.cells[4 + col].text()).collect();
+        assert_eq!(row0, "────");
+        assert_eq!(row1, "    ");
+    }
+
+    /// 只有 1 列宽（≤1 字符格）的四边框矩形：左右边落在同一列，只画一条竖线，
+    /// 不能与上下边在同一格拼成 `┼`。
+    #[test]
+    fn single_column_border_draws_one_line_instead_of_crossing_ends() {
+        let bounds = rgpui::Bounds {
+            origin: rgpui::Point::new(rgpui::ScaledPixels(0.0), rgpui::ScaledPixels(0.0)),
+            size: rgpui::size(rgpui::ScaledPixels(10.0), rgpui::ScaledPixels(40.0)),
+        };
+        let grid = rasterize_test_quad(
+            bordered_quad(
+                bounds,
+                text_grid_mask(40.0, 40.0),
+                rgpui::hsla(0.0, 0.0, 1.0, 1.0),
+            ),
+            4,
+            2,
+            true,
+        );
+        let col0: String = (0..2).map(|row| grid.cells[row * 4].text()).collect();
+        assert_eq!(col0, "││");
+        assert_eq!(grid.cells[1].text(), " ");
+    }
+
     fn text_grid_shadow(mask: rgpui::ContentMask<rgpui::ScaledPixels>) -> rgpui::Shadow {
         rgpui::Shadow {
             order: 0,
@@ -1763,68 +1810,81 @@ pub(crate) fn rasterize_text(
                     let q_top = quad.bounds.origin.y.as_f32();
                     let q_right = q_left + quad.bounds.size.width.as_f32();
                     let q_bottom = q_top + quad.bounds.size.height.as_f32();
+                    // 文本层只能整格表达边框：四边吸附到 Quad 覆盖字符格的
+                    // 外沿（顶/底取首末行，左/右取首末列）。若按 1px 像素带所在
+                    // 格去画，边框落在字符格内的位置会随元素坐标相位变化，同一
+                    // 尺寸的元素会时而是 2 行框、时而少一边，或四边挤进同一格
+                    // 拼成 ├─┤。
                     let (qx0, qx1) = cell_range(q_left, q_right - q_left, cell_w, cols);
                     let (qy0, qy1) = cell_range(q_top, q_bottom - q_top, cell_h, rows);
                     let (vis_x0, vis_x1) = cell_range(vis_left, vis_right - vis_left, cell_w, cols);
                     let (vis_y0, vis_y1) = cell_range(vis_top, vis_bottom - vis_top, cell_h, rows);
-
+                    let (x0, x1) = (vis_x0.max(qx0), vis_x1.min(qx1));
+                    let (y0, y1) = (vis_y0.max(qy0), vis_y1.min(qy1));
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
                     let paint = BorderPaint {
                         color: rgb,
                         alpha,
                         dashed,
                     };
-                    let mut mark_horizontal = |y0_px: f32, y1_px: f32| {
-                        let (strip_y0, strip_y1) = cell_range(y0_px, y1_px - y0_px, cell_h, rows);
-                        let y0 = strip_y0.max(vis_y0);
-                        let y1 = strip_y1.min(vis_y1);
-                        mark_border_strip(
-                            &mut borders,
-                            cols,
-                            (qx0, qx1),
-                            (vis_x0, vis_x1, y0, y1),
-                            true,
-                            paint,
-                        );
+                    // 只有边带在可见区里仍然露出时才画这一边（滚动裁剪后不能凭空补边）。
+                    let top_visible = w_t > 0.0 && (q_top + w_t) > vis_top && q_top < vis_bottom;
+                    let bottom_visible =
+                        w_b > 0.0 && q_bottom > vis_top && (q_bottom - w_b) < vis_bottom;
+                    let left_visible = w_l > 0.0 && (q_left + w_l) > vis_left && q_left < vis_right;
+                    let right_visible =
+                        w_r > 0.0 && q_right > vis_left && (q_right - w_r) < vis_right;
+                    let horizontal = top_visible || bottom_visible;
+                    let vertical = left_visible || right_visible;
+                    let one_row = qy1.saturating_sub(qy0) <= 1;
+                    let one_col = qx1.saturating_sub(qx0) <= 1;
+                    // 只有 1 行高时上下边落在同一行、只有 1 列宽时左右边落在同一列；
+                    // 若两轴都画会拼出 ├ / ┤，让存在边框的那一轴独占。
+                    let (draw_horizontal, draw_vertical) = if one_row {
+                        (horizontal, !horizontal && vertical)
+                    } else if one_col {
+                        (horizontal && !vertical, vertical)
+                    } else {
+                        (true, true)
                     };
-                    if w_t > 0.0 {
-                        let sy0 = q_top.max(vis_top);
-                        let sy1 = (q_top + w_t).min(vis_bottom);
-                        if sy1 > sy0 {
-                            mark_horizontal(sy0, sy1);
+                    if draw_horizontal {
+                        let paint_h = |borders: &mut [CellBorder], row: usize| {
+                            mark_border_strip(
+                                borders,
+                                cols,
+                                (qx0, qx1),
+                                (x0, x1, row, row + 1),
+                                true,
+                                paint,
+                            );
+                        };
+                        if top_visible {
+                            paint_h(&mut borders, qy0);
+                        }
+                        if bottom_visible && !(one_row && top_visible) {
+                            let row = if one_row { qy0 } else { qy1 - 1 };
+                            paint_h(&mut borders, row);
                         }
                     }
-                    if w_b > 0.0 {
-                        let sy0 = (q_bottom - w_b).max(vis_top);
-                        let sy1 = q_bottom.min(vis_bottom);
-                        if sy1 > sy0 {
-                            mark_horizontal(sy0, sy1);
+                    if draw_vertical {
+                        let paint_v = |borders: &mut [CellBorder], col: usize| {
+                            mark_border_strip(
+                                borders,
+                                cols,
+                                (qy0, qy1),
+                                (col, col + 1, y0, y1),
+                                false,
+                                paint,
+                            );
+                        };
+                        if left_visible {
+                            paint_v(&mut borders, qx0);
                         }
-                    }
-                    let mut mark_vertical = |x0_px: f32, x1_px: f32| {
-                        let (strip_x0, strip_x1) = cell_range(x0_px, x1_px - x0_px, cell_w, cols);
-                        let x0 = strip_x0.max(vis_x0);
-                        let x1 = strip_x1.min(vis_x1);
-                        mark_border_strip(
-                            &mut borders,
-                            cols,
-                            (qy0, qy1),
-                            (x0, x1, vis_y0, vis_y1),
-                            false,
-                            paint,
-                        );
-                    };
-                    if w_l > 0.0 {
-                        let sx0 = q_left.max(vis_left);
-                        let sx1 = (q_left + w_l).min(vis_right);
-                        if sx1 > sx0 {
-                            mark_vertical(sx0, sx1);
-                        }
-                    }
-                    if w_r > 0.0 {
-                        let sx0 = (q_right - w_r).max(vis_left);
-                        let sx1 = q_right.min(vis_right);
-                        if sx1 > sx0 {
-                            mark_vertical(sx0, sx1);
+                        if right_visible && !(one_col && left_visible) {
+                            let col = if one_col { qx0 } else { qx1 - 1 };
+                            paint_v(&mut borders, col);
                         }
                     }
                 }

@@ -32,10 +32,6 @@ pub(super) fn border_color() -> Rgba {
 pub(super) fn selected_bg() -> Rgba {
     rgb(0x2563EB)
 }
-/// 键帽底色。
-pub(super) fn keycap_bg() -> Rgba {
-    rgb(0x1E3358)
-}
 /// 高亮前景。
 pub(super) fn bright_fg() -> Rgba {
     rgb(0xF8FAFC)
