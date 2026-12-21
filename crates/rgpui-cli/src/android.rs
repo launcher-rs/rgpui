@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use console::style;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::Config;
 use crate::new::{
@@ -11,6 +12,7 @@ use crate::new::{
     STYLES_XML, android_manifest, app_build_gradle, copy_file, root_build_gradle, settings_gradle,
     template_android_dir, write_file,
 };
+use crate::output::{LogLevel, Output};
 
 /// `rgpui android init` - 给已有项目补齐 Android 目标目录。
 ///
@@ -124,7 +126,14 @@ pub fn init(cfg: &Config, force: bool, splash: bool, fix_cargo: bool) -> Result<
     )?;
 
     copy_gradle_wrapper(&project_dir)?;
-    copy_glue_java(&project_dir, &lib_name, false, false, splash)?;
+    copy_glue_java(
+        &project_dir,
+        &lib_name,
+        false,
+        false,
+        splash,
+        &crate::output::plain(),
+    )?;
 
     println!("\n{} Android 目标已初始化\n", style("✅").green(),);
     println!("下一步：");
@@ -154,7 +163,14 @@ pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool, splash: bo
         style("🔄").cyan(),
         if dry_run { "（dry-run）" } else { "" }
     );
-    copy_glue_java(&project_dir, &lib_name, dry_run, migrate_package, splash)?;
+    copy_glue_java(
+        &project_dir,
+        &lib_name,
+        dry_run,
+        migrate_package,
+        splash,
+        &crate::output::plain(),
+    )?;
     sync_framework_resources(&project_dir, dry_run)?;
     check_manifest(&project_dir, &lib_name, dry_run, fix_manifest);
     check_manifest_theme(&project_dir, dry_run, fix_manifest);
@@ -193,6 +209,7 @@ pub(crate) fn copy_glue_java(
     dry_run: bool,
     migrate_package: bool,
     splash: bool,
+    out: &Arc<dyn Output>,
 ) -> Result<()> {
     let template_dir = template_android_dir();
     let java_base = project_dir.join("android/app/src/main/java");
@@ -201,11 +218,15 @@ pub(crate) fn copy_glue_java(
 
     if old_base.exists() {
         if migrate_package {
-            migrate_old_glue(&old_base, dry_run)?;
+            migrate_old_glue(&old_base, dry_run, out)?;
         } else {
-            println!(
-                "  {} 检测到旧包名目录 rs/rgpui；同步会写入 launcher/rgpui。可加 --migrate-package 清理旧目录中的已知胶水文件。",
-                style("!").yellow()
+            out.log(
+                "",
+                LogLevel::Warn,
+                &format!(
+                    "  {} 检测到旧包名目录 rs/rgpui；同步会写入 launcher/rgpui。可加 --migrate-package 清理旧目录中的已知胶水文件。",
+                    style("!").yellow()
+                ),
             );
         }
     }
@@ -236,36 +257,60 @@ pub(crate) fn copy_glue_java(
 
         let old = fs::read_to_string(&dst).ok();
         if old.as_deref() == Some(&content) {
-            println!("  {} {}", style("=").dim(), rel);
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("  {} {}", style("=").dim(), rel),
+            );
             continue;
         }
         changed += 1;
         if dry_run {
-            println!("  {} {}", style("~").yellow(), rel);
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("  {} {}", style("~").yellow(), rel),
+            );
         } else {
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::write(&dst, content)?;
-            println!("  {} {}", style("+").green(), rel);
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("  {} {}", style("+").green(), rel),
+            );
         }
     }
 
     if changed == 0 {
-        println!("  {} 框架胶水已是最新", style("✅").green());
+        out.log(
+            "",
+            LogLevel::Ok,
+            &format!("  {} 框架胶水已是最新", style("✅").green()),
+        );
     } else if dry_run {
-        println!(
-            "  {} {changed} 个文件将更新（dry-run 未写入）",
-            style("i").cyan()
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "  {} {changed} 个文件将更新（dry-run 未写入）",
+                style("i").cyan()
+            ),
         );
     } else {
-        println!("  {} 已更新 {changed} 个框架胶水文件", style("✅").green());
+        out.log(
+            "",
+            LogLevel::Ok,
+            &format!("  {} 已更新 {changed} 个框架胶水文件", style("✅").green()),
+        );
     }
     Ok(())
 }
 
 /// 将旧 `rs/rgpui` 目录中的已知框架胶水文件迁移清理。
-fn migrate_old_glue(old_base: &Path, dry_run: bool) -> Result<()> {
+fn migrate_old_glue(old_base: &Path, dry_run: bool, out: &Arc<dyn Output>) -> Result<()> {
     let old_files = [
         // 旧命名（Gpui*）与新命名（Rgpui*）都清理，兼容升级路径
         "GpuiAudio.java",
@@ -319,11 +364,19 @@ fn migrate_old_glue(old_base: &Path, dry_run: bool) -> Result<()> {
             continue;
         }
         if dry_run {
-            println!("  {} 删除旧胶水 rs/rgpui/{name}", style("-").yellow());
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("  {} 删除旧胶水 rs/rgpui/{name}", style("-").yellow()),
+            );
         } else {
             fs::remove_file(&path)
                 .with_context(|| format!("删除旧胶水失败: {}", path.display()))?;
-            println!("  {} 删除旧胶水 rs/rgpui/{name}", style("-").green());
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("  {} 删除旧胶水 rs/rgpui/{name}", style("-").green()),
+            );
         }
     }
     if !dry_run {
@@ -332,12 +385,20 @@ fn migrate_old_glue(old_base: &Path, dry_run: bool) -> Result<()> {
             remove_dir_if_empty(rs_dir)?;
         }
     } else if !dir_is_empty_or_missing(old_base) {
-        println!(
-            "  {} rs/rgpui 中还有非框架文件，需手动检查",
-            style("!").yellow()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} rs/rgpui 中还有非框架文件，需手动检查",
+                style("!").yellow()
+            ),
         );
     } else {
-        println!("  {} 将清理空目录 rs/rgpui", style("-").yellow());
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!("  {} 将清理空目录 rs/rgpui", style("-").yellow()),
+        );
     }
     Ok(())
 }
@@ -937,7 +998,8 @@ mod tests {
         let java_base = dir.join("android/app/src/main/java");
         let _ = std::fs::remove_dir_all(&dir);
 
-        copy_glue_java(&dir, "demo", false, false, false).expect("copy glue");
+        copy_glue_java(&dir, "demo", false, false, false, &crate::output::plain())
+            .expect("copy glue");
         let splash = std::fs::read_to_string(java_base.join("launcher/rgpui/RgpuiSplash.java"))
             .expect("read splash java");
         assert!(!splash.contains("__RGPUI_SPLASH_ENABLED__"), "占位符未替换");
@@ -945,7 +1007,8 @@ mod tests {
         assert!(splash.contains("if (!ENABLED)"), "show() 应跳过启动页");
 
         // 开启时注入 true。
-        copy_glue_java(&dir, "demo", false, false, true).expect("copy glue on");
+        copy_glue_java(&dir, "demo", false, false, true, &crate::output::plain())
+            .expect("copy glue on");
         let splash_on = std::fs::read_to_string(java_base.join("launcher/rgpui/RgpuiSplash.java"))
             .expect("read splash java on");
         assert!(

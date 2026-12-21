@@ -6,9 +6,14 @@
 //!
 //! 控制台本身是普通 rgpui 应用（跑在 `rgpui-tui` 后端上）：首页列出快捷动作，
 //! 进入 Android 热更新后显示状态条 + 日志 + 可点击按钮，按键 `r`/`R`/`q` 对应
-//! 内核的 [`crate::dev::android_serve::DevCommand`]。
+//! 内核的 [`crate::dev::android_serve::DevCommand`]；环境检查（doctor）把后台
+//! 检查结果以可滚动列表展示（`r` 重新检查 / `q` 返回）；新建项目向导在后台
+//! 生成工程骨架并把日志逐行展示。
 
 mod console;
+mod doctor;
+mod new_project;
+mod theme;
 
 use std::io::IsTerminal as _;
 

@@ -2,11 +2,15 @@ use anyhow::Result;
 use console::style;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::Config;
+use crate::output::{LogLevel, Output};
 
 /// `rgpui new <name>` — 创建新的 rgpui 移动端项目。
-pub fn run(name: &str, cfg: &Config) -> Result<()> {
+///
+/// 输出统一走 [`Output`]：行式 CLI 照旧打印，TUI 向导捕获成日志事件。
+pub fn run(name: &str, cfg: &Config, out: &Arc<dyn Output>) -> Result<()> {
     // 校验项目名
     if !is_valid_crate_name(name) {
         anyhow::bail!(
@@ -26,7 +30,11 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
     // .so 名、Manifest lib_name、Java loadLibrary 都统一读这个字段。
     let lib_name = format!("{}_lib", name.replace('-', "_"));
 
-    println!("{} 创建项目 {} ...", style("📦").cyan(), style(name).bold());
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("{} 创建项目 {} ...", style("📦").cyan(), style(name).bold()),
+    );
 
     // 创建目录结构
     let dirs = [
@@ -169,20 +177,36 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         &project_dir.join("android/gradle/wrapper/gradle-wrapper.jar"),
     )?;
     // 框架胶水 Java（含输入法、通知、权限、选择器等）
-    crate::android::copy_glue_java(&project_dir, &lib_name, false, false, cfg.splash())?;
+    crate::android::copy_glue_java(&project_dir, &lib_name, false, false, cfg.splash(), out)?;
 
     // 防错校验
-    validate_project(&project_dir, name, &lib_name, &package_id, cfg)?;
+    validate_project(&project_dir, name, &lib_name, &package_id, cfg, out)?;
 
-    println!(
-        "\n{} 项目 {} 已创建！\n",
-        style("✅").green(),
-        style(name).bold().green()
+    out.log(
+        "",
+        LogLevel::Ok,
+        &format!(
+            "\n{} 项目 {} 已创建！\n",
+            style("✅").green(),
+            style(name).bold().green()
+        ),
     );
-    println!("下一步：");
-    println!("  {} cd {}", style("1.").bold(), name);
-    println!("  {} rgpui android build", style("2.").bold());
-    println!("  {} rgpui android run", style("3.").bold());
+    out.log("", LogLevel::Info, "下一步：");
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("  {} cd {}", style("1.").bold(), name),
+    );
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("  {} rgpui android build", style("2.").bold()),
+    );
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("  {} rgpui android run", style("3.").bold()),
+    );
 
     Ok(())
 }
@@ -217,6 +241,7 @@ fn validate_project(
     lib_name: &str,
     package_id: &str,
     cfg: &Config,
+    out: &Arc<dyn Output>,
 ) -> Result<()> {
     let mut errors = Vec::new();
 
@@ -287,14 +312,18 @@ fn validate_project(
     }
 
     if errors.is_empty() {
-        println!(
-            "  {} 防错校验通过（lib_name / packageId / minSdk / abiFilters / 输入法 Activity）",
-            style("✓").green()
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "  {} 防错校验通过（lib_name / packageId / minSdk / abiFilters / 输入法 Activity）",
+                style("✓").green()
+            ),
         );
         Ok(())
     } else {
         for e in &errors {
-            println!("  {} {}", style("✗").red(), e);
+            out.log("", LogLevel::Info, &format!("  {} {}", style("✗").red(), e));
         }
         anyhow::bail!("项目校验失败，{} 个问题", errors.len());
     }

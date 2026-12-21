@@ -90,18 +90,29 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 ### 交互控制台（`rgpui` 无参数 / `rgpui tui`）
 
 直接运行不带参数的 `rgpui`（或 `rgpui tui`）进入全屏控制台。控制台是跑在 `rgpui-tui` 上的普通 rgpui 应用，
-只做两件事：把 `android dev` 内核上报的事件画出来，把按键/鼠标点击转成内核指令。
+只做两件事：把内核事件画出来，把按键/鼠标点击转成指令；业务逻辑都在后台线程的内核里。
 
-- **首页**：显示当前目录项目信息与快捷动作（`Android 热更新开发` / `退出控制台`）。
-  `↑↓` / `j k` 选择，`Enter` 执行，鼠标左键点击，`q` / `Esc` 退出。非 rgpui 项目目录下会提示先切到项目根目录。
+- **首页**：显示当前目录项目信息与快捷动作（`Android 热更新开发` / `环境检查（doctor）` / `新建项目` / `退出控制台`）。
+  `↑↓` / `j k` 选择，`Enter` 执行，鼠标左键点击，`q` / `Esc` 退出。非 rgpui 项目目录下进入 Android 开发会提示先切到项目根目录。
 - **Android 热更新面板**：状态条（阶段 + 设备连接摘要）、可滚动日志区（`↑↓` / `PgUp PgDn` / `g G` / 滚轮）、
   底部按键与按钮：
   - `r`（或点击按钮）：立刻重编译并热更新（不等保存）；
   - `R`：重启应用并等它重连（重连后指纹回到基线，之前的改动可再次下发）；
   - `q` / `Esc`：结束本会话并返回首页。
+- **环境检查（doctor）面板**：后台线程按平台跑全部环境检查，列表按 `━━ 平台 ━━` 分组，
+  通过项显示 `✓`，未通过项显示 `✗` 并附一行 `→ 修复：...`；顶部状态条显示进度/汇总，
+  下方还有内容时提示剩余行数。`↑↓` / `j k` / `PgUp PgDn` / `g G` / 滚轮滚动，
+  `r`（或点击按钮）重新检查，`q` / `Esc` 返回首页（后台检查随接收端丢弃自行停止）。
+  检查不依赖当前目录是否有项目，首页直接可用。
+- **新建项目向导**：在输入框里键入项目名（只收字母/数字/`-`/`_`，大写自动转小写；
+  Backspace 删除，Enter 创建，Esc 取消），后台线程调用与 `rgpui new` 相同的内核生成
+  `Cargo.toml` + `src/` + `android/` 并逐行回显创建日志与防错校验结果；创建中忽略按键，
+  结束后 Enter / q / Esc 返回首页（成功时首页底部提示 `cd <name>` 后的下一步）。
 - **非终端行为**：无参数且 stdin/stdout 不是 TTY 时打印帮助；`rgpui tui` 显式调用且非终端时直接报错。
 - **自动化钩子**：`RGPUI_TUI_AUTO_QUIT_MS=<ms>` 定时退出；`RGPUI_TUI_ALLOW_NON_TTY=1` 允许非 TTY 下
-  跑出帧（跳过 raw mode，输出重定向即可验收）；`RGPUI_TUI_AUTO_DEV=1` 启动即进入热更新面板。
+  跑出帧（跳过 raw mode，输出重定向即可验收）；`RGPUI_TUI_AUTO_DEV=1` 启动即进入热更新面板；
+  `RGPUI_TUI_AUTO_DOCTOR=1` 启动即进入 doctor 检查面板；`RGPUI_TUI_AUTO_NEW=<name>` 启动即自动
+  以 `<name>` 走新建项目流程（在空目录里跑可验收生成的项目骨架）。
 
 ### 桌面平台（Windows / Linux / macOS）
 
@@ -600,7 +611,7 @@ cargo uninstall rgpui-cli             # 卸载 rgpui 与 rgpui-linker
 | `src/cli.rs` | clap 命令树：顶层命令（含 `tui` 控制台与 `term` 终端后端）+ 按平台注册表动态生成的子命令 |
 | `src/platform.rs` | `Platform` trait、`BuildOpts`、`Check`、桌面通用 `cargo build/run` |
 | `src/platforms/{android,ios,windows,linux,macos,term}.rs` | 各平台 `doctor` 与特有子命令；`term.rs` 含终端探测与 `rgpui-tui` 示例入口 |
-| `src/tui/` | 交互控制台（`rgpui` / `rgpui tui`）：首页、Android 热更新面板、按键/鼠标 → `DevCommand` |
+| `src/tui/` | 交互控制台（`rgpui` / `rgpui tui`）：`console.rs` 首页/热更新面板/doctor 面板/新建向导布局与按键鼠标；`doctor.rs` 后台检查事件与行模型；`new_project.rs` 后台创建事件与输入状态；`theme.rs` 共用配色与行高 |
 | `src/output.rs` | 输出抽象：`Output` trait、行式 `PlainOutput`、事件通道 `ChannelOutput`、`DevEvent`/`Stage`、`run_command`、ANSI 清理 |
 | `src/platforms/mod.rs` | `registry()`：顺序即帮助顺序；新增平台 = 加模块 + 注册一行 |
 | `src/doctor.rs` / `src/render.rs` | Android 检查项与 doctor 输出渲染 |

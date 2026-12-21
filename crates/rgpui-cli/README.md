@@ -28,7 +28,7 @@ cargo install --path crates/rgpui-cli
 
 | 命令 | 作用 |
 |------|------|
-| `rgpui`（无参数，TTY） / `rgpui tui` | 进入 TUI 交互控制台：首页 + Android 热更新面板（`r` 立即热更新 / `R` 重启 / `q` 返回，支持鼠标点击） |
+| `rgpui`（无参数，TTY） / `rgpui tui` | 进入 TUI 交互控制台：首页 + Android 热更新面板（`r` 立即热更新 / `R` 重启 / `q` 返回）+ doctor 环境检查面板（后台检查、可滚动结果、`r` 重新检查）+ 新建项目向导（输入名称后台创建、回显日志），支持鼠标点击 |
 | `rgpui doctor [PLATFORM]` | 检查全部或指定平台环境 |
 | `rgpui new <name>` | 生成新的 rgpui 项目骨架（Cargo.toml + src + android/ + rgpui.toml） |
 | `rgpui config show` / `config init` | 显示合并后的生效配置 / 在当前目录生成 `rgpui.toml` |

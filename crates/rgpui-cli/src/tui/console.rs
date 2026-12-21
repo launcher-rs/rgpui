@@ -1,8 +1,9 @@
-//! 控制台界面：首页（项目总览 + 快捷动作）与 Android 热更新面板。
+//! 控制台界面：首页（项目总览 + 快捷动作）、Android 热更新面板、doctor 检查面板与新建项目向导。
 //!
 //! 界面只做两件事：把内核事件画出来、把按键/鼠标转成指令。构建、补丁与状态机
 //! 都在 [`crate::dev::android_serve::run_with`] 里；工作线程通过事件通道上报，
 //! 本模块用 60ms 的定时任务把通道里的 [`DevEvent`] 排空后刷新画面。
+//! doctor 检查同样在后台线程跑，事件由 [`DoctorScreen`] 消费。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -16,15 +17,19 @@ use rgpui::prelude::FluentBuilder as _;
 use rgpui::{
     AnyElement, App, AppContext as _, Context, FocusHandle, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Rgba, ScrollDelta,
-    ScrollWheelEvent, SharedString, Styled, Window, div, px, rgb,
+    ScrollWheelEvent, SharedString, Styled, Window, div, px,
 };
 use rgpui_tui::application;
 
+use super::doctor::{DoctorScreen, RowKind};
+use super::new_project::NewProjectScreen;
+use super::theme::{
+    LINE_H, accent_fg, amber_fg, bg_base, bright_fg, green_fg, header_bg, muted_fg, panel_bg,
+    red_fg, selected_bg, text_fg,
+};
 use crate::dev::android_serve::{self, DevCommand, Options};
 use crate::output::{ChannelOutput, DevEvent, LogLevel, Output, Stage};
 
-/// 日志区单行高度（像素）；渲染行数与滚动窗口都按它算。
-const LOG_LINE_H: f32 = 18.0;
 /// 日志最多保留的行数，超出丢最旧的（长跑会话不至于无限涨内存）。
 const MAX_LOG_LINES: usize = 4000;
 /// 滚轮一格滚动的行数。
@@ -32,59 +37,56 @@ const WHEEL_STEP: usize = 3;
 /// 事件排空定时器间隔。
 const TICK_MS: u64 = 60;
 
-// 配色：与 rgpui-tui 示例（todo/showcase）一致的低饱和暗色层次。
-fn bg_base() -> Rgba {
-    rgb(0x0B1120)
-}
-fn panel_bg() -> Rgba {
-    rgb(0x111C33)
-}
-fn header_bg() -> Rgba {
-    rgb(0x1E3A8A)
-}
-fn selected_bg() -> Rgba {
-    rgb(0x2563EB)
-}
-fn bright_fg() -> Rgba {
-    rgb(0xF8FAFC)
-}
-fn text_fg() -> Rgba {
-    rgb(0xE2E8F0)
-}
-fn muted_fg() -> Rgba {
-    rgb(0x94A3B8)
-}
-fn green_fg() -> Rgba {
-    rgb(0x34D399)
-}
-fn amber_fg() -> Rgba {
-    rgb(0xFBBF24)
-}
-fn red_fg() -> Rgba {
-    rgb(0xF87171)
-}
-fn accent_fg() -> Rgba {
-    rgb(0x60A5FA)
-}
-
 /// 首页快捷动作（标题, 说明）。顺序即列表顺序，`home_activate` 按索引分派。
-const HOME_ACTIONS: [(&str, &str); 2] = [
+const HOME_ACTIONS: [(&str, &str); 4] = [
     (
         "Android 热更新开发",
         "构建并安装 debug APK → 启动应用 → 监看源码；面板里 r 立即热更新 / R 重启 / q 返回",
     ),
+    (
+        "环境检查（doctor）",
+        "后台检查所有平台工具链与设备，结果列表展示；r 重新检查 / q 返回",
+    ),
+    (
+        "新建项目",
+        "输入项目名，在当前目录生成 Cargo.toml + src + android/ 工程骨架",
+    ),
     ("退出控制台", "回到 shell（q / Esc 同样退出）"),
 ];
+
+/// 当前展示的屏幕。
+enum Screen {
+    /// 首页：项目信息 + 快捷动作。
+    Home,
+    /// Android dev 热更新面板。
+    Dev(DevScreen),
+    /// doctor 环境检查结果面板。
+    Doctor(DoctorScreen),
+    /// 新建项目向导（输入名称 → 后台创建 → 日志反馈）。
+    NewProject(NewProjectScreen),
+}
 
 /// 启动控制台：创建 rgpui 应用并打开全屏根视图。
 pub fn run() -> Result<()> {
     let app = application();
     app.run(|cx: &mut App| {
-        if let Err(error) = cx.open_window(Default::default(), |_, cx| cx.new(Console::new)) {
+        if let Err(error) = cx.open_window(Default::default(), |window, cx| {
+            let view = cx.new(Console::new);
+            // 显式聚焦根视图：TUI 窗口不会自动把键盘事件送给根 `track_focus` 节点。
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            view
+        }) {
             eprintln!("控制台窗口创建失败：{error:?}");
         }
     });
     Ok(())
+}
+
+/// 扣掉标题栏、底栏与内边距后列表区能放下的行数（渲染与分页共用）。
+fn view_rows(window: &Window) -> usize {
+    let viewport_h = window.viewport_size().height.as_f32();
+    ((((viewport_h - 96.0).max(0.0)) / LINE_H).floor().max(1.0)) as usize
 }
 
 /// 首页展示的当前目录项目信息。
@@ -248,6 +250,16 @@ impl DevScreen {
         }
     }
 
+    /// 排空事件通道；有事件返回 `true`。
+    fn drain(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.rx.try_recv() {
+            self.apply(event);
+            changed = true;
+        }
+        changed
+    }
+
     /// 向上（正数）/ 向下（负数）滚动日志行，最大不超过已有行数。
     fn scroll_by(&mut self, delta: isize) {
         let max = self.logs.len().saturating_sub(1);
@@ -271,7 +283,7 @@ struct Console {
     project: ProjectInfo,
     home_selected: usize,
     home_note: Option<String>,
-    dev: Option<DevScreen>,
+    screen: Screen,
     /// 上一会话的工作线程是否仍在收尾（避免同时跑两个内核抢设备/状态目录）。
     last_busy: Option<Arc<AtomicBool>>,
 }
@@ -308,49 +320,55 @@ impl Console {
             project: load_project_info(),
             home_selected: 0,
             home_note: None,
-            dev: None,
+            screen: Screen::Home,
             last_busy: None,
         };
-        // 自动化验收钩子：`RGPUI_TUI_AUTO_DEV=1` 启动即进入 Android 热更新面板
-        // （配合 AUTO_QUIT / ALLOW_NON_TTY 在无交互环境里验证面板渲染）。
+        // 自动化验收钩子：`RGPUI_TUI_AUTO_DEV=1` / `RGPUI_TUI_AUTO_DOCTOR=1` 启动即进入
+        // 对应面板（配合 AUTO_QUIT / ALLOW_NON_TTY 在无交互环境里验证面板渲染）。
         if std::env::var_os("RGPUI_TUI_AUTO_DEV").is_some() {
             console.try_start_dev(cx);
+        } else if std::env::var_os("RGPUI_TUI_AUTO_DOCTOR").is_some() {
+            console.try_start_doctor(cx);
+        } else if let Ok(name) = std::env::var("RGPUI_TUI_AUTO_NEW") {
+            console.try_start_new(cx);
+            if let Screen::NewProject(screen) = &mut console.screen
+                && let Err(message) = screen.start(name.trim())
+            {
+                screen.set_notice(message);
+            }
         }
         console
     }
 
-    /// 把会话通道里的事件全部应用到界面状态。
+    /// 把当前屏幕通道里的事件全部应用到界面状态。
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let Some(dev) = self.dev.as_mut() else {
-            return;
+        let changed = match &mut self.screen {
+            Screen::Dev(dev) => dev.drain(),
+            Screen::Doctor(doc) => doc.drain(),
+            Screen::NewProject(form) => form.drain(),
+            Screen::Home => false,
         };
-        let mut changed = false;
-        while let Ok(event) = dev.rx.try_recv() {
-            dev.apply(event);
-            changed = true;
-        }
         if changed {
             cx.notify();
         }
     }
 
-    /// 键盘输入：首页与热更新面板各有一套按键。
-    fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    /// 键盘输入：首页、热更新面板与 doctor 面板各有一套按键。
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        if self.dev.is_some() {
-            self.dev_key(key, cx);
-        } else {
+        if matches!(self.screen, Screen::Home) {
             self.home_key(key, cx);
+        } else if matches!(self.screen, Screen::Dev(_)) {
+            self.dev_key(key, window, cx);
+        } else if matches!(self.screen, Screen::Doctor(_)) {
+            self.doctor_key(key, window, cx);
+        } else {
+            self.new_key(event, cx);
         }
     }
 
-    /// 滚轮：面板里滚日志，首页忽略。
-    fn on_scroll(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// 滚轮：面板里滚内容，首页忽略。
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ScrollDelta::Lines(delta) = event.delta else {
             return;
         };
@@ -359,9 +377,16 @@ impl Console {
         }
         // rgpui 约定向下为正：滚轮向下 = 看更新的行 = back 减小。
         let dir = if delta.y > 0.0 { -1 } else { 1 };
-        if let Some(dev) = self.dev.as_mut() {
-            dev.scroll_by(dir * WHEEL_STEP as isize);
-            cx.notify();
+        match &mut self.screen {
+            Screen::Dev(dev) => {
+                dev.scroll_by(dir * WHEEL_STEP as isize);
+                cx.notify();
+            }
+            Screen::Doctor(doc) => {
+                doc.scroll_by(dir * WHEEL_STEP as isize, view_rows(window));
+                cx.notify();
+            }
+            Screen::NewProject(_) | Screen::Home => {}
         }
     }
 
@@ -387,7 +412,9 @@ impl Console {
     fn home_activate(&mut self, cx: &mut Context<Self>) {
         match self.home_selected {
             0 => self.try_start_dev(cx),
-            1 => cx.quit(),
+            1 => self.try_start_doctor(cx),
+            2 => self.try_start_new(cx),
+            3 => cx.quit(),
             _ => {}
         }
     }
@@ -420,48 +447,122 @@ impl Console {
         let busy = Arc::new(AtomicBool::new(false));
         let dev = DevScreen::start(Options::from_config(&cfg), busy.clone());
         self.last_busy = Some(busy);
-        self.dev = Some(dev);
+        self.screen = Screen::Dev(dev);
         self.home_note = None;
         cx.notify();
     }
 
-    fn dev_key(&mut self, key: &str, cx: &mut Context<Self>) {
+    /// 进入 doctor 检查面板：后台线程跑全平台检查，不依赖当前目录有没有项目。
+    fn try_start_doctor(&mut self, cx: &mut Context<Self>) {
+        self.screen = Screen::Doctor(DoctorScreen::start());
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 进入新建项目向导（先停在输入态）。
+    fn try_start_new(&mut self, cx: &mut Context<Self>) {
+        self.screen = Screen::NewProject(NewProjectScreen::new());
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 新建项目向导按键：输入态收字符/退格/Enter/Esc；创建中忽略；结束后 Enter/q/Esc 返回。
+    fn new_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let (editing, ended) = match &self.screen {
+            Screen::NewProject(screen) => (
+                screen.is_editing(),
+                !screen.is_editing() && !screen.running(),
+            ),
+            _ => return,
+        };
+        if ended {
+            if matches!(key, "enter" | "q" | "escape") {
+                self.new_leave(cx);
+            }
+            return;
+        }
+        if !editing {
+            // 后台创建中：忽略按键，避免误触离开导致以为被取消。
+            return;
+        }
+        match key {
+            "escape" => self.new_leave(cx),
+            "enter" => {
+                let name = match &self.screen {
+                    Screen::NewProject(screen) => screen.input().trim().to_string(),
+                    _ => String::new(),
+                };
+                let outcome = match &mut self.screen {
+                    Screen::NewProject(screen) => screen.start(&name),
+                    _ => Ok(()),
+                };
+                if let Err(message) = outcome
+                    && let Screen::NewProject(screen) = &mut self.screen
+                {
+                    screen.set_notice(message);
+                }
+                cx.notify();
+            }
+            "backspace" => {
+                if let Screen::NewProject(screen) = &mut self.screen {
+                    screen.backspace();
+                }
+                cx.notify();
+            }
+            _ => {
+                // 项目名只收 ASCII 字母/数字/-/_（大写自动转小写），其余按键忽略。
+                let mut chars = key.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next())
+                    && (ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+                {
+                    if let Screen::NewProject(screen) = &mut self.screen {
+                        screen.push_char(ch.to_ascii_lowercase());
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// 离开新建项目向导回到首页；创建中不允许离开；成功后把项目名带到首页提示。
+    fn new_leave(&mut self, cx: &mut Context<Self>) {
+        let created = match &self.screen {
+            Screen::NewProject(screen) => {
+                if screen.running() {
+                    return;
+                }
+                screen.created().map(str::to_string)
+            }
+            _ => return,
+        };
+        self.screen = Screen::Home;
+        if let Some(name) = created {
+            self.home_note = Some(format!(
+                "已创建项目 {name}：cd {name} 后运行 rgpui 进入新项目"
+            ));
+        }
+        cx.notify();
+    }
+
+    fn dev_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = view_rows(window);
         match key {
             "r" => self.dev_reload(cx),
             "R" => self.dev_restart(cx),
             "q" | "escape" => self.dev_leave(cx),
-            "up" | "k" => {
-                if let Some(dev) = self.dev.as_mut() {
-                    dev.scroll_by(1);
-                }
-                cx.notify();
-            }
-            "down" | "j" => {
-                if let Some(dev) = self.dev.as_mut() {
-                    dev.scroll_by(-1);
-                }
-                cx.notify();
-            }
-            "pageup" => {
-                if let Some(dev) = self.dev.as_mut() {
-                    dev.scroll_by(10);
-                }
-                cx.notify();
-            }
-            "pagedown" => {
-                if let Some(dev) = self.dev.as_mut() {
-                    dev.scroll_by(-10);
-                }
-                cx.notify();
-            }
+            "up" | "k" => self.dev_scroll(1, cx),
+            "down" | "j" => self.dev_scroll(-1, cx),
+            "pageup" => self.dev_scroll(rows.saturating_sub(1).max(1) as isize, cx),
+            "pagedown" => self.dev_scroll(-(rows.saturating_sub(1).max(1) as isize), cx),
             "g" | "home" => {
-                if let Some(dev) = self.dev.as_mut() {
+                if let Screen::Dev(dev) = &mut self.screen {
                     dev.scroll_to_top();
                 }
                 cx.notify();
             }
             "G" | "end" => {
-                if let Some(dev) = self.dev.as_mut() {
+                if let Screen::Dev(dev) = &mut self.screen {
                     dev.scroll_to_bottom();
                 }
                 cx.notify();
@@ -470,9 +571,17 @@ impl Console {
         }
     }
 
+    /// 热更新面板滚动若干行（正数向上翻旧日志）。
+    fn dev_scroll(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Screen::Dev(dev) = &mut self.screen {
+            dev.scroll_by(delta);
+        }
+        cx.notify();
+    }
+
     /// 面板里 `r`：发重编译并下发补丁指令。
     fn dev_reload(&mut self, cx: &mut Context<Self>) {
-        if let Some(dev) = self.dev.as_mut() {
+        if let Screen::Dev(dev) = &mut self.screen {
             if dev.ended {
                 dev.push_system(LogLevel::Warn, "会话已结束：按 q 返回首页后重新进入");
             } else if dev.cmd_tx.send(DevCommand::Reload).is_ok() {
@@ -485,7 +594,7 @@ impl Console {
 
     /// 面板里 `R`：重启应用。
     fn dev_restart(&mut self, cx: &mut Context<Self>) {
-        if let Some(dev) = self.dev.as_mut() {
+        if let Screen::Dev(dev) = &mut self.screen {
             if dev.ended {
                 dev.push_system(LogLevel::Warn, "会话已结束：按 q 返回首页后重新进入");
             } else if dev.cmd_tx.send(DevCommand::Restart).is_ok() {
@@ -498,11 +607,56 @@ impl Console {
 
     /// 面板里 `q` / Esc：结束会话并返回首页。
     fn dev_leave(&mut self, cx: &mut Context<Self>) {
-        if let Some(dev) = self.dev.take() {
-            let _ = dev.cmd_tx.send(DevCommand::Quit);
+        if matches!(self.screen, Screen::Dev(_)) {
+            if let Screen::Dev(dev) = std::mem::replace(&mut self.screen, Screen::Home) {
+                let _ = dev.cmd_tx.send(DevCommand::Quit);
+            }
+            self.home_note = Some("已返回首页；上一会话正在停止（需要重进请稍候）".into());
+            cx.notify();
         }
-        self.home_note = Some("已返回首页；上一会话正在停止（需要重进请稍候）".into());
+    }
+
+    /// doctor 面板按键：滚动、`r` 重跑、`q` 返回。
+    fn doctor_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = view_rows(window);
+        match key {
+            "r" => self.try_start_doctor(cx),
+            "q" | "escape" => self.doctor_leave(cx),
+            "up" | "k" => self.doctor_scroll(-1, rows, cx),
+            "down" | "j" => self.doctor_scroll(1, rows, cx),
+            "pageup" => self.doctor_scroll(-(rows.saturating_sub(1).max(1) as isize), rows, cx),
+            "pagedown" => self.doctor_scroll(rows.saturating_sub(1).max(1) as isize, rows, cx),
+            "g" | "home" => {
+                if let Screen::Doctor(doc) = &mut self.screen {
+                    doc.scroll_to_top();
+                }
+                cx.notify();
+            }
+            "G" | "end" => {
+                if let Screen::Doctor(doc) = &mut self.screen {
+                    doc.scroll_to_bottom(rows);
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// doctor 面板滚动若干行。
+    fn doctor_scroll(&mut self, delta: isize, rows: usize, cx: &mut Context<Self>) {
+        if let Screen::Doctor(doc) = &mut self.screen {
+            doc.scroll_by(delta, rows);
+        }
         cx.notify();
+    }
+
+    /// doctor 面板 `q` / Esc：丢弃结果回到首页（后台线程发送失败会自行退出）。
+    fn doctor_leave(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.screen, Screen::Doctor(_)) {
+            self.screen = Screen::Home;
+            self.home_note = None;
+            cx.notify();
+        }
     }
 
     /// 首页视图。
@@ -667,12 +821,8 @@ impl Console {
 
     /// 热更新面板视图。
     fn render_dev(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let viewport_h = window.viewport_size().height.as_f32();
-        // 扣掉标题栏、底栏与内边距后能放下多少行日志。
-        let rows = (((viewport_h - 96.0).max(0.0)) / LOG_LINE_H).floor() as usize;
-        let rows = rows.max(1);
-
-        let Some(dev) = self.dev.as_ref() else {
+        let rows = view_rows(window);
+        let Screen::Dev(dev) = &self.screen else {
             return div().size_full().into_any_element();
         };
         let total = dev.logs.len();
@@ -850,14 +1000,371 @@ impl Console {
             )
             .into_any_element()
     }
+
+    /// doctor 检查面板视图：状态条 + 可滚动结果列表 + 底部按钮。
+    fn render_doctor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let rows_per_page = view_rows(window);
+        let (slice, summary, running, aborted, total, top) = {
+            let Screen::Doctor(doc) = &mut self.screen else {
+                return div().size_full().into_any_element();
+            };
+            // 数据还在追加时视口顶部可能越界：夹回合法范围再取切片。
+            doc.scroll_to(doc.scroll_top(), rows_per_page);
+            let all = doc.rows();
+            let total = all.len();
+            let top = doc.scroll_top();
+            let end = (top + rows_per_page).min(total);
+            let slice: Vec<(RowKind, String)> = all
+                .into_iter()
+                .skip(top)
+                .take(end.saturating_sub(top))
+                .map(|row| (row.kind, row.text))
+                .collect();
+            (
+                slice,
+                doc.summary(),
+                doc.running(),
+                doc.aborted(),
+                total,
+                top,
+            )
+        };
+        let (total_checks, failed) = summary;
+        let (status_text, status_color) = if running {
+            ("● 检查中…".to_string(), accent_fg())
+        } else if aborted {
+            ("● 检查中断".to_string(), amber_fg())
+        } else if failed == 0 {
+            (format!("● 全部通过（{total_checks} 项）"), green_fg())
+        } else {
+            (format!("● {failed}/{total_checks} 项未通过"), red_fg())
+        };
+        let hidden_below = total.saturating_sub(top + rows_per_page);
+        let row_els: Vec<AnyElement> = slice.into_iter().map(doctor_row).collect();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(30.0))
+                    .w_full()
+                    .bg(header_bg())
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(bright_fg())
+                            .child(SharedString::from("环境检查 · doctor")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .when(hidden_below > 0, |el| {
+                                el.child(div().text_xs().text_color(amber_fg()).child(
+                                    SharedString::from(format!(
+                                        "下方还有 {hidden_below} 行（G 到底）"
+                                    )),
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(status_color)
+                                    .child(SharedString::from(status_text)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .children(row_els),
+            )
+            .child(
+                div()
+                    .h(px(30.0))
+                    .w_full()
+                    .bg(panel_bg())
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg())
+                            .child(SharedString::from(
+                                "↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾 · 滚轮",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .bg(selected_bg())
+                                    .flex()
+                                    .items_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.try_start_doctor(cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(bright_fg())
+                                            .child(SharedString::from("r 重新检查")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .bg(panel_bg())
+                                    .flex()
+                                    .items_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.doctor_leave(cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(amber_fg())
+                                            .child(SharedString::from("q 返回")),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 新建项目向导视图：项目名输入框 + 后台创建日志 + 底部提示/按钮。
+    fn render_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let rows = view_rows(window);
+        let (editing, running, succeeded, input, notice, created, log_lines) = {
+            let Screen::NewProject(screen) = &self.screen else {
+                return div().size_full().into_any_element();
+            };
+            // 日志区最多留出 rows - 6 行（输入框/标题/提示各占若干行），优先显示最新日志。
+            let keep = rows.saturating_sub(6).max(3);
+            let lines: Vec<(LogLevel, String)> = screen
+                .logs()
+                .iter()
+                .rev()
+                .take(keep)
+                .rev()
+                .map(|line| (line.level, line.text.clone()))
+                .collect();
+            (
+                screen.is_editing(),
+                screen.running(),
+                screen.succeeded(),
+                screen.input().to_string(),
+                screen.notice().map(str::to_string),
+                screen.created().map(str::to_string),
+                lines,
+            )
+        };
+        let log_els: Vec<AnyElement> = log_lines
+            .into_iter()
+            .map(|(level, text)| styled_log_row(LineKind::Level(level), &text))
+            .collect();
+        let (status_text, status_color) = if editing {
+            ("● 输入项目名".to_string(), accent_fg())
+        } else if running {
+            ("● 创建中…".to_string(), accent_fg())
+        } else if succeeded {
+            ("● 已创建".to_string(), green_fg())
+        } else {
+            ("● 创建失败".to_string(), red_fg())
+        };
+        let input_display = if editing {
+            format!("{input}▏")
+        } else {
+            input
+        };
+        let hint = if editing {
+            "输入字母/数字/-/_（大写自动转小写） · Backspace 删除 · Enter 创建 · Esc 取消"
+        } else if running {
+            "正在生成项目骨架（Cargo.toml / src / android/）……"
+        } else {
+            "Enter / q / Esc 返回首页"
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(30.0))
+                    .w_full()
+                    .bg(header_bg())
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(bright_fg())
+                            .child(SharedString::from("新建项目 · rgpui new")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(status_color)
+                            .child(SharedString::from(status_text)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .bg(panel_bg())
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg())
+                                    .child(SharedString::from(
+                                        "项目名（在当前目录下创建 <项目名>/）",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .bg(bg_base())
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .text_color(if editing {
+                                                bright_fg()
+                                            } else {
+                                                text_fg()
+                                            })
+                                            .child(SharedString::from(input_display)),
+                                    ),
+                            )
+                            .when(notice.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(amber_fg())
+                                        .child(SharedString::from(notice.unwrap_or_default())),
+                                )
+                            }),
+                    )
+                    .when(!log_els.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg())
+                                .child(SharedString::from("创建日志")),
+                        )
+                        .child(div().w_full().flex().flex_col().children(log_els))
+                    })
+                    .when(succeeded, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(green_fg())
+                                .child(SharedString::from(format!(
+                                    "下一步：cd {} 后运行 rgpui（控制台）或 rgpui android dev",
+                                    created.clone().unwrap_or_default()
+                                ))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .h(px(30.0))
+                    .w_full()
+                    .bg(panel_bg())
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg())
+                            .child(SharedString::from(hint)),
+                    )
+                    .when(editing || !running, |el| {
+                        let label = if editing { "Esc 取消" } else { "q 返回" };
+                        let fg = if editing { amber_fg() } else { bright_fg() };
+                        let bg = if editing { panel_bg() } else { selected_bg() };
+                        el.child(
+                            div()
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .bg(bg)
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.new_leave(cx)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(SharedString::from(label)),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for Console {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = if self.dev.is_some() {
-            self.render_dev(window, cx)
-        } else {
+        let body = if matches!(self.screen, Screen::Home) {
             self.render_home(cx)
+        } else if matches!(self.screen, Screen::Dev(_)) {
+            self.render_dev(window, cx)
+        } else if matches!(self.screen, Screen::Doctor(_)) {
+            self.render_doctor(window, cx)
+        } else {
+            self.render_new_project(window, cx)
         };
         div()
             .size_full()
@@ -882,7 +1389,12 @@ fn stage_color(stage: Stage) -> Rgba {
 
 /// 把一条日志渲染成定高单行（超宽省略，不换行，保证滚动行数稳定）。
 fn log_row(line: &LogLine) -> AnyElement {
-    let (glyph, color) = match line.kind {
+    styled_log_row(line.kind, &line.text)
+}
+
+/// 按来源/级别渲染一条定高日志行（dev 面板与新建项目向导共用）。
+fn styled_log_row(kind: LineKind, text: &str) -> AnyElement {
+    let (glyph, color) = match kind {
         LineKind::Level(LogLevel::Info) => ("·", text_fg()),
         LineKind::Level(LogLevel::Ok) => ("✓", green_fg()),
         LineKind::Level(LogLevel::Warn) => ("!", amber_fg()),
@@ -891,7 +1403,7 @@ fn log_row(line: &LogLine) -> AnyElement {
     };
     div()
         .w_full()
-        .h(px(LOG_LINE_H))
+        .h(px(LINE_H))
         .flex()
         .items_center()
         .gap(px(6.0))
@@ -910,7 +1422,38 @@ fn log_row(line: &LogLine) -> AnyElement {
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_ellipsis()
-                .child(SharedString::from(line.text.clone())),
+                .child(SharedString::from(text.to_string())),
+        )
+        .into_any_element()
+}
+
+/// 把一条 doctor 结果行渲染成定高单行（超宽省略，不换行，保证滚动行数稳定）。
+fn doctor_row((kind, text): (RowKind, String)) -> AnyElement {
+    let color = match kind {
+        RowKind::Section => accent_fg(),
+        RowKind::Pending => muted_fg(),
+        RowKind::Ok => green_fg(),
+        RowKind::Fail => red_fg(),
+        RowKind::Detail => muted_fg(),
+    };
+    div()
+        .w_full()
+        .h(px(LINE_H))
+        .flex()
+        .items_center()
+        .px(px(2.0))
+        .child(
+            div()
+                .flex_1()
+                .text_sm()
+                .text_color(color)
+                .when(kind == RowKind::Section, |el| {
+                    el.font_weight(FontWeight::BOLD)
+                })
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(SharedString::from(text)),
         )
         .into_any_element()
 }
@@ -1004,5 +1547,35 @@ mod tests {
         assert_eq!(screen.scroll_back, 4);
         screen.scroll_to_bottom();
         assert_eq!(screen.scroll_back, 0);
+    }
+
+    /// 定时排空必须把通道里已到达的事件应用到状态并报告变化（静止时返回 false）。
+    #[test]
+    fn drain_applies_pending_events_once() {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let mut screen = DevScreen {
+            rx: ev_rx,
+            cmd_tx,
+            logs: std::collections::VecDeque::new(),
+            stage: Stage::Preflight,
+            connected: None,
+            scroll_back: 0,
+            ended: false,
+        };
+        assert!(!screen.drain(), "没有事件时不应报告变化");
+        ev_tx
+            .send(DevEvent::Stage(Stage::Watching))
+            .expect("发阶段");
+        ev_tx
+            .send(DevEvent::Log {
+                level: LogLevel::Ok,
+                text: "done".into(),
+            })
+            .expect("发日志");
+        assert!(screen.drain());
+        assert_eq!(screen.stage, Stage::Watching);
+        assert_eq!(screen.logs.len(), 1);
+        assert!(!screen.drain(), "事件只消费一次");
     }
 }

@@ -370,7 +370,7 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
             if let Some(v) = m.get_one::<String>("version") {
                 cfg.project.version = Some(v.clone());
             }
-            crate::new::run(name, &cfg)
+            crate::new::run(name, &cfg, &crate::output::plain())
         }
         Some(("config", m)) => match m.subcommand() {
             Some(("show", _)) => {
