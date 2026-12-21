@@ -18,6 +18,9 @@ serde = { version = "1.0", features = ["derive"] }
 # 对齐 workspace 的 1.2：支持跨行内联表（Cargo.toml 里 metadata 常用这种写法）。
 toml.workspace = true
 dirs = "6.0"
+# 交互控制台（`rgpui` 无参数 / `rgpui tui`）：控制台是普通 rgpui 应用，跑在 rgpui-tui 后端上。
+rgpui = { workspace = true, features = ["charts"] }
+rgpui-tui.workspace = true
 # 生成 Android release keystore 时随机口令用
 rand.workspace = true
 

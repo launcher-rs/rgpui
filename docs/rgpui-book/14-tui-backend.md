@@ -38,10 +38,10 @@
 用统一 CLI（在仓库内运行；安装见第 17 章）：
 
 ```bash
-rgpui tui doctor                               # 检查终端能力与输出模式
-rgpui tui examples                             # 列出 11 个示例
-rgpui tui example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
-rgpui tui run --package rgpui-tui --example hello
+rgpui term doctor                               # 检查终端能力与输出模式
+rgpui term examples                             # 列出 11 个示例
+rgpui term example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
+rgpui term run --package rgpui-tui --example hello
 ```
 
 也可以直接用 cargo：

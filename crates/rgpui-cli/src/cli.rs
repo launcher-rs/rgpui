@@ -12,10 +12,17 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
         .about("rgpui 统一开发 CLI：多平台构建/部署 + 热更新")
         .long_about(
             "一站式工具：\n  \
+              · 无参数 = 交互控制台（需要终端）；带参数 = 行式 CLI（脚本 / CI / agent）\n  \
+              · 交互控制台：`rgpui tui` 显式进入；android dev 面板支持 r 热更新 / R 重启 / q 返回\n  \
               · 公共命令：doctor（全平台环境检查）/ new / config\n  \
-              · 平台命令：android / ios / windows / linux / macos / web / tui（doctor / build / run 等）\n  \
+              · 平台命令：android / ios / windows / linux / macos / web / term（终端渲染后端；doctor / build / run 等）\n  \
               · 热更新：dev serve / patch / symbols ...\n  \
               · 无头自检：scene（转发到应用的场景工具，出 PNG / 元素树 / 时间线）",
+        )
+        // 交互控制台：无参数进入的同一入口，显式写成子命令便于发现与写进脚本/文档。
+        .subcommand(
+            Command::new("tui")
+                .about("进入交互控制台（无参数运行 rgpui 时的默认入口，需要交互终端）"),
         )
         .subcommand(
             Command::new("doctor")
@@ -228,7 +235,7 @@ fn build_command(name: &'static str, platform: &str) -> Command {
 
     // TUI 不是交叉编译目标，build/run 直接转发给 cargo，因此支持 --package / --example；
     // run 还支持把 TUI 环境变量做成命令行开关，避免用户手写一长串前缀。
-    if platform == "tui" {
+    if platform == "term" {
         cmd = cmd
             .arg(
                 Arg::new("package")
@@ -389,6 +396,7 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
                 .unwrap_or_default();
             crate::dev::run(args)
         }
+        Some(("tui", _)) => crate::tui::run(),
         Some(("scene", m)) => {
             let args: Vec<String> = m
                 .get_many::<String>("args")
@@ -544,6 +552,8 @@ mod tests {
             &["android", "sync"],
             &["android", "dev"],
             &["tui"],
+            &["term"],
+            &["term", "example"],
             &["web"],
             &["ios"],
         ];
@@ -578,6 +588,34 @@ mod tests {
             }
             assert!(text.contains("用法："), "{label} 缺少中文用法标题:\n{text}");
         }
+    }
+
+    /// 入口规则：`tui` 是交互控制台子命令，`term` 是终端渲染后端；
+    /// 旧的 `rgpui tui doctor/...` 平台形态不再存在（`tui` 不接受子命令）。
+    #[test]
+    fn tui_is_console_and_term_is_backend() {
+        let cmd = build(&crate::platforms::registry());
+        let term = cmd.find_subcommand("term").expect("应有 term 平台");
+        assert!(term.find_subcommand("run").is_some(), "term 应有 run");
+        assert!(
+            term.find_subcommand("example").is_some(),
+            "term 应有 example"
+        );
+        let tui = cmd.find_subcommand("tui").expect("应有 tui 控制台命令");
+        assert!(!tui.has_subcommands(), "tui 是控制台入口，不挂平台子命令");
+        assert!(
+            cmd.find_subcommand("tui")
+                .is_some_and(|c| c.get_name() == "tui")
+        );
+    }
+
+    /// 只有「无参数 + stdin/stdout 都是终端」才进控制台；管道/CI 退回帮助。
+    #[test]
+    fn bare_invocation_only_enters_console_on_tty() {
+        assert!(crate::tui::bare_invocation_enters_console(true, true));
+        assert!(!crate::tui::bare_invocation_enters_console(true, false));
+        assert!(!crate::tui::bare_invocation_enters_console(false, true));
+        assert!(!crate::tui::bare_invocation_enters_console(false, false));
     }
 
     /// `scene` 自行接管 `--help`（disable_help_flag），本地化不应给它硬塞 clap 的 help 参数。

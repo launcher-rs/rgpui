@@ -66,7 +66,7 @@ pub struct BuildOpts {
     pub tui: TuiOpts,
 }
 
-/// TUI 平台运行选项（`rgpui tui run` / `rgpui tui example` 专用）。
+/// 终端渲染后端运行选项（`rgpui term run` / `rgpui term example` 专用）。
 #[derive(Clone, Debug, Default)]
 pub struct TuiOpts {
     /// 强制输出模式（对应 `RGPUI_TUI_MODE`）。

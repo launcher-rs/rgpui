@@ -6996,6 +6996,8 @@ dependencies = [
  "object 0.39.1",
  "pdb",
  "rand 0.10.4",
+ "rgpui",
+ "rgpui-tui",
  "serde",
  "serde_json",
  "syn 3.0.10",

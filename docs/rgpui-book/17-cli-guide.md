@@ -23,7 +23,7 @@ rgpui --help
 
 **好处**
 
-- 一个命令覆盖开发常用动作：`doctor` 体检并给修复建议、`new` 生成项目、`<platform> build/run` 构建运行、`tui` 跑终端示例、
+- 一个命令覆盖开发常用动作：无参数进 TUI 控制台（Android 热更新面板支持 `r` 热更新 / `R` 重启 / 鼠标点击）、`doctor` 体检并给修复建议、`new` 生成项目、`<platform> build/run` 构建运行、`term` 跑终端示例、
   `config` 管理分层配置、`dev` 做热更新、`scene` 做无头自检。
 - 不侵入应用：不用就不装，卸载后生成的项目仍是普通 Cargo 工程，照常 `cargo build` / `cargo run`。
 - 平台可扩展：平台能力抽象成 `Platform` trait 与注册表，新增平台只加一个模块和一行注册。
@@ -45,19 +45,20 @@ rgpui --help
 ## 17.3 命令总览
 
 ```text
-rgpui
+rgpui                                无参数（交互终端）= TUI 控制台
+├── tui                              显式进入交互控制台
 ├── doctor [PLATFORM]                检查全部或指定平台环境
 ├── doctor plugin [路径] [--strict]   校验组件平台声明（schema=1 门禁）
 ├── new <name>                       生成新项目骨架
 ├── config show | init               查看生效配置 / 生成 rgpui.toml
 ├── dev <子命令>                     桌面热更新与底层诊断
 ├── scene [选项] [--] [参数...]       无头场景自检转发入口
-└── <platform>                       android | ios | windows | linux | macos | web | tui
+└── <platform>                       android | ios | windows | linux | macos | web | term
     ├── doctor                       平台环境检查（省略子命令时默认执行它）
     ├── build / run [通用参数]       构建 / 构建并运行
     ├── android 额外有 dev / install / init / sync
     ├── web 走 trunk（doctor 检查 wasm target / trunk / index.html）
-    └── tui 额外有 examples / example / mode（run 支持 TUI 输出开关）
+    └── term 额外有 examples / example / mode（run 支持终端渲染输出开关）
 ```
 
 通用参数：`--release`、`--target <triple|abi>`、`--bin <bin>`、`--no-strip`（Android 跳过 strip）；
@@ -79,12 +80,12 @@ rgpui windows run --bin hello       # 构建后执行产物，阻塞到应用退
 ### 终端（TUI）
 
 ```bash
-rgpui tui doctor                    # TTY / TERM / 输出模式 / 字符格 / 字体检查
-rgpui tui mode                      # 只打印探测到的输出模式与原因
-rgpui tui examples                  # 列出 11 个自带示例
-rgpui tui example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
-rgpui tui run --package rgpui-tui --example hello
-rgpui tui run --bin my_tui_app      # 注入 RGPUI_BACKEND=tui 后 cargo run
+rgpui term doctor                    # TTY / TERM / 输出模式 / 字符格 / 字体检查
+rgpui term mode                      # 只打印探测到的输出模式与原因
+rgpui term examples                  # 列出 11 个自带示例
+rgpui term example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
+rgpui term run --package rgpui-tui --example hello
+rgpui term run --bin my_tui_app      # 注入 RGPUI_BACKEND=tui 后 cargo run
 ```
 
 `tui` 不是交叉编译目标：`build` / `run` 转发给 `cargo`，`run` 注入 `RGPUI_BACKEND=tui` 与对应的
@@ -168,9 +169,9 @@ cargo uninstall rgpui-cli           # 卸载 rgpui 与 rgpui-linker
 - **`android install` 报 APK 不存在**：先 `rgpui android build`，或直接 `rgpui android run`。
 - **`dev serve` 找不到 exe/pdb**：检查 profile 调试信息，用 `rgpui dev build` / `rgpui dev symbols` 定位。
 - **`scene` 没反应**：先 `rgpui scene --list` 确认转发目标，必要时在 `[scene]` 或命令行指定工具。
-- **`rgpui tui run` 没进终端界面**：确认应用入口使用 `rgpui-platform` 的 `tui` feature + `tui_application()`，
-  或读取 `RGPUI_BACKEND=tui`；用 `rgpui tui doctor` / `rgpui tui mode` 查看终端能力与输出模式。
-- **`rgpui tui example` 找不到包**：它从当前目录执行 `cargo run -p rgpui-tui --example ...`，需在 rgpui 仓库内运行。
+- **`rgpui term run` 没进终端界面**：确认应用入口使用 `rgpui-platform` 的 `tui` feature + `tui_application()`，
+  或读取 `RGPUI_BACKEND=tui`；用 `rgpui term doctor` / `rgpui term mode` 查看终端能力与输出模式。
+- **`rgpui term example` 找不到包**：它从当前目录执行 `cargo run -p rgpui-tui --example ...`，需在 rgpui 仓库内运行。
 
 | 内容 | 位置 |
 |------|------|

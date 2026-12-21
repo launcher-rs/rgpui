@@ -1,0 +1,34 @@
+//! `rgpui`（无参数）/ `rgpui tui`：交互控制台。
+//!
+//! 入口规则只有两条：
+//! - 不带任何参数且 stdin/stdout 都是终端 → 进入本控制台（`bare_invocation_enters_console`）；
+//! - 带任何参数 → 一律走行式 CLI 子命令，不在子命令里响应 `r`/`R`/`q`。
+//!
+//! 控制台本身是普通 rgpui 应用（跑在 `rgpui-tui` 后端上）：首页列出快捷动作，
+//! 进入 Android 热更新后显示状态条 + 日志 + 可点击按钮，按键 `r`/`R`/`q` 对应
+//! 内核的 [`crate::dev::android_serve::DevCommand`]。
+
+mod console;
+
+use std::io::IsTerminal as _;
+
+/// 无参数时是否进控制台：stdin 与 stdout 必须都是交互终端。
+///
+/// 管道 / 重定向 / CI / agent 调用即使无参数也返回 `false`——此时应打印帮助，
+/// 绝不能在非终端环境里挂起一个全屏界面。
+pub fn bare_invocation_enters_console(stdin_tty: bool, stdout_tty: bool) -> bool {
+    stdin_tty && stdout_tty
+}
+
+/// 启动交互控制台；`rgpui tui` 显式调用时非终端直接报错，不静默降级。
+pub fn run() -> anyhow::Result<()> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    // `RGPUI_TUI_ALLOW_NON_TTY=1` 仅用于自动化冒烟/截图：非 TTY 下 rgpui-tui 会跳过 raw mode
+    // 并照常把帧写到重定向目标（配合 RGPUI_TUI_AUTO_QUIT_MS 自动退出）。
+    if !interactive && std::env::var_os("RGPUI_TUI_ALLOW_NON_TTY").is_none() {
+        anyhow::bail!(
+            "交互控制台需要交互终端（stdin/stdout 都是 TTY）；脚本与 CI 请直接使用带参数的子命令"
+        );
+    }
+    console::run()
+}

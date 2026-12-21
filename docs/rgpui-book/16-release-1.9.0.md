@@ -110,8 +110,8 @@ present 延迟归还、生产者 seam（`SurfaceProducer` / `StaticSurfaceProduc
 ## 16.6 无头工具链、CLI 与检查器文本
 
 - **统一 CLI `rgpui`**：独立工具 crate，默认不安装；顶层 `doctor / new / config / dev / scene`，
-  平台子命令 `android|ios|windows|linux|macos|web|tui` 各有 `doctor/build/run`（`web` 走 trunk），Android 另有 `dev/install/init/sync`，
-  `tui` 另有 `examples/example/mode` 且 `run` 支持 TUI 输出开关；`doctor plugin --strict` 校验组件平台声明。
+  平台子命令 `android|ios|windows|linux|macos|web|term` 各有 `doctor/build/run`（`web` 走 trunk），Android 另有 `dev/install/init/sync`，
+  `term` 另有 `examples/example/mode` 且 `run` 支持终端渲染输出开关；`doctor plugin --strict` 校验组件平台声明。
   完整用法、代价与卸载见第 17 章与 [`docs/cli.md`](../cli.md)。
 - 编辑守卫并入统一 CLI `rgpui dev`（`serve` / `watch` / `jump`），原独立 `rgpui-hot-guard` 与 dx 启动器移除。
 - 无头自检并入 `rgpui scene`：转发 `--scene/--snap/--tree/--script/--trace` 给 `rgpui-tooling`；
@@ -124,8 +124,8 @@ cargo install rgpui-cli                    # 安装 rgpui CLI（或 cargo binsta
 rgpui scene --tree    # 无头元素树（含可见文本）
 rgpui scene --snap    # 无头截图
 rgpui dev serve       # 启动补丁服务
-rgpui tui doctor      # 终端能力与输出模式检查
-rgpui tui example showcase --mode hybrid   # 运行 TUI 示例
+rgpui term doctor      # 终端能力与输出模式检查
+rgpui term example showcase --mode hybrid   # 运行 TUI 示例
 ```
 
 读页面的正确顺序、当前拿不到什么、与 Inspector 的分工见
@@ -137,7 +137,7 @@ rgpui tui example showcase --mode hybrid   # 运行 TUI 示例
 |------------|----------|
 | 热更新改函数体不重启 | `bash scripts/rgpui-dev.sh <bin>` / `rgpui dev serve` |
 | MCP / 控制通道驱动 UI | `cargo run -p showcase --bin suite_gallery -- automation [--mcp]` |
-| TUI 输出模式 | `rgpui tui example showcase --mode hybrid` 或 `RGPUI_TUI_MODE=hybrid cargo run -p rgpui-tui --example showcase` |
+| TUI 输出模式 | `rgpui term example showcase --mode hybrid` 或 `RGPUI_TUI_MODE=hybrid cargo run -p rgpui-tui --example showcase` |
 | 自适应骨架 | `examples/mobile_lab` |
 | Android 真机 | `examples/hello_mobile` + `docs/mobile/android-guide.md` |
 | 视频纹理 / Surface | `cargo run -p showcase --bin media_gallery` |

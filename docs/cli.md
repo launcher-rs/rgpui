@@ -11,6 +11,9 @@
 
 `rgpui` 是一个**命令行工具**（crate 名 `rgpui-cli`，二进制名 `rgpui`，另带一个内部链接垫片 `rgpui-linker`）。
 
+- **入口只有两条**：不带任何参数且在交互终端里 → 进入 TUI 交互控制台（`rgpui tui` 可显式进入）；
+  带任何参数 → 行式 CLI 子命令。无参数但非终端（管道 / CI / agent）打印帮助，绝不起全屏界面。
+  交互按键（`r` 热更新 / `R` 重启 / `q` 返回）只存在于控制台，`rgpui android dev` 等子命令永远是纯行式输出。
 - **默认不启用、不安装**：它不进入任何应用或框架 crate 的依赖图，`cargo build` / `cargo run` 不会构建它，
   也不会在运行时加载任何 CLI 代码。不安装它，rgpui 应用照常开发运行。
 - **没有守护进程**：只有你显式执行 `rgpui <子命令>` 时才运行；`dev serve` / `android dev` 这类长驻命令
@@ -50,21 +53,25 @@ cargo build -p rgpui-cli                # 产物 target/debug/rgpui(.exe)
 命令树由平台注册表动态生成（`crates/rgpui-cli/src/cli.rs`）：
 
 ```text
-rgpui
+rgpui                                无参数（交互终端）= 进入 TUI 控制台
+├── tui                              显式进入同一个交互控制台（需要交互终端）
 ├── doctor [PLATFORM]                检查全部或指定平台环境
 ├── doctor plugin [路径] [--strict]   校验组件平台声明（schema=1 门禁，见 §3.1）
 ├── new <name>                       生成新项目骨架（Cargo.toml + src + android/ + rgpui.toml）
 ├── config show | init               查看生效配置 / 生成默认 rgpui.toml
 ├── dev <子命令>                     桌面热更新与底层诊断（见 §5）
 ├── scene [选项] [--] [参数...]       无头场景自检入口（转发给应用的 scene bin）
-└── <platform>                       android | ios | windows | linux | macos | web | tui
+└── <platform>                       android | ios | windows | linux | macos | web | term
     ├── doctor                       检查该平台环境（省略子命令时默认执行 doctor）
     ├── build [通用参数]             构建
     ├── run [通用参数]               构建并运行
     ├── android 额外提供 dev / install / init / sync
     ├── web 走 trunk，产物在 dist/；run 先 build 再 trunk serve
-    └── tui 额外提供 examples / example / mode，run 支持 TUI 输出开关
+    └── term 额外提供 examples / example / mode，run 支持终端渲染输出开关
 ```
+
+> 命名说明：`tui` 是交互控制台（`rgpui` 无参数的显式入口）；`term` 是**终端渲染后端**
+> （`rgpui-tui`：能力检查、示例与运行）。早期版本的 `rgpui tui doctor/run/...` 平台命令已改名为 `rgpui term ...`。
 
 `build` / `run` 的通用参数：
 
@@ -75,10 +82,26 @@ rgpui
 | `--target <T>` | 桌面为目标 triple；Android 解释为 ABI（覆盖 `rgpui.toml` 的 `android.abis`） |
 | `--bin <BIN>` | 指定二进制名（桌面多 bin 时用；Android 当前忽略） |
 | `--no-strip` | Android 跳过 `llvm-strip`；其它平台忽略 |
-| `--package <PKG>` / `--example <NAME>` | 仅 `tui`：转发给 `cargo`，用于工作区多包与 `rgpui-tui` 示例 |
+| `--package <PKG>` / `--example <NAME>` | 仅 `term`：转发给 `cargo`，用于工作区多包与 `rgpui-tui` 示例 |
 | `--no-default-features` | 转发 `cargo --no-default-features`；纯 TUI 构建用它裁掉 GUI 默认特性 |
 
 ## 2. 快速上手
+
+### 交互控制台（`rgpui` 无参数 / `rgpui tui`）
+
+直接运行不带参数的 `rgpui`（或 `rgpui tui`）进入全屏控制台。控制台是跑在 `rgpui-tui` 上的普通 rgpui 应用，
+只做两件事：把 `android dev` 内核上报的事件画出来，把按键/鼠标点击转成内核指令。
+
+- **首页**：显示当前目录项目信息与快捷动作（`Android 热更新开发` / `退出控制台`）。
+  `↑↓` / `j k` 选择，`Enter` 执行，鼠标左键点击，`q` / `Esc` 退出。非 rgpui 项目目录下会提示先切到项目根目录。
+- **Android 热更新面板**：状态条（阶段 + 设备连接摘要）、可滚动日志区（`↑↓` / `PgUp PgDn` / `g G` / 滚轮）、
+  底部按键与按钮：
+  - `r`（或点击按钮）：立刻重编译并热更新（不等保存）；
+  - `R`：重启应用并等它重连（重连后指纹回到基线，之前的改动可再次下发）；
+  - `q` / `Esc`：结束本会话并返回首页。
+- **非终端行为**：无参数且 stdin/stdout 不是 TTY 时打印帮助；`rgpui tui` 显式调用且非终端时直接报错。
+- **自动化钩子**：`RGPUI_TUI_AUTO_QUIT_MS=<ms>` 定时退出；`RGPUI_TUI_ALLOW_NON_TTY=1` 允许非 TTY 下
+  跑出帧（跳过 raw mode，输出重定向即可验收）；`RGPUI_TUI_AUTO_DEV=1` 启动即进入热更新面板。
 
 ### 桌面平台（Windows / Linux / macOS）
 
@@ -147,15 +170,15 @@ CLI 不直接调 `cargo build`。若 `[package].name` 与 `[lib].name`（或 bin
 ### 终端（TUI）后端
 
 ```bash
-rgpui tui doctor                    # 检查终端 TTY、TERM、输出模式、字符格与字体
-rgpui tui mode                      # 只打印探测到的输出模式与原因
-rgpui tui examples                  # 列出 rgpui-tui 自带的 11 个示例
-rgpui tui example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
-rgpui tui run --package rgpui-tui --example hello   # 等价于 cargo run -p rgpui-tui --example hello
-rgpui tui run --bin my_tui_app      # 运行当前项目，注入 RGPUI_BACKEND=tui
+rgpui term doctor                    # 检查终端 TTY、TERM、输出模式、字符格与字体
+rgpui term mode                      # 只打印探测到的输出模式与原因
+rgpui term examples                  # 列出 rgpui-tui 自带的 11 个示例
+rgpui term example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
+rgpui term run --package rgpui-tui --example hello   # 等价于 cargo run -p rgpui-tui --example hello
+rgpui term run --bin my_tui_app      # 运行当前项目，注入 RGPUI_BACKEND=tui
 ```
 
-`tui` 不是交叉编译目标：`build` / `run` 直接转发给 `cargo`，`run` 额外注入 `RGPUI_BACKEND=tui`
+`term` 不是交叉编译目标：`build` / `run` 直接转发给 `cargo`，`run` 额外注入 `RGPUI_BACKEND=tui`
 以及 `--mode` / `--cell` / `--alternate` / `--font` / `--auto-quit-ms` 对应的 `RGPUI_TUI_*` 环境变量。
 应用本身需使用 `rgpui-platform` 的 `tui` feature 并选择 `tui_application()` / `tui_platform()`（或像
 `platform_switch` 那样读取 `RGPUI_BACKEND`）；CLI 不会把普通 GUI 应用自动变成 TUI 应用。
@@ -189,7 +212,7 @@ rgpui android doctor                # 等价写法
 | `macos` | Rust target `aarch64-apple-darwin`、Xcode Command Line Tools、`clang` |
 | `ios` | Rust target `aarch64-apple-ios`、`xcodebuild`（仅检查，构建/运行未接入） |
 | `web` | Rust target `wasm32-unknown-unknown`、`trunk`、`index.html` 的 `data-trunk rel="rust"` 声明、`[lib].name` 与 bin 名冲突检测 |
-| `tui` | stdout 是否为交互式 TTY、`TERM` / `TERM_PROGRAM` / `WT_SESSION`、按 `RGPUI_TUI_MODE` 与终端环境探测的输出模式、`RGPUI_TUI_CELL` 格式、`RGPUI_TUI_FONT` 文件是否存在 |
+| `term` | stdout 是否为交互式 TTY、`TERM` / `TERM_PROGRAM` / `WT_SESSION`、按 `RGPUI_TUI_MODE` 与终端环境探测的输出模式、`RGPUI_TUI_CELL` 格式、`RGPUI_TUI_FONT` 文件是否存在 |
 
 注意：
 
@@ -435,19 +458,19 @@ rgpui web run   [--release] [--profile <NAME>] [--features <feat>]
 Web 后端限制（剪贴板、文件对话框、原生菜单、tree-sitter 等）见
 [`docs/web-dom-backend-usage.md`](web-dom-backend-usage.md) 与 AGENTS.md 的 Web/WASM 小节。
 
-### 4.5 TUI：`tui`
+### 4.5 终端渲染后端：`term`（原 `tui`）
 
 ```bash
-rgpui tui doctor
-rgpui tui build [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
+rgpui term doctor
+rgpui term build [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
                 [--features <feat>] [--no-default-features] [--target-dir <dir>]
-rgpui tui run   [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
+rgpui term run   [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
                 [--features <feat>] [--no-default-features] [--target-dir <dir>]
                 [--mode kitty|hybrid|iterm2|sixel|text|ansi] [--cell WxH]
                 [--alternate] [--font <ttf>] [--auto-quit-ms <ms>]
-rgpui tui examples
-rgpui tui example <name> [--release] [--mode ...] [--cell WxH] [--alternate] [--font <ttf>] [--auto-quit-ms <ms>] [--target-dir <dir>]
-rgpui tui mode
+rgpui term examples
+rgpui term example <name> [--release] [--mode ...] [--cell WxH] [--alternate] [--font <ttf>] [--auto-quit-ms <ms>] [--target-dir <dir>]
+rgpui term mode
 ```
 
 - **`doctor`**：检查终端能力并给出探测到的输出模式；管道 / 重定向 / CI 下 stdout 不是 TTY 会标为失败项，
@@ -549,7 +572,7 @@ rgpui android dev --no-install    # 跳过构建安装（应用与当前源码�
 - **默认发布版本跟随 CLI**：`new` 生成的工程默认依赖当前 CLI 同版本的 crates.io 发布版
   （可用 `--version` 或 `rgpui.toml` 的 `[project].version` 覆盖）；升级 CLI 后生成新工程即可自动对齐。
 - **iOS 未闭环**：只有 `doctor`，`build`/`run` 直接报错。
-- **TUI 不会自动切换后端**：`rgpui tui run` 只注入环境变量并转发 `cargo run`；应用必须在代码里选择
+- **TUI 不会自动切换后端**：`rgpui term run` 只注入环境变量并转发 `cargo run`；应用必须在代码里选择
   `tui_application()` / `tui_platform()` 或读取 `RGPUI_BACKEND`，否则仍按自身入口启动。
 - **调用名易混**：安装出的命令是 `rgpui`，`cargo rgpui` 需要额外的 `cargo-rgpui` 可执行文件，当前不自动提供。
 
@@ -573,10 +596,12 @@ cargo uninstall rgpui-cli             # 卸载 rgpui 与 rgpui-linker
 
 | 路径 | 职责 |
 |------|------|
-| `src/main.rs` | 入口：取平台注册表 → 构建命令树 → 分发 |
-| `src/cli.rs` | clap 命令树：顶层命令 + 按平台注册表动态生成的子命令 |
+| `src/main.rs` | 入口：无参数 + 交互终端 → 控制台；带参数 → clap 分发；无参数非终端 → 帮助 |
+| `src/cli.rs` | clap 命令树：顶层命令（含 `tui` 控制台与 `term` 终端后端）+ 按平台注册表动态生成的子命令 |
 | `src/platform.rs` | `Platform` trait、`BuildOpts`、`Check`、桌面通用 `cargo build/run` |
-| `src/platforms/{android,ios,windows,linux,macos,tui}.rs` | 各平台 `doctor` 与特有子命令；`tui.rs` 含终端探测与 `rgpui-tui` 示例入口 |
+| `src/platforms/{android,ios,windows,linux,macos,term}.rs` | 各平台 `doctor` 与特有子命令；`term.rs` 含终端探测与 `rgpui-tui` 示例入口 |
+| `src/tui/` | 交互控制台（`rgpui` / `rgpui tui`）：首页、Android 热更新面板、按键/鼠标 → `DevCommand` |
+| `src/output.rs` | 输出抽象：`Output` trait、行式 `PlainOutput`、事件通道 `ChannelOutput`、`DevEvent`/`Stage`、`run_command`、ANSI 清理 |
 | `src/platforms/mod.rs` | `registry()`：顺序即帮助顺序；新增平台 = 加模块 + 注册一行 |
 | `src/doctor.rs` / `src/render.rs` | Android 检查项与 doctor 输出渲染 |
 | `src/new.rs` / `src/android.rs` | 项目骨架、`android init`、`android sync`、胶水 Java 列表 |
@@ -603,10 +628,12 @@ cargo uninstall rgpui-cli             # 卸载 rgpui 与 rgpui-linker
   应用自定义场景在 `rgpui.toml` 的 `[scene]` 配置 `package`/`bin` 或 `bin_path`，也可用 `--exe`/`--package`/`--bin` 临时覆盖。
 - **`config` 改了不生效**：确认在项目根目录执行（项目配置是 `./rgpui.toml`），
   且 CLI 参数优先级最高；用 `rgpui config show` 看实际加载了哪些来源。
-- **`rgpui tui run` 没有进入终端界面**：确认应用的入口使用 `rgpui-platform` 的 `tui` feature +
-  `tui_application()`，或读取 `RGPUI_BACKEND=tui`；用 `rgpui tui doctor` / `rgpui tui mode` 查看终端能力与输出模式。
-- **`rgpui tui example` 找不到包**：`example` 从当前目录转发 `cargo run -p rgpui-tui --example ...`，
-  需在 rgpui 仓库根目录或其子目录运行；在别的项目里请用 `rgpui tui run --example <name>`（当前包示例）。
+- **`rgpui` 无参数没进控制台 / `rgpui tui` 报需要交互终端**：确认 stdin 与 stdout 都是 TTY（在 CI、管道或重定向里会打印帮助或报错）。
+- **控制台里 `r`/`R` 没反应**：会话已结束（日志区会提示）时需先 `q` 返回首页重新进入；`rgpui android dev` 子命令本身是纯行式输出，不响应交互按键。
+- **`rgpui term run` 没有进入终端界面**：确认应用的入口使用 `rgpui-platform` 的 `tui` feature +
+  `tui_application()`，或读取 `RGPUI_BACKEND=tui`；用 `rgpui term doctor` / `rgpui term mode` 查看终端能力与输出模式。
+- **`rgpui term example` 找不到包**：`example` 从当前目录转发 `cargo run -p rgpui-tui --example ...`，
+  需在 rgpui 仓库根目录或其子目录运行；在别的项目里请用 `rgpui term run --example <name>`（当前包示例）。
 
 ## 10. 相关文档
 

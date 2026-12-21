@@ -6,7 +6,7 @@ mod android;
 mod ios;
 mod linux;
 mod macos;
-mod tui;
+mod term;
 mod web;
 mod windows;
 
@@ -24,7 +24,7 @@ pub fn registry() -> Vec<Box<dyn Platform>> {
         Box::new(windows::Windows),
         Box::new(linux::Linux),
         Box::new(macos::Macos),
-        Box::new(tui::Tui),
+        Box::new(term::Term),
         Box::new(web::Web),
     ]
 }

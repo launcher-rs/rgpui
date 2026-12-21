@@ -1,9 +1,10 @@
 # rgpui-cli
 
-`rgpui` 统一开发 CLI：环境检查、项目创建、多平台构建部署、TUI 示例运行、热更新与无头场景自检。
+`rgpui` 统一开发 CLI：**交互控制台**（无参数即进入）、环境检查、项目创建、多平台构建部署、终端渲染示例运行、热更新与无头场景自检。
 
+> 入口规则：不带参数且在交互终端 → TUI 控制台（`rgpui tui` 可显式进入）；带参数 → 行式 CLI；无参数非终端 → 打印帮助。
 > 平台支持：Android 完整（构建/安装/运行/热更新）；Windows / Linux / macOS 提供 `doctor` 与原生 `build`/`run`；
-> `tui` 提供终端能力检查、输出模式探测、自带示例与运行；iOS 仅做环境检查与结构预留，暂不产出 iOS 包。
+> `term` 提供终端渲染后端能力检查、输出模式探测、自带示例与运行；iOS 仅做环境检查与结构预留，暂不产出 iOS 包。
 
 ## 安装
 
@@ -27,10 +28,11 @@ cargo install --path crates/rgpui-cli
 
 | 命令 | 作用 |
 |------|------|
+| `rgpui`（无参数，TTY） / `rgpui tui` | 进入 TUI 交互控制台：首页 + Android 热更新面板（`r` 立即热更新 / `R` 重启 / `q` 返回，支持鼠标点击） |
 | `rgpui doctor [PLATFORM]` | 检查全部或指定平台环境 |
 | `rgpui new <name>` | 生成新的 rgpui 项目骨架（Cargo.toml + src + android/ + rgpui.toml） |
 | `rgpui config show` / `config init` | 显示合并后的生效配置 / 在当前目录生成 `rgpui.toml` |
-| `rgpui <platform> doctor` | 检查平台环境（`android` / `ios` / `windows` / `linux` / `macos` / `tui`；省略子命令时默认 doctor） |
+| `rgpui <platform> doctor` | 检查平台环境（`android` / `ios` / `windows` / `linux` / `macos` / `term`；省略子命令时默认 doctor） |
 | `rgpui <platform> build [--release] [--target T] [--bin B] [--no-strip]` | 构建（桌面透传 `cargo build`；Android 走 `cargo ndk → llvm-strip → gradlew`） |
 | `rgpui <platform> run [通用参数]` | 构建并运行 |
 | `rgpui android install [--release]` | 安装已构建的 APK（`adb install -r -d`） |
@@ -38,14 +40,16 @@ cargo install --path crates/rgpui-cli
 | `rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest]` | 同步框架胶水 Java 并检查 Manifest/Gradle |
 | `rgpui android dev [选项]` | Android 真机热更新下发 |
 | `rgpui dev <build/symbols/link-probe/link-dll/patch/jump/serve/watch>` | 桌面热更新补丁服务与底层诊断 |
-| `rgpui tui doctor` / `tui mode` | 检查终端能力 / 打印探测到的输出模式与原因 |
-| `rgpui tui examples` / `tui example <name>` | 列出 / 运行 rgpui-tui 自带的 11 个示例 |
-| `rgpui tui build` / `tui run` | 转发 cargo 构建 / 运行（`run` 注入 `RGPUI_BACKEND=tui` 与 `RGPUI_TUI_*`，支持 `--package` / `--example` / `--mode` / `--cell`） |
+| `rgpui term doctor` / `term mode` | 检查终端能力 / 打印探测到的输出模式与原因 |
+| `rgpui term examples` / `term example <name>` | 列出 / 运行 rgpui-tui 自带的 11 个示例 |
+| `rgpui term build` / `term run` | 转发 cargo 构建 / 运行（`run` 注入 `RGPUI_BACKEND=tui` 与 `RGPUI_TUI_*`，支持 `--package` / `--example` / `--mode` / `--cell`） |
 | `rgpui scene [选项] [--] [参数...]` | 转发给应用的场景工具做无头自检（PNG / 元素树 / 时间线） |
 
 ## 典型流程
 
 ```bash
+rgpui                       # 在项目根目录直接进入交互控制台（Android 热更新 / 其他动作）
+# 或纯命令行：
 rgpui doctor android
 rgpui new my_app
 cd my_app

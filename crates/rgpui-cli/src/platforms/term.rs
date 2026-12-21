@@ -1,10 +1,11 @@
-//! TUI 平台：终端渲染后端 `rgpui-tui` 的环境检查、示例列表与运行入口。
+//! `term` 平台：终端渲染后端 `rgpui-tui` 的环境检查、示例列表与运行入口。
 //!
-//! TUI 不是交叉编译目标，`build` / `run` 直接转发给 `cargo`，并在 `run` 时注入
+//! 终端渲染后端不是交叉编译目标，`build` / `run` 直接转发给 `cargo`，并在 `run` 时注入
 //! `RGPUI_BACKEND=tui` 与 `RGPUI_TUI_*` 环境变量；`--example` / `--package` 方便
 //! 直接运行仓库自带的 11 个 `rgpui-tui` 示例。输出模式探测逻辑与
-//! `crates/rgpui-tui/src/terminal.rs` 保持一致（CLI 不依赖 rgpui-tui，避免把终端
-//! 图形栈与 CLI 自身的热更新依赖耦合）。
+//! `crates/rgpui-tui/src/terminal.rs` 保持一致（探测只依赖环境变量，不必编译进终端图形栈）。
+//!
+//! 名字从 `tui` 让给了交互控制台（`rgpui tui`），这里用 `term` 指代终端渲染后端。
 
 use std::process::Command;
 
@@ -38,15 +39,15 @@ const EXAMPLES: &[(&str, &str)] = &[
 /// 合法的输出模式列表（错误提示用）。
 const VALID_MODES: &str = "kitty / hybrid / iterm2 / sixel / text / ansi";
 
-pub struct Tui;
+pub struct Term;
 
-impl Platform for Tui {
+impl Platform for Term {
     fn name(&self) -> &'static str {
-        "tui"
+        "term"
     }
 
     fn about(&self) -> &'static str {
-        "终端渲染后端（rgpui-tui：能力检查、示例与运行）"
+        "终端渲染后端 rgpui-tui（能力检查、示例与运行）"
     }
 
     fn doctor(&self) -> Result<Vec<Check>> {
@@ -65,7 +66,7 @@ impl Platform for Tui {
         );
         let status = cmd.status().context("cargo build 启动失败")?;
         if !status.success() {
-            anyhow::bail!("tui 平台 cargo build 失败");
+            anyhow::bail!("term 平台 cargo build 失败");
         }
         println!("{} 构建成功", style("✅").green());
         Ok(())
@@ -105,7 +106,7 @@ impl Platform for Tui {
                 .arg(
                     Arg::new("name")
                         .required(true)
-                        .help("示例名（用 `rgpui tui examples` 查看）"),
+                        .help("示例名（用 `rgpui term examples` 查看）"),
                 )
                 .arg(
                     Arg::new("release")
@@ -186,7 +187,7 @@ impl Platform for Tui {
                 println!("{mode}（{reason}）");
                 Ok(())
             }
-            other => anyhow::bail!("tui 平台不认识子命令 {other}"),
+            other => anyhow::bail!("term 平台不认识子命令 {other}"),
         }
     }
 }
@@ -281,9 +282,9 @@ fn list_examples() {
     }
     println!();
     println!("运行方式：");
-    println!("  rgpui tui example showcase");
-    println!("  rgpui tui example showcase --mode hybrid --cell 10x20");
-    println!("  rgpui tui run --package rgpui-tui --example showcase");
+    println!("  rgpui term example showcase");
+    println!("  rgpui term example showcase --mode hybrid --cell 10x20");
+    println!("  rgpui term run --package rgpui-tui --example showcase");
 }
 
 /// 运行仓库自带的 `rgpui-tui` 示例。
@@ -315,7 +316,7 @@ fn run_example(name: &str, opts: &TuiOpts, release: bool) -> Result<()> {
     Ok(())
 }
 
-/// TUI 平台环境检查。
+/// 终端渲染后端（`term` 平台）环境检查。
 fn tui_doctor_checks() -> Vec<Check> {
     let mut checks = Vec::new();
 

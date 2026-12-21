@@ -3,8 +3,10 @@ use console::style;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 use crate::config::Config;
+use crate::output::{self, LogLevel, Output};
 
 /// cargo profile 解析结果：显式档位名 + 是否按 release 打包（决定 assembleRelease）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +60,10 @@ pub fn run(
     cfg: &Config,
     features: Option<&str>,
     profile: Option<&str>,
+    out: &Arc<dyn Output>,
 ) -> Result<()> {
+    // 构建步骤日志统一走 Output：CLI 行式直接打印，TUI 会话转成日志事件。
+    let log = |text: String| out.log("", LogLevel::Info, &text);
     // 与 `android init/sync` 共用同一套命名：优先取 [lib].name，缺省才是包名下划线化。
     // 两者不一致时（例如为 trunk 区分 lib/bin 而改名），.so 路径必须以真实 lib 名为准。
     let (name, lib_name) = crate::android::read_project_names(std::path::Path::new("Cargo.toml"))?;
@@ -77,14 +82,14 @@ pub fn run(
         "assembleDebug"
     };
 
-    println!(
+    log(format!(
         "{} 构建 {} (profile={}, abi={}, strip={})...",
         style("🔨").cyan(),
         style(&name).bold(),
         build_type,
         abi,
         do_strip
-    );
+    ));
 
     // 清理 jniLibs/<abi> 中上一次构建遗留的 .so。
     // cargo ndk 只写出目标 lib，旧布局/旧 crate 名留下的 .so 会被 gradle 一起打进 APK
@@ -92,7 +97,7 @@ pub fn run(
     let jni_libs = jni_libs_dir();
 
     // Step 1: cargo ndk build
-    println!("\n{} Step 1/3: cargo ndk build", style("▸").cyan());
+    log(format!("\n{} Step 1/3: cargo ndk build", style("▸").cyan()));
     let mut ndk_args = vec![
         "ndk".to_string(),
         "-t".to_string(),
@@ -124,52 +129,60 @@ pub fn run(
         // 链接也明显更快。需要 ndk-gdb 时在 rgpui.toml 设 debug_symbols = true。
         cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
     }
-    let status = cmd
-        .status()
+    let status = output::run_command(&mut cmd, out)
         .context("cargo ndk 启动失败，请确认 cargo-ndk 已安装 (cargo install cargo-ndk)")?;
     if !status.success() {
         anyhow::bail!("cargo ndk build 失败");
     }
     // cargo ndk 也可能顺带写入依赖的 .so（如 printpdf / rust-fontconfig），
     // 清理必须放在 cargo ndk 之后、gradle 打包之前。
-    clean_stale_libs(&jni_libs, &abi, &format!("lib{lib_name}.so"));
+    clean_stale_libs(&jni_libs, &abi, &format!("lib{lib_name}.so"), out);
 
     // Step 2: strip debug symbols
-    println!("\n{} Step 2/3: strip debug symbols", style("▸").cyan());
+    log(format!(
+        "\n{} Step 2/3: strip debug symbols",
+        style("▸").cyan()
+    ));
     let so_path = format!("{}/{}/lib{}.so", jni_libs, abi, lib_name);
 
     if !do_strip {
-        println!("  {} strip 已按配置关闭", style("→").dim());
+        log(format!("  {} strip 已按配置关闭", style("→").dim()));
     } else if Path::new(&so_path).exists() {
         if let Some(strip_bin) = find_llvm_strip() {
-            let status = Command::new(&strip_bin)
-                .args(["--strip-debug", &so_path])
-                .status();
-            match status {
+            let mut strip_cmd = Command::new(&strip_bin);
+            strip_cmd.args(["--strip-debug", &so_path]);
+            match output::run_command(&mut strip_cmd, out) {
                 Ok(s) if s.success() => {
                     let size = std::fs::metadata(&so_path).map(|m| m.len()).unwrap_or(0);
-                    println!(
+                    log(format!(
                         "  {} 已 strip ({:.1} MB)",
                         style("✓").green(),
                         size as f64 / 1_048_576.0
-                    );
+                    ));
                 }
                 _ => {
-                    println!(
+                    log(format!(
                         "  {} strip 失败，继续构建（APK 体积会偏大）",
                         style("⚠").yellow()
-                    );
+                    ));
                 }
             }
         } else {
-            println!("  {} llvm-strip 未找到，跳过 strip", style("⚠").yellow());
+            log(format!(
+                "  {} llvm-strip 未找到，跳过 strip",
+                style("⚠").yellow()
+            ));
         }
     } else {
-        println!("  {} .so 不存在: {}", style("⚠").yellow(), so_path);
+        log(format!("  {} .so 不存在: {}", style("⚠").yellow(), so_path));
     }
 
     // Step 3: gradle build
-    println!("\n{} Step 3/3: gradlew {}", style("▸").cyan(), gradle_task);
+    log(format!(
+        "\n{} Step 3/3: gradlew {}",
+        style("▸").cyan(),
+        gradle_task
+    ));
     if !Path::new("android").exists() {
         anyhow::bail!("当前目录下找不到 android/ 目录，请确认在 rgpui 项目根目录运行");
     }
@@ -180,10 +193,9 @@ pub fn run(
         "./android/gradlew"
     };
 
-    let status = Command::new(gradlew)
-        .args(["-p", "android", gradle_task])
-        .status()
-        .context("gradlew 启动失败")?;
+    let mut gradle_cmd = Command::new(gradlew);
+    gradle_cmd.args(["-p", "android", gradle_task]);
+    let status = output::run_command(&mut gradle_cmd, out).context("gradlew 启动失败")?;
     if !status.success() {
         anyhow::bail!("gradlew {} 失败", gradle_task);
     }
@@ -193,17 +205,17 @@ pub fn run(
         .map(|m| format!("{:.1} MB", m.len() as f64 / 1_048_576.0))
         .unwrap_or_else(|_| "unknown".into());
 
-    println!(
+    log(format!(
         "\n{} 构建成功！APK: {} ({})",
         style("✅").green(),
         apk_path,
         apk_size
-    );
+    ));
     if release && !Path::new("android/keystore.properties").exists() {
-        println!(
+        log(format!(
             "  {} 未找到 android/keystore.properties，当前 release 包使用 debug 证书签名，不能用于正式发布；\n    运行 `rgpui android keystore` 自动生成并配置 release 证书（或参考 docs/mobile/android-guide.md §7 手动配置）",
             style("⚠").yellow()
-        );
+        ));
     }
 
     Ok(())
@@ -221,7 +233,7 @@ fn jni_libs_dir() -> String {
 }
 
 /// 删除 jniLibs/<abi> 中除目标 lib 之外的 .so（仅限本 CLI 管理的构建输出目录）。
-fn clean_stale_libs(jni_libs: &str, abi: &str, target_lib: &str) {
+fn clean_stale_libs(jni_libs: &str, abi: &str, target_lib: &str, out: &Arc<dyn Output>) {
     let dir = Path::new(jni_libs).join(abi);
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
@@ -232,13 +244,21 @@ fn clean_stale_libs(jni_libs: &str, abi: &str, target_lib: &str) {
         if path.extension().and_then(|e| e.to_str()) == Some("so") && name != target_lib {
             let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             match fs::remove_file(&path) {
-                Ok(()) => println!(
-                    "  {} 清理过期 .so: {} ({:.1} MB)",
-                    style("→").dim(),
-                    name,
-                    size as f64 / 1_048_576.0
+                Ok(()) => out.log(
+                    "",
+                    LogLevel::Info,
+                    &format!(
+                        "  {} 清理过期 .so: {} ({:.1} MB)",
+                        style("→").dim(),
+                        name,
+                        size as f64 / 1_048_576.0
+                    ),
                 ),
-                Err(err) => println!("  {} 无法清理 {}: {}", style("⚠").yellow(), name, err),
+                Err(err) => out.log(
+                    "",
+                    LogLevel::Warn,
+                    &format!("  {} 无法清理 {}: {}", style("⚠").yellow(), name, err),
+                ),
             }
         }
     }
