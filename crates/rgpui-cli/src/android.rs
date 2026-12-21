@@ -18,7 +18,13 @@ use crate::output::{LogLevel, Output};
 ///
 /// `splash` 由 `--no-splash` 覆盖 `[android] splash` 配置后传入。
 /// `fix_cargo` 为已有代码项目补 `[lib]` cdylib 与 Android 目标依赖。
-pub fn init(cfg: &Config, force: bool, splash: bool, fix_cargo: bool) -> Result<()> {
+pub fn init(
+    cfg: &Config,
+    force: bool,
+    splash: bool,
+    fix_cargo: bool,
+    out: &Arc<dyn Output>,
+) -> Result<()> {
     let project_dir = PathBuf::from(".");
     let cargo_toml_path = project_dir.join("Cargo.toml");
     if !cargo_toml_path.exists() {
@@ -34,17 +40,21 @@ pub fn init(cfg: &Config, force: bool, splash: bool, fix_cargo: bool) -> Result<
     // 已有代码项目：init 只负责 android/ 目录，Rust 侧是否就绪单独体检并提示。
     // --fix-cargo 会保守追加缺失的 [lib] 与 Android 目标依赖（不覆盖已有内容）。
     if fix_cargo {
-        fix_cargo_for_android(&project_dir, &lib_name, cfg)?;
+        fix_cargo_for_android(&project_dir, &lib_name, cfg, out)?;
     }
-    report_rust_readiness(&project_dir);
+    report_rust_readiness(&project_dir, out);
 
     let package_id = format!("{}{}", cfg.package_prefix(), package_name.replace('-', "_"));
     let display_name = display_name(&package_name);
 
-    println!(
-        "{} 初始化 Android 目标: {} ...",
-        style("🔧").cyan(),
-        style(&package_name).bold()
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!(
+            "{} 初始化 Android 目标: {} ...",
+            style("🔧").cyan(),
+            style(&package_name).bold()
+        ),
     );
 
     let dirs = [
@@ -63,22 +73,27 @@ pub fn init(cfg: &Config, force: bool, splash: bool, fix_cargo: bool) -> Result<
     write_file_if_missing(
         &project_dir.join("android/build.gradle.kts"),
         &root_build_gradle(),
+        out,
     )?;
     write_file_if_missing(
         &project_dir.join("android/settings.gradle.kts"),
         &settings_gradle(&package_name),
+        out,
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/build.gradle.kts"),
         &app_build_gradle(&package_id, &display_name, cfg),
+        out,
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/src/main/AndroidManifest.xml"),
         &android_manifest(&lib_name),
+        out,
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/src/main/res/values/colors.xml"),
         COLORS_XML,
+        out,
     )?;
     // FileProvider 路径由框架管理：图片选择拍照与系统分享依赖，缺失会运行期崩溃。
     write_file(
@@ -97,18 +112,22 @@ pub fn init(cfg: &Config, force: bool, splash: bool, fix_cargo: bool) -> Result<
     write_file_if_missing(
         &project_dir.join("android/app/src/main/res/drawable/ic_launcher_background.xml"),
         IC_LAUNCHER_BACKGROUND_XML,
+        out,
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/src/main/res/drawable/ic_launcher_foreground.xml"),
         IC_LAUNCHER_FOREGROUND_XML,
+        out,
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"),
         IC_LAUNCHER_XML,
+        out,
     )?;
     write_file_if_missing(
         &project_dir.join("android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml"),
         IC_LAUNCHER_ROUND_XML,
+        out,
     )?;
     write_file(
         &project_dir.join("android/gradle/wrapper/gradle-wrapper.properties"),
@@ -118,35 +137,48 @@ pub fn init(cfg: &Config, force: bool, splash: bool, fix_cargo: bool) -> Result<
     write_file_if_missing(
         &project_dir.join("android/gradle.properties"),
         GRADLE_PROPERTIES,
+        out,
     )?;
-    write_file_if_missing(&project_dir.join("android/.gitignore"), ANDROID_GITIGNORE)?;
+    write_file_if_missing(
+        &project_dir.join("android/.gitignore"),
+        ANDROID_GITIGNORE,
+        out,
+    )?;
     write_file_if_missing(
         &project_dir.join("android/keystore.properties.example"),
         KEYSTORE_PROPERTIES_EXAMPLE,
+        out,
     )?;
 
     copy_gradle_wrapper(&project_dir)?;
-    copy_glue_java(
-        &project_dir,
-        &lib_name,
-        false,
-        false,
-        splash,
-        &crate::output::plain(),
-    )?;
+    copy_glue_java(&project_dir, &lib_name, false, false, splash, out)?;
 
-    println!("\n{} Android 目标已初始化\n", style("✅").green(),);
-    println!("下一步：");
-    println!("  1. 检查 Cargo.toml 是否包含 cdylib/staticlib/rlib 以及 android 依赖");
-    println!("  2. rgpui android build");
-    println!("  3. rgpui android run");
+    out.log(
+        "",
+        LogLevel::Ok,
+        &format!("\n{} Android 目标已初始化\n", style("✅").green()),
+    );
+    out.log("", LogLevel::Info, "下一步：");
+    out.log(
+        "",
+        LogLevel::Info,
+        "  1. 检查 Cargo.toml 是否包含 cdylib/staticlib/rlib 以及 android 依赖",
+    );
+    out.log("", LogLevel::Info, "  2. rgpui android build");
+    out.log("", LogLevel::Info, "  3. rgpui android run");
     Ok(())
 }
 
 /// `rgpui android sync` - 同步框架胶水 Java 与启动页资源。
 ///
 /// `splash` 由 `--no-splash` 覆盖 `[android] splash` 配置后传入。
-pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool, splash: bool) -> Result<()> {
+pub fn sync(
+    dry_run: bool,
+    migrate_package: bool,
+    fix_manifest: bool,
+    splash: bool,
+    out: &Arc<dyn Output>,
+) -> Result<()> {
     let project_dir = PathBuf::from(".");
     let cargo_toml_path = project_dir.join("Cargo.toml");
     if !cargo_toml_path.exists() {
@@ -158,10 +190,14 @@ pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool, splash: bo
         anyhow::bail!("android/ 目录不存在，请先运行 rgpui android init");
     }
 
-    println!(
-        "{} 同步框架胶水与资源{}",
-        style("🔄").cyan(),
-        if dry_run { "（dry-run）" } else { "" }
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!(
+            "{} 同步框架胶水与资源{}",
+            style("🔄").cyan(),
+            if dry_run { "（dry-run）" } else { "" }
+        ),
     );
     copy_glue_java(
         &project_dir,
@@ -169,12 +205,12 @@ pub fn sync(dry_run: bool, migrate_package: bool, fix_manifest: bool, splash: bo
         dry_run,
         migrate_package,
         splash,
-        &crate::output::plain(),
+        out,
     )?;
-    sync_framework_resources(&project_dir, dry_run)?;
-    check_manifest(&project_dir, &lib_name, dry_run, fix_manifest);
-    check_manifest_theme(&project_dir, dry_run, fix_manifest);
-    check_gradle(&project_dir);
+    sync_framework_resources(&project_dir, dry_run, out)?;
+    check_manifest(&project_dir, &lib_name, dry_run, fix_manifest, out);
+    check_manifest_theme(&project_dir, dry_run, fix_manifest, out);
+    check_gradle(&project_dir, out);
     Ok(())
 }
 
@@ -421,7 +457,11 @@ fn remove_dir_if_empty(path: &Path) -> Result<()> {
 }
 
 /// 同步框架管理的资源：启动页主题/背景与 FileProvider 路径。
-fn sync_framework_resources(project_dir: &Path, dry_run: bool) -> Result<()> {
+fn sync_framework_resources(
+    project_dir: &Path,
+    dry_run: bool,
+    out: &Arc<dyn Output>,
+) -> Result<()> {
     let files = [
         ("android/app/src/main/res/values/styles.xml", STYLES_XML),
         (
@@ -438,29 +478,53 @@ fn sync_framework_resources(project_dir: &Path, dry_run: bool) -> Result<()> {
         let dst = project_dir.join(rel);
         let old = fs::read_to_string(&dst).ok();
         if old.as_deref() == Some(content) {
-            println!("  {} {}", style("=").dim(), rel);
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("  {} {}", style("=").dim(), rel),
+            );
             continue;
         }
         changed += 1;
         if dry_run {
-            println!("  {} {}", style("~").yellow(), rel);
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("  {} {}", style("~").yellow(), rel),
+            );
         } else {
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::write(&dst, content)?;
-            println!("  {} {}", style("+").green(), rel);
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("  {} {}", style("+").green(), rel),
+            );
         }
     }
     if changed == 0 {
-        println!("  {} 框架资源已是最新", style("✅").green());
+        out.log(
+            "",
+            LogLevel::Ok,
+            &format!("  {} 框架资源已是最新", style("✅").green()),
+        );
     } else if dry_run {
-        println!(
-            "  {} {changed} 个框架资源将更新（dry-run 未写入）",
-            style("i").cyan()
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "  {} {changed} 个框架资源将更新（dry-run 未写入）",
+                style("i").cyan()
+            ),
         );
     } else {
-        println!("  {} 已更新 {changed} 个框架资源", style("✅").green());
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!("  {} 已更新 {changed} 个框架资源", style("✅").green()),
+        );
     }
     Ok(())
 }
@@ -483,78 +547,133 @@ fn apply_rgpui_theme(tag: &str) -> Option<String> {
 }
 
 /// 检查主 application 是否使用带冷启动背景的 RgpuiTheme。
-fn check_manifest_theme(project_dir: &Path, dry_run: bool, fix_manifest: bool) {
+fn check_manifest_theme(
+    project_dir: &Path,
+    dry_run: bool,
+    fix_manifest: bool,
+    out: &Arc<dyn Output>,
+) {
     let manifest = project_dir.join("android/app/src/main/AndroidManifest.xml");
     let Ok(text) = fs::read_to_string(&manifest) else {
-        println!(
-            "  {} 未找到 AndroidManifest.xml，跳过启动主题检查",
-            style("!").yellow()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} 未找到 AndroidManifest.xml，跳过启动主题检查",
+                style("!").yellow()
+            ),
         );
         return;
     };
     if text.contains("android:theme=\"@style/RgpuiTheme\"") {
-        println!("  {} AndroidManifest 启动主题检查通过", style("✅").green());
+        out.log(
+            "",
+            LogLevel::Ok,
+            &format!("  {} AndroidManifest 启动主题检查通过", style("✅").green()),
+        );
         return;
     }
-    println!(
-        "  {} AndroidManifest 未使用 RgpuiTheme，冷启动仍会露黑底",
-        style("!").yellow()
+    out.log(
+        "",
+        LogLevel::Warn,
+        &format!(
+            "  {} AndroidManifest 未使用 RgpuiTheme，冷启动仍会露黑底",
+            style("!").yellow()
+        ),
     );
     if !fix_manifest {
-        println!(
-            "  {} 可运行 rgpui android sync --fix-manifest 自动切换主题",
-            style("i").cyan()
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "  {} 可运行 rgpui android sync --fix-manifest 自动切换主题",
+                style("i").cyan()
+            ),
         );
         return;
     }
     let Some(start) = text.find("<application") else {
-        println!(
-            "  {} 未找到 <application> 起始标签，无法自动切换主题",
-            style("!").yellow()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} 未找到 <application> 起始标签，无法自动切换主题",
+                style("!").yellow()
+            ),
         );
         return;
     };
     // 从 application 起始位置往后找它自己的 '>'，避免误用前面标签的结束符。
     let Some(offset) = text[start..].find('>') else {
-        println!(
-            "  {} 未找到 <application> 结束标签，无法自动切换主题",
-            style("!").yellow()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} 未找到 <application> 结束标签，无法自动切换主题",
+                style("!").yellow()
+            ),
         );
         return;
     };
     let end = start + offset;
     let Some(new_tag) = apply_rgpui_theme(&text[start..end]) else {
-        println!(
-            "  {} android:theme 格式无法解析，请手工改为 @style/RgpuiTheme",
-            style("!").yellow()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} android:theme 格式无法解析，请手工改为 @style/RgpuiTheme",
+                style("!").yellow()
+            ),
         );
         return;
     };
     if dry_run {
-        println!(
-            "  {} 将把 application 主题切为 RgpuiTheme（dry-run 未写入）",
-            style("i").cyan()
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "  {} 将把 application 主题切为 RgpuiTheme（dry-run 未写入）",
+                style("i").cyan()
+            ),
         );
         return;
     }
     let mut patched = text;
     patched.replace_range(start..end, &new_tag);
     match fs::write(&manifest, patched) {
-        Ok(()) => println!(
-            "  {} 已把 application 主题切为 RgpuiTheme",
-            style("✅").green()
+        Ok(()) => out.log(
+            "",
+            LogLevel::Ok,
+            &format!(
+                "  {} 已把 application 主题切为 RgpuiTheme",
+                style("✅").green()
+            ),
         ),
-        Err(err) => println!("  {} 切换启动主题失败：{err}", style("!").yellow()),
+        Err(err) => out.log(
+            "",
+            LogLevel::Warn,
+            &format!("  {} 切换启动主题失败：{err}", style("!").yellow()),
+        ),
     }
 }
 
 /// 检查 AndroidManifest 中框架胶水组件声明。
-fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifest: bool) {
+fn check_manifest(
+    project_dir: &Path,
+    lib_name: &str,
+    dry_run: bool,
+    fix_manifest: bool,
+    out: &Arc<dyn Output>,
+) {
     let manifest = project_dir.join("android/app/src/main/AndroidManifest.xml");
     let Ok(text) = fs::read_to_string(&manifest) else {
-        println!(
-            "  {} 未找到 AndroidManifest.xml，跳过组件检查",
-            style("!").yellow()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} 未找到 AndroidManifest.xml，跳过组件检查",
+                style("!").yellow()
+            ),
         );
         return;
     };
@@ -572,12 +691,20 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
         }
     }
     if missing.is_empty() {
-        println!("  {} AndroidManifest 组件检查通过", style("✅").green());
+        out.log(
+            "",
+            LogLevel::Ok,
+            &format!("  {} AndroidManifest 组件检查通过", style("✅").green()),
+        );
     } else {
-        println!(
-            "  {} AndroidManifest 缺少框架组件声明：{}",
-            style("!").yellow(),
-            missing.join(", ")
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} AndroidManifest 缺少框架组件声明：{}",
+                style("!").yellow(),
+                missing.join(", ")
+            ),
         );
         let mut snippets = Vec::new();
         for name in &missing {
@@ -636,7 +763,11 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
             };
             if !snippet.is_empty() {
                 let snippet = snippet.replace("__RGPUI_LIB_NAME__", lib_name);
-                println!("  {} 建议补齐：\n{}", style("i").cyan(), snippet);
+                out.log(
+                    "",
+                    LogLevel::Info,
+                    &format!("  {} 建议补齐：\n{}", style("i").cyan(), snippet),
+                );
                 snippets.push(snippet);
             }
         }
@@ -647,56 +778,86 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
                 let insert = format!("{}\n    ", snippets.join("\n"));
                 patched.insert_str(pos, &insert);
                 if dry_run {
-                    println!(
-                        "  {} 将自动补齐 {} 个 manifest 组件（dry-run 未写入）",
-                        style("i").cyan(),
-                        snippets.len()
+                    out.log(
+                        "",
+                        LogLevel::Info,
+                        &format!(
+                            "  {} 将自动补齐 {} 个 manifest 组件（dry-run 未写入）",
+                            style("i").cyan(),
+                            snippets.len()
+                        ),
                     );
                 } else {
                     match fs::write(&manifest, patched) {
-                        Ok(()) => println!(
-                            "  {} 已自动补齐 {} 个 manifest 组件",
-                            style("✅").green(),
-                            snippets.len()
+                        Ok(()) => out.log(
+                            "",
+                            LogLevel::Ok,
+                            &format!(
+                                "  {} 已自动补齐 {} 个 manifest 组件",
+                                style("✅").green(),
+                                snippets.len()
+                            ),
                         ),
-                        Err(err) => {
-                            println!("  {} 自动补齐 manifest 失败：{err}", style("!").yellow())
-                        }
+                        Err(err) => out.log(
+                            "",
+                            LogLevel::Warn,
+                            &format!("  {} 自动补齐 manifest 失败：{err}", style("!").yellow()),
+                        ),
                     }
                 }
             } else {
-                println!(
-                    "  {} 未找到 </application>，无法自动补齐 manifest",
-                    style("!").yellow()
+                out.log(
+                    "",
+                    LogLevel::Warn,
+                    &format!(
+                        "  {} 未找到 </application>，无法自动补齐 manifest",
+                        style("!").yellow()
+                    ),
                 );
             }
         } else {
-            println!(
-                "  {} 可运行 rgpui android sync --fix-manifest 自动补齐，或 android init --force 重新生成框架管理文件",
-                style("i").cyan()
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!(
+                    "  {} 可运行 rgpui android sync --fix-manifest 自动补齐，或 android init --force 重新生成框架管理文件",
+                    style("i").cyan()
+                ),
             );
         }
     }
     if text.contains("rs.rgpui.") {
-        println!(
-            "  {} AndroidManifest 仍包含旧包名 rs.rgpui，请更新为 launcher.rgpui",
-            style("!").yellow()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} AndroidManifest 仍包含旧包名 rs.rgpui，请更新为 launcher.rgpui",
+                style("!").yellow()
+            ),
         );
     }
 
     // 检查 NativeActivity 的 lib_name 元数据是否与 Cargo lib 名一致
     let lib_name_meta = format!("android:value=\"{}\"", lib_name);
     if text.contains("android.app.lib_name") && !text.contains(&lib_name_meta) {
-        println!(
-            "  {} AndroidManifest 的 android.app.lib_name 与 Cargo lib 名 `{}` 不一致，请检查 <meta-data android:name=\"android.app.lib_name\" android:value=\"...\" />",
-            style("!").yellow(),
-            lib_name
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} AndroidManifest 的 android.app.lib_name 与 Cargo lib 名 `{}` 不一致，请检查 <meta-data android:name=\"android.app.lib_name\" android:value=\"...\" />",
+                style("!").yellow(),
+                lib_name
+            ),
         );
     } else if !text.contains("android.app.lib_name") {
-        println!(
-            "  {} AndroidManifest 缺少 android.app.lib_name meta-data（应为 `{}`）",
-            style("!").yellow(),
-            lib_name
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} AndroidManifest 缺少 android.app.lib_name meta-data（应为 `{}`）",
+                style("!").yellow(),
+                lib_name
+            ),
         );
     }
 
@@ -709,21 +870,29 @@ fn check_manifest(project_dir: &Path, lib_name: &str, dry_run: bool, fix_manifes
         manifest_hints.push("uses-feature android.hardware.camera（相机拍照委托）");
     }
     if !manifest_hints.is_empty() {
-        println!(
-            "  {} AndroidManifest 可补齐：{}",
-            style("!").yellow(),
-            manifest_hints.join("；")
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} AndroidManifest 可补齐：{}",
+                style("!").yellow(),
+                manifest_hints.join("；")
+            ),
         );
     }
 }
 
 /// 检查 app/build.gradle.kts 的关键配置（cargo-ndk jniLibs、ABI 过滤、namespace）。
-fn check_gradle(project_dir: &Path) {
+fn check_gradle(project_dir: &Path, out: &Arc<dyn Output>) {
     // gradle.properties 缺失会让 AGP 8.x 在 checkDebugAarMetadata 阶段直接失败。
     if !project_dir.join("android/gradle.properties").exists() {
-        println!(
-            "  {} 缺少 android/gradle.properties（需 android.useAndroidX=true）；请运行 rgpui android init --force 补齐",
-            style("!").yellow()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} 缺少 android/gradle.properties（需 android.useAndroidX=true）；请运行 rgpui android init --force 补齐",
+                style("!").yellow()
+            ),
         );
     }
     let mut warnings = Vec::new();
@@ -745,9 +914,13 @@ fn check_gradle(project_dir: &Path) {
     }
     let gradle = project_dir.join("android/app/build.gradle.kts");
     let Ok(text) = fs::read_to_string(&gradle) else {
-        println!(
-            "  {} 未找到 android/app/build.gradle.kts，跳过 Gradle 检查",
-            style("!").yellow()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "  {} 未找到 android/app/build.gradle.kts，跳过 Gradle 检查",
+                style("!").yellow()
+            ),
         );
         return;
     };
@@ -800,21 +973,33 @@ fn check_gradle(project_dir: &Path) {
     }
 
     if warnings.is_empty() {
-        println!("  {} Gradle 关键配置检查通过", style("✅").green());
+        out.log(
+            "",
+            LogLevel::Ok,
+            &format!("  {} Gradle 关键配置检查通过", style("✅").green()),
+        );
     } else {
         for w in warnings {
-            println!("  {} {w}", style("!").yellow());
+            out.log(
+                "",
+                LogLevel::Warn,
+                &format!("  {} {w}", style("!").yellow()),
+            );
         }
-        println!(
-            "  {} 可参考 rgpui new 生成的模板或 docs/mobile/android-guide.md",
-            style("i").cyan()
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "  {} 可参考 rgpui new 生成的模板或 docs/mobile/android-guide.md",
+                style("i").cyan()
+            ),
         );
     }
 }
 /// 已有代码项目最常见的问题：只有 `[[bin]]` 没有 `[lib] cdylib`，cargo-ndk 产不出 .so。
 /// `android init` 会体检这几项并给出可执行建议；不自动改 Cargo.toml（避免破坏 workspace 继承、
 /// features、target 段），而是把需要粘贴的片段打印出来，由开发者按需合并。
-fn report_rust_readiness(project_dir: &Path) {
+fn report_rust_readiness(project_dir: &Path, out: &Arc<dyn Output>) {
     let cargo_path = project_dir.join("Cargo.toml");
     let Ok(text) = fs::read_to_string(&cargo_path) else {
         return;
@@ -833,22 +1018,36 @@ fn report_rust_readiness(project_dir: &Path) {
         issues.push("源码中没有 android_main 入口（NativeActivity 需要它）");
     }
     if issues.is_empty() {
-        println!("  {} Rust 侧 Android 就绪检查通过", style("✅").green());
+        out.log(
+            "",
+            LogLevel::Ok,
+            &format!("  {} Rust 侧 Android 就绪检查通过", style("✅").green()),
+        );
         return;
     }
-    println!(
-        "\n  {} 已有项目 Rust 侧还需补齐（android/ 已就绪，但 .so 需要这些）：",
-        style("!").yellow()
+    out.log(
+        "",
+        LogLevel::Warn,
+        &format!(
+            "\n  {} 已有项目 Rust 侧还需补齐（android/ 已就绪，但 .so 需要这些）：",
+            style("!").yellow()
+        ),
     );
     for issue in &issues {
-        println!("    - {issue}");
+        out.log("", LogLevel::Warn, &format!("    - {issue}"));
     }
-    println!(
-        "  {} 可运行 `rgpui android init --fix-cargo` 自动补齐 [lib] 与 Android 目标依赖；",
-        style("i").cyan()
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!(
+            "  {} 可运行 `rgpui android init --fix-cargo` 自动补齐 [lib] 与 Android 目标依赖；",
+            style("i").cyan()
+        ),
     );
-    println!(
-        "     `android_main` 入口请参考 docs/mobile/android-guide.md 的「已有项目接入」一节。"
+    out.log(
+        "",
+        LogLevel::Info,
+        "     `android_main` 入口请参考 docs/mobile/android-guide.md 的「已有项目接入」一节。",
     );
 }
 
@@ -894,7 +1093,12 @@ fn has_android_main(project_dir: &Path) -> bool {
 }
 
 /// 保守地为已有项目追加 `[lib]` 与 Android 目标依赖；已存在则不改动。
-fn fix_cargo_for_android(project_dir: &Path, lib_name: &str, cfg: &Config) -> Result<()> {
+fn fix_cargo_for_android(
+    project_dir: &Path,
+    lib_name: &str,
+    cfg: &Config,
+    out: &Arc<dyn Output>,
+) -> Result<()> {
     let cargo_path = project_dir.join("Cargo.toml");
     let mut text = fs::read_to_string(&cargo_path).context("读取 Cargo.toml 失败")?;
     let mut changes = Vec::new();
@@ -902,9 +1106,13 @@ fn fix_cargo_for_android(project_dir: &Path, lib_name: &str, cfg: &Config) -> Re
     if !has_lib_cdylib(&text) {
         // 已有 [lib] 但缺 cdylib：不擅自改（可能是 rlib 专用），只报告。
         if text.contains("[lib]") {
-            println!(
-                "  {} 已有 [lib] 但未含 cdylib，请手工把 cdylib 加入 crate-type",
-                style("!").yellow()
+            out.log(
+                "",
+                LogLevel::Warn,
+                &format!(
+                    "  {} 已有 [lib] 但未含 cdylib，请手工把 cdylib 加入 crate-type",
+                    style("!").yellow()
+                ),
             );
         } else {
             let block = format!(
@@ -924,13 +1132,21 @@ fn fix_cargo_for_android(project_dir: &Path, lib_name: &str, cfg: &Config) -> Re
     }
 
     if changes.is_empty() {
-        println!("  {} Cargo.toml 无需改动", style("=").dim());
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!("  {} Cargo.toml 无需改动", style("=").dim()),
+        );
     } else {
         fs::write(&cargo_path, &text).context("写回 Cargo.toml 失败")?;
-        println!(
-            "  {} 已补齐 {}（请检查路径/features 是否符合项目实际）",
-            style("+").green(),
-            changes.join("、")
+        out.log(
+            "",
+            LogLevel::Ok,
+            &format!(
+                "  {} 已补齐 {}（请检查路径/features 是否符合项目实际）",
+                style("+").green(),
+                changes.join("、")
+            ),
         );
     }
     Ok(())
@@ -977,9 +1193,13 @@ pub(crate) fn display_name(package_name: &str) -> String {
 }
 
 /// 仅在文件不存在时写入，避免覆盖应用自定义文件。
-fn write_file_if_missing(path: &Path, content: &str) -> Result<()> {
+fn write_file_if_missing(path: &Path, content: &str, out: &Arc<dyn Output>) -> Result<()> {
     if path.exists() {
-        println!("  {} {} (已存在，跳过)", style("=").dim(), path.display());
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!("  {} {} (已存在，跳过)", style("=").dim(), path.display()),
+        );
         return Ok(());
     }
     write_file(path, content)

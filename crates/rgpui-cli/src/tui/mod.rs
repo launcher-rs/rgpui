@@ -7,11 +7,13 @@
 //! 控制台本身是普通 rgpui 应用（跑在 `rgpui-tui` 后端上）：首页列出快捷动作，
 //! 进入 Android / 桌面热更新后显示状态条 + 日志 + 可点击按钮，按键 `r`/`R`/`q`
 //! 对应内核的 [`crate::dev::DevCommand`]；任务面板在后台跑一次性命令（如构建
-//! Android APK）并展示日志；环境检查（doctor）把后台检查结果以可滚动列表展示
-//! （`r` 重新检查 / `q` 返回）；配置屏展示生效配置并可生成默认 `rgpui.toml`；
-//! 场景自检面板可编辑 `scene` 参数并在后台运行、日志逐行回显；
-//! 新建项目向导在后台生成工程骨架并把日志逐行展示。
+//! Android APK）并展示日志；Android 工程维护面板把 sync / init / install /
+//! keystore 四个维护动作放进可选择的动作菜单后台执行；环境检查（doctor）把后台
+//! 检查结果以可滚动列表展示（`r` 重新检查 / `q` 返回）；配置屏展示生效配置并可
+//! 生成默认 `rgpui.toml`；场景自检面板可编辑 `scene` 参数并在后台运行、日志逐行
+//! 回显；新建项目向导在后台生成工程骨架并把日志逐行展示。
 
+mod android_tools;
 mod config_screen;
 mod console;
 mod doctor;

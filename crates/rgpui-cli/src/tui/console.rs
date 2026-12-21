@@ -1,5 +1,6 @@
 //! 控制台界面：首页（项目总览 + 快捷动作）、Android / 桌面热更新面板、
-//! 一次性任务面板（如构建 Android APK）、场景自检面板（可编辑参数运行 `scene`）、
+//! 一次性任务面板（如构建 Android APK）、Android 工程维护面板
+//! （sync / init / install / keystore）、场景自检面板（可编辑参数运行 `scene`）、
 //! doctor 检查面板、配置屏与新建项目向导。
 //!
 //! 界面只做两件事：把内核事件画出来、把按键/鼠标转成指令。构建、补丁与状态机
@@ -22,6 +23,7 @@ use rgpui::{
 };
 use rgpui_tui::application;
 
+use super::android_tools::{AndroidToolsScreen, ToolAction};
 use super::config_screen::ConfigScreen;
 use super::doctor::{DoctorScreen, RowKind};
 use super::logbuf::{LineKind, LogBuffer, LogLine};
@@ -60,9 +62,11 @@ const HOME_ACTION_H: f32 = 48.0;
 const HOME_ACTION_GAP: f32 = 8.0;
 /// 场景自检面板顶部参数输入卡高度（像素，含与日志区的间距；渲染与滚动行数共用）。
 const SCENE_INPUT_H: f32 = 68.0;
+/// Android 工程维护面板顶部动作菜单高度（像素，含上下内边距；渲染与滚动行数共用）。
+const TOOLS_MENU_H: f32 = 114.0;
 
 /// 首页快捷动作（标题, 说明）。顺序即列表顺序，`home_activate` 按索引分派。
-const HOME_ACTIONS: [(&str, &str); 8] = [
+const HOME_ACTIONS: [(&str, &str); 9] = [
     (
         "Android 热更新开发",
         "构建并安装 debug APK → 启动应用 → 监看源码；面板里 r 立即热更新 / R 重启 / q 返回",
@@ -74,6 +78,10 @@ const HOME_ACTIONS: [(&str, &str); 8] = [
     (
         "构建 Android APK",
         "后台跑 rgpui android build（需项目根目录）；面板里 r 重新构建 / t 切换 Debug·Release / q 返回",
+    ),
+    (
+        "Android 工程维护",
+        "sync / init / install / keystore 四个维护动作后台执行；面板里 ↑↓ 选择 / Enter 运行 / r 重跑 / q 返回",
     ),
     (
         "场景自检（scene）",
@@ -102,6 +110,8 @@ enum Screen {
     Dev(DevScreen),
     /// 一次性任务面板（如构建 Android APK）。
     Task(TaskScreen),
+    /// Android 工程维护面板（sync / init / install / keystore）。
+    AndroidTools(AndroidToolsScreen),
     /// 场景自检面板（可编辑参数 + 后台运行 scene）。
     Scene(SceneScreen),
     /// doctor 环境检查结果面板。
@@ -139,6 +149,14 @@ fn view_rows(window: &Window) -> usize {
 fn scene_log_rows(window: &Window) -> usize {
     let viewport_h = window.viewport_size().height.as_f32();
     ((((viewport_h - 96.0 - SCENE_INPUT_H).max(0.0)) / LINE_H)
+        .floor()
+        .max(1.0)) as usize
+}
+
+/// Android 工程维护面板日志区能放下的行数：在 [`view_rows`] 基础上再扣掉顶部动作菜单。
+fn android_tools_log_rows(window: &Window) -> usize {
+    let viewport_h = window.viewport_size().height.as_f32();
+    ((((viewport_h - 96.0 - TOOLS_MENU_H).max(0.0)) / LINE_H)
         .floor()
         .max(1.0)) as usize
 }
@@ -388,12 +406,15 @@ impl Console {
             build_release: false,
         };
         // 自动化验收钩子：`RGPUI_TUI_AUTO_DEV=1` / `RGPUI_TUI_AUTO_BUILD=1` /
-        // `RGPUI_TUI_AUTO_SCENE[=<args>]` / `RGPUI_TUI_AUTO_DOCTOR=1` / `RGPUI_TUI_AUTO_CONFIG=1`
+        // `RGPUI_TUI_AUTO_ANDROID_TOOLS=1` / `RGPUI_TUI_AUTO_SCENE[=<args>]` /
+        // `RGPUI_TUI_AUTO_DOCTOR=1` / `RGPUI_TUI_AUTO_CONFIG=1`
         // 启动即进入对应面板（配合 AUTO_QUIT / ALLOW_NON_TTY 在无交互环境里验证面板渲染）。
         if std::env::var_os("RGPUI_TUI_AUTO_DEV").is_some() {
             console.try_start_dev(cx);
         } else if std::env::var_os("RGPUI_TUI_AUTO_BUILD").is_some() {
             console.try_start_build(cx);
+        } else if std::env::var_os("RGPUI_TUI_AUTO_ANDROID_TOOLS").is_some() {
+            console.try_start_android_tools(cx);
         } else if let Ok(args) = std::env::var("RGPUI_TUI_AUTO_SCENE") {
             console.try_start_scene(cx);
             if let Screen::Scene(screen) = &mut console.screen {
@@ -424,6 +445,7 @@ impl Console {
         let changed = match &mut self.screen {
             Screen::Dev(dev) => dev.drain(),
             Screen::Task(task) => task.drain(),
+            Screen::AndroidTools(tools) => tools.drain(),
             Screen::Scene(scene) => scene.drain(),
             Screen::Doctor(doc) => doc.drain(),
             Screen::NewProject(form) => form.drain(),
@@ -443,6 +465,8 @@ impl Console {
             self.dev_key(key, window, cx);
         } else if matches!(self.screen, Screen::Task(_)) {
             self.task_key(key, window, cx);
+        } else if matches!(self.screen, Screen::AndroidTools(_)) {
+            self.android_tools_key(key, window, cx);
         } else if matches!(self.screen, Screen::Scene(_)) {
             self.scene_key(event, window, cx);
         } else if matches!(self.screen, Screen::Doctor(_)) {
@@ -487,6 +511,10 @@ impl Console {
                 task.scroll_by(log_delta);
                 cx.notify();
             }
+            Screen::AndroidTools(tools) => {
+                tools.scroll_by(log_delta);
+                cx.notify();
+            }
             Screen::Scene(scene) => {
                 scene.scroll_by(log_delta);
                 cx.notify();
@@ -527,11 +555,12 @@ impl Console {
             0 => self.try_start_dev(cx),
             1 => self.try_start_desktop(cx),
             2 => self.try_start_build(cx),
-            3 => self.try_start_scene(cx),
-            4 => self.try_start_doctor(cx),
-            5 => self.try_start_config(cx),
-            6 => self.try_start_new(cx),
-            7 => cx.quit(),
+            3 => self.try_start_android_tools(cx),
+            4 => self.try_start_scene(cx),
+            5 => self.try_start_doctor(cx),
+            6 => self.try_start_config(cx),
+            7 => self.try_start_new(cx),
+            8 => cx.quit(),
             _ => {}
         }
     }
@@ -633,6 +662,18 @@ impl Console {
         let task = TaskScreen::start(title, recipe, busy.clone());
         self.last_busy = Some(busy);
         self.screen = Screen::Task(task);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 进入 Android 工程维护面板：默认选中 `sync`，Enter 才在后台运行。
+    fn try_start_android_tools(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        let screen = AndroidToolsScreen::new(&current_dir_name());
+        self.last_busy = Some(screen.busy());
+        self.screen = Screen::AndroidTools(screen);
         self.home_note = None;
         cx.notify();
     }
@@ -765,11 +806,12 @@ impl Console {
         }
     }
 
-    /// 日志类面板（热更新 / 任务）滚动若干行（正数向上翻旧日志）。
+    /// 日志类面板（热更新 / 任务 / Android 维护）滚动若干行（正数向上翻旧日志）。
     fn log_scroll(&mut self, delta: isize, cx: &mut Context<Self>) {
         match &mut self.screen {
             Screen::Dev(dev) => dev.logs.scroll_by(delta),
             Screen::Task(task) => task.scroll_by(delta),
+            Screen::AndroidTools(tools) => tools.scroll_by(delta),
             _ => {}
         }
         cx.notify();
@@ -780,6 +822,7 @@ impl Console {
         match &mut self.screen {
             Screen::Dev(dev) => dev.logs.scroll_to_top(),
             Screen::Task(task) => task.scroll_to_top(),
+            Screen::AndroidTools(tools) => tools.scroll_to_top(),
             _ => {}
         }
         cx.notify();
@@ -790,6 +833,7 @@ impl Console {
         match &mut self.screen {
             Screen::Dev(dev) => dev.logs.scroll_to_bottom(),
             Screen::Task(task) => task.scroll_to_bottom(),
+            Screen::AndroidTools(tools) => tools.scroll_to_bottom(),
             _ => {}
         }
         cx.notify();
@@ -889,6 +933,68 @@ impl Console {
     /// 任务面板 `q` / Esc：返回首页；若任务仍在跑，保留 busy 标记直到后台线程结束。
     fn task_leave(&mut self, cx: &mut Context<Self>) {
         if matches!(self.screen, Screen::Task(_)) {
+            self.screen = Screen::Home;
+            self.home_note = None;
+            cx.notify();
+        }
+    }
+
+    /// Android 工程维护面板按键：↑↓/jk 选动作、Enter 运行、r 重跑上次、q 返回，
+    /// 日志滚动用 PgUp/PgDn/g/G/滚轮（方向键留给动作选择）。
+    fn android_tools_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = android_tools_log_rows(window);
+        match key {
+            "up" | "k" => {
+                if let Screen::AndroidTools(tools) = &mut self.screen {
+                    tools.select_prev();
+                }
+                cx.notify();
+            }
+            "down" | "j" => {
+                if let Screen::AndroidTools(tools) = &mut self.screen {
+                    tools.select_next();
+                }
+                cx.notify();
+            }
+            "enter" | "l" | "space" => self.android_tools_run(cx),
+            "r" => self.android_tools_rerun(cx),
+            "q" | "escape" => self.android_tools_leave(cx),
+            "pageup" => self.log_scroll(rows.saturating_sub(1).max(1) as isize, cx),
+            "pagedown" => self.log_scroll(-(rows.saturating_sub(1).max(1) as isize), cx),
+            "g" | "home" => self.log_scroll_top(cx),
+            "G" | "end" => self.log_scroll_bottom(cx),
+            _ => {}
+        }
+    }
+
+    /// Android 维护面板 Enter / 点击动作：运行当前选中动作。
+    fn android_tools_run(&mut self, cx: &mut Context<Self>) {
+        if let Screen::AndroidTools(tools) = &mut self.screen {
+            tools.run_selected();
+        }
+        cx.notify();
+    }
+
+    /// Android 维护面板点击动作行：先选中再运行（与首页动作点击一致）。
+    fn android_tools_click(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Screen::AndroidTools(tools) = &mut self.screen {
+            tools.select(index);
+            tools.run_selected();
+        }
+        cx.notify();
+    }
+
+    /// Android 维护面板 `r`：重跑最近一次动作（运行中拒绝并写提示）。
+    fn android_tools_rerun(&mut self, cx: &mut Context<Self>) {
+        if let Screen::AndroidTools(tools) = &mut self.screen {
+            tools.rerun();
+        }
+        cx.notify();
+    }
+
+    /// Android 维护面板 `q` / Esc：返回首页（运行中返回则任务在后台收尾，busy 保持到结束）。
+    fn android_tools_leave(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.screen, Screen::AndroidTools(_)) {
             self.screen = Screen::Home;
             self.home_note = None;
             cx.notify();
@@ -1086,10 +1192,19 @@ impl Console {
         cx.notify();
     }
 
+    /// 重新读取当前目录项目概况（配置屏生成 / 重读后刷新首页信息卡）。
+    fn refresh_project(&mut self) {
+        self.project = load_project_info();
+    }
+
     /// 配置屏 `i`：生成默认 `rgpui.toml`（已存在则拒绝覆盖，结果体现在提示行）。
     fn config_init(&mut self, cx: &mut Context<Self>) {
-        if let Screen::Config(screen) = &mut self.screen {
-            screen.init();
+        let written = match &mut self.screen {
+            Screen::Config(screen) => screen.init(),
+            _ => false,
+        };
+        if written {
+            self.refresh_project();
         }
         cx.notify();
     }
@@ -1098,6 +1213,7 @@ impl Console {
     fn config_reload(&mut self, cx: &mut Context<Self>) {
         if let Screen::Config(screen) = &mut self.screen {
             screen.reload();
+            self.refresh_project();
         }
         cx.notify();
     }
@@ -1107,6 +1223,7 @@ impl Console {
         if matches!(self.screen, Screen::Config(_)) {
             self.screen = Screen::Home;
             self.home_note = None;
+            self.refresh_project();
             cx.notify();
         }
     }
@@ -1563,6 +1680,184 @@ impl Console {
                         "返回",
                         ButtonKind::Warn,
                         cx.listener(|this, _, _, cx| this.task_leave(cx)),
+                    )),
+            ))
+            .into_any_element()
+    }
+
+    /// Android 工程维护面板视图：四个动作（↑↓ 选择 / Enter 或点击运行）、
+    /// 可滚动日志区与底栏按钮。
+    fn render_android_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let rows = android_tools_log_rows(window);
+        let (title, selected, notice, state, back, log_rows) = {
+            let Screen::AndroidTools(tools) = &self.screen else {
+                return div().size_full().into_any_element();
+            };
+            let (start, end) = match tools.task() {
+                Some(task) => task.logs().visible_range(rows),
+                None => (0, 0),
+            };
+            let log_rows: Vec<AnyElement> = match tools.task() {
+                Some(task) => task
+                    .logs()
+                    .lines()
+                    .iter()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .map(log_row)
+                    .collect(),
+                None => Vec::new(),
+            };
+            (
+                tools.title().to_string(),
+                tools.selected_action(),
+                tools.notice().map(str::to_string),
+                tools.task_state().cloned(),
+                tools.task().map(|task| task.logs().back()).unwrap_or(0),
+                log_rows,
+            )
+        };
+        let (status_text, status_color) = match &state {
+            None => ("待运行", accent_fg()),
+            Some(TaskState::Running) => ("运行中…", accent_fg()),
+            Some(TaskState::Succeeded) => ("成功", green_fg()),
+            Some(TaskState::Failed(_)) => ("失败", red_fg()),
+        };
+        let empty_text = match &state {
+            None => "选择动作后按 Enter 运行（后台执行，输出逐行回显在这里）",
+            Some(TaskState::Running) => "等待任务输出……",
+            Some(TaskState::Succeeded) => "任务没有输出",
+            Some(TaskState::Failed(_)) => "任务失败（无输出）",
+        };
+        let action_rows: Vec<AnyElement> = ToolAction::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                let active = *action == selected;
+                let bg = if active { selected_bg() } else { panel_bg() };
+                let title_fg = if active { bright_fg() } else { text_fg() };
+                let desc_fg = if active { bright_fg() } else { muted_fg() };
+                div()
+                    .w_full()
+                    .h(px(22.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(if active { accent_fg() } else { border_color() })
+                    .rounded(px(4.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.android_tools_click(index, cx)),
+                    )
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .text_xs()
+                            .text_color(if active { bright_fg() } else { accent_fg() })
+                            .child(SharedString::from(if active { "▸" } else { "•" })),
+                    )
+                    .child(widgets::keycap(action.short(), title_fg))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(title_fg)
+                            .whitespace_nowrap()
+                            .child(SharedString::from(action.label())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(desc_fg)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(SharedString::from(action.description())),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let (hints, hints_color) = match notice {
+            Some(note) => (note, amber_fg()),
+            None => (
+                "↑↓ / j k 选动作 · Enter 运行 · PgUp PgDn 滚日志 · 滚轮".to_string(),
+                muted_fg(),
+            ),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(widgets::header(
+                title,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(back > 0, |el| {
+                        el.child(widgets::scroll_hint(format!("上翻 {back} 行 · G 回到底部")))
+                    })
+                    .child(widgets::status(status_color, status_text)),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(TOOLS_MENU_H))
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .children(action_rows),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .when(log_rows.is_empty(), |el| {
+                        el.child(widgets::empty_state(empty_text))
+                    })
+                    .children(log_rows),
+            )
+            .child(widgets::footer(
+                hints,
+                hints_color,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(widgets::button(
+                        "Enter",
+                        "运行选中",
+                        ButtonKind::Primary,
+                        cx.listener(|this, _, _, cx| this.android_tools_run(cx)),
+                    ))
+                    .child(widgets::button(
+                        "r",
+                        "重跑上次",
+                        ButtonKind::Secondary,
+                        cx.listener(|this, _, _, cx| this.android_tools_rerun(cx)),
+                    ))
+                    .child(widgets::button(
+                        "q",
+                        "返回",
+                        ButtonKind::Warn,
+                        cx.listener(|this, _, _, cx| this.android_tools_leave(cx)),
                     )),
             ))
             .into_any_element()
@@ -2113,6 +2408,8 @@ impl Render for Console {
             self.render_dev(window, cx)
         } else if matches!(self.screen, Screen::Task(_)) {
             self.render_task(window, cx)
+        } else if matches!(self.screen, Screen::AndroidTools(_)) {
+            self.render_android_tools(window, cx)
         } else if matches!(self.screen, Screen::Scene(_)) {
             self.render_scene(window, cx)
         } else if matches!(self.screen, Screen::Doctor(_)) {

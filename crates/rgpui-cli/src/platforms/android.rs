@@ -262,24 +262,29 @@ impl Platform for Android {
                 matches.get_flag("force"),
                 splash,
                 matches.get_flag("fix-cargo"),
+                &crate::output::plain(),
             ),
             "sync" => crate::android::sync(
                 matches.get_flag("dry-run"),
                 matches.get_flag("migrate-package"),
                 matches.get_flag("fix-manifest"),
                 splash,
+                &crate::output::plain(),
             ),
-            "keystore" => crate::keystore::run(crate::keystore::KeystoreOptions {
-                alias: matches.get_one::<String>("alias").cloned(),
-                validity_days: matches
-                    .get_one::<String>("validity")
-                    .map(|value| value.parse())
-                    .transpose()
-                    .context("--validity 必须是正整数（天数）")?
-                    .unwrap_or(9125),
-                password: matches.get_one::<String>("password").cloned(),
-                force: matches.get_flag("force"),
-            }),
+            "keystore" => crate::keystore::run(
+                crate::keystore::KeystoreOptions {
+                    alias: matches.get_one::<String>("alias").cloned(),
+                    validity_days: matches
+                        .get_one::<String>("validity")
+                        .map(|value| value.parse())
+                        .transpose()
+                        .context("--validity 必须是正整数（天数）")?
+                        .unwrap_or(9125),
+                    password: matches.get_one::<String>("password").cloned(),
+                    force: matches.get_flag("force"),
+                },
+                &crate::output::plain(),
+            ),
             other => anyhow::bail!("android 不认识子命令 {other}"),
         }
     }
