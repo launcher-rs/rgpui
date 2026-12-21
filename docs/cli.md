@@ -92,8 +92,10 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 直接运行不带参数的 `rgpui`（或 `rgpui tui`）进入全屏控制台。控制台是跑在 `rgpui-tui` 上的普通 rgpui 应用，
 只做两件事：把内核事件画出来，把按键/鼠标点击转成指令；业务逻辑都在后台线程的内核里。
 
-- **首页**：显示当前目录项目信息与快捷动作（`Android 热更新开发` / `桌面热更新开发（dev serve）` / `环境检查（doctor）` / `新建项目` / `退出控制台`）。
-  `↑↓` / `j k` 选择，`Enter` 执行，鼠标左键点击，`q` / `Esc` 退出。非 rgpui 项目目录下进入开发面板会提示先切到项目根目录。
+- **首页**：显示当前目录项目信息与快捷动作（`Android 热更新开发` / `桌面热更新开发（dev serve）` / `构建 Android APK` /
+  `环境检查（doctor）` / `配置（查看 / 初始化）` / `新建项目` / `退出控制台`）。
+  `↑↓` / `j k` / 滚轮选择，`Enter` 执行，鼠标左键点击，`q` / `Esc` 退出；终端太矮时动作列表随选中项滚动并提示上下剩余项数。
+  非 rgpui 项目目录下进入开发/构建面板会提示先切到项目根目录。
 - **Android 热更新面板**：状态条（阶段 + 设备连接摘要）、可滚动日志区（`↑↓` / `PgUp PgDn` / `g G` / 滚轮）、
   底部按键与按钮：
   - `r`（或点击按钮）：立刻重编译并热更新（不等保存）；
@@ -102,6 +104,13 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 - **桌面热更新面板**：与 Android 面板同一套界面与按键（阶段条 + 日志区 + `r` 立即补丁 / `R` 重启应用 / `q` 退出），
   内核就是 `rgpui dev serve`（Windows 走 MSVC 垫片 + thin 补丁，Linux 走 `cargo build --lib` + ELF `.so` 补丁）。
   `q` 退出时结束本 CLI 启动的应用进程；面板当前仅支持 Windows / Linux，其它平台给出提示。
+- **构建 Android APK（一次性任务面板）**：后台线程跑与 `rgpui android build` 相同的内核（默认 Debug 档），
+  日志区实时回显构建步骤与子进程输出，状态条显示 `运行中 / 成功 / 失败`。`r` 重新构建（清空旧日志重跑），
+  `t` 切换 Debug / Release 档位并重新开始构建（运行中不可切换，只提示），`q` / `Esc` 返回首页。
+  返回后若构建仍在后台进行，首页底部提示「后台会话仍在运行」，完成前不能开启新的热更新 / 构建会话。
+- **配置屏**：展示当前目录生效的配置项（与 `rgpui config show` 同源，含 `已加载` 来源与优先级说明），
+  顶部状态条区分「已读取 rgpui.toml」与「使用默认配置」；`i`（或点击按钮）生成默认 `rgpui.toml`
+  （已存在则拒绝覆盖并在底栏提示），`r` 重新读取，`q` / `Esc` 返回；`↑↓` / `j k` / `PgUp PgDn` / `g G` / 滚轮滚动。
 - **环境检查（doctor）面板**：后台线程按平台跑全部环境检查，列表按 `━━ 平台 ━━` 分组，
   通过项显示 `✓`，未通过项显示 `✗` 并附一行 `→ 修复：...`；顶部状态条显示进度/汇总，
   下方还有内容时提示剩余行数。`↑↓` / `j k` / `PgUp PgDn` / `g G` / 滚轮滚动，
@@ -114,7 +123,8 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 - **非终端行为**：无参数且 stdin/stdout 不是 TTY 时打印帮助；`rgpui tui` 显式调用且非终端时直接报错。
 - **自动化钩子**：`RGPUI_TUI_AUTO_QUIT_MS=<ms>` 定时退出；`RGPUI_TUI_ALLOW_NON_TTY=1` 允许非 TTY 下
   跑出帧（跳过 raw mode，输出重定向即可验收）；`RGPUI_TUI_AUTO_DEV=1` 启动即进入热更新面板；
-  `RGPUI_TUI_AUTO_DOCTOR=1` 启动即进入 doctor 检查面板；`RGPUI_TUI_AUTO_NEW=<name>` 启动即自动
+  `RGPUI_TUI_AUTO_BUILD=1` 启动即进入构建任务面板；`RGPUI_TUI_AUTO_DOCTOR=1` 启动即进入 doctor 检查面板；
+  `RGPUI_TUI_AUTO_CONFIG=1` 启动即进入配置屏；`RGPUI_TUI_AUTO_NEW=<name>` 启动即自动
   以 `<name>` 走新建项目流程（在空目录里跑可验收生成的项目骨架）。
 
 ### 桌面平台（Windows / Linux / macOS）
@@ -614,7 +624,7 @@ cargo uninstall rgpui-cli             # 卸载 rgpui 与 rgpui-linker
 | `src/cli.rs` | clap 命令树：顶层命令（含 `tui` 控制台与 `term` 终端后端）+ 按平台注册表动态生成的子命令 |
 | `src/platform.rs` | `Platform` trait、`BuildOpts`、`Check`、桌面通用 `cargo build/run` |
 | `src/platforms/{android,ios,windows,linux,macos,term}.rs` | 各平台 `doctor` 与特有子命令；`term.rs` 含终端探测与 `rgpui-tui` 示例入口 |
-| `src/tui/` | 交互控制台（`rgpui` / `rgpui tui`）：`console.rs` 首页/热更新面板/doctor 面板/新建向导布局与按键鼠标；`doctor.rs` 后台检查事件与行模型；`new_project.rs` 后台创建事件与输入状态；`theme.rs` 共用配色与行高 |
+| `src/tui/` | 交互控制台（`rgpui` / `rgpui tui`）：`console.rs` 首页（动作列表小终端滚动）/热更新面板/任务面板/doctor 面板/配置屏/新建向导布局与按键鼠标；`logbuf.rs` 共用日志缓冲；`task.rs` 一次性任务屏后台线程；`config_screen.rs` 配置屏读取与生成默认文件；`doctor.rs` 后台检查事件与行模型；`new_project.rs` 后台创建事件与输入状态；`theme.rs` 共用配色与行高 |
 | `src/output.rs` | 输出抽象：`Output` trait、行式 `PlainOutput`、事件通道 `ChannelOutput`、`DevEvent`/`Stage`、`run_command`、ANSI 清理 |
 | `src/platforms/mod.rs` | `registry()`：顺序即帮助顺序；新增平台 = 加模块 + 注册一行 |
 | `src/doctor.rs` / `src/render.rs` | Android 检查项与 doctor 输出渲染 |

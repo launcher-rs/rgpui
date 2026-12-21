@@ -5,14 +5,18 @@
 //! - 带任何参数 → 一律走行式 CLI 子命令，不在子命令里响应 `r`/`R`/`q`。
 //!
 //! 控制台本身是普通 rgpui 应用（跑在 `rgpui-tui` 后端上）：首页列出快捷动作，
-//! 进入 Android 热更新后显示状态条 + 日志 + 可点击按钮，按键 `r`/`R`/`q` 对应
-//! 内核的 [`crate::dev::android_serve::DevCommand`]；环境检查（doctor）把后台
-//! 检查结果以可滚动列表展示（`r` 重新检查 / `q` 返回）；新建项目向导在后台
-//! 生成工程骨架并把日志逐行展示。
+//! 进入 Android / 桌面热更新后显示状态条 + 日志 + 可点击按钮，按键 `r`/`R`/`q`
+//! 对应内核的 [`crate::dev::DevCommand`]；任务面板在后台跑一次性命令（如构建
+//! Android APK）并展示日志；环境检查（doctor）把后台检查结果以可滚动列表展示
+//! （`r` 重新检查 / `q` 返回）；配置屏展示生效配置并可生成默认 `rgpui.toml`；
+//! 新建项目向导在后台生成工程骨架并把日志逐行展示。
 
+mod config_screen;
 mod console;
 mod doctor;
+mod logbuf;
 mod new_project;
+mod task;
 mod theme;
 
 use std::io::IsTerminal as _;

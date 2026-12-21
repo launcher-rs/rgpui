@@ -184,10 +184,15 @@ impl Config {
         self.scene.bin.as_deref().unwrap_or("scene_tool_demo")
     }
 
-    /// 展示生效配置（`config show` 子命令）。
-    pub fn print_effective(&self, sources: &[(&'static str, bool)]) {
-        println!("{}", style("生效配置：").bold().cyan());
-        let rows: [(&str, String); 19] = [
+    /// 生效配置的展示行（key / 生效值）；`config show` 与 TUI 配置屏共用同一份口径。
+    ///
+    /// `dir` 是计算项目配置路径（`<dir>/rgpui.toml`）用的目录，行式命令传当前目录。
+    pub fn effective_rows(
+        &self,
+        dir: &Path,
+        sources: &[(&'static str, bool)],
+    ) -> Vec<(&'static str, String)> {
+        vec![
             ("project.version", self.version().to_string()),
             ("project.package_prefix", self.package_prefix().to_string()),
             ("project.edition", self.edition().to_string()),
@@ -221,7 +226,7 @@ impl Config {
             ),
             (
                 "project",
-                project_config_path(Path::new("."))
+                project_config_path(dir)
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "未找到".into()),
             ),
@@ -238,8 +243,13 @@ impl Config {
                 "— 来源优先级 —",
                 "CLI 参数 > 项目 rgpui.toml > 全局 config > 内置默认".into(),
             ),
-        ];
-        for (key, val) in rows {
+        ]
+    }
+
+    /// 展示生效配置（`config show` 子命令）。
+    pub fn print_effective(&self, sources: &[(&'static str, bool)]) {
+        println!("{}", style("生效配置：").bold().cyan());
+        for (key, val) in self.effective_rows(Path::new("."), sources) {
             if key.starts_with('—') {
                 println!();
             }
@@ -376,6 +386,24 @@ mod tests {
             !text.contains("git = "),
             "默认配置不应再出现 git 配置：\n{text}"
         );
+    }
+
+    /// 生效配置行（TUI 配置屏与 `config show` 共用）：包含默认值、已加载来源与优先级说明。
+    #[test]
+    fn effective_rows_include_defaults_and_loaded_sources() {
+        let cfg = Config::default();
+        let sources = [("global", false), ("project", true)];
+        let rows = cfg.effective_rows(std::path::Path::new("."), &sources);
+        assert!(
+            rows.iter()
+                .any(|(key, value)| *key == "project.version" && *value == DEFAULT_VERSION)
+        );
+        assert!(
+            rows.iter()
+                .any(|(key, value)| *key == "已加载" && value == "project")
+        );
+        assert!(rows.iter().any(|(key, _)| *key == "— 来源优先级 —"));
+        assert_eq!(rows.len(), 19);
     }
 
     /// 配置 version 可覆盖默认发布版本号。
