@@ -74,8 +74,10 @@ impl TaskScreen {
                     Ok(Err(err)) => Some(format!("{err:#}")),
                     Err(_) => Some("任务线程异常退出".to_string()),
                 };
-                let _ = tx.send(DevEvent::Ended(error));
+                // 先清 busy 再发 Ended：接收方看到「完成」时 busy 必须已经释放，
+                // 否则测试 / 界面会读到「任务已结束但 busy 仍为 true」的中间态。
                 worker_busy.store(false, Ordering::SeqCst);
+                let _ = tx.send(DevEvent::Ended(error));
             });
         if let Err(error) = spawned {
             busy.store(false, Ordering::SeqCst);
@@ -144,6 +146,7 @@ impl TaskScreen {
                     let message = "任务线程意外中断".to_string();
                     self.logs.push_level(LogLevel::Error, &message);
                     self.state = TaskState::Failed(message);
+                    self.busy.store(false, Ordering::SeqCst);
                     changed = true;
                     break;
                 }
@@ -161,13 +164,17 @@ impl TaskScreen {
             | DevEvent::Connected(_)
             | DevEvent::TargetProcess { .. }
             | DevEvent::TargetStats(_) => {}
-            DevEvent::Ended(error) => match error {
-                Some(message) => {
-                    self.logs.push_level(LogLevel::Error, &message);
-                    self.state = TaskState::Failed(message);
+            DevEvent::Ended(error) => {
+                match error {
+                    Some(message) => {
+                        self.logs.push_level(LogLevel::Error, &message);
+                        self.state = TaskState::Failed(message);
+                    }
+                    None => self.state = TaskState::Succeeded,
                 }
-                None => self.state = TaskState::Succeeded,
-            },
+                // 兜底：无论线程侧如何收尾，界面确认结束时都同步释放 busy。
+                self.busy.store(false, Ordering::SeqCst);
+            }
         }
     }
 
