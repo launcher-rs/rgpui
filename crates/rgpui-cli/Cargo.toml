@@ -25,6 +25,9 @@ rgpui-tui.workspace = true
 rand.workspace = true
 # TUI 捕获 SIGINT/SIGTERM 走正常退出（退出码 0），不被信号粗暴终止
 libc.workspace = true
+# 日志选区按终端字符格换算：中文/emoji 2 格、组合字符 0 格，与后端 text_grid 同规则
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
 
 # ---- 热更新（原 rgpui-dev）----
 serde_json.workspace = true

@@ -1,4 +1,5 @@
-//! 目标选择屏：列出 workspace 里当前平台可用的应用 crate，
+//! 目标选择屏：列出 workspace 的全部成员 crate（当前平台可用的排前面，
+//! 尚未含 Android 工程的也保留，便于先选中再进「工程维护」添加）；
 //! 选中后把控制台工作目录切到该 crate，让后续所有动作作用于它。
 //!
 //! 工作目录切换由控制台（`console.rs`）执行——本模块只负责筛选、选择与展示，
@@ -13,7 +14,9 @@ use super::workspace::DevTarget;
 pub(super) struct TargetScreen {
     /// 启动目录（workspace 根），列表第一项「工作区根目录」指向它。
     root: PathBuf,
-    /// 当前平台下可选目标（工作区根 + 过滤后的 crate）。
+    /// 当前首页平台（用于排序 / 副标题提示）。
+    platform: HomePlatform,
+    /// workspace 全部成员（工作区根 + 全部 crate）。
     entries: Vec<Entry>,
     /// 当前选中下标。
     selected: usize,
@@ -39,12 +42,18 @@ impl Entry {
         }
     }
 
-    /// 展示副标题。
-    fn detail(&self) -> String {
+    /// 展示副标题；未含当前平台工程时给出可操作提示。
+    fn detail(&self, platform: HomePlatform) -> String {
         match self {
             Entry::WorkspaceRoot => "整个 workspace（未选具体 crate）".to_string(),
             Entry::Crate(target) => {
-                format!("{} · {}", target.run_label(), target.capability_text())
+                let mut detail = format!("{} · {}", target.run_label(), target.capability_text());
+                if platform == HomePlatform::Android && !target.android {
+                    detail.push_str(" · 未含 Android 工程（可进工程维护添加）");
+                } else if !target.supports(platform) {
+                    detail.push_str(" · 当前平台不可直接运行");
+                }
+                detail
             }
         }
     }
@@ -59,7 +68,8 @@ impl Entry {
 }
 
 impl TargetScreen {
-    /// 构造目标屏：`targets` 是全部已发现目标，按 `platform` 过滤后列在工作区根之后。
+    /// 构造目标屏：列出全部 workspace 成员，当前平台可用的排前面，
+    /// 其余成员紧随其后（可先选中再添加 Android 工程）。
     pub(super) fn new(root: PathBuf, targets: &[DevTarget], platform: HomePlatform) -> Self {
         let mut entries = vec![Entry::WorkspaceRoot];
         entries.extend(
@@ -69,8 +79,16 @@ impl TargetScreen {
                 .cloned()
                 .map(Entry::Crate),
         );
+        entries.extend(
+            targets
+                .iter()
+                .filter(|target| !target.supports(platform))
+                .cloned()
+                .map(Entry::Crate),
+        );
         Self {
             root,
+            platform,
             entries,
             selected: 0,
             notice: None,
@@ -82,6 +100,7 @@ impl TargetScreen {
     fn with_entries(root: PathBuf, entries: Vec<Entry>) -> Self {
         Self {
             root,
+            platform: HomePlatform::Android,
             entries,
             selected: 0,
             notice: None,
@@ -112,7 +131,7 @@ impl TargetScreen {
     pub(super) fn entry_text(&self, index: usize) -> Option<(&str, String)> {
         self.entries
             .get(index)
-            .map(|entry| (entry.label(), entry.detail()))
+            .map(|entry| (entry.label(), entry.detail(self.platform)))
     }
 
     /// 当前选中项是否是「工作区根目录」。
@@ -180,6 +199,42 @@ mod tests {
         assert!(!screen.selecting_root());
         assert_eq!(screen.chosen_dir(), Some(std::path::Path::new("C:/w/app")));
         assert_eq!(screen.entry_text(1).map(|(label, _)| label), Some("app"));
+    }
+
+    /// 全部 workspace 成员都列出：当前平台可用的排前面，未含 Android 工程的
+    /// crate 也保留并提示可进工程维护添加。
+    #[test]
+    fn new_lists_all_members_with_android_hint() {
+        let android_ready = DevTarget {
+            package: "mobile".into(),
+            bin: None,
+            dir: "C:/w/mobile".into(),
+            android: true,
+            bin_target: false,
+            web: false,
+        };
+        let desktop_only = crate_target("app");
+        let screen = TargetScreen::new(
+            "C:/w".into(),
+            &[desktop_only, android_ready],
+            crate::tui::console::HomePlatform::Android,
+        );
+        assert_eq!(screen.len(), 3, "工作区根 + 全部成员 crate");
+        assert_eq!(
+            screen.entry_text(1).map(|(label, _)| label),
+            Some("mobile"),
+            "当前平台可用目标排前面"
+        );
+        assert_eq!(
+            screen.entry_text(2).map(|(label, _)| label),
+            Some("app"),
+            "未含 Android 工程的成员也要列出"
+        );
+        let detail = screen.entry_text(2).expect("应有副标题").1;
+        assert!(
+            detail.contains("未含 Android 工程"),
+            "应提示可进工程维护添加 Android：{detail}"
+        );
     }
 
     /// 上下选择循环回绕并清掉提示。

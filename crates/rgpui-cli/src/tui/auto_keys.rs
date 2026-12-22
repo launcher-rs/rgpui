@@ -9,7 +9,10 @@
 //!   `esc` / `pgup` / `pgdn` 为别名）；
 //! - `wait:<ms>`：等待后台任务输出或帧刷新；
 //! - `type:<文本>`：逐字符键入（不含空格，多个词用 `space` 连接）；
-//! - `wheel-up` / `wheel-down`：滚轮一格（rgpui 约定向上为正）。
+//! - `wheel-up` / `wheel-down`：滚轮一格（rgpui 约定向上为正）；
+//! - `click:<x>,<y>`：在窗口坐标 (x,y) 处左键点击（用于验证按钮鼠标命中）；
+//! - `drag:<x1>,<y1>,<x2>,<y2>`：在窗口坐标从 (x1,y1) 按住左键拖到 (x2,y2)
+//!   （用于验证日志/路径的字符级框选）。
 
 use rgpui::Keystroke;
 
@@ -22,6 +25,10 @@ pub(super) enum AutoStep {
     Wait(u64),
     /// 滚轮一格：正数向上、负数向下。
     Wheel(f32),
+    /// 左键点击窗口坐标 (x, y)。
+    Click(f32, f32),
+    /// 左键从 (x1, y1) 拖到 (x2, y2)。
+    Drag(f32, f32, f32, f32),
 }
 
 /// 解析按键脚本；空串返回空列表，无法识别的 token 忽略（测试脚本笔误不应让控制台崩溃）。
@@ -44,6 +51,29 @@ pub(super) fn parse(script: &str) -> Vec<AutoStep> {
                 continue;
             }
             _ => {}
+        }
+        if let Some(spec) = token.strip_prefix("click:") {
+            let coords: Vec<&str> = spec.split(',').collect();
+            if coords.len() == 2
+                && let (Ok(x), Ok(y)) = (coords[0].parse::<f32>(), coords[1].parse::<f32>())
+            {
+                steps.push(AutoStep::Click(x, y));
+            }
+            continue;
+        }
+        if let Some(spec) = token.strip_prefix("drag:") {
+            let coords: Vec<&str> = spec.split(',').collect();
+            if coords.len() == 4
+                && let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+                    coords[0].parse::<f32>(),
+                    coords[1].parse::<f32>(),
+                    coords[2].parse::<f32>(),
+                    coords[3].parse::<f32>(),
+                )
+            {
+                steps.push(AutoStep::Drag(x1, y1, x2, y2));
+            }
+            continue;
         }
         if let Some(text) = token.strip_prefix("type:") {
             steps.extend(text.chars().map(|ch| AutoStep::Key(char_keystroke(ch))));
@@ -166,6 +196,14 @@ mod tests {
             .collect();
         assert_eq!(typed, "--help");
         assert_eq!(parsed[7].1.as_deref(), Some(" "));
+    }
+
+    #[test]
+    fn click_step_parses_coordinates() {
+        assert_eq!(parse("click:60,340"), vec![AutoStep::Click(60.0, 340.0)]);
+        assert_eq!(parse("click:12.5,8"), vec![AutoStep::Click(12.5, 8.0)]);
+        // 非法坐标忽略，不崩溃。
+        assert!(parse("click:bad,340 click:1,2,3").is_empty());
     }
 
     #[test]

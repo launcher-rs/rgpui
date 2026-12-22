@@ -279,8 +279,40 @@ def check_doctor(work: Path, sq: str) -> None:
 
 
 def check_android_dev_failure(work: Path, sq: str) -> None:
-    """Android 热更新面板：空项目构建失败后停在失败态，R 键提示会话已结束。"""
+    """Android 热更新面板：空项目构建失败后停在失败态，底栏呈现 q 返回 / x 退出 / shift+r 重启。"""
     expect(sq, "Android热更新", "预检", "失败", "会话已结束：按q返回首页后重新进入")
+    # 底栏按键语义：q 返回保留会话、x 退出、shift+r 重启（两段确认）。
+    expect(sq, "x退出", "shift+r")
+
+
+def check_dev_mouse_selection(work: Path, sq: str) -> None:
+    """dev 面板鼠标点击日志行后按 c 能复制：验证窗口坐标 → 字符格列映射。"""
+    expect(sq, "Android热更新")
+    assert "已复制" in sq, "点击日志后 c 应复制并提示已复制"
+    assert "未选中日志" not in sq, "点击日志行不应提示未选中"
+
+
+def check_home_project_selection(work: Path, sq: str) -> None:
+    """首页当前项目路径可字符级拖选并复制：拖动后按 c 复制并给路径 toast。"""
+    expect(sq, "当前项目", "已复制当前项目路径")
+    assert "未选中内容" not in sq, "拖选项目路径后不应提示未选中"
+
+
+def check_scene_mouse_drag(work: Path, sq: str) -> None:
+    """场景自检面板日志可拖选复制：拖动 CJK 日志后按 c 提示复制 1 行。"""
+    expect(sq, "场景自检", "已复制1行到剪贴板")
+    assert "未选中" not in sq, "拖选日志后不应提示未选中"
+
+
+def check_dev_context_menu(work: Path, sq: str) -> None:
+    """dev 面板按 m 弹右键菜单：菜单不透明盖住下层日志，四项文案完整可读。
+
+    早期文本模式下菜单只有底色、没有字形遮挡，下层日志文字会从菜单里透出来把
+    菜单项打断；现在上层不透明 Quad 会屏蔽先绘制（order 更小）的字形，四项都完整。
+    """
+    expect(sq, "日志操作", "复制所选", "复制此行", "全选日志", "复制全部")
+    # 选中「复制此行」并执行后，右上角出现 toast（已复制本行 / 该行为空）。
+    assert "已复制" in sq or "无可复制" in sq, "执行菜单动作后应有复制结果 toast"
 
 
 SCENARIOS: list[Scenario] = [
@@ -443,6 +475,37 @@ SCENARIOS: list[Scenario] = [
         keys="enter wait:3500 R wait:300 q wait:200 q",
         check=check_android_dev_failure,
         timeout=25.0,
+    ),
+    Scenario(
+        name="dev_mouse_selection",
+        setup=make_cargo_project,
+        # 进入 dev 面板 → 点第一行日志（窗口坐标 60,34）→ c 复制 → 返回退出。
+        keys="enter wait:3500 click:60,34 wait:200 c wait:300 q wait:200 q",
+        check=check_dev_mouse_selection,
+        timeout=25.0,
+    ),
+    Scenario(
+        name="dev_context_menu",
+        setup=make_cargo_project,
+        # 进入 dev 面板 → m 弹菜单 → down 选「复制此行」→ enter 执行 → toast。
+        keys="enter wait:3500 m wait:300 down wait:150 enter wait:300 q wait:200 q",
+        check=check_dev_context_menu,
+        timeout=25.0,
+    ),
+    Scenario(
+        name="home_project_selection",
+        # 首页当前项目路径（第 4 个字符行）拖选前几格 → c 复制 → toast → q 退出。
+        keys="wait:500 drag:40,70,90,70 wait:200 c wait:300 q",
+        check=check_home_project_selection,
+    ),
+    Scenario(
+        name="scene_mouse_drag",
+        setup=make_cargo_project,
+        # 场景自检 `--help` 日志第 3 行（y=150）拖选 CJK → c 复制 → q q 返回退出。
+        keys="wait:1500 drag:50,150,90,150 wait:200 c wait:300 q wait:200 q",
+        check=check_scene_mouse_drag,
+        env={"RGPUI_TUI_AUTO_SCENE": "--help"},
+        timeout=20.0,
     ),
 ]
 

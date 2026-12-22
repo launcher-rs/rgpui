@@ -33,27 +33,45 @@ impl RuntimeMonitor {
         self.visible
     }
 
-    /// 状态栏文本：有目标样本时返回 `目标 CPU x.x% · 内存 xxMB · 绘制 x.xms`；
+    /// 状态栏文本：有目标样本时按目标类型拼装指标；
     /// 隐藏或没有目标应用时返回空串（不显示控制台自身指标）。
-    pub(super) fn bar_text(&self, target: Option<ProcessSample>, draw_avg_ms: f64) -> String {
+    ///
+    /// `show_cpu` 为 false（Android 目标）时省略 CPU 段：设备侧 app 空闲时
+    /// `/proc/<pid>/stat` 的 utime 增量恒为 0，长期显示 0.0% 没有意义。
+    pub(super) fn bar_text(
+        &self,
+        target: Option<ProcessSample>,
+        draw_avg_ms: f64,
+        show_cpu: bool,
+    ) -> String {
         if !self.visible {
             return String::new();
         }
         match target {
-            Some(sample) => format_status(sample, draw_avg_ms),
+            Some(sample) => format_status_with_kind(sample, draw_avg_ms, show_cpu),
             None => String::new(),
         }
     }
 }
 
-/// 拼装状态栏文案；抽成纯函数便于单测（不依赖真实采样）。
+/// 拼装状态栏文案（测试用简化入口）；真实路径走 `format_status_with_kind`。
+#[cfg(test)]
 fn format_status(sample: ProcessSample, draw_avg_ms: f64) -> String {
-    let cpu = match sample.cpu_percent {
-        Some(percent) => format!("{percent:.1}%"),
-        None => "—".to_string(),
-    };
+    format_status_with_kind(sample, draw_avg_ms, true)
+}
+
+/// 按目标类型拼装状态栏文案：`show_cpu` 为 false 时只显示内存与绘制耗时。
+fn format_status_with_kind(sample: ProcessSample, draw_avg_ms: f64, show_cpu: bool) -> String {
     let memory = format_memory_mb(sample.memory_mb);
-    format!("目标 CPU {cpu} · 内存 {memory} · 绘制 {draw_avg_ms:.1}ms")
+    if show_cpu {
+        let cpu = match sample.cpu_percent {
+            Some(percent) => format!("{percent:.1}%"),
+            None => "—".to_string(),
+        };
+        format!("目标 CPU {cpu} · 内存 {memory} · 绘制 {draw_avg_ms:.1}ms")
+    } else {
+        format!("目标 内存 {memory} · 绘制 {draw_avg_ms:.1}ms")
+    }
 }
 
 /// 内存 MB → 展示文本：1024MB 以下取整 MB，以上换算 GB（一位小数）。
@@ -91,6 +109,20 @@ mod tests {
         );
     }
 
+    /// Android 目标不显示 CPU 百分比：设备侧 app 空闲时 utime 增量恒为 0，
+    /// 长期显示 0.0% 没有意义；只保留内存与绘制耗时。
+    #[test]
+    fn android_status_hides_cpu() {
+        let sample = ProcessSample {
+            cpu_percent: Some(2.34),
+            memory_mb: 344.0,
+        };
+        let text = format_status_with_kind(sample, 1.24, false);
+        assert_eq!(text, "目标 内存 344MB · 绘制 1.2ms");
+        assert!(!text.contains("CPU"), "Android 状态栏不应出现 CPU 段");
+        assert!(!text.contains("2.3%"), "即便样本带 CPU 值也不显示");
+    }
+
     /// 内存单位在 MB / GB 之间切换，避免大占用显示成五千多 MB。
     #[test]
     fn memory_format_switches_to_gb() {
@@ -109,13 +141,13 @@ mod tests {
             memory_mb: 64.0,
         };
         assert!(
-            !monitor.bar_text(Some(sample), 1.0).is_empty(),
+            !monitor.bar_text(Some(sample), 1.0, true).is_empty(),
             "默认可见且有目标"
         );
-        assert_eq!(monitor.bar_text(None, 1.0), "", "无目标不显示");
+        assert_eq!(monitor.bar_text(None, 1.0, true), "", "无目标不显示");
         assert!(!monitor.toggle(), "F2 切换后隐藏");
         assert!(!monitor.is_visible(), "隐藏态可被底栏状态提示读到");
-        assert_eq!(monitor.bar_text(Some(sample), 1.0), "", "隐藏时为空");
+        assert_eq!(monitor.bar_text(Some(sample), 1.0, true), "", "隐藏时为空");
         assert!(monitor.toggle(), "再切换后显示");
         assert!(monitor.is_visible(), "显示态可被底栏状态提示读到");
     }

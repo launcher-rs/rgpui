@@ -1,6 +1,8 @@
-//! workspace 目标发现：用 `cargo metadata` 枚举 workspace 里的应用类 crate，
+//! workspace 目标发现：用 `cargo metadata` 枚举 workspace 里的全部成员 crate，
 //! 供首页「选择目标」面板列出。选中目标后控制台把工作目录切到该 crate，
-//! 让所有内核（构建 / 热更新 / 配置）自动作用于它。
+//! 让所有内核（构建 / 热更新 / 配置 / Android 工程维护）自动作用于它。
+//! 不按当前平台预先过滤：尚未含 Android 工程的 crate 也应能被选中，再进
+//! 「工程维护」添加 Android 工程。
 //!
 //! 只做只读发现，不改任何文件；`cargo` 不可用或不是 workspace 时返回空列表，
 //! 控制台照常工作（此时首页不显示「选择目标」动作）。
@@ -86,7 +88,7 @@ pub(super) fn discover_targets(root: &Path) -> Vec<DevTarget> {
     parse_metadata(&text)
 }
 
-/// 解析 metadata JSON：只保留 workspace 成员里有 bin / cdylib 的包。
+/// 解析 metadata JSON：保留 workspace 的全部成员包（含纯 lib），供目标面板选择。
 ///
 /// 抽成纯函数便于单测喂固定 JSON；`cargo metadata` 的输出字段稳定，
 /// 这里只取 id / name / manifest_path / targets 四个字段。
@@ -142,10 +144,7 @@ fn parse_metadata(json: &str) -> Vec<DevTarget> {
                 }
             }
         }
-        // 纯 lib / proc-macro crate 不是可运行目标，不列入。
-        if !bin_target && !cdylib {
-            continue;
-        }
+        // 纯 lib / proc-macro crate 也列入：用户可能需要先选中它再添加 Android 工程。
         let android = cdylib && dir.join("android").is_dir();
         let web = dir.join("index.html").is_file() || dir.join("trunk.toml").is_file();
         out.push(DevTarget {
@@ -201,23 +200,29 @@ mod tests {
         .to_string()
     }
 
-    /// 过滤掉纯 lib 与外部依赖，按包名排序，bin 名正确提取。
+    /// 保留 workspace 全部成员（含纯 lib），过滤外部依赖，按包名排序。
     #[test]
-    fn parse_metadata_keeps_only_runnable_members() {
+    fn parse_metadata_keeps_all_workspace_members() {
         let targets = parse_metadata(&metadata_json());
         assert_eq!(
             targets
                 .iter()
                 .map(|t| t.package.as_str())
                 .collect::<Vec<_>>(),
-            ["app", "mobile"],
-            "只保留 workspace 里有 bin / cdylib 的成员"
+            ["app", "lib", "mobile"],
+            "workspace 成员全部保留（含纯 lib），外部依赖过滤"
         );
         assert_eq!(targets[0].bin.as_deref(), Some("app"));
         assert!(targets[0].bin_target);
         assert!(!targets[0].android, "没有 android/ 目录不算 Android 目标");
-        assert_eq!(targets[1].bin.as_deref(), None, "cdylib 没有 bin");
-        assert!(targets[1].run_label() == "mobile", "无 bin 时用包名");
+        assert_eq!(targets[2].bin.as_deref(), None, "cdylib 没有 bin");
+        assert!(targets[2].run_label() == "mobile", "无 bin 时用包名");
+        let lib = targets
+            .iter()
+            .find(|t| t.package == "lib")
+            .expect("纯 lib 应保留");
+        assert!(!lib.bin_target && !lib.android && !lib.web);
+        assert_eq!(lib.capability_text(), "库");
     }
 
     /// 平台能力映射：Android 只认 cdylib + android/，桌面 / TUI 认 bin。

@@ -9,20 +9,14 @@ use rgpui::{
 };
 
 use super::theme::{
-    accent_fg, amber_fg, bright_fg, header_bg, muted_fg, panel_bg, selected_bg, surface_bg, text_fg,
+    accent_fg, amber_fg, bright_fg, header_bg, line_h, muted_fg, panel_bg, selected_bg, surface_bg,
+    text_fg,
 };
-
-/// 顶部标题栏高度（像素）：恰好一行字符格（20px），文本模式下标题与右侧状态同占一行。
-///
-/// 标题栏不画底边框：字符层会把边框折成整行 `─` 并盖掉同一行文字，改用底色区分。
-pub(super) const HEADER_H: f32 = 20.0;
-/// 底部操作栏高度（像素）：同样恰好一行字符格，按钮与提示落在同一字符行。
-pub(super) const FOOTER_H: f32 = 20.0;
 
 /// 顶部标题栏：左侧标题，右侧放状态徽标与滚动提示。
 pub(super) fn header(title: impl Into<SharedString>, right: impl IntoElement) -> AnyElement {
     div()
-        .h(px(HEADER_H))
+        .h(px(line_h()))
         .w_full()
         .flex_none()
         .bg(header_bg())
@@ -44,7 +38,7 @@ pub(super) fn header(title: impl Into<SharedString>, right: impl IntoElement) ->
         )
         .child(
             div()
-                .h(px(HEADER_H))
+                .h(px(line_h()))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
@@ -60,7 +54,7 @@ pub(super) fn header(title: impl Into<SharedString>, right: impl IntoElement) ->
 /// 入栈成一串框线；纯文字 + 圆点在任何模式下都只占一行，和相邻文字对齐。
 pub(super) fn status(color: Rgba, text: impl Into<SharedString>) -> AnyElement {
     div()
-        .h(px(FOOTER_H))
+        .h(px(line_h()))
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -104,7 +98,7 @@ pub(super) fn footer(
     let hints = hints.into();
     let metrics = metrics.into();
     div()
-        .h(px(FOOTER_H))
+        .h(px(line_h()))
         .w_full()
         .flex_none()
         .bg(panel_bg())
@@ -179,7 +173,7 @@ pub(super) fn button(
         ButtonKind::Warn => (surface_bg(), amber_fg(), amber_fg()),
     };
     div()
-        .h(px(FOOTER_H))
+        .h(px(line_h()))
         .px(px(8.0))
         .rounded(px(4.0))
         .bg(bg)

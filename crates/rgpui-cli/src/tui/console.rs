@@ -18,17 +18,20 @@ use std::time::Duration;
 use anyhow::Result;
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::{
-    AnyElement, App, AppContext as _, Context, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, Modifiers, MouseButton, ParentElement, PlatformInput, Render, Rgba,
-    ScrollDelta, ScrollWheelEvent, SharedString, Styled, TouchPhase, Window, div, point, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PlatformInput, Render, Rgba, ScrollDelta,
+    ScrollWheelEvent, SharedString, Styled, TouchPhase, Window, div, point, px,
 };
 use rgpui_tui::application;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::android_tools::{AndroidToolsScreen, ToolAction};
 use super::auto_keys::{self, AutoStep};
 use super::config_screen::ConfigScreen;
 use super::doctor::{DoctorScreen, RowKind};
-use super::logbuf::{LineKind, LogBuffer, LogLine};
+use super::logbuf::{LineKind, LogBuffer};
 use super::new_project::NewProjectScreen;
 use super::runtime::RuntimeMonitor;
 use super::scene::{self as scene_screen, SceneScreen};
@@ -36,14 +39,14 @@ use super::target::TargetScreen;
 use super::target_monitor::TargetMonitor;
 use super::task::{TaskRecipe, TaskScreen, TaskState};
 use super::theme::{
-    LINE_H, accent_fg, amber_fg, bg_base, border_color, bright_fg, green_fg, muted_fg, panel_bg,
-    red_fg, selected_bg, surface_bg, text_fg,
+    accent_fg, amber_fg, bg_base, border_color, bright_fg, green_fg, header_bg, line_h, muted_fg,
+    panel_bg, red_fg, selected_bg, surface_bg, text_fg, tui_cell_size,
 };
 use super::widgets::{self, ButtonKind};
 use super::workspace::{DevTarget, discover_targets};
 use crate::config::Config;
 use crate::dev::{DevCommand, android_serve, serve};
-use crate::output::{ChannelOutput, DevEvent, LogLevel, Output, Stage};
+use crate::output::{ChannelOutput, DevEvent, LogLevel, Output, Stage, TargetKind};
 
 /// 滚轮一格滚动的行数。
 const WHEEL_STEP: usize = 3;
@@ -57,8 +60,9 @@ extern "C" fn on_shutdown_signal(_sig: i32) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-/// 注册 SIGINT / SIGTERM 处理器，让 Ctrl+C 与外部终止请求走正常退出路径
-/// （退出码 0），而不是让默认处理器直接结束进程留下 0xffffffff。
+/// 注册 SIGINT / SIGTERM 处理器，让外部终止请求（kill -INT / kill -TERM）走正常
+/// 退出路径（退出码 0），而不是让默认处理器直接结束进程留下 0xffffffff。
+/// TUI 的交互式 Ctrl+C 在 on_key 里被当作「复制所选」消费，不会走到这里。
 fn install_signal_handlers() {
     // SAFETY: handler 只写一个 AtomicBool，满足 signal-safe；SIGINT/SIGTERM 是合法信号号。
     unsafe {
@@ -298,7 +302,7 @@ impl HomeAction {
             ),
             Self::SelectTarget => (
                 "选择目标 crate",
-                "workspace 里选一个 crate 作为工作目录，后续热更新 / 构建作用于它",
+                "列出 workspace 全部成员，选中后切到该 crate；未含 Android 工程的可再进维护面板添加",
             ),
             Self::Doctor => (
                 "环境检查（doctor）",
@@ -414,8 +418,8 @@ pub fn run() -> Result<()> {
 }
 
 /// 把按键归一成大小写敏感的名字：rgpui 会把 Shift+字母规范成
-/// `key = "r" + modifiers.shift = true`，而面板按钮文案写的是 `R` / `G`，
-/// 所以判定前先还原 Shift 大写，否则 `R 重启` 与 `G 滚到底` 永远不会触发。
+/// `key = "r" + modifiers.shift = true`，而面板对外文案写的是 `shift+r` / `shift+g`，
+/// 所以判定前先还原 Shift 大写，否则 `shift+r 重启` 与 `shift+g 滚到底` 匹配不到真实按键。
 fn event_key(event: &KeyDownEvent) -> Cow<'_, str> {
     let key = event.keystroke.key.as_str();
     let is_letter = key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic();
@@ -491,6 +495,100 @@ fn spawn_auto_keys(cx: &mut Context<Console>, steps: Vec<AutoStep>) {
                     }
                     outcome
                 }
+                AutoStep::Click(x, y) => {
+                    let outcome = this.update_in(cx, |_console, window, cx| {
+                        let position = point(px(x), px(y));
+                        window.defer(cx, move |window, cx| {
+                            // 鼠标 hit-test 用 window.mouse_position()（由 MouseMove 更新），
+                            // 不是事件自身的 position：先派发一次 Move 把位置设到目标点。
+                            window.dispatch_event(
+                                PlatformInput::MouseMove(MouseMoveEvent {
+                                    position,
+                                    pressed_button: None,
+                                    modifiers: Modifiers::default(),
+                                }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    modifiers: Modifiers::default(),
+                                    click_count: 1,
+                                    first_mouse: false,
+                                }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    modifiers: Modifiers::default(),
+                                    click_count: 1,
+                                }),
+                                cx,
+                            );
+                        });
+                    });
+                    if outcome.is_ok() {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(AUTO_KEY_GAP_MS))
+                            .await;
+                    }
+                    outcome
+                }
+                AutoStep::Drag(x1, y1, x2, y2) => {
+                    let outcome = this.update_in(cx, |_console, window, cx| {
+                        let start = point(px(x1), px(y1));
+                        let end = point(px(x2), px(y2));
+                        let mid = point(px((x1 + x2) / 2.0), px((y1 + y2) / 2.0));
+                        window.defer(cx, move |window, cx| {
+                            window.dispatch_event(
+                                PlatformInput::MouseMove(MouseMoveEvent {
+                                    position: start,
+                                    pressed_button: None,
+                                    modifiers: Modifiers::default(),
+                                }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: start,
+                                    modifiers: Modifiers::default(),
+                                    click_count: 1,
+                                    first_mouse: false,
+                                }),
+                                cx,
+                            );
+                            for position in [mid, end] {
+                                window.dispatch_event(
+                                    PlatformInput::MouseMove(MouseMoveEvent {
+                                        position,
+                                        pressed_button: Some(MouseButton::Left),
+                                        modifiers: Modifiers::default(),
+                                    }),
+                                    cx,
+                                );
+                            }
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position: end,
+                                    modifiers: Modifiers::default(),
+                                    click_count: 1,
+                                }),
+                                cx,
+                            );
+                        });
+                    });
+                    if outcome.is_ok() {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(AUTO_KEY_GAP_MS))
+                            .await;
+                    }
+                    outcome
+                }
             };
             // 实体 / 窗口已关闭（脚本里已退出）：停止注入后续按键。
             if outcome.is_err() {
@@ -503,16 +601,18 @@ fn spawn_auto_keys(cx: &mut Context<Console>, steps: Vec<AutoStep>) {
 
 /// 扣掉标题栏、底栏与内边距后列表区能放下的行数（渲染与分页共用）。
 ///
-/// 标题栏与底栏各占 1 个字符行（40px），再扣列表区上下内边距与余量 28px。
+/// 标题栏与底栏各占 1 个字符行（各 `line_h()`），再扣列表区上下内边距与余量 28px。
 fn view_rows(window: &Window) -> usize {
     let viewport_h = window.viewport_size().height.as_f32();
-    ((((viewport_h - 68.0).max(0.0)) / LINE_H).floor().max(1.0)) as usize
+    ((((viewport_h - 2.0 * line_h() - 28.0).max(0.0)) / line_h())
+        .floor()
+        .max(1.0)) as usize
 }
 
 /// 场景自检面板日志区能放下的行数：在 [`view_rows`] 基础上再扣掉顶部参数输入卡。
 fn scene_log_rows(window: &Window) -> usize {
     let viewport_h = window.viewport_size().height.as_f32();
-    ((((viewport_h - 68.0 - SCENE_INPUT_H).max(0.0)) / LINE_H)
+    ((((viewport_h - 2.0 * line_h() - 28.0 - SCENE_INPUT_H).max(0.0)) / line_h())
         .floor()
         .max(1.0)) as usize
 }
@@ -520,7 +620,7 @@ fn scene_log_rows(window: &Window) -> usize {
 /// Android 工程维护面板日志区能放下的行数：在 [`view_rows`] 基础上再扣掉顶部动作菜单。
 fn android_tools_log_rows(window: &Window) -> usize {
     let viewport_h = window.viewport_size().height.as_f32();
-    ((((viewport_h - 68.0 - TOOLS_MENU_H).max(0.0)) / LINE_H)
+    ((((viewport_h - 2.0 * line_h() - 28.0 - TOOLS_MENU_H).max(0.0)) / line_h())
         .floor()
         .max(1.0)) as usize
 }
@@ -684,15 +784,305 @@ struct DevScreen {
     target_monitor: Option<TargetMonitor>,
     /// 最近一次目标应用采样（供状态栏显示，缺数据为 None）。
     target_stats: Option<rgpui::runtime_stats::ProcessSample>,
+    /// shift+r 重启两段确认：true 表示已按过一次 shift+r，等待再次确认。
+    confirm_restart: bool,
+    /// 当前目标类型（决定状态栏是否显示 CPU：Android 省略）。
+    target_kind: Option<TargetKind>,
+    /// 所属平台（q 返回挂起、同平台再进入时据此恢复）。
+    platform: HomePlatform,
+}
+
+/// 日志选区里的一个位置：行是日志绝对行下标，列是该行 Unicode 字符下标。
+///
+/// 列用字符下标而非字节下标：渲染按字符拆 span，复制也按字符拼接，中文与 emoji
+/// 一个字符算一格，避免 UTF-8 多字节边界把选区截在半个字符上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TextPos {
+    line: usize,
+    col: usize,
+}
+
+impl TextPos {
+    fn new(line: usize, col: usize) -> Self {
+        Self { line, col }
+    }
+}
+
+/// 日志列表容器的左右内边距（`px(10)`）。
+/// 日志区左右内边距：1 个字符格。
+///
+/// 所有日志区横向偏移都必须是 `cell_w` 的整数倍：TUI 文本层把字形坐标按
+/// `x / cell_w` 向下取整落到字符格，而背景 Quad 按 `cell_range` 向外取整
+/// （碰到就整格染色）。若文本起点落在格内（旧版 26px = 2.6 格），字形会落在
+/// 第 2 格、高亮块却横跨第 2~3 格，表现为选中偏移/多染一格。
+/// 行内文本起点 = 图标 1 格 + 间距 1 格 = 2 格，加上容器 1 格后窗口坐标起点为 3 格。
+fn log_pad_x() -> f32 {
+    tui_cell_size().0
+}
+
+/// 把窗口鼠标 x 换算成文本字符下标。
+///
+/// 与 `rgpui-tui` 的 `text_grid` 同规则：按 Unicode 字素簇计格，ASCII 1 格、
+/// CJK/emoji 2 格、组合字符 0 格；返回落在第几格上的那个字符的下标。
+/// 超出文本末尾时返回字符数（表示行尾），便于拖选到末尾。
+fn col_from_mouse_x(mouse_x: f32, text: &str, cell_w: f32) -> usize {
+    col_from_mouse_x_base(mouse_x, text, cell_w, 3.0 * cell_w.max(1.0))
+}
+
+/// 按「文本起点窗口 x」换算鼠标所在字符列（日志行/首页项目路径等共用）。
+fn col_from_mouse_x_base(mouse_x: f32, text: &str, cell_w: f32, base_px: f32) -> usize {
+    let cw = cell_w.max(1.0);
+    let x = (mouse_x - base_px).max(0.0);
+    let cell = (x / cw).floor() as usize;
+    let mut used = 0usize;
+    let mut col = 0usize;
+    for grapheme in text.graphemes(true) {
+        let cells = UnicodeWidthStr::width(grapheme);
+        if cell < used + cells {
+            return col;
+        }
+        used += cells;
+        col += grapheme.chars().count();
+    }
+    col
+}
+
+/// 选区字节区间 → 行内高亮块的 `(left, width)`（像素，相对行左边）。
+///
+/// 宽度按 Unicode 字素簇的终端字符格数计算（CJK/emoji 2 格），与 TUI 文本层
+/// 的 advance 完全一致；`width` 不依赖字体真实 advance，保证背景和文字对齐。
+/// 不再用 `StyledText::with_highlights`：它的背景矩形会溢出 1px，TUI 字符层按
+/// 「碰到即整格染色」会多染下一行，看起来像选中了多行。
+/// 选区内的字符格位置 `(前面字符格数, 选中字符格数)`；空区间/非字符边界返回 None。
+fn selection_cells(text: &str, range: std::ops::Range<usize>) -> Option<(usize, usize)> {
+    if range.start > range.end || range.end > text.len() {
+        return None;
+    }
+    let prefix = text.get(..range.start)?;
+    let selected = text.get(range)?;
+    let cells_before = UnicodeWidthStr::width(prefix);
+    let cells_selected = UnicodeWidthStr::width(selected);
+    (cells_selected > 0).then_some((cells_before, cells_selected))
+}
+
+fn selection_highlight_span(
+    text: &str,
+    range: std::ops::Range<usize>,
+    cell_w: f32,
+) -> Option<(f32, f32)> {
+    let (cells_before, cells_selected) = selection_cells(text, range)?;
+    let cell_w = cell_w.max(1.0);
+    Some((
+        2.0 * cell_w + cells_before as f32 * cell_w,
+        cells_selected as f32 * cell_w,
+    ))
+}
+
+/// 计算某一行在选区内的字节区间 `[start, end)`。
+///
+/// 列按字符计，`end.col == usize::MAX` 表示到行尾。`None` 表示该行无选中。
+fn selection_byte_range(
+    text: &str,
+    line: usize,
+    sel: Option<LogSelection>,
+) -> Option<std::ops::Range<usize>> {
+    const TO_END: usize = usize::MAX;
+    let sel = sel?;
+    let (start, end) = sel.range();
+    if line < start.line || line > end.line {
+        return None;
+    }
+    let char_count = text.chars().count();
+    let from_col = if line == start.line { start.col } else { 0 };
+    let to_col = if line == end.line {
+        if end.col == TO_END {
+            char_count
+        } else {
+            (end.col + 1).min(char_count)
+        }
+    } else {
+        char_count
+    };
+    if from_col >= to_col {
+        return None;
+    }
+    // 字符下标 → UTF-8 字节下标（沿字符边界推进）。
+    let from = text
+        .char_indices()
+        .nth(from_col)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let to = text
+        .char_indices()
+        .nth(to_col)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    (from < to).then_some(from..to)
+}
+
+/// 日志选区：两个锚点（起、止）都是字符级位置，`range()` 规范化为闭区间。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogSelection {
+    anchor: TextPos,
+    head: TextPos,
+}
+
+impl LogSelection {
+    fn new(anchor: TextPos, head: TextPos) -> Self {
+        Self { anchor, head }
+    }
+
+    /// 规范化为 `(start, end)`（含首尾，按行优先、列次之比较）。
+    fn range(&self) -> (TextPos, TextPos) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    /// 从行切片里取选区文本，按行拼接；越界锚点夹到末尾。
+    ///
+    /// 单行选区只取 `[start.col, end.col)` 的字符；跨行时首行从 `start.col` 到行尾、
+    /// 末行从行首到 `end.col`（含），中间行整行。列按字符计，末列 `usize::MAX`
+    /// 表示「整行到末尾」（全选 / 点击行号区域时用）。
+    fn text_from<T: AsRef<str>>(lines: &[T], range: (TextPos, TextPos)) -> String {
+        const TO_END: usize = usize::MAX;
+        let (start, end) = range;
+        if start.line >= lines.len() {
+            return String::new();
+        }
+        let end_line = end.line.min(lines.len().saturating_sub(1));
+        let mut out = Vec::new();
+        for line_no in start.line..=end_line {
+            let chars: Vec<char> = lines[line_no].as_ref().chars().collect();
+            let from = if line_no == start.line {
+                start.col.min(chars.len())
+            } else {
+                0
+            };
+            let to = if line_no == end_line {
+                if end.col == TO_END {
+                    chars.len()
+                } else {
+                    (end.col + 1).min(chars.len())
+                }
+            } else {
+                chars.len()
+            };
+            if from <= to {
+                out.push(chars[from..to].iter().collect::<String>());
+            }
+        }
+        out.join("\n")
+    }
+}
+
+/// 右上角提示条：复制等动作后给一次性可见反馈（对标 opencode 的 Copied toast）。
+/// `seq` 递增，让同一文案的连续触发也能重启自动消失计时。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToastState {
+    text: String,
+    seq: u64,
+}
+
+/// 日志区右键菜单：记录菜单出现的窗口坐标与右键所在行。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ContextMenuState {
+    /// 菜单左上角（窗口坐标，像素）。
+    x: f32,
+    y: f32,
+    /// 右键落在哪条日志（绝对行下标），供「复制此行」用。
+    line: usize,
+}
+
+/// 右键菜单动作：复制范围不同，执行后都在右上角给 toast 反馈。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextAction {
+    /// 复制当前选区（无选区时退化为复制右键所在行）。
+    CopySelection,
+    /// 复制右键所在的那一行。
+    CopyLine,
+    /// 全选所有日志（不复制，仅设选区）。
+    SelectAll,
+    /// 复制全部日志。
+    CopyAll,
+}
+
+impl ContextAction {
+    /// 菜单项顺序（键盘 ↑↓ 导航与渲染共用同一顺序）。
+    const ALL: [Self; 4] = [
+        Self::CopySelection,
+        Self::CopyLine,
+        Self::SelectAll,
+        Self::CopyAll,
+    ];
+
+    /// 菜单项显示文案。
+    fn label(self) -> &'static str {
+        match self {
+            Self::CopySelection => "复制所选",
+            Self::CopyLine => "复制此行",
+            Self::SelectAll => "全选日志",
+            Self::CopyAll => "复制全部",
+        }
+    }
+}
+
+/// 挂起的热更新会话槽：`q` 返回时把 DevScreen 存这里（内核继续跑、端口保留），
+/// 再次进入同平台直接恢复（不重新编译），`x` 退出时取回并发 Quit 真正结束。
+#[derive(Default)]
+struct DevPark {
+    session: Option<(DevScreen, HomePlatform)>,
+}
+
+impl DevPark {
+    fn is_empty(&self) -> bool {
+        self.session.is_none()
+    }
+
+    /// 是否有可恢复的同平台会话（且会话未被内核结束）。
+    fn can_restore(&self, platform: HomePlatform) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|(screen, parked)| *parked == platform && !screen.ended)
+    }
+
+    /// 挂起会话（覆盖同平台旧会话；不同平台返回时先由调用方 exit）。
+    fn park(&mut self, screen: DevScreen, platform: HomePlatform) {
+        self.session = Some((screen, platform));
+    }
+
+    /// 恢复同平台会话；平台不匹配或已结束时返回 None。
+    fn restore(&mut self, platform: HomePlatform) -> Option<DevScreen> {
+        if self.can_restore(platform) {
+            self.session.take().map(|(screen, _)| screen)
+        } else {
+            None
+        }
+    }
+
+    /// 取回会话以便发 Quit 真正结束；无会话返回 None。
+    fn exit(&mut self) -> Option<(DevScreen, HomePlatform)> {
+        self.session.take()
+    }
+}
+
+/// 一次 R 按键的处置结果，决定界面写哪条提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartAction {
+    /// 首次按下：只进入待确认态，尚未下发指令。
+    Armed,
+    /// 二次确认：已下发 Restart 指令。
+    Restarted,
+    /// 会话已结束 / 通道断开：本次按键无效。
+    Ignored,
 }
 
 impl DevScreen {
     /// 起工作线程跑内核，返回界面侧的会话句柄。
     ///
     /// `worker` 拿到事件输出与指令接收端：Android 与桌面两种内核套同一层界面
-    /// （阶段条 + 日志区 + `r`/`R`/`q` 按钮），只是标题与内核入口不同。
+    /// （阶段条 + 日志区 + `r`/`shift+r`/`q` 按钮），只是标题与内核入口不同。
     fn spawn(
         title: String,
+        platform: HomePlatform,
         busy: Arc<AtomicBool>,
         worker: impl FnOnce(Arc<dyn Output>, Receiver<DevCommand>) -> Result<()> + Send + 'static,
     ) -> Self {
@@ -728,6 +1118,9 @@ impl DevScreen {
                 ev_tx: _tx,
                 target_monitor: None,
                 target_stats: None,
+                confirm_restart: false,
+                target_kind: None,
+                platform,
             };
             screen.push_system(LogLevel::Error, &format!("无法启动内核线程：{error}"));
             return screen;
@@ -743,13 +1136,40 @@ impl DevScreen {
             ev_tx: monitor_tx,
             target_monitor: None,
             target_stats: None,
+            confirm_restart: false,
+            target_kind: None,
+            platform,
         }
+    }
+
+    /// 一次 R 按键的确认状态机：会话已结束直接忽略；首次进入待确认态；
+    /// 待确认态再次按下才下发 Restart 并清除状态。纯状态逻辑，便于单测。
+    fn request_restart(&mut self) -> RestartAction {
+        if self.ended {
+            return RestartAction::Ignored;
+        }
+        if self.confirm_restart {
+            self.confirm_restart = false;
+            if self.cmd_tx.send(DevCommand::Restart).is_ok() {
+                RestartAction::Restarted
+            } else {
+                RestartAction::Ignored
+            }
+        } else {
+            self.confirm_restart = true;
+            RestartAction::Armed
+        }
+    }
+
+    /// 任意其它键取消待确认的重启（避免误触累积成二次确认）。
+    fn cancel_restart_confirm(&mut self) {
+        self.confirm_restart = false;
     }
 
     /// 起 Android 热更新会话（内核走 [`android_serve::run_with`]）。
     fn start_android(opts: android_serve::Options, busy: Arc<AtomicBool>) -> Self {
         let title = format!("Android 热更新 · {}", current_dir_name());
-        Self::spawn(title, busy, move |out, cmd_rx| {
+        Self::spawn(title, HomePlatform::Android, busy, move |out, cmd_rx| {
             android_serve::run_with(opts, &out, || cmd_rx.try_recv().ok())
         })
     }
@@ -757,7 +1177,7 @@ impl DevScreen {
     /// 起桌面热更新会话（内核走 [`serve::run_with`]）。
     fn start_desktop(opts: serve::Options, busy: Arc<AtomicBool>) -> Self {
         let title = format!("桌面热更新 · {}", current_dir_name());
-        Self::spawn(title, busy, move |out, cmd_rx| {
+        Self::spawn(title, HomePlatform::Desktop, busy, move |out, cmd_rx| {
             serve::run_with(opts, &out, || cmd_rx.try_recv().ok())
         })
     }
@@ -784,12 +1204,14 @@ impl DevScreen {
                     self.target_monitor = Some(TargetMonitor::start(pid, kind, self.ev_tx.clone()));
                     self.target_stats = None;
                 }
+                self.target_kind = Some(kind);
             }
             DevEvent::TargetStats(sample) => self.target_stats = Some(sample),
             DevEvent::Ended(error) => {
                 self.ended = true;
                 self.target_monitor = None;
                 self.target_stats = None;
+                self.target_kind = None;
                 match error {
                     Some(error) => {
                         self.stage = Stage::Failed;
@@ -808,6 +1230,11 @@ impl DevScreen {
     /// 最近一次目标应用采样（供状态栏显示）。
     fn target_stats(&self) -> Option<rgpui::runtime_stats::ProcessSample> {
         self.target_stats
+    }
+
+    /// 目标类型（供状态栏决定是否显示 CPU：Android 省略，桌面保留）。
+    fn target_kind(&self) -> Option<TargetKind> {
+        self.target_kind
     }
 
     /// 排空事件通道；有事件返回 `true`。
@@ -848,6 +1275,20 @@ struct Console {
     targets: Vec<DevTarget>,
     /// 当前选中的目标 crate（None = 还在 workspace 根，动作作用于整个 workspace）。
     active_target: Option<DevTarget>,
+    /// 挂起的热更新会话：q 返回保留、同平台再进入恢复、x 退出才真正结束。
+    parked_dev: DevPark,
+    /// 日志区鼠标选区（dev 面板）：拖动起止为字符级位置。
+    log_selection: Option<LogSelection>,
+    /// 日志区是否正处于鼠标拖拽选择中。
+    log_dragging: bool,
+    /// 右上角一次性提示（复制成功/失败等）。
+    toast: Option<ToastState>,
+    /// toast 自增序号，每次触发 +1 以重启消失计时。
+    toast_seq: u64,
+    /// 日志区右键菜单（有值时渲染浮层）。
+    context_menu: Option<ContextMenuState>,
+    /// 右键菜单当前选中的项下标（键盘 ↑↓ 导航）。
+    context_menu_selected: usize,
 }
 
 impl Console {
@@ -862,8 +1303,8 @@ impl Console {
                 cx.background_executor()
                     .timer(Duration::from_millis(TICK_MS))
                     .await;
-                // Ctrl+C / SIGTERM：走正常退出（退出码 0），不让默认信号处理器
-                // 粗暴结束进程留下 0xffffffff。signal handler 只置位，这里做优雅退出。
+                // 外部 SIGINT / SIGTERM：走正常退出（退出码 0），不让默认信号处理器
+                // 粗暴结束进程留下 0xffffffff。交互式 Ctrl+C 已在 on_key 消费为复制。
                 if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                     cx.update(|app| app.quit());
                     return;
@@ -903,6 +1344,13 @@ impl Console {
             workspace_root,
             targets,
             active_target: None,
+            parked_dev: DevPark::default(),
+            log_selection: None,
+            log_dragging: false,
+            toast: None,
+            toast_seq: 0,
+            context_menu: None,
+            context_menu_selected: 0,
         };
         // 自动化验收钩子：`RGPUI_TUI_AUTO_DEV=1` / `RGPUI_TUI_AUTO_BUILD=1` /
         // `RGPUI_TUI_AUTO_ANDROID_TOOLS=1` / `RGPUI_TUI_AUTO_SCENE[=<args>]` /
@@ -944,7 +1392,7 @@ impl Console {
         console
     }
 
-    /// 是否值得显示「选择目标 crate」动作：workspace 里有 2 个以上可运行目标。
+    /// 是否值得显示「选择目标 crate」动作：workspace 里有 2 个以上成员 crate。
     fn has_targets(&self) -> bool {
         self.targets.len() > 1
     }
@@ -980,15 +1428,302 @@ impl Console {
             .unwrap_or_else(|| current_dir_name())
     }
 
+    /// 当前屏幕可选择的日志行文本（dev / 任务 / Android 维护 / 场景自检共用）。
+    fn current_log_lines(&self) -> Option<Vec<&str>> {
+        match &self.screen {
+            Screen::Dev(dev) => Some(
+                dev.logs
+                    .lines()
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect(),
+            ),
+            Screen::Task(task) => Some(
+                task.logs()
+                    .lines()
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect(),
+            ),
+            Screen::AndroidTools(tools) => Some(
+                tools
+                    .task()?
+                    .logs()
+                    .lines()
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect(),
+            ),
+            Screen::Scene(scene) => Some(
+                scene
+                    .task()?
+                    .logs()
+                    .lines()
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect(),
+            ),
+            Screen::Home => Some(vec![self.project.dir_path.as_str()]),
+            _ => None,
+        }
+    }
+
+    /// 把当前日志面板选中的日志行复制到剪贴板；无选区或当前屏无日志返回 None。
+    fn copy_log_selection(&self, cx: &mut Context<Self>) -> Option<String> {
+        let selection = self.log_selection?;
+        let texts = self.current_log_lines()?;
+        let text = LogSelection::text_from(&texts, selection.range());
+        if text.is_empty() {
+            return None;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        Some(text)
+    }
+
+    /// 清空日志选区与右键菜单（切换面板 / 重跑清空日志时调用）。
+    fn clear_log_selection(&mut self) {
+        self.log_selection = None;
+        self.log_dragging = false;
+        self.context_menu = None;
+        self.context_menu_selected = 0;
+    }
+
+    /// 右上角显示一次性提示，3 秒后自动消失（seq 递增让新提示取消旧的消失计时）。
+    fn show_toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast = Some(ToastState {
+            text: text.into(),
+            seq,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            _ = this.update(cx, |console, cx| {
+                if console.toast.as_ref().is_some_and(|t| t.seq == seq) {
+                    console.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 全选当前日志面板的全部日志（右键菜单 / 快捷键用）。
+    fn select_all_logs(&mut self, cx: &mut Context<Self>) {
+        let Some(lines) = self.current_log_lines() else {
+            return;
+        };
+        let total = lines.len();
+        if total == 0 {
+            return;
+        }
+        self.log_selection = Some(LogSelection::new(
+            TextPos::new(0, 0),
+            TextPos::new(total - 1, usize::MAX),
+        ));
+        cx.notify();
+    }
+
+    /// 执行右键菜单动作，统一给 toast 反馈。
+    fn run_context_action(&mut self, action: ContextAction, line: usize, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        match action {
+            ContextAction::CopySelection => {
+                let copied = self.copy_log_selection(cx);
+                let note = match &copied {
+                    Some(text) => format!("✓ 已复制选中内容（{} 行）", text.lines().count()),
+                    None => match self.copy_line(line, cx) {
+                        Some(text) => format!("✓ 已复制本行：{}", trunc_for_toast(&text, 28)),
+                        None => "未选中日志，当前行也为空".into(),
+                    },
+                };
+                self.show_toast(note, cx);
+            }
+            ContextAction::CopyLine => {
+                let note = match self.copy_line(line, cx) {
+                    Some(text) => format!("✓ 已复制本行：{}", trunc_for_toast(&text, 28)),
+                    None => "该行为空，无可复制内容".into(),
+                };
+                self.show_toast(note, cx);
+            }
+            ContextAction::SelectAll => {
+                self.select_all_logs(cx);
+                self.show_toast("已全选所有日志", cx);
+            }
+            ContextAction::CopyAll => {
+                let note = match self.copy_all_logs(cx) {
+                    Some(text) => format!("✓ 已复制全部日志（{} 行）", text.lines().count()),
+                    None => "暂无日志可复制".into(),
+                };
+                self.show_toast(note, cx);
+            }
+        }
+    }
+
+    /// 复制指定行的整行文本（右键菜单「复制此行」用）。
+    fn copy_line(&self, line: usize, cx: &mut Context<Self>) -> Option<String> {
+        let texts = self.current_log_lines()?;
+        let text = texts.get(line)?.to_string();
+        if text.is_empty() {
+            return None;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        Some(text)
+    }
+
+    /// 复制全部日志到剪贴板（右键菜单用）：不依赖当前选区。
+    fn copy_all_logs(&self, cx: &mut Context<Self>) -> Option<String> {
+        let texts = self.current_log_lines()?;
+        if texts.is_empty() {
+            return None;
+        }
+        let text = texts.join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        Some(text)
+    }
+
+    /// 整行渲染一条日志：文字用单个 `StyledText`（保持 TUI 字符格对齐），
+    /// 选中区间用一个绝对定位背景块铺底色（宽高严格等于字符格），鼠标事件挂
+    /// 整行由框架 hit-test 选行，列用窗口鼠标 x 按 `cell_w` 与字素簇宽度换算。
+    ///
+    /// 早先逐字符 div 方案在 TUI 文本模式下会错位：字符 advance 锁成 cell_w（默认
+    /// 10px），而 flex 里字符 div 按字体宽度（~7px）排布、行高 18px 又 ≠ cell_h 20px，
+    /// 逐行累积后 hitbox 与屏幕字符格错开，表现为文字错乱、点到别的行。
+    /// `StyledText::with_highlights` 的高亮矩形也会溢出到下一字符行，故改为独立背景块。
+    fn styled_log_row_chars(
+        &mut self,
+        kind: LineKind,
+        text: &str,
+        line_idx: usize,
+        selection: Option<LogSelection>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (glyph, color) = match kind {
+            LineKind::Level(LogLevel::Info) => ("·", text_fg()),
+            LineKind::Level(LogLevel::Ok) => ("✓", green_fg()),
+            LineKind::Level(LogLevel::Warn) => ("!", amber_fg()),
+            LineKind::Level(LogLevel::Error) => ("✗", red_fg()),
+            LineKind::Child => (" ", muted_fg()),
+        };
+        let cell_w = tui_cell_size().0;
+        let highlight = selection_byte_range(text, line_idx, selection)
+            .and_then(|range| selection_highlight_span(text, range, cell_w));
+        // listener 闭包需要 'static，按行克隆文本（日志行通常几十字节）供坐标换算。
+        let text_for_down = text.to_string();
+        let text_for_move = text.to_string();
+        let text_for_right = text.to_string();
+        div()
+            .relative()
+            .w_full()
+            .h(px(line_h()))
+            .flex()
+            .items_center()
+            .gap(px(cell_w))
+            .when_some(highlight, |el, (left, width)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(0.0))
+                        .w(px(width))
+                        .h(px(line_h()))
+                        .bg(selected_bg()),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let cell_w = tui_cell_size().0;
+                    let col = col_from_mouse_x(event.position.x.as_f32(), &text_for_down, cell_w);
+                    let pos = TextPos::new(line_idx, col);
+                    this.log_dragging = true;
+                    let next = if event.modifiers.shift {
+                        let anchor = this.log_selection.map(|sel| sel.anchor).unwrap_or(pos);
+                        LogSelection::new(anchor, pos)
+                    } else {
+                        LogSelection::new(pos, pos)
+                    };
+                    this.log_selection = Some(next);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                // 必须左键真的按住才扩展选区：mouse_up 可能被浮层吞掉，只靠标志残留
+                // 会让单纯移动鼠标把选区拖成多行。左键已松开则立即收敛。
+                if !this.log_dragging {
+                    return;
+                }
+                if !event.dragging() {
+                    this.log_dragging = false;
+                    return;
+                }
+                let cell_w = tui_cell_size().0;
+                let col = col_from_mouse_x(event.position.x.as_f32(), &text_for_move, cell_w);
+                let pos = TextPos::new(line_idx, col);
+                let anchor = this.log_selection.map(|sel| sel.anchor).unwrap_or(pos);
+                let next = LogSelection::new(anchor, pos);
+                if this.log_selection != Some(next) {
+                    this.log_selection = Some(next);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    // 保留已有选区；无选区时按右键位置选中该字符所在行。
+                    if this.log_selection.is_none() {
+                        let cell_w = tui_cell_size().0;
+                        let col =
+                            col_from_mouse_x(event.position.x.as_f32(), &text_for_right, cell_w);
+                        this.log_selection = Some(LogSelection::new(
+                            TextPos::new(line_idx, col),
+                            TextPos::new(line_idx, usize::MAX),
+                        ));
+                    }
+                    this.context_menu = Some(ContextMenuState {
+                        x: (event.position.x + px(4.0)).as_f32(),
+                        y: (event.position.y + px(4.0)).as_f32(),
+                        line: line_idx,
+                    });
+                    this.context_menu_selected = 0;
+                    this.log_dragging = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(cell_w))
+                    .text_sm()
+                    .text_color(color)
+                    .child(SharedString::from(glyph)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .text_color(color)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(rgpui::StyledText::new(text.to_string())),
+            )
+            .into_any_element()
+    }
+
     /// 状态栏指标文本：显示**目标应用**的 CPU / 内存（仅在 dev 面板连上目标后），
     /// 绘制耗时取 `Window::frame_stats()` 的平均值（CPU 侧布局 + 场景构建）。
     /// 首页等无目标应用的面板不显示任何指标——不看控制台自己。
     fn metrics_text(&self, window: &Window) -> String {
-        let target = match &self.screen {
-            Screen::Dev(dev) => dev.target_stats(),
-            _ => None,
+        let (target, show_cpu) = match &self.screen {
+            Screen::Dev(dev) => (
+                dev.target_stats(),
+                dev.target_kind() != Some(TargetKind::Android),
+            ),
+            _ => (None, true),
         };
-        self.runtime.bar_text(target, window.frame_stats().avg_ms)
+        self.runtime
+            .bar_text(target, window.frame_stats().avg_ms, show_cpu)
     }
 
     /// 把当前屏幕通道里的事件全部应用到界面状态。
@@ -1011,11 +1746,37 @@ impl Console {
 
     /// 键盘输入：各屏幕有各自的一套按键。
     ///
-    /// `event_key` 会把 Shift+字母归一成大写（`R` / `G`），与面板按钮上的文案一致；
+    /// `event_key` 会把 Shift+字母归一成大写（`R` / `G`），对应面板文案 `shift+r` / `shift+g`；
     /// 需要原始字符的文本输入（场景参数、项目名）继续读 `event` 里的 `key_char`。
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event_key(event);
         let key: &str = key.as_ref();
+        // 右键菜单打开时，键盘优先导航菜单：↑↓ 选项、Enter 执行、Esc 关闭。
+        if self.context_menu.is_some() {
+            match key {
+                "up" | "k" => {
+                    let n = ContextAction::ALL.len();
+                    self.context_menu_selected = (self.context_menu_selected + n - 1) % n;
+                }
+                "down" | "j" => {
+                    let n = ContextAction::ALL.len();
+                    self.context_menu_selected = (self.context_menu_selected + 1) % n;
+                }
+                "enter" => {
+                    let action = ContextAction::ALL[self.context_menu_selected.min(3)];
+                    let line = self.context_menu.map(|m| m.line).unwrap_or(0);
+                    cx.stop_propagation();
+                    self.run_context_action(action, line, cx);
+                    return;
+                }
+                "escape" | "q" => {
+                    self.context_menu = None;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         // F2 全局切换运行指标：所有面板都可用，文本输入视图也不拦截。
         // 首页没有目标应用时指标区本就为空，这里给一行状态提示，让按键有可见反馈。
         if key == "f2" {
@@ -1026,6 +1787,20 @@ impl Console {
                 "运行指标已关闭".into()
             });
             cx.notify();
+            return;
+        }
+        // Ctrl+C / Cmd+C：一律当作「复制所选」，绝不终止程序。
+        // 无条件 stop_propagation：TUI 平台层对未被消费的 Ctrl+C 有兜底退出逻辑
+        // （platform.rs 的 is_ctrl_c），这里消费掉事件，退出只走 q / x / 首页 Quit。
+        let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if command && key == "c" {
+            cx.stop_propagation();
+            let note = match self.copy_log_selection(cx) {
+                Some(text) => format!("已复制 {} 行到剪贴板", text.lines().count()),
+                None => "未选中内容：请先拖动鼠标选择".into(),
+            };
+            self.home_note = Some(note.clone());
+            self.show_toast(note, cx);
             return;
         }
         if matches!(self.screen, Screen::Home) {
@@ -1128,6 +1903,14 @@ impl Console {
                 cx.notify();
             }
             "enter" | "l" | "space" => self.home_activate(cx),
+            "c" => {
+                let note = match self.copy_log_selection(cx) {
+                    Some(text) => format!("已复制当前项目路径：{text}"),
+                    None => "未选中内容：请先拖动选择当前项目路径".into(),
+                };
+                self.home_note = Some(note.clone());
+                self.show_toast(note, cx);
+            }
             "q" | "escape" => cx.quit(),
             _ => {}
         }
@@ -1138,6 +1921,7 @@ impl Console {
         let Some(action) = list.get(self.home_selected).copied() else {
             return;
         };
+        self.clear_log_selection();
         match action {
             HomeAction::AndroidDev => self.try_start_dev(cx),
             HomeAction::AndroidBuild => self.try_start_build(cx),
@@ -1191,8 +1975,12 @@ impl Console {
         true
     }
 
-    /// 进入 Android 热更新面板：先检查项目与上一会话是否已收尾。
+    /// 进入 Android 热更新面板：同平台挂起会话优先恢复，否则检查后新建。
     fn try_start_dev(&mut self, cx: &mut Context<Self>) {
+        if self.restore_or_clear_parked(HomePlatform::Android) {
+            cx.notify();
+            return;
+        }
         if !self.can_start_dev(cx) {
             return;
         }
@@ -1221,6 +2009,10 @@ impl Console {
             self.home_note = Some(
                 "桌面热更新面板当前仅支持 Windows / Linux；其它平台请用 `rgpui dev serve`".into(),
             );
+            cx.notify();
+            return;
+        }
+        if self.restore_or_clear_parked(HomePlatform::Desktop) {
             cx.notify();
             return;
         }
@@ -1626,6 +2418,7 @@ impl Console {
             _ => return,
         };
         self.screen = Screen::Home;
+        self.clear_log_selection();
         if let Some(name) = created {
             self.home_note = Some(format!(
                 "已创建项目 {name}：cd {name} 后运行 rgpui 进入新项目"
@@ -1635,11 +2428,44 @@ impl Console {
     }
 
     fn dev_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // 重启两段确认：除 shift+r（归一化为 R）外任意键都取消待确认态，避免误触累积成二次确认。
+        if key != "R" {
+            if let Screen::Dev(dev) = &mut self.screen {
+                dev.cancel_restart_confirm();
+            }
+        }
         let rows = view_rows(window);
         match key {
             "r" => self.dev_reload(cx),
             "R" => self.dev_restart(cx),
+            "c" => {
+                let note = match self.copy_log_selection(cx) {
+                    Some(text) => format!("已复制 {} 行到剪贴板", text.lines().count()),
+                    None => "未选中日志：请先在日志区拖动选择".into(),
+                };
+                self.show_toast(note, cx);
+            }
+            "m" => {
+                // 键盘入口：m 在视口中部弹出与右键相同的菜单，方便无鼠标环境。
+                let line = match &self.screen {
+                    Screen::Dev(dev) => dev
+                        .logs
+                        .lines()
+                        .len()
+                        .saturating_sub(1)
+                        .min(dev.logs.back() + rows / 2),
+                    _ => 0,
+                };
+                self.context_menu = Some(ContextMenuState {
+                    x: 40.0,
+                    y: 60.0,
+                    line,
+                });
+                self.context_menu_selected = 0;
+                cx.notify();
+            }
             "q" | "escape" => self.dev_leave(cx),
+            "x" => self.dev_exit(cx),
             "up" | "k" => self.log_scroll(1, cx),
             "down" | "j" => self.log_scroll(-1, cx),
             "pageup" => self.log_scroll(rows.saturating_sub(1).max(1) as isize, cx),
@@ -1696,28 +2522,92 @@ impl Console {
         cx.notify();
     }
 
-    /// 面板里 `R`：重启应用。
+    /// 面板里 `shift+r`：两段确认后重启应用。首次按下只提示、不下发指令，
+    /// 避免与 `r`（热更新）只差一个 Shift 的误触直接丢掉应用状态。
     fn dev_restart(&mut self, cx: &mut Context<Self>) {
         if let Screen::Dev(dev) = &mut self.screen {
-            if dev.ended {
-                dev.push_system(LogLevel::Warn, "会话已结束：按 q 返回首页后重新进入");
-            } else if dev.cmd_tx.send(DevCommand::Restart).is_ok() {
-                dev.push_system(LogLevel::Info, "→ 已请求：重启应用（R）");
-                dev.logs.scroll_to_bottom();
+            match dev.request_restart() {
+                RestartAction::Armed => dev.push_system(
+                    LogLevel::Warn,
+                    "⚠ 重启会丢失应用当前状态：再按一次 shift+r 确认 · 其它任意键取消",
+                ),
+                RestartAction::Restarted => {
+                    dev.push_system(LogLevel::Info, "→ 已确认：重启应用（shift+r）")
+                }
+                RestartAction::Ignored => {
+                    dev.push_system(LogLevel::Warn, "会话已结束：按 q 返回首页后重新进入")
+                }
             }
+            dev.logs.scroll_to_bottom();
         }
         cx.notify();
     }
 
-    /// 面板里 `q` / Esc：结束会话并返回首页。
+    /// 面板里 `q` / Esc：返回首页但**保留会话在后台**（内核继续跑、端口保留），
+    /// 再次进入同平台直接恢复，不重新编译；要真正结束请按 `x`。
     fn dev_leave(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.screen, Screen::Dev(_)) {
-            if let Screen::Dev(dev) = std::mem::replace(&mut self.screen, Screen::Home) {
-                let _ = dev.cmd_tx.send(DevCommand::Quit);
+        self.clear_log_selection();
+        if let Screen::Dev(dev) = std::mem::replace(&mut self.screen, Screen::Home) {
+            let platform = dev.platform;
+            // 内核已结束的会话不值得挂起（恢复也只能看到失败态）。
+            if dev.ended {
+                self.home_note = Some("会话已结束，已返回首页".into());
+            } else {
+                self.parked_dev.park(dev, platform);
+                self.home_note = Some(
+                    "已返回首页，会话在后台继续；再次进入同平台可恢复，按 x 退出并释放端口".into(),
+                );
             }
-            self.home_note = Some("已返回首页；上一会话正在停止（需要重进请稍候）".into());
             cx.notify();
         }
+    }
+
+    /// 面板里 `x`：真正结束会话——发 Quit 让内核退出、Server drop 释放端口。
+    fn dev_exit(&mut self, cx: &mut Context<Self>) {
+        self.clear_log_selection();
+        // 结束当前面板（若有）与挂起的会话：两者都发 Quit。
+        let mut ended_any = false;
+        if let Screen::Dev(dev) = std::mem::replace(&mut self.screen, Screen::Home) {
+            if !dev.ended {
+                let _ = dev.cmd_tx.send(DevCommand::Quit);
+                ended_any = true;
+            }
+        }
+        if let Some((dev, _)) = self.parked_dev.exit() {
+            if !dev.ended {
+                let _ = dev.cmd_tx.send(DevCommand::Quit);
+                ended_any = true;
+            }
+        }
+        self.home_note = Some(if ended_any {
+            "已退出热更新会话，端口已释放".into()
+        } else {
+            "没有正在运行的热更新会话".into()
+        });
+        cx.notify();
+    }
+
+    /// 进入 dev 面板前先尝试恢复挂起的会话：同平台直接恢复（不重新编译），
+    /// 不同平台则先把旧会话结束掉（释放端口）再新建。
+    /// 返回 true 表示已恢复到挂起会话、调用方无需再 spawn。
+    fn restore_or_clear_parked(&mut self, platform: HomePlatform) -> bool {
+        if self.parked_dev.is_empty() {
+            return false;
+        }
+        if self.parked_dev.can_restore(platform) {
+            if let Some(dev) = self.parked_dev.restore(platform) {
+                self.screen = Screen::Dev(dev);
+                self.home_note = Some("已恢复后台热更新会话（未重新编译）".into());
+                return true;
+            }
+        }
+        // 挂起的是别的平台：先真正结束它，避免两个内核抢端口。
+        if let Some((dev, _)) = self.parked_dev.exit() {
+            if !dev.ended {
+                let _ = dev.cmd_tx.send(DevCommand::Quit);
+            }
+        }
+        false
     }
 
     /// 任务面板按键：`r` 重跑、`t` 切换 Android 构建档位、`q`/Esc 返回，滚动同日志面板。
@@ -1726,6 +2616,13 @@ impl Console {
         match key {
             "r" => self.task_rerun(cx),
             "t" if self.task_profile => self.task_toggle_profile(cx),
+            "c" => {
+                let note = match self.copy_log_selection(cx) {
+                    Some(text) => format!("已复制 {} 行到剪贴板", text.lines().count()),
+                    None => "未选中日志：请先在日志区拖动选择".into(),
+                };
+                self.show_toast(note, cx);
+            }
             "q" | "escape" => self.task_leave(cx),
             "up" | "k" => self.log_scroll(1, cx),
             "down" | "j" => self.log_scroll(-1, cx),
@@ -1739,6 +2636,7 @@ impl Console {
 
     /// 任务面板 `r`：重跑同一任务（清空旧日志）；运行中只记一条提示。
     fn task_rerun(&mut self, cx: &mut Context<Self>) {
+        self.clear_log_selection();
         if let Screen::Task(task) = &mut self.screen
             && !task.rerun()
         {
@@ -1778,6 +2676,7 @@ impl Console {
     /// busy 标记保留到后台线程真正结束后才清。
     fn task_leave(&mut self, cx: &mut Context<Self>) {
         if matches!(self.screen, Screen::Task(_)) {
+            self.clear_log_selection();
             if let Some(cancel) = self.preview_cancel.take() {
                 cancel.store(true, Ordering::SeqCst);
             }
@@ -1806,6 +2705,13 @@ impl Console {
             }
             "enter" | "l" | "space" => self.android_tools_run(cx),
             "r" => self.android_tools_rerun(cx),
+            "c" => {
+                let note = match self.copy_log_selection(cx) {
+                    Some(text) => format!("已复制 {} 行到剪贴板", text.lines().count()),
+                    None => "未选中日志：请先在日志区拖动选择".into(),
+                };
+                self.show_toast(note, cx);
+            }
             "q" | "escape" => self.android_tools_leave(cx),
             "pageup" => self.log_scroll(rows.saturating_sub(1).max(1) as isize, cx),
             "pagedown" => self.log_scroll(-(rows.saturating_sub(1).max(1) as isize), cx),
@@ -1843,6 +2749,7 @@ impl Console {
     /// Android 维护面板 `q` / Esc：返回首页（运行中返回则任务在后台收尾，busy 保持到结束）。
     fn android_tools_leave(&mut self, cx: &mut Context<Self>) {
         if matches!(self.screen, Screen::AndroidTools(_)) {
+            self.clear_log_selection();
             self.screen = Screen::Home;
             self.home_note = None;
             cx.notify();
@@ -1897,6 +2804,13 @@ impl Console {
         match key {
             "e" => self.scene_edit(cx),
             "r" => self.scene_rerun(cx),
+            "c" => {
+                let note = match self.copy_log_selection(cx) {
+                    Some(text) => format!("已复制 {} 行到剪贴板", text.lines().count()),
+                    None => "未选中日志：请先在日志区拖动选择".into(),
+                };
+                self.show_toast(note, cx);
+            }
             "q" | "escape" => self.scene_leave(cx),
             "up" | "k" => self.scene_scroll(1, cx),
             "down" | "j" => self.scene_scroll(-1, cx),
@@ -1937,6 +2851,7 @@ impl Console {
     /// 场景面板 `q` / Esc：返回首页（运行中返回则任务继续在后台收尾，busy 保持到结束）。
     fn scene_leave(&mut self, cx: &mut Context<Self>) {
         if matches!(self.screen, Screen::Scene(_)) {
+            self.clear_log_selection();
             self.screen = Screen::Home;
             self.home_note = None;
             cx.notify();
@@ -2249,6 +3164,8 @@ impl Console {
             None
         };
         let footer_msg = note.or(busy_hint.map(str::to_string)).or(target_hint);
+        let cell_w = tui_cell_size().0;
+        let path_row = self.home_project_row(cx, cell_w);
 
         div()
             .size_full()
@@ -2270,25 +3187,26 @@ impl Console {
             .child(
                 div()
                     .flex_1()
-                    .p(px(HOME_CONTENT_PAD))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(HOME_CONTENT_GAP))
+                    .px(px(2.0 * cell_w))
+                    .py(px(line_h()))
                     .child(
                         // 项目概览卡：无边框，纯表面底色 + 三行整字符行文本。
                         // 带边框会被字符层折成 `┌─` / `└─` 并把首末行文字顶到框线上。
                         div()
                             .w_full()
-                            .h(px(HOME_CARD_H))
+                            .h(px(3.0 * line_h()))
                             .bg(surface_bg())
                             .rounded(px(4.0))
-                            .px(px(12.0))
+                            .px(px(2.0 * cell_w))
                             .flex()
                             .flex_col()
                             .child(
                                 div()
-                                    .h(px(20.0))
+                                    .h(px(line_h()))
                                     .w_full()
                                     .flex()
                                     .items_center()
@@ -2314,23 +3232,10 @@ impl Console {
                                         },
                                     )),
                             )
+                            .child(path_row)
                             .child(
                                 div()
-                                    .h(px(20.0))
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(bright_fg())
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(SharedString::from(self.project.dir_path.clone())),
-                            )
-                            .child(
-                                div()
-                                    .h(px(20.0))
+                                    .h(px(line_h()))
                                     .w_full()
                                     .flex()
                                     .items_center()
@@ -2436,18 +3341,144 @@ impl Console {
                                     .text_xs()
                                     .text_color(muted_fg())
                                     .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
                                     .child(SharedString::from(format!(
-                                        "Tab / ←→ 切平台 · ↑↓ 选择 · Enter 执行 · F2 指标:{} · q 退出",
+                                        "Tab / ←→ 切平台 · ↑↓ 选择 · Enter 执行 · F2 指标:{}",
                                         if self.runtime.is_visible() {
                                             "开"
                                         } else {
                                             "关"
                                         }
                                     ))),
+                            )
+                            // 底栏「q 退出」做成可点击按钮：鼠标点它直接退出，
+                            // 与键盘 q 等价（此前只是纯文本，点了没反应）。
+                            // 命中区填满剩余高度，避免 20px 行高里细小文字难以点中。
+                            .child(
+                                div()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(accent_fg())
+                                    .whitespace_nowrap()
+                                    .px(px(4.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| cx.quit()),
+                                    )
+                                    .child(SharedString::from("q 退出")),
                             ),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// 首页当前项目路径行：支持与日志相同的字符级选择/右键复制。
+    ///
+    /// 文本起点固定在窗口 `x = 4 * cell_w`（内容区左右各 2 格 + 卡片左右各 2 格），
+    /// 行高 = `line_h()` 且上方标题行也为 1 行，落在字符格边界上；高亮块用绝对定位
+    /// 背景精确覆盖选中字符格。
+    fn home_project_row(&mut self, cx: &mut Context<Self>, cell_w: f32) -> AnyElement {
+        let text = self.project.dir_path.clone();
+        let highlight = selection_byte_range(&text, 0, self.log_selection)
+            .and_then(|range| selection_cells(&text, range))
+            .map(|(before, selected)| (before as f32 * cell_w, selected as f32 * cell_w));
+        let text_down = text.clone();
+        let text_move = text.clone();
+        let text_right = text.clone();
+        div()
+            .relative()
+            .w_full()
+            .h(px(line_h()))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .when_some(highlight, |el, (left, width)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(0.0))
+                        .w(px(width))
+                        .h(px(line_h()))
+                        .bg(selected_bg()),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let cell_w = tui_cell_size().0;
+                    let base = 4.0 * cell_w;
+                    let col =
+                        col_from_mouse_x_base(event.position.x.as_f32(), &text_down, cell_w, base);
+                    let pos = TextPos::new(0, col);
+                    this.log_dragging = true;
+                    let next = if event.modifiers.shift {
+                        let anchor = this.log_selection.map(|sel| sel.anchor).unwrap_or(pos);
+                        LogSelection::new(anchor, pos)
+                    } else {
+                        LogSelection::new(pos, pos)
+                    };
+                    this.log_selection = Some(next);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if !this.log_dragging {
+                    return;
+                }
+                if !event.dragging() {
+                    this.log_dragging = false;
+                    return;
+                }
+                let cell_w = tui_cell_size().0;
+                let base = 4.0 * cell_w;
+                let col =
+                    col_from_mouse_x_base(event.position.x.as_f32(), &text_move, cell_w, base);
+                let pos = TextPos::new(0, col);
+                let anchor = this.log_selection.map(|sel| sel.anchor).unwrap_or(pos);
+                let next = LogSelection::new(anchor, pos);
+                if this.log_selection != Some(next) {
+                    this.log_selection = Some(next);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if this.log_selection.is_none() {
+                        let cell_w = tui_cell_size().0;
+                        let base = 4.0 * cell_w;
+                        let col = col_from_mouse_x_base(
+                            event.position.x.as_f32(),
+                            &text_right,
+                            cell_w,
+                            base,
+                        );
+                        this.log_selection = Some(LogSelection::new(
+                            TextPos::new(0, col),
+                            TextPos::new(0, usize::MAX),
+                        ));
+                    }
+                    this.context_menu = Some(ContextMenuState {
+                        x: (event.position.x + px(4.0)).as_f32(),
+                        y: (event.position.y + px(4.0)).as_f32(),
+                        line: 0,
+                    });
+                    this.context_menu_selected = 0;
+                    this.log_dragging = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(bright_fg())
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(SharedString::from(text)),
             )
             .into_any_element()
     }
@@ -2551,13 +3582,13 @@ impl Console {
             .collect();
         let has_notice = notice.is_some();
         let footer_hint = notice.unwrap_or_else(|| {
-            "↑↓ / j k 选择 · Enter 进入目标 · q 返回 · 切换后热更新 / 构建作用于该 crate"
+            "↑↓ / j k 选择 · Enter 进入目标 · q 返回 · 可先选 crate 再用工程维护添加 Android"
                 .to_string()
         });
         let status = if len > 1 {
-            (green_fg(), format!("{} 个可选目标", len - 1))
+            (green_fg(), format!("{} 个 workspace 成员", len - 1))
         } else {
-            (amber_fg(), "当前平台无可用 crate".to_string())
+            (amber_fg(), "workspace 无成员 crate".to_string())
         };
 
         div()
@@ -2627,26 +3658,38 @@ impl Console {
             return div().size_full().into_any_element();
         };
         let (start, end) = dev.logs.visible_range(rows);
-        let log_rows: Vec<AnyElement> = dev
+        let selection = self.log_selection;
+        // 先克隆可见行（含绝对行号），释放对 self.screen 的借用后再建字符级元素。
+        let visible: Vec<(usize, LineKind, String)> = dev
             .logs
             .lines()
             .iter()
+            .enumerate()
             .skip(start)
             .take(end.saturating_sub(start))
-            .map(log_row)
+            .map(|(idx, line)| (idx, line.kind, line.text.clone()))
             .collect();
         let stage = dev.stage;
         let connected = dev.connected.clone();
         let ended = dev.ended;
         let back = dev.logs.back();
         let title = dev.title.clone();
+        let confirm_restart = dev.confirm_restart;
+
+        // dev 借用已结束，这里可以安全地用 &mut self 建字符级选区元素。
+        let log_rows: Vec<AnyElement> = visible
+            .into_iter()
+            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, &text, idx, selection, cx))
+            .collect();
 
         let stage_text = stage.label();
         let (log_hints, hints_color) = if ended {
-            ("会话已结束 · 按 q 返回首页", amber_fg())
+            ("会话已结束 · 按 x 退出并返回首页", amber_fg())
+        } else if confirm_restart {
+            ("⚠ 再按一次 shift+r 确认重启 · 其它任意键取消", amber_fg())
         } else {
             (
-                "r 热更新 · R 重启 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮",
+                "r 热更新 · shift+r 重启(二次确认) · c/Ctrl+C 复制 · m/右键 菜单 · q 返回 · x 退出 · ↑↓/j k 滚动 · 滚轮",
                 muted_fg(),
             )
         };
@@ -2680,8 +3723,8 @@ impl Console {
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(log_pad_x()))
+                    .py(px(0.0))
                     .flex()
                     .flex_col()
                     .when(log_rows.is_empty(), |el| {
@@ -2705,16 +3748,44 @@ impl Console {
                         cx.listener(|this, _, _, cx| this.dev_reload(cx)),
                     ))
                     .child(widgets::button(
-                        "R",
-                        "重启",
-                        ButtonKind::Secondary,
+                        "shift+r",
+                        if confirm_restart {
+                            "确认重启"
+                        } else {
+                            "重启"
+                        },
+                        if confirm_restart {
+                            ButtonKind::Warn
+                        } else {
+                            ButtonKind::Secondary
+                        },
                         cx.listener(|this, _, _, cx| this.dev_restart(cx)),
+                    ))
+                    .child(widgets::button(
+                        "c",
+                        "复制所选",
+                        ButtonKind::Secondary,
+                        cx.listener(|this, _, _, cx| {
+                            let note = match this.copy_log_selection(cx) {
+                                Some(text) => {
+                                    format!("已复制 {} 行到剪贴板", text.lines().count())
+                                }
+                                None => "未选中日志：请先在日志区拖动选择".into(),
+                            };
+                            this.show_toast(note, cx);
+                        }),
                     ))
                     .child(widgets::button(
                         "q",
                         "返回",
-                        ButtonKind::Warn,
+                        ButtonKind::Secondary,
                         cx.listener(|this, _, _, cx| this.dev_leave(cx)),
+                    ))
+                    .child(widgets::button(
+                        "x",
+                        "退出",
+                        ButtonKind::Warn,
+                        cx.listener(|this, _, _, cx| this.dev_exit(cx)),
                     )),
             ))
             .into_any_element()
@@ -2724,26 +3795,32 @@ impl Console {
     fn render_task(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let metrics = self.metrics_text(window);
         let rows = view_rows(window);
-        let (title, state, back, log_rows) = {
+        let (title, state, back, visible) = {
             let Screen::Task(task) = &self.screen else {
                 return div().size_full().into_any_element();
             };
             let (start, end) = task.logs().visible_range(rows);
-            let log_rows: Vec<AnyElement> = task
+            let visible: Vec<(usize, LineKind, String)> = task
                 .logs()
                 .lines()
                 .iter()
+                .enumerate()
                 .skip(start)
                 .take(end.saturating_sub(start))
-                .map(log_row)
+                .map(|(idx, line)| (idx, line.kind, line.text.clone()))
                 .collect();
             (
                 task.title().to_string(),
                 task.state().clone(),
                 task.logs().back(),
-                log_rows,
+                visible,
             )
         };
+        let selection = self.log_selection;
+        let log_rows: Vec<AnyElement> = visible
+            .into_iter()
+            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, &text, idx, selection, cx))
+            .collect();
         let (status_text, status_color) = match state {
             TaskState::Running => ("运行中…", accent_fg()),
             TaskState::Succeeded => ("成功", green_fg()),
@@ -2757,9 +3834,9 @@ impl Console {
         };
         // 只有 APK 构建任务支持切档位；Web/TUI 任务底栏不显示 t 按钮。
         let hints = if self.task_profile {
-            "r 重新构建 · t 切档位 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮"
+            "r 重新构建 · t 切档位 · c/Ctrl+C 复制 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页"
         } else {
-            "r 重新运行 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮"
+            "r 重新运行 · c/Ctrl+C 复制 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页"
         };
         let profile = self.task_profile;
 
@@ -2783,8 +3860,8 @@ impl Console {
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(log_pad_x()))
+                    .py(px(0.0))
                     .flex()
                     .flex_col()
                     .when(log_rows.is_empty(), |el| {
@@ -2829,7 +3906,7 @@ impl Console {
     fn render_android_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let metrics = self.metrics_text(window);
         let rows = android_tools_log_rows(window);
-        let (title, selected, notice, state, back, log_rows) = {
+        let (title, selected, notice, state, back, visible) = {
             let Screen::AndroidTools(tools) = &self.screen else {
                 return div().size_full().into_any_element();
             };
@@ -2837,14 +3914,15 @@ impl Console {
                 Some(task) => task.logs().visible_range(rows),
                 None => (0, 0),
             };
-            let log_rows: Vec<AnyElement> = match tools.task() {
+            let visible: Vec<(usize, LineKind, String)> = match tools.task() {
                 Some(task) => task
                     .logs()
                     .lines()
                     .iter()
+                    .enumerate()
                     .skip(start)
                     .take(end.saturating_sub(start))
-                    .map(log_row)
+                    .map(|(idx, line)| (idx, line.kind, line.text.clone()))
                     .collect(),
                 None => Vec::new(),
             };
@@ -2854,9 +3932,14 @@ impl Console {
                 tools.notice().map(str::to_string),
                 tools.task_state().cloned(),
                 tools.task().map(|task| task.logs().back()).unwrap_or(0),
-                log_rows,
+                visible,
             )
         };
+        let selection = self.log_selection;
+        let log_rows: Vec<AnyElement> = visible
+            .into_iter()
+            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, &text, idx, selection, cx))
+            .collect();
         let (status_text, status_color) = match &state {
             None => ("待运行", accent_fg()),
             Some(TaskState::Running) => ("运行中…", accent_fg()),
@@ -2937,7 +4020,8 @@ impl Console {
         let (hints, hints_color) = match notice {
             Some(note) => (note, amber_fg()),
             None => (
-                "↑↓ / j k 选动作 · Enter 运行 · r 重跑 · q 返回 · PgUp PgDn 滚日志".to_string(),
+                "↑↓ / j k 选动作 · Enter 运行 · r 重跑 · c/Ctrl+C 复制 · q 返回 · PgUp PgDn 滚日志"
+                    .to_string(),
                 muted_fg(),
             ),
         };
@@ -2973,8 +4057,8 @@ impl Console {
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(log_pad_x()))
+                    .py(px(0.0))
                     .flex()
                     .flex_col()
                     .when(log_rows.is_empty(), |el| {
@@ -3016,19 +4100,20 @@ impl Console {
     fn render_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let metrics = self.metrics_text(window);
         let rows = scene_log_rows(window);
-        let (editing, args, state, back, log_rows) = {
+        let (editing, args, state, back, visible) = {
             let Screen::Scene(scene) = &self.screen else {
                 return div().size_full().into_any_element();
             };
-            let log_rows: Vec<AnyElement> = match scene.task() {
+            let visible: Vec<(usize, LineKind, String)> = match scene.task() {
                 Some(task) => {
                     let (start, end) = task.logs().visible_range(rows);
                     task.logs()
                         .lines()
                         .iter()
+                        .enumerate()
                         .skip(start)
                         .take(end.saturating_sub(start))
-                        .map(log_row)
+                        .map(|(idx, line)| (idx, line.kind, line.text.clone()))
                         .collect()
                 }
                 None => Vec::new(),
@@ -3038,9 +4123,14 @@ impl Console {
                 scene.args().to_string(),
                 scene.task().map(|task| task.state().clone()),
                 scene.task().map(|task| task.logs().back()).unwrap_or(0),
-                log_rows,
+                visible,
             )
         };
+        let selection = self.log_selection;
+        let log_rows: Vec<AnyElement> = visible
+            .into_iter()
+            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, &text, idx, selection, cx))
+            .collect();
         let (status_text, status_color) = if editing {
             ("编辑参数", accent_fg())
         } else {
@@ -3062,7 +4152,7 @@ impl Console {
         let hints = if editing {
             "输入参数（空格分隔；含空格用引号）· Backspace 删除 · Enter 运行 · Esc 返回"
         } else {
-            "e 改参数 · r 重跑 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮"
+            "e 改参数 · r 重跑 · c/Ctrl+C 复制 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮"
         };
         let actions = if editing {
             div()
@@ -3122,26 +4212,27 @@ impl Console {
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .px(px(12.0))
-                    .py(px(4.0))
+                    .px(px(log_pad_x()))
+                    .py(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(line_h()))
                     .child(
                         div()
                             .w_full()
                             .flex_none()
+                            .h(px(3.0 * line_h()))
                             .bg(surface_bg())
                             .border_1()
                             .border_color(border_color())
                             .rounded(px(4.0))
                             .px(px(10.0))
-                            .py(px(6.0))
+                            .py(px(0.0))
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(0.0))
                             .child(
-                                div().h(px(20.0)).flex().items_center().child(
+                                div().h(px(line_h())).flex().items_center().child(
                                     div()
                                         .text_xs()
                                         .text_color(muted_fg())
@@ -3156,7 +4247,7 @@ impl Console {
                             .child(
                                 div()
                                     .w_full()
-                                    .h(px(28.0))
+                                    .h(px(line_h()))
                                     .bg(bg_base())
                                     .border_1()
                                     .border_color(input_border)
@@ -3179,7 +4270,6 @@ impl Console {
                             .flex_1()
                             .w_full()
                             .overflow_hidden()
-                            .px(px(2.0))
                             .flex()
                             .flex_col()
                             .when(log_rows.is_empty(), |el| {
@@ -3622,13 +4712,46 @@ impl Render for Console {
         } else {
             self.render_new_project(window, cx)
         };
-        div()
+        let context_menu_open = self.context_menu.is_some();
+        let toast_el = render_toast_el(self, cx);
+        let menu_el = render_context_menu_el(self, cx);
+        let root = div()
             .size_full()
+            .relative()
             .bg(bg_base())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
-            .child(body)
+            .capture_any_mouse_up(cx.listener(|this: &mut Self, _: &MouseUpEvent, _, cx| {
+                if this.log_dragging {
+                    this.log_dragging = false;
+                    cx.notify();
+                }
+            }))
+            .child(body);
+        // 菜单打开时先铺一层透明遮罩：点击任意处关闭菜单（菜单项自身在更高层，
+        // 通过 z-index 之上渲染并消费点击）。
+        let root = if context_menu_open {
+            root.child(div().absolute().inset_0().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            ))
+        } else {
+            root
+        };
+        let root = if let Some(menu) = menu_el {
+            root.child(menu)
+        } else {
+            root
+        };
+        if let Some(toast) = toast_el {
+            root.child(toast)
+        } else {
+            root
+        }
     }
 }
 
@@ -3641,11 +4764,6 @@ fn stage_color(stage: Stage) -> Rgba {
         Stage::Stopped => muted_fg(),
         _ => accent_fg(),
     }
-}
-
-/// 把一条日志渲染成定高单行（超宽省略，不换行，保证滚动行数稳定）。
-fn log_row(line: &LogLine) -> AnyElement {
-    styled_log_row(line.kind, &line.text)
 }
 
 /// 场景参数输入框显示文本：输入态过长时保留末尾并加省略号，保证光标可见；
@@ -3669,7 +4787,7 @@ fn args_display(editing: bool, args: &str) -> String {
 fn config_row((key, value): (String, String)) -> AnyElement {
     div()
         .w_full()
-        .h(px(LINE_H))
+        .h(px(line_h()))
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -3698,7 +4816,8 @@ fn config_row((key, value): (String, String)) -> AnyElement {
 }
 
 /// 按来源/级别渲染一条定高日志行（dev 面板与新建项目向导共用）。
-fn styled_log_row(kind: LineKind, text: &str) -> AnyElement {
+/// `selected` 为 true 时整行铺选中底色（鼠标拖拽选区）。
+fn styled_log_row_selected(kind: LineKind, text: &str, selected: bool) -> AnyElement {
     let (glyph, color) = match kind {
         LineKind::Level(LogLevel::Info) => ("·", text_fg()),
         LineKind::Level(LogLevel::Ok) => ("✓", green_fg()),
@@ -3708,10 +4827,11 @@ fn styled_log_row(kind: LineKind, text: &str) -> AnyElement {
     };
     div()
         .w_full()
-        .h(px(LINE_H))
+        .h(px(line_h()))
         .flex()
         .items_center()
         .gap(px(6.0))
+        .when(selected, |el| el.bg(selected_bg()))
         .child(
             div()
                 .w(px(10.0))
@@ -3732,6 +4852,130 @@ fn styled_log_row(kind: LineKind, text: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// 右上角 toast 浮层：复制等动作后的一次性反馈，对标 opencode 的 Copied 提示。
+fn render_toast_el(console: &Console, cx: &mut Context<Console>) -> Option<AnyElement> {
+    let toast = console.toast.clone()?;
+    let panel = div()
+        .absolute()
+        .top(px(2.0))
+        .right(px(2.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(4.0))
+        .bg(surface_bg())
+        .border_1()
+        .border_color(border_color())
+        .rounded(px(2.0))
+        .child(
+            div()
+                .text_sm()
+                .text_color(green_fg())
+                .child(SharedString::from("✓")),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(bright_fg())
+                .child(SharedString::from(toast.text)),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.toast = None;
+                cx.notify();
+            }),
+        );
+    Some(panel.into_any_element())
+}
+
+/// 日志区右键菜单浮层：复制所选 / 复制此行 / 全选 / 复制全部。
+///
+/// TUI 文本模式下菜单会盖在蓝色选中区上，因此用最深的 `bg_base()` 作底、
+/// 亮蓝 `accent_fg()` 作整圈边框，并加一条标题行与分割线，确保菜单轮廓清晰、
+/// 不被日志选中色淹没（不能只靠阴影——文本模式不渲染阴影）。
+fn render_context_menu_el(console: &Console, cx: &mut Context<Console>) -> Option<AnyElement> {
+    let menu = console.context_menu?;
+    let selected = console.context_menu_selected;
+    let rows: Vec<AnyElement> = ContextAction::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &action)| {
+            let active = i == selected;
+            div()
+                .w_full()
+                .h(px(line_h()))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .text_sm()
+                .text_color(if active { bright_fg() } else { text_fg() })
+                .when(active, |el| el.bg(selected_bg()))
+                .hover(|el| el.bg(selected_bg()).text_color(bright_fg()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_context_action(action, menu.line, cx);
+                    }),
+                )
+                // 行首游标：选中项始终可见，键盘导航有明确焦点。
+                .child(
+                    div()
+                        .w(px(10.0))
+                        .text_color(if active { bright_fg() } else { muted_fg() })
+                        .child(SharedString::from(if active { "›" } else { " " })),
+                )
+                .child(SharedString::from(action.label()))
+                .into_any_element()
+        })
+        .collect();
+    let panel = div()
+        .absolute()
+        .left(px(menu.x))
+        .top(px(menu.y))
+        .w(px(180.0))
+        .flex()
+        .flex_col()
+        // 深底 + 亮边框：对比明显，压得住底下的蓝色选中高亮。
+        .bg(bg_base())
+        .border_1()
+        .border_color(accent_fg())
+        .rounded(px(2.0))
+        .child(
+            div()
+                .w_full()
+                .h(px(line_h()))
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .bg(header_bg())
+                .text_xs()
+                .text_color(accent_fg())
+                .child(SharedString::from("日志操作")),
+        )
+        .child(div().w_full().h(px(1.0)).bg(border_color()))
+        .children(rows);
+    Some(panel.into_any_element())
+}
+
+/// 把文本截断到指定字符数用于 toast 单行展示，超出加省略号。
+fn trunc_for_toast(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    let mut out: String = chars[..max].iter().collect();
+    out.push('…');
+    out
+}
+
+/// 不带选中的日志行（新建项目向导等共用）。
+fn styled_log_row(kind: LineKind, text: &str) -> AnyElement {
+    styled_log_row_selected(kind, text, false)
+}
+
 /// 把一条 doctor 结果行渲染成定高单行（超宽省略，不换行，保证滚动行数稳定）。
 fn doctor_row((kind, text): (RowKind, String)) -> AnyElement {
     let color = match kind {
@@ -3743,7 +4987,7 @@ fn doctor_row((kind, text): (RowKind, String)) -> AnyElement {
     };
     div()
         .w_full()
-        .h(px(LINE_H))
+        .h(px(line_h()))
         .flex()
         .items_center()
         .when(kind == RowKind::Section, |el| {
@@ -3773,7 +5017,9 @@ mod tests {
         DevScreen, HomeAction, HomePlatform, ProjectContext, WHEEL_STEP, actions_for,
         detect_project, home_actions_fitting, mpsc, wheel_log_delta,
     };
+    use crate::dev::DevCommand;
     use crate::output::{DevEvent, LogLevel, Stage};
+    use std::sync::mpsc::Receiver;
 
     /// 起一个不带真实内核的会话句柄（通道对端保留在结构体里）。
     fn dummy_screen() -> DevScreen {
@@ -3793,6 +5039,9 @@ mod tests {
             ev_tx: screen_tx,
             target_monitor: None,
             target_stats: None,
+            confirm_restart: false,
+            target_kind: None,
+            platform: HomePlatform::Android,
         }
     }
 
@@ -3856,6 +5105,9 @@ mod tests {
             ev_tx: ev_tx.clone(),
             target_monitor: None,
             target_stats: None,
+            confirm_restart: false,
+            target_kind: None,
+            platform: HomePlatform::Android,
         };
         assert!(!screen.drain(), "没有事件时不应报告变化");
         ev_tx
@@ -3883,13 +5135,18 @@ mod tests {
 
         let (done_tx, done_rx) = mpsc::channel();
         let busy = Arc::new(AtomicBool::new(false));
-        let mut screen = DevScreen::spawn("测试会话".into(), busy, move |out, cmd_rx| {
-            out.stage(Stage::Watching);
-            out.log("test", LogLevel::Ok, "已接上");
-            let command = cmd_rx.recv().expect("应收到界面指令");
-            let _ = done_tx.send(command);
-            Ok(())
-        });
+        let mut screen = DevScreen::spawn(
+            "测试会话".into(),
+            HomePlatform::Android,
+            busy,
+            move |out, cmd_rx| {
+                out.stage(Stage::Watching);
+                out.log("test", LogLevel::Ok, "已接上");
+                let command = cmd_rx.recv().expect("应收到界面指令");
+                let _ = done_tx.send(command);
+                Ok(())
+            },
+        );
         assert_eq!(screen.title, "测试会话");
         screen.cmd_tx.send(DevCommand::Quit).expect("发送退出指令");
         assert_eq!(
@@ -3917,6 +5174,237 @@ mod tests {
         );
     }
 
+    /// 带指令接收端的会话句柄，用于验证 R 是否真的下发了 Restart。
+    fn dummy_screen_with_cmd_rx() -> (DevScreen, Receiver<DevCommand>) {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let screen_tx = ev_tx.clone();
+        std::mem::forget(ev_tx);
+        let screen = DevScreen {
+            rx: ev_rx,
+            cmd_tx,
+            logs: LogBuffer::default(),
+            stage: Stage::Preflight,
+            connected: None,
+            ended: false,
+            title: "测试面板".into(),
+            ev_tx: screen_tx,
+            target_monitor: None,
+            target_stats: None,
+            confirm_restart: false,
+            target_kind: None,
+            platform: HomePlatform::Android,
+        };
+        (screen, cmd_rx)
+    }
+
+    /// R 重启必须两段确认：首次只进入待确认态、不下发指令，再次按才真正重启。
+    #[test]
+    fn restart_needs_two_presses() {
+        use super::RestartAction;
+        let (mut screen, cmd_rx) = dummy_screen_with_cmd_rx();
+        assert_eq!(screen.request_restart(), RestartAction::Armed);
+        assert!(screen.confirm_restart);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "首次按 R 只应进入待确认态，不应下发 Restart"
+        );
+        assert_eq!(screen.request_restart(), RestartAction::Restarted);
+        assert!(!screen.confirm_restart, "重启后应清除待确认态");
+        assert_eq!(cmd_rx.try_recv().unwrap(), DevCommand::Restart);
+    }
+
+    /// 待确认态下任意其它键取消：再按 R 仍是首次，不会直接重启。
+    #[test]
+    fn other_key_cancels_pending_restart() {
+        use super::RestartAction;
+        let (mut screen, cmd_rx) = dummy_screen_with_cmd_rx();
+        assert_eq!(screen.request_restart(), RestartAction::Armed);
+        screen.cancel_restart_confirm();
+        assert!(!screen.confirm_restart);
+        assert_eq!(screen.request_restart(), RestartAction::Armed);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "取消后再次按 R 应重新进入待确认，而非直接重启"
+        );
+    }
+
+    /// 会话已结束时 R 无效：既不进入待确认，也不下发指令。
+    #[test]
+    fn restart_ignored_when_ended() {
+        use super::RestartAction;
+        let (mut screen, cmd_rx) = dummy_screen_with_cmd_rx();
+        screen.ended = true;
+        assert_eq!(screen.request_restart(), RestartAction::Ignored);
+        assert!(!screen.confirm_restart);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    /// 日志选区：字符级起止锚点规范化，越界安全，复制文本按字符区间裁剪。
+    #[test]
+    fn log_selection_range_and_text() {
+        use super::{LogSelection, TextPos};
+        let pos = TextPos::new;
+        let sel = LogSelection::new(pos(2, 4), pos(0, 1));
+        assert_eq!(
+            sel.range(),
+            (pos(0, 1), pos(2, 4)),
+            "起止倒序也按行列规范化"
+        );
+        let (lo, hi) = sel.range();
+        assert!(pos(1, 0) > lo && pos(1, 0) < hi, "中间行落在选区范围内");
+        assert!(pos(0, 0) < lo, "首行列 0 在选区外");
+        assert!(pos(3, 0) > hi, "末行之后在选区外");
+
+        let lines = ["第一行", "第二行", "第三行", "第四行"];
+        // 单行部分选择：第 2 行「第三行」col 1..=2（含），即「三行」。
+        assert_eq!(
+            LogSelection::text_from(&lines, (pos(2, 1), pos(2, 2))),
+            "三行"
+        );
+        // 跨行：首行 col 1 到行尾，中间整行，末行行首到 col 1（闭区间）。
+        assert_eq!(
+            LogSelection::text_from(&lines, (pos(0, 1), pos(2, 1))),
+            "一行\n第二行\n第三"
+        );
+        // TO_END 表示整行到末尾（全选用）。
+        assert_eq!(
+            LogSelection::text_from(&lines, (pos(2, 0), pos(usize::MAX, usize::MAX))),
+            "第三行\n第四行"
+        );
+    }
+
+    /// 字符级选区按 Unicode 字符裁剪：中文/emoji 一字符算一格，不会截在 UTF-8 半字节。
+    #[test]
+    fn log_selection_text_is_char_boundary_safe() {
+        use super::{LogSelection, TextPos};
+        let lines = ["ab中c", "x🙂y"];
+        assert_eq!(
+            LogSelection::text_from(&lines, (TextPos::new(0, 2), TextPos::new(0, 2))),
+            "中",
+            "中文按一个字符裁剪"
+        );
+        assert_eq!(
+            LogSelection::text_from(&lines, (TextPos::new(1, 1), TextPos::new(1, 1))),
+            "🙂",
+            "emoji 按一个字符裁剪"
+        );
+    }
+
+    /// 鼠标 x 是窗口坐标：扣掉容器 1 格 + 图标 1 格 + 间距 1 格后按字符格换算；
+    /// ASCII 1 格，CJK / emoji 2 格，末尾夹到字符数（不是 chars-1）。
+    #[test]
+    fn col_from_mouse_x_maps_window_cells_to_columns() {
+        use super::col_from_mouse_x;
+        let cell_w = 10.0;
+        let base = 3.0 * cell_w;
+        let ascii = "abcdefghij";
+        assert_eq!(
+            col_from_mouse_x(base - 5.0, ascii, cell_w),
+            0,
+            "文本左侧夹到列 0"
+        );
+        assert_eq!(
+            col_from_mouse_x(base + 25.0, ascii, cell_w),
+            2,
+            "第 3 格是列 2"
+        );
+        assert_eq!(
+            col_from_mouse_x(base + 95.0, ascii, cell_w),
+            9,
+            "第 10 格是列 9"
+        );
+        assert_eq!(
+            col_from_mouse_x(base + 120.0, ascii, cell_w),
+            10,
+            "超出末尾夹到字符数（可选到行尾）"
+        );
+
+        // 格布局：a=0 b=1 中=2..3 c=4 🙂=5..6 d=7
+        let mixed = "ab中c🙂d";
+        for (x, expected) in [
+            (15.0, 1),
+            (25.0, 2),
+            (35.0, 2),
+            (45.0, 3),
+            (55.0, 4),
+            (65.0, 4),
+            (75.0, 5),
+        ] {
+            assert_eq!(
+                col_from_mouse_x(base + x, mixed, cell_w),
+                expected,
+                "偏移 {x:.0}px 应落在字符列 {expected}"
+            );
+        }
+    }
+
+    /// 高亮块几何：行内起点 2 格（图标 1 格 + 间距 1 格），CJK/emoji 按 2 格宽，
+    /// 严格落在字符格上（与 TUI 文本层字形落格位置一致）。
+    #[test]
+    fn selection_highlight_span_aligns_cells() {
+        use super::selection_highlight_span;
+        let cell_w = 10.0;
+        let text = "ab中c🙂d";
+        // 「中」在字节 2..5，前面两个 ASCII 格。
+        let (left, width) = selection_highlight_span(text, 2..5, cell_w).expect("应有高亮块");
+        assert_eq!(left, 2.0 * cell_w + 2.0 * cell_w);
+        assert_eq!(width, 2.0 * cell_w, "中文占 2 个字符格");
+        // emoji 占 2 格；前面是 ab(2)+中(2)+c(1)=5 格。
+        let emoji = "🙂".len();
+        let start = "ab中c".len();
+        let (left, width) =
+            selection_highlight_span(text, start..start + emoji, cell_w).expect("应有高亮块");
+        assert_eq!(left, 2.0 * cell_w + 5.0 * cell_w);
+        assert_eq!(width, 2.0 * cell_w);
+        // 空区间 / 非字符边界不产生高亮。
+        assert!(selection_highlight_span(text, 3..3, cell_w).is_none());
+        assert!(selection_highlight_span(text, 0..3, cell_w).is_none());
+    }
+
+    /// 选区 → 字节区间：中文/emoji 按字符边界换算，不截在 UTF-8 半字节上。
+    #[test]
+    fn selection_byte_range_is_char_boundary_safe() {
+        use super::{LogSelection, TextPos, selection_byte_range};
+        let text = "ab中c🙂d";
+        let range = |a, b| LogSelection::new(TextPos::new(0, a), TextPos::new(0, b));
+        // 单行 col 2..=3 →「中c」；字节区间须落在字符边界。
+        let r = selection_byte_range(text, 0, Some(range(2, 3))).expect("应有选中区间");
+        assert_eq!(&text[r], "中c");
+        // 单字符 emoji（col 4）。
+        let r = selection_byte_range(text, 0, Some(range(4, 4))).expect("应有选中区间");
+        assert_eq!(&text[r], "🙂");
+        // 到行尾（TO_END）。
+        let r = selection_byte_range(text, 0, Some(range(2, usize::MAX))).expect("应有选中区间");
+        assert_eq!(&text[r], "中c🙂d");
+        // 非选区行返回 None。
+        assert!(selection_byte_range(text, 1, Some(range(0, 3))).is_none());
+        assert!(selection_byte_range(text, 0, None).is_none());
+    }
+
+    /// 挂起槽：q 返回存会话、同平台恢复、x 退出清空；平台不匹配不误恢复。
+    #[test]
+    fn dev_park_park_restore_exit() {
+        use super::DevPark;
+        let mut park = DevPark::default();
+        assert!(park.is_empty());
+        assert!(!park.can_restore(HomePlatform::Android));
+
+        park.park(dummy_screen(), HomePlatform::Android);
+        assert!(!park.is_empty());
+        assert!(park.can_restore(HomePlatform::Android));
+        assert!(!park.can_restore(HomePlatform::Desktop), "不同平台不应恢复");
+
+        let restored = park.restore(HomePlatform::Android);
+        assert!(restored.is_some(), "同平台应恢复挂起的会话");
+        assert!(park.is_empty(), "恢复后槽清空");
+
+        park.park(dummy_screen(), HomePlatform::Desktop);
+        let exited = park.exit();
+        assert!(exited.is_some(), "x 退出应取回会话去发 Quit");
+        assert!(park.is_empty());
+    }
+
     /// 首页快捷动作在小终端里只显示能放下的项数：80x24（480px 高）下为 6 项，
     /// 足够高时全部显示，窗口太矮至少留 1 项。
     #[test]
@@ -3935,7 +5423,7 @@ mod tests {
     }
 
     /// Shift+字母要还原成 `R` / `G`：rgpui 的 `key` 字段恒为小写，
-    /// 否则面板里「R 重启」「G 滚到底」的按钮文案永远匹配不到真实按键。
+    /// 否则面板里「shift+r 重启」「shift+g 滚到底」的按钮文案永远匹配不到真实按键。
     #[test]
     fn shifted_letters_normalize_to_uppercase_key_names() {
         let event = |text: &str| rgpui::KeyDownEvent {
