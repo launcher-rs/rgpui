@@ -11,8 +11,9 @@
 //! 全部走 rgpui 的 GPU 路径图元，任意分辨率保持锐利，不依赖 CPU 逐帧光栅化；动画路径只解析
 //! 一次并按布局缓存几何轮廓，发光层数可按 [`GlowQuality`] 档位调节）、**关键帧时间轴**
 //! [`anim`]（复用核心缓动与 Spring，提供轨道、事件、序列/并行与元素绑定）、**窗口 GPU 上下文**
-//! [`gpu`]（借设备、离屏纹理与 `surface()` 呈现）与 **RTT 后处理链** [`effects`]
-//! （模糊、Bloom、色差、调色、噪点与溶解，经离屏纹理呈现）。
+//! [`gpu`]（借设备、离屏纹理与 `surface()` 呈现）、**RTT 后处理链** [`effects`]
+//! （模糊、Bloom、色差、调色、噪点与溶解，经离屏纹理呈现）与 **2D 精灵批渲染** [`sprite`]
+//! （图集、精灵表、正交相机、z 排序与裁剪）。
 //! 生态调查、长期 TODO 与后续模块见仓库 `docs/rgpui-render-roadmap.md`；
 //! SVG 之外的技术路线评估见 `docs/rendering-effects-research.md`。
 
@@ -23,6 +24,8 @@ pub mod effects;
 /// 窗口 GPU 上下文：借设备、离屏纹理与 `surface()` 呈现（feature `gpu`，默认开启）。
 #[cfg(feature = "gpu")]
 pub mod gpu;
+/// 2D 精灵批渲染：图集、精灵表、正交相机、四边形批处理与光栅化。
+pub mod sprite;
 
 pub mod svg;
 
@@ -31,6 +34,12 @@ pub use effects::EffectSurface;
 pub use effects::{BlurQuality, Effect, EffectChain, EffectError};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuContext, GpuTexture};
+#[cfg(feature = "gpu")]
+pub use sprite::SpriteSurface;
+pub use sprite::{
+    Atlas, AtlasRegion, Camera2D, ClipRect, OrthoTransform, Sprite, SpriteBatch, SpriteError,
+    SpriteQuad, SpriteSheet,
+};
 pub use svg::{
     AnimatedSvg, ConicGradientSpec, GlowQuality, LinearGradientSpec, RadialGradientSpec, SvgGlow,
     SvgPaint, SvgPath, SvgTransform,

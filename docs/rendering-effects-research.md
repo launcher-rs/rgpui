@@ -169,7 +169,7 @@
 
 ## 6. 路线图建议
 
-- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg, SvgTransform}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光 / 仿射变换；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；`gpu::{GpuContext, GpuTexture}` 借窗口设备 + 离屏纹理 + `surface()` 呈现（Windows D3D11 实机示例、Linux/Android wgpu 实现与单测，Windows 共享纹理 `gpu-tests` 54 项通过）；`anim::{Timeline, Track, Tween, Easing, TimelinePlayer, TimelineBind}` 关键帧时间轴（含事件与序列/并行）；`effects::{EffectChain, EffectSurface, Effect, BlurQuality, EffectError}` 离屏 RTT 后处理链（缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、噪点/溶解、暗角，示例 `examples/effects_showcase.rs` 实机截图确认）；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
+- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg, SvgTransform}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光 / 仿射变换；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；`gpu::{GpuContext, GpuTexture}` 借窗口设备 + 离屏纹理 + `surface()` 呈现（Windows D3D11 实机示例、Linux/Android wgpu 实现与单测，Windows 共享纹理 `gpu-tests` 54 项通过）；`anim::{Timeline, Track, Tween, Easing, TimelinePlayer, TimelineBind}` 关键帧时间轴（含事件与序列/并行）；`effects::{EffectChain, EffectSurface, Effect, BlurQuality, EffectError}` 离屏 RTT 后处理链（缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、噪点/溶解、暗角，示例 `examples/effects_showcase.rs` 实机截图确认）；`sprite::{Atlas, SpriteSheet, Camera2D, SpriteBatch, SpriteSurface}` 2D 精灵批渲染（图集、正交相机、z 排序/裁剪、预乘 Alpha 双线性光栅化，示例 `examples/sprite_batch.rs` 实机截图确认）；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
 - **P1（近期）**：
   1. ~~`AnimatedSvg` 解析结果缓存、发光质量档位~~（已完成：解析一次 + 布局级 `PathBuildCache` + `GlowQuality`/`with_layers`）；
      - ~~`anim` 时间轴模块~~（已完成：关键帧轨道、核心缓动/Spring、事件、序列/并行与元素绑定，示例 `examples/anim_timeline.rs` 实机截图）；
@@ -199,6 +199,7 @@
 - `crates/rgpui-render/src/gpu/{mod.rs, backend.rs}`：`GpuContext` / `GpuTexture` 与 D3D11 / wgpu / 降级后端。
 - `crates/rgpui-render/src/anim/{timeline.rs, player.rs}`：`Timeline` / `Track` / `Tween` / `Easing` / `TimelinePlayer` / `TimelineBind`。
 - `crates/rgpui-render/src/effects/mod.rs`：`EffectChain` / `EffectSurface` / `Effect` / `BlurQuality` / `EffectError`——RGBA8 缓冲池、预乘 Alpha 空间可分离盒式模糊（1/2/3 次逼近高斯）、Bloom、色差、调色、确定性噪点/溶解与暗角；`EffectSurface` 经 `GpuContext` 上传到同设备纹理并 `paint_surface` 呈现。示例：`cargo run -p rgpui-render --example effects_showcase`（时间轴驱动两张画布，Windows 实机截图确认；33 项单测含 WARP 上传验证）。
+- `crates/rgpui-render/src/sprite/{mod.rs, surface.rs}`：`Atlas` / `AtlasRegion` / `SpriteSheet` / `Sprite` / `Camera2D` / `OrthoTransform` / `ClipRect` / `SpriteBatch` / `SpriteQuad` / `SpriteSurface`——图集与网格帧切分、正交相机、z 升序稳定排序与视口剔除、预乘 Alpha 双线性采样光栅化（限制在图集区域内防渗色）、单次同设备纹理上传呈现。示例：`cargo run -p rgpui-render --example sprite_batch`（49 个精灵，Windows 实机截图确认；9 项单测含 WARP 上传验证）。GPU 实例化四边形绘制与 CLI 图集打包仍待补。
 - `crates/rgpui-render/examples/gpu_checkerboard.rs`：GPU 离屏纹理棋盘格实机演示。
 - `crates/rgpui-render/examples/anim_timeline.rs`：关键帧时间轴 / 事件 / 元素绑定实机演示。
 - `docs/extension-crates-guide.md`：面向第三方的增强库编写指南。

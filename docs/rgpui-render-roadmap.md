@@ -163,7 +163,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 - [x] **RTT 后处理管线**：`EffectChain` / `EffectSurface`（离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色调/对比度/饱和度、色差、确定性噪点/溶解、暗角，经 `GpuContext` 上传呈现；示例 `examples/effects_showcase.rs` 实机截图确认；无 `gpu` feature 时 `EffectChain` 仍可独立用于 CPU 像素；TUI/Web/macOS 降级）。
 - [ ] `SvgPath` 大半径发光自动切换 RTT（需核心提供离屏渲染目标 API，当前 `EffectChain` 仅处理调用方提供的 RGBA8 图像）。
-- [ ] **`SpriteBatch`**：图集纹理、实例化四边形、平移/旋转/缩放、tint、UV 矩形、z 排序、相机正交变换、裁剪；配套 `Atlas`/`SpriteSheet` 类型与 `rgpui` CLI 图集打包。
+- [x] **`SpriteBatch`**：`Atlas` / `SpriteSheet` 图集与网格切帧、`Sprite` 平移/旋转/缩放/tint/UV 翻转、`Camera2D` 正交变换、z 序与裁剪剔除、`SpriteQuad` 烘焙与 RGBA8 光栅化、`SpriteSurface` 经 `GpuContext` 单次上传呈现（示例 `examples/sprite_batch.rs` 实机截图确认；**D3D11 / wgpu GPU 实例化四边形绘制与 `rgpui` CLI 图集打包仍待补**）。
 - [ ] **GPU 粒子系统**：CPU 模拟（发射器/力场/生命周期渐变/碰撞边界）+ GPU 实例化渲染；后续迁移计算着色器；与核心轻量 `particle_emitter` 的边界写清楚。
 - [x] **`anim` 时间轴模块**：关键帧轨道（位置/缩放/旋转/颜色/路径参数）、缓动曲线（复用核心 easing/Spring）、时间轴事件、Tween/序列/并行动画；驱动任意 `SvgPath`/`AnimatedSvg` 属性与普通 `IntoElement`（`TimelinePlayer` / `TimelineBind`，配合 `SvgPath::transform`；示例 `examples/anim_timeline.rs` 实机截图确认。不做 path 命令 morph，留给 P3 Lottie）。
 - [ ] **Shader 效果槽研究稿**：WGSL 标准 + `naga` 交叉编译 HLSL/MSL 的可行性验证（至少一个模糊/噪点 shader 在三端出图或给出明确阻塞）。

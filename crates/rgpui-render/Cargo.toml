@@ -54,6 +54,11 @@ name = "effects_showcase"
 path = "examples/effects_showcase.rs"
 required-features = ["gpu"]
 
+[[example]]
+name = "sprite_batch"
+path = "examples/sprite_batch.rs"
+required-features = ["gpu"]
+
 [[bench]]
 name = "svg"
 harness = false

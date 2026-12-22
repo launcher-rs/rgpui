@@ -47,10 +47,11 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` / `RadialGradientSpec` / `ConicGradientSpec` 渐变已可用；`SvgPath` 大半径发光自动切换 RTT 计划中 |
 | RTT 后处理链 | 已落地 | `rgpui_render::effects::EffectChain` / `EffectSurface`：离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、确定性噪点与溶解、暗角；经 `GpuContext` 上传呈现，无 GPU 设备时安全降级 |
 | 窗口 GPU 上下文 | 已落地 | `rgpui_render::gpu::GpuContext`：绘制阶段借窗口渲染设备（Windows D3D11 / Linux·Android wgpu）、创建同设备离屏纹理、上传 RGBA8、经 `surface()` 呈现；macOS / Web / TUI 安全降级 |
+| 2D 精灵批渲染 | 已落地 | `rgpui_render::sprite::{Atlas, SpriteSheet, SpriteBatch, SpriteSurface}`：图集与网格帧、正交相机、平移/旋转/缩放、tint/UV 翻转、z 排序与裁剪；CPU 侧批量烘焙四边形并光栅化后单次上传呈现 |
 | Shader 特效支持 | 计划 | 复用 wgpu / Metal / D3D11 管线，自定义后处理与材质着色器 |
 | Particle 粒子系统 | 计划 | 批量实例化粒子与发射器，面向桌宠、庆祝动效与轻量游戏 |
 | 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
-| 面向小游戏的实时渲染 | 计划 | 精灵批处理、输入与固定步长循环，与 `rgpui` 共用窗口与事件 |
+| 面向小游戏的实时渲染 | 部分落地 | `sprite` 精灵批已可用；输入映射、固定步长循环、碰撞与瓦片地图归属后续 `rgpui-play`，与 `rgpui` 共用窗口与事件 |
 
 ## 当前已落地：矢量 SVG 特效层
 
@@ -114,7 +115,7 @@ AnimatedSvg::new(LOGO_R_PATH)
       .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
   ```
 
-公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`、`sprite::{Atlas, AtlasRegion, Camera2D, ClipRect, OrthoTransform, Sprite, SpriteBatch, SpriteError, SpriteQuad, SpriteSheet, SpriteSurface}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
 
 ### 关键帧时间轴（轨道 · 事件 · 序列/并行）
 
@@ -217,6 +218,42 @@ fn paint_post(
 - **边界与降级**：当前处理调用方提供的 RGBA8 图像；`SvgPath` 大半径发光自动重定向到 RTT 需核心离屏渲染目标 API，暂未实现。不支持借设备的平台（macOS / iOS / Web / TUI）`EffectSurface::from_window` 返回 `None`，调用方降级显示静态内容。
 - **示例**：`cargo run -p rgpui-render --example effects_showcase`，两张并排画布由时间轴驱动 Bloom/色差/暗角与溶解/噪点/调色，Windows 实机截图确认。
 
+### 2D 精灵批渲染（图集 · 正交相机 · z 排序 · 裁剪）
+
+`sprite` 模块提供轻量 2D 渲染原语：`Atlas` 保存 RGBA8 图集与命名区域，`SpriteSheet` 按均匀网格切分帧动画，`SpriteBatch` 累积精灵并烘焙为统一 [`SpriteQuad`] 几何，再光栅化到 RGBA8 缓冲；`SpriteSurface` 借窗口 GPU 设备完成单次纹理上传与呈现。
+
+```rust
+use rgpui::prelude::*;
+use rgpui_render::sprite::{Atlas, Camera2D, ClipRect, Sprite, SpriteBatch, SpriteSurface};
+
+// 保存在视图状态中跨帧复用，在 Element::paint 中调用
+fn paint_sprites(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    surface: &mut SpriteSurface,
+    atlas: &Atlas,
+    batch: &mut SpriteBatch,
+) {
+    batch.clear();
+    batch.push(
+        Sprite::new(atlas.region("hero").unwrap())
+            .position(120.0, 90.0)
+            .rotation(0.4)
+            .scale_uniform(1.5)
+            .tint([255, 230, 200, 255])
+            .z(1.0),
+    );
+    let camera = Camera2D::new([120.0, 90.0], 1.0, 0.0);
+    let clip = ClipRect { x: 8, y: 8, width: 224, height: 164 };
+    let _ = surface.render(window, bounds, atlas, batch, camera, Some(clip), [9, 14, 30, 255]);
+}
+```
+
+- **几何与排序**：`SpriteBatch::build(atlas, camera, clip)` 返回按 z 升序稳定排序的 `Vec<SpriteQuad>`（含目标像素坐标四角、图集 UV、tint），可做视口/裁剪包围盒剔除；`Camera2D::transform` 提供正交仿射矩阵（平移、缩放、旋转）。
+- **光栅化**：预乘 Alpha 双线性采样并限制在图集区域内部（避免相邻帧渗色），支持 src-over 混合、tint、UV 翻转与裁剪；关闭 `gpu` feature 时仍可直接调用 `SpriteBatch::render_rgba`。
+- **边界与降级**：四边形几何/排序/光栅化在 CPU 侧完成，再通过 `GpuContext` 单次上传同设备纹理；D3D11 / wgpu 的 GPU 实例化 shader 绘制尚未落地（roadmap P1 后续项）。`SpriteSurface::from_window` 在 macOS / iOS / Web / TUI 返回 `None`，调用方降级显示静态内容。
+- **示例**：`cargo run -p rgpui-render --example sprite_batch`，程序化生成 2×2 图集与 49 个精灵（旋转、呼吸缩放、帧动画、z 交错、裁剪），Windows 实机截图确认。
+
 ### 独立扩展，不侵入核心
 
 | 层 | 职责 | 依赖方向 |
@@ -253,6 +290,7 @@ cargo run -p rgpui-render --example svg_effects
 cargo run -p rgpui-render --example gpu_checkerboard
 cargo run -p rgpui-render --example anim_timeline
 cargo run -p rgpui-render --example effects_showcase
+cargo run -p rgpui-render --example sprite_batch
 ```
 
 技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`；**生态调查、小游戏支持与长期 TODO** 见 [`docs/rgpui-render-roadmap.md`](../../docs/rgpui-render-roadmap.md)。
