@@ -8,8 +8,10 @@
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::Duration;
 
 use rgpui::runtime_stats::ProcessSample;
 
@@ -300,6 +302,59 @@ pub fn run_command_io(
         .take()
         .map(|pipe| spawn_reader(pipe, out.clone()));
     let status = child.wait()?;
+    if let Some(handle) = stdout {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr {
+        let _ = handle.join();
+    }
+    Ok(status)
+}
+
+/// 运行一个长驻子进程（如 `trunk serve`），输出接到 [`Output`]，并支持通过
+/// `cancel` 标志中止：置位后 kill 子进程，函数返回 `Ok(None)`；子进程自行结束
+/// 时返回它的 `ExitStatus`。TUI 面板按 q 返回首页时置位即可停掉预览服务。
+///
+/// 与 [`run_command`] 的区别：这里用 `try_wait` 轮询而不是阻塞 `wait`，
+/// 才能兼顾「子进程自己退出」与「用户主动停止」两条收尾路径。
+pub fn run_command_cancellable(
+    cmd: &mut Command,
+    out: &Arc<dyn Output>,
+    cancel: &Arc<AtomicBool>,
+) -> std::io::Result<Option<ExitStatus>> {
+    cmd.stdin(Stdio::null());
+    if out.capture_child() {
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = if out.capture_child() {
+        child
+            .stdout
+            .take()
+            .map(|pipe| spawn_reader(pipe, out.clone()))
+    } else {
+        None
+    };
+    let stderr = if out.capture_child() {
+        child
+            .stderr
+            .take()
+            .map(|pipe| spawn_reader(pipe, out.clone()))
+    } else {
+        None
+    };
+    let status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
     if let Some(handle) = stdout {
         let _ = handle.join();
     }

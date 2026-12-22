@@ -9,7 +9,7 @@
 //! 排空后刷新画面。doctor 检查同样在后台线程跑，事件由 [`DoctorScreen`] 消费。
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -32,6 +32,7 @@ use super::logbuf::{LineKind, LogBuffer, LogLine};
 use super::new_project::NewProjectScreen;
 use super::runtime::RuntimeMonitor;
 use super::scene::{self as scene_screen, SceneScreen};
+use super::target::TargetScreen;
 use super::target_monitor::TargetMonitor;
 use super::task::{TaskRecipe, TaskScreen, TaskState};
 use super::theme::{
@@ -39,6 +40,7 @@ use super::theme::{
     red_fg, selected_bg, surface_bg, text_fg,
 };
 use super::widgets::{self, ButtonKind};
+use super::workspace::{DevTarget, discover_targets};
 use crate::config::Config;
 use crate::dev::{DevCommand, android_serve, serve};
 use crate::output::{ChannelOutput, DevEvent, LogLevel, Output, Stage};
@@ -47,6 +49,24 @@ use crate::output::{ChannelOutput, DevEvent, LogLevel, Output, Stage};
 const WHEEL_STEP: usize = 3;
 /// 事件排空定时器间隔。
 const TICK_MS: u64 = 60;
+/// Ctrl+C / SIGTERM 收到的退出请求：signal handler 只置位，定时循环里优雅退出。
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 信号处理函数：只做 signal-safe 的原子置位，实际退出在主循环的定时器里执行。
+extern "C" fn on_shutdown_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// 注册 SIGINT / SIGTERM 处理器，让 Ctrl+C 与外部终止请求走正常退出路径
+/// （退出码 0），而不是让默认处理器直接结束进程留下 0xffffffff。
+fn install_signal_handlers() {
+    // SAFETY: handler 只写一个 AtomicBool，满足 signal-safe；SIGINT/SIGTERM 是合法信号号。
+    unsafe {
+        let handler = on_shutdown_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
 /// 自动化按键脚本：首键前的预热时间（等首帧和自动进入面板的初始化完成）。
 const AUTO_KEY_LEAD_MS: u64 = 160;
 /// 自动化按键脚本：相邻两步之间的默认间隔（让画面与焦点有机会刷新）。
@@ -80,27 +100,34 @@ const SCENE_INPUT_H: f32 = 72.0;
 /// 4 个动作各占 1 行字符格（20px），上下各留 1 行内边距。
 const TOOLS_MENU_H: f32 = 120.0;
 
-/// 首页目标平台：先选平台，再开发。选中的平台决定动作列表的前几项。
+/// 首页目标平台：先选平台，再开发。选中的平台决定动作列表的前几项，
+/// 也决定新建项目时生成哪套工程骨架。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HomePlatform {
+pub(super) enum HomePlatform {
     /// Android 设备 / 模拟器。
     Android,
     /// 当前开发机的桌面应用（Windows / Linux）。
     Desktop,
+    /// 浏览器 / WASM（trunk 构建与本地预览）。
+    Web,
+    /// 终端渲染后端（rgpui-tui，命令行 `term` 平台）。
+    Tui,
 }
 
 impl HomePlatform {
     /// 平台切换顺序（Tab / ←→ 循环）。
-    const ALL: [Self; 2] = [Self::Android, Self::Desktop];
+    const ALL: [Self; 4] = [Self::Android, Self::Desktop, Self::Web, Self::Tui];
 
     fn label(self) -> &'static str {
         match self {
             Self::Android => "Android",
             Self::Desktop => "桌面",
+            Self::Web => "Web",
+            Self::Tui => "TUI",
         }
     }
 
-    /// 平台副标题：让用户明白桌面跑的是当前 OS，不是可挑的第三个目标。
+    /// 平台副标题：让用户明白桌面跑的是当前 OS，不是可以挑的第三个桌面系统。
     fn subtitle(self) -> &'static str {
         match self {
             Self::Android => "设备 / 模拟器",
@@ -118,18 +145,47 @@ impl HomePlatform {
                     "本机（仅 Windows / Linux 支持热更新）"
                 }
             }
+            Self::Web => "浏览器 / WASM",
+            Self::Tui => "终端渲染",
+        }
+    }
+
+    /// 新建项目要生成的骨架：与首页选中的平台一一对应。
+    fn project_kind(self) -> crate::new::ProjectKind {
+        match self {
+            Self::Android => crate::new::ProjectKind::Android,
+            Self::Desktop => crate::new::ProjectKind::Desktop,
+            Self::Web => crate::new::ProjectKind::Web,
+            Self::Tui => crate::new::ProjectKind::Tui,
+        }
+    }
+
+    /// 从工程骨架反查平台（新建项目面板标题用）。
+    fn from_kind(kind: crate::new::ProjectKind) -> Self {
+        match kind {
+            crate::new::ProjectKind::Android => Self::Android,
+            crate::new::ProjectKind::Desktop => Self::Desktop,
+            crate::new::ProjectKind::Web => Self::Web,
+            crate::new::ProjectKind::Tui => Self::Tui,
         }
     }
 
     fn next(self) -> Self {
         match self {
             Self::Android => Self::Desktop,
-            Self::Desktop => Self::Android,
+            Self::Desktop => Self::Web,
+            Self::Web => Self::Tui,
+            Self::Tui => Self::Android,
         }
     }
 
     fn prev(self) -> Self {
-        self.next()
+        match self {
+            Self::Android => Self::Tui,
+            Self::Desktop => Self::Android,
+            Self::Web => Self::Desktop,
+            Self::Tui => Self::Web,
+        }
     }
 }
 
@@ -142,12 +198,24 @@ enum HomeAction {
     AndroidBuild,
     /// Android 工程维护。
     AndroidTools,
+    /// Android 环境查看 / 快捷配置（SDK / NDK / 设备 / 模拟器）。
+    AndroidEnv,
     /// 桌面热更新开发（dev serve）。
     DesktopDev,
     /// 构建桌面可执行文件（cargo build）。
     DesktopBuild,
+    /// 构建 Web/WASM 产物（trunk build）。
+    WebBuild,
+    /// 本地预览 Web 工程（trunk serve）。
+    WebPreview,
+    /// 构建 TUI 应用（cargo build，隔离 target/tui）。
+    TuiBuild,
+    /// 列出 rgpui-tui 自带示例。
+    TuiExamples,
     /// 场景自检。
     Scene,
+    /// 选择 workspace 里的目标 crate（切换工作目录）。
+    SelectTarget,
     /// 环境检查。
     Doctor,
     /// 配置查看 / 初始化。
@@ -159,6 +227,43 @@ enum HomeAction {
 }
 
 impl HomeAction {
+    /// 该动作是否依赖当前目录处于 Rust 工程内（项目根或 workspace 子目录）。
+    /// 非项目目录下这些动作会被首页过滤掉，避免点了必然失败。
+    fn needs_project(self) -> bool {
+        matches!(
+            self,
+            Self::AndroidDev
+                | Self::AndroidBuild
+                | Self::AndroidTools
+                | Self::DesktopDev
+                | Self::DesktopBuild
+                | Self::WebBuild
+                | Self::WebPreview
+                | Self::TuiBuild
+                | Self::Scene
+        )
+    }
+
+    /// 该动作是否必须在「选定具体 crate」后才能执行。
+    ///
+    /// 热更新 / 构建 / 工程维护都读当前目录的 Cargo.toml 与工程文件；在多目标
+    /// workspace 根目录（virtual manifest，没有 `[package]`）执行会失败，必须先
+    /// 用「选择目标 crate」切到具体 crate。场景自检、doctor、配置、新建、示例列表
+    /// 是 CLI 自身能力，与具体 crate 无关，不在此列。
+    fn needs_target(self) -> bool {
+        matches!(
+            self,
+            Self::AndroidDev
+                | Self::AndroidBuild
+                | Self::AndroidTools
+                | Self::DesktopDev
+                | Self::DesktopBuild
+                | Self::WebBuild
+                | Self::WebPreview
+                | Self::TuiBuild
+        )
+    }
+
     /// (标题, 说明)。说明只描述做什么，快捷键进入面板后再看。
     fn text(self) -> (&'static str, &'static str) {
         match self {
@@ -171,14 +276,29 @@ impl HomeAction {
                 "工程维护",
                 "sync / init / install / keystore 四个维护动作后台执行",
             ),
+            Self::AndroidEnv => (
+                "Android 环境 / 设备",
+                "查看 SDK / NDK / 设备与模拟器配置，c 快捷配置 ANDROID_HOME",
+            ),
             Self::DesktopDev => (
                 "热更新开发（dev serve）",
                 "胖构建 → 启动桌面应用 → 监看源码并打补丁",
             ),
             Self::DesktopBuild => ("构建可执行文件", "后台跑 cargo build（本机桌面程序）"),
+            Self::WebBuild => ("构建 WASM", "后台跑 trunk build（生成 dist/ 静态站点）"),
+            Self::WebPreview => (
+                "本地预览（trunk serve）",
+                "后台启动 trunk serve，浏览器打开 127.0.0.1:8080 预览",
+            ),
+            Self::TuiBuild => ("构建 TUI", "后台跑 cargo build（产物隔离到 target/tui）"),
+            Self::TuiExamples => ("终端示例列表", "列出 rgpui-tui 自带示例及运行命令"),
             Self::Scene => (
                 "场景自检（scene）",
                 "输入参数（默认 --list 列出场景）后台跑 rgpui scene 自检",
+            ),
+            Self::SelectTarget => (
+                "选择目标 crate",
+                "workspace 里选一个 crate 作为工作目录，后续热更新 / 构建作用于它",
             ),
             Self::Doctor => (
                 "环境检查（doctor）",
@@ -190,7 +310,7 @@ impl HomeAction {
             ),
             Self::NewProject => (
                 "新建项目",
-                "输入项目名，在当前目录生成 Cargo.toml + src + android/ 工程骨架",
+                "输入项目名，按所选平台生成工程骨架（Android 含 android/，其它平台只生成 Rust 工程）",
             ),
             Self::Quit => ("退出控制台", "回到 shell"),
         }
@@ -206,17 +326,50 @@ const COMMON_ACTIONS: [HomeAction; 5] = [
     HomeAction::Quit,
 ];
 
-/// 给定平台返回完整动作列表：平台专属动作在前，通用动作在后。
-fn actions_for(platform: HomePlatform) -> Vec<HomeAction> {
-    let mut list = match platform {
+/// 给定平台返回动作列表：平台专属动作在前，通用动作在后。
+/// `has_project` 为 false 时过滤掉依赖工程的动作（含场景自检），
+/// 避免在非项目目录里摆一堆点了必然失败的入口。
+/// `has_targets` 为 true（workspace 里有多个可选 crate）时插入「选择目标 crate」。
+/// `target_ready` 为 false 时（多目标 workspace 还没选具体 crate）过滤掉依赖具体
+/// crate 的动作，并把「选择目标 crate」置顶作为引导：workspace 根是 virtual
+/// manifest，此时热更新 / 构建必然失败，必须先选目标。
+/// `in_target` 为 true 时（已选定具体 crate、正在目标上下文里）隐藏「新建项目」：
+/// 该入口只在workspace 根 / 非项目目录这类「尚未进入某个具体目标」的场景才有意义。
+fn actions_for(
+    platform: HomePlatform,
+    has_project: bool,
+    has_targets: bool,
+    target_ready: bool,
+    in_target: bool,
+) -> Vec<HomeAction> {
+    let mut platform_actions = match platform {
         HomePlatform::Android => vec![
             HomeAction::AndroidDev,
             HomeAction::AndroidBuild,
             HomeAction::AndroidTools,
+            HomeAction::AndroidEnv,
         ],
         HomePlatform::Desktop => vec![HomeAction::DesktopDev, HomeAction::DesktopBuild],
+        HomePlatform::Web => vec![HomeAction::WebBuild, HomeAction::WebPreview],
+        HomePlatform::Tui => vec![HomeAction::TuiBuild, HomeAction::TuiExamples],
     };
-    list.extend_from_slice(&COMMON_ACTIONS);
+    platform_actions.retain(|action| {
+        (has_project || !action.needs_project()) && (target_ready || !action.needs_target())
+    });
+    let mut list = platform_actions;
+    // 选择目标排在通用动作前：workspace 里第一件事就是选要开发的 crate。
+    // 未选目标时置顶，让用户一眼看到「先选 crate」这个必经步骤。
+    if has_targets {
+        if target_ready {
+            list.push(HomeAction::SelectTarget);
+        } else {
+            list.insert(0, HomeAction::SelectTarget);
+        }
+    }
+    list.extend(COMMON_ACTIONS.iter().copied().filter(|action| {
+        (has_project || !action.needs_project())
+            && !(in_target && *action == HomeAction::NewProject)
+    }));
     list
 }
 
@@ -238,10 +391,13 @@ enum Screen {
     Config(ConfigScreen),
     /// 新建项目向导（输入名称 → 后台创建 → 日志反馈）。
     NewProject(NewProjectScreen),
+    /// 目标选择屏：列出 workspace 里的 crate，选中后切换工作目录。
+    Target(TargetScreen),
 }
 
 /// 启动控制台：创建 rgpui 应用并打开全屏根视图。
 pub fn run() -> Result<()> {
+    install_signal_handlers();
     let app = application();
     app.run(|cx: &mut App| {
         if let Err(error) = cx.open_window(Default::default(), |window, cx| {
@@ -401,15 +557,33 @@ fn wheel_log_delta(delta_y: f32) -> isize {
     }
 }
 
+/// 启动时检测到的工程上下文：决定哪些动作对当前目录有效。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectContext {
+    /// 当前目录就是 Cargo.toml 所在的项目 / workspace 根。
+    Root,
+    /// 当前目录没有 Cargo.toml，但祖先目录是声明了 `[workspace]` 的根。
+    WorkspaceMember,
+    /// 当前目录及祖先都没有可用的 Cargo.toml（开发 / 构建类动作无效）。
+    NoProject,
+}
+
 /// 首页展示的当前目录项目信息。
 #[derive(Clone, Debug)]
 struct ProjectInfo {
-    /// 当前目录名（取不到时用 "."）。
-    dir_name: String,
-    /// 当前目录是否有 Cargo.toml（没有就不让进热更新面板）。
-    has_project: bool,
+    /// 当前目录的完整路径（首页展示，取不到时用 "."）。
+    dir_path: String,
+    /// 工程上下文（项目根 / workspace 子目录 / 非项目）。
+    context: ProjectContext,
     /// 配置加载结果的一句话说明。
     config_note: String,
+}
+
+impl ProjectInfo {
+    /// 当前目录是否处于 Rust 工程内（项目根或 workspace 子目录）。
+    fn has_project(&self) -> bool {
+        self.context != ProjectContext::NoProject
+    }
 }
 
 /// 当前目录名（取不到时用 "."），面板标题与首页项目名共用。
@@ -422,22 +596,73 @@ fn current_dir_name() -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
+/// 从 `dir` 起向上查找 Cargo.toml：当前目录有即项目根；祖先有且声明了
+/// `[workspace]` 即 workspace 子目录；其它情况视为非项目（cargo 在那里跑不起来）。
+/// 最多向上 32 层，纯读文件、无副作用，便于单测直接喂临时目录。
+fn detect_project(dir: &Path) -> (ProjectContext, Option<String>) {
+    let mut current = Some(dir);
+    for _ in 0..32 {
+        let Some(path) = current else { break };
+        let manifest = path.join("Cargo.toml");
+        if manifest.is_file() {
+            if path == dir {
+                return (ProjectContext::Root, None);
+            }
+            let is_workspace = std::fs::read_to_string(&manifest)
+                .map(|text| text.contains("[workspace]"))
+                .unwrap_or(false);
+            if is_workspace {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                return (ProjectContext::WorkspaceMember, Some(name));
+            }
+            return (ProjectContext::NoProject, None);
+        }
+        current = path.parent();
+    }
+    (ProjectContext::NoProject, None)
+}
+
 /// 读取当前目录的项目概况（首页用；读不到也不报错，只体现在说明里）。
 fn load_project_info() -> ProjectInfo {
-    let dir_name = current_dir_name();
-    let has_project = Path::new("Cargo.toml").is_file();
-    let config_note = match crate::config::load(Path::new(".")) {
-        Ok((cfg, _)) => format!(
-            "rgpui.toml 已加载 · rgpui {} · Android 默认 ABI {}",
-            cfg.version(),
-            cfg.primary_abi()
-        ),
-        Err(_) if has_project => "找到 Cargo.toml（无 rgpui.toml，使用默认配置）".to_string(),
-        Err(_) => "当前目录既没有 Cargo.toml 也没有 rgpui.toml".to_string(),
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let dir_path = cwd.to_string_lossy().to_string();
+    let (context, root_name) = detect_project(&cwd);
+    let scope = match (&context, &root_name) {
+        (ProjectContext::Root, _) => "项目根目录".to_string(),
+        (ProjectContext::WorkspaceMember, Some(root)) => format!("workspace「{root}」子目录"),
+        _ => "非项目目录".to_string(),
+    };
+    let config_note = if context == ProjectContext::NoProject {
+        // config::load 缺文件时也返回 Ok（用默认值），所以这里先看工程上下文，
+        // 非项目目录直接给引导，避免显示「已加载」误导。
+        "未找到 Cargo.toml / workspace：热更新、构建、场景自检无效；先新建项目或 cd 到项目根目录"
+            .to_string()
+    } else {
+        match crate::config::load(Path::new(".")) {
+            Ok((cfg, sources)) => {
+                let project_loaded = sources
+                    .iter()
+                    .any(|(name, loaded)| *name == "project" && *loaded);
+                let source = if project_loaded {
+                    "rgpui.toml 已加载"
+                } else {
+                    "无 rgpui.toml，使用默认配置"
+                };
+                format!(
+                    "{scope} · {source} · rgpui {} · ABI {}",
+                    cfg.version(),
+                    cfg.primary_abi()
+                )
+            }
+            Err(error) => format!("{scope} · 配置读取失败：{error:#}"),
+        }
     };
     ProjectInfo {
-        dir_name,
-        has_project,
+        dir_path,
+        context,
         config_note,
     }
 }
@@ -613,16 +838,36 @@ struct Console {
     build_release: bool,
     /// 状态栏运行指标（CPU / 内存 / 绘制耗时），`F2` 切换显示。
     runtime: RuntimeMonitor,
+    /// Web 预览长驻服务的取消标志：面板按 q 返回时置位，停掉 `trunk serve`。
+    preview_cancel: Option<Arc<AtomicBool>>,
+    /// 当前任务面板是否支持 `t` 切 Android 构建档位（仅 APK 构建任务为 true）。
+    task_profile: bool,
+    /// 启动目录（workspace 根）：切回「工作区根目录」时用。
+    workspace_root: PathBuf,
+    /// 启动时用 cargo metadata 发现的 workspace 目标（可运行 / 可构建的 crate）。
+    targets: Vec<DevTarget>,
+    /// 当前选中的目标 crate（None = 还在 workspace 根，动作作用于整个 workspace）。
+    active_target: Option<DevTarget>,
 }
 
 impl Console {
     fn new(cx: &mut Context<Self>) -> Self {
+        // workspace 目标发现：只读 cargo metadata，失败时为空列表（单 crate 项目
+        // 也是 1 个目标，但「选择目标」只在多于 1 个时才有意义）。
+        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let targets = discover_targets(&workspace_root);
         // 定时排空事件通道：有事件才 notify，静止时不做无谓重绘。
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(TICK_MS))
                     .await;
+                // Ctrl+C / SIGTERM：走正常退出（退出码 0），不让默认信号处理器
+                // 粗暴结束进程留下 0xffffffff。signal handler 只置位，这里做优雅退出。
+                if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                    cx.update(|app| app.quit());
+                    return;
+                }
                 let alive = this.update(cx, |console, cx| console.tick(cx));
                 if alive.is_err() {
                     return;
@@ -653,6 +898,11 @@ impl Console {
             last_busy: None,
             build_release: false,
             runtime: RuntimeMonitor::new(),
+            preview_cancel: None,
+            task_profile: false,
+            workspace_root,
+            targets,
+            active_target: None,
         };
         // 自动化验收钩子：`RGPUI_TUI_AUTO_DEV=1` / `RGPUI_TUI_AUTO_BUILD=1` /
         // `RGPUI_TUI_AUTO_ANDROID_TOOLS=1` / `RGPUI_TUI_AUTO_SCENE[=<args>]` /
@@ -694,6 +944,42 @@ impl Console {
         console
     }
 
+    /// 是否值得显示「选择目标 crate」动作：workspace 里有 2 个以上可运行目标。
+    fn has_targets(&self) -> bool {
+        self.targets.len() > 1
+    }
+
+    /// 是否已经选定具体 crate，可以执行热更新 / 构建。
+    ///
+    /// 单 crate 项目（非多目标 workspace）当前目录就是目标，恒为 ready；
+    /// 多目标 workspace 必须先选具体 crate，否则内核读 workspace 根的
+    /// virtual manifest 会失败。
+    fn target_ready(&self) -> bool {
+        !self.has_targets() || self.active_target.is_some()
+    }
+
+    /// 当前首页的动作列表（统一入口，避免多处参数漂移）。
+    /// `in_target` 仅指「多目标 workspace 里已选具体 crate」；单 crate 项目根目录
+    /// 不算进入目标上下文，仍保留「新建项目」入口。
+    fn home_actions(&self) -> Vec<HomeAction> {
+        let in_target = self.has_targets() && self.active_target.is_some();
+        actions_for(
+            self.home_platform,
+            self.project.has_project(),
+            self.has_targets(),
+            self.target_ready(),
+            in_target,
+        )
+    }
+
+    /// 当前生效的工作目录名：选了目标 crate 就用它，否则用启动目录名。
+    fn work_dir_name(&self) -> String {
+        self.active_target
+            .as_ref()
+            .map(|target| target.package.clone())
+            .unwrap_or_else(|| current_dir_name())
+    }
+
     /// 状态栏指标文本：显示**目标应用**的 CPU / 内存（仅在 dev 面板连上目标后），
     /// 绘制耗时取 `Window::frame_stats()` 的平均值（CPU 侧布局 + 场景构建）。
     /// 首页等无目标应用的面板不显示任何指标——不看控制台自己。
@@ -714,7 +1000,7 @@ impl Console {
             Screen::Scene(scene) => scene.drain(),
             Screen::Doctor(doc) => doc.drain(),
             Screen::NewProject(form) => form.drain(),
-            Screen::Config(_) | Screen::Home => false,
+            Screen::Config(_) | Screen::Home | Screen::Target(_) => false,
         };
         // 目标应用采样在后台线程进行，结果经 DevEvent::TargetStats 由 drain 消费；
         // 这里不再轮询控制台自身进程。
@@ -731,8 +1017,14 @@ impl Console {
         let key = event_key(event);
         let key: &str = key.as_ref();
         // F2 全局切换运行指标：所有面板都可用，文本输入视图也不拦截。
+        // 首页没有目标应用时指标区本就为空，这里给一行状态提示，让按键有可见反馈。
         if key == "f2" {
-            self.runtime.toggle();
+            let visible = self.runtime.toggle();
+            self.home_note = Some(if visible {
+                "运行指标已开启：连接目标应用后状态栏显示 CPU / 内存 / 绘制耗时".into()
+            } else {
+                "运行指标已关闭".into()
+            });
             cx.notify();
             return;
         }
@@ -750,6 +1042,8 @@ impl Console {
             self.doctor_key(key, window, cx);
         } else if matches!(self.screen, Screen::Config(_)) {
             self.config_key(key, window, cx);
+        } else if matches!(self.screen, Screen::Target(_)) {
+            self.target_key(key, cx);
         } else {
             self.new_key(event, cx);
         }
@@ -768,7 +1062,7 @@ impl Console {
         let log_delta = wheel_log_delta(delta.y);
         if matches!(self.screen, Screen::Home) {
             // 首页：滚轮上下移动选中项（与 j/k 一致，动作列表随选中项滚动）。
-            let len = actions_for(self.home_platform).len();
+            let len = self.home_actions().len();
             self.home_selected = if log_delta > 0 {
                 (self.home_selected + len - 1) % len
             } else {
@@ -804,12 +1098,12 @@ impl Console {
                 screen.scroll_by(-log_delta, rows);
                 cx.notify();
             }
-            Screen::NewProject(_) | Screen::Home => {}
+            Screen::NewProject(_) | Screen::Home | Screen::Target(_) => {}
         }
     }
 
     fn home_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        let len = actions_for(self.home_platform).len();
+        let len = self.home_actions().len();
         match key {
             "j" | "down" => {
                 self.home_selected = (self.home_selected + 1) % len;
@@ -840,7 +1134,7 @@ impl Console {
     }
 
     fn home_activate(&mut self, cx: &mut Context<Self>) {
-        let list = actions_for(self.home_platform);
+        let list = self.home_actions();
         let Some(action) = list.get(self.home_selected).copied() else {
             return;
         };
@@ -848,9 +1142,15 @@ impl Console {
             HomeAction::AndroidDev => self.try_start_dev(cx),
             HomeAction::AndroidBuild => self.try_start_build(cx),
             HomeAction::AndroidTools => self.try_start_android_tools(cx),
+            HomeAction::AndroidEnv => self.try_start_android_env(cx),
             HomeAction::DesktopDev => self.try_start_desktop(cx),
             HomeAction::DesktopBuild => self.try_start_desktop_build(cx),
+            HomeAction::WebBuild => self.try_start_web_build(cx),
+            HomeAction::WebPreview => self.try_start_web_preview(cx),
+            HomeAction::TuiBuild => self.try_start_tui_build(cx),
+            HomeAction::TuiExamples => self.try_start_tui_examples(cx),
             HomeAction::Scene => self.try_start_scene(cx),
+            HomeAction::SelectTarget => self.try_start_target(cx),
             HomeAction::Doctor => self.try_start_doctor(cx),
             HomeAction::Config => self.try_start_config(cx),
             HomeAction::NewProject => self.try_start_new(cx),
@@ -858,9 +1158,12 @@ impl Console {
         }
     }
 
-    /// 开发 / 构建会话公共入口检查：上一会话运行中 / 当前目录没有项目。
+    /// 开发 / 构建会话公共入口检查：上一会话运行中 / 当前目录没有项目 /
+    /// 多目标 workspace 还没选具体 crate。
     ///
-    /// 返回 `false` 表示已写入首页提示、不应进入面板。
+    /// 返回 `false` 表示已写入首页提示、不应进入面板。这里是最后一道保险：
+    /// 即使动作列表被绕过（自动化钩子、旧代码路径），也不会在 workspace 根跑
+    /// 必然失败的热更新 / 构建。
     fn can_start_dev(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(busy) = &self.last_busy
             && busy.load(Ordering::SeqCst)
@@ -869,9 +1172,17 @@ impl Console {
             cx.notify();
             return false;
         }
-        if !self.project.has_project {
+        if !self.project.has_project() {
             self.home_note = Some(
-                "当前目录没有 Cargo.toml：切到 rgpui 项目根目录，或用 `rgpui new <name>` 新建"
+                "启动目录未检测到 Cargo.toml / workspace：cd 到项目目录后重启，或选「新建项目」"
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        }
+        if !self.target_ready() {
+            self.home_note = Some(
+                "多目标 workspace：先选目标 crate，再热更新 / 构建（根目录是 virtual manifest）"
                     .into(),
             );
             cx.notify();
@@ -954,6 +1265,7 @@ impl Console {
         );
         let task = TaskScreen::start(title, recipe, busy.clone());
         self.last_busy = Some(busy);
+        self.task_profile = true;
         self.screen = Screen::Task(task);
         self.home_note = None;
         cx.notify();
@@ -977,6 +1289,114 @@ impl Console {
         let title = format!("构建桌面可执行文件 · {}", current_dir_name());
         let task = TaskScreen::start(title, recipe, busy.clone());
         self.last_busy = Some(busy);
+        self.task_profile = false;
+        self.screen = Screen::Task(task);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 进入「构建 WASM」任务面板：后台跑 `trunk build`（需项目根目录有 index.html）。
+    fn try_start_web_build(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        let recipe: TaskRecipe = Arc::new(|out| {
+            let mut cmd = std::process::Command::new("trunk");
+            cmd.args(["build", "--color", "always"]);
+            let status = crate::output::run_command(&mut cmd, out)?;
+            if !status.success() {
+                anyhow::bail!("trunk build 退出码：{status}");
+            }
+            Ok(())
+        });
+        let busy = Arc::new(AtomicBool::new(false));
+        let title = format!("构建 WASM（trunk） · {}", current_dir_name());
+        let task = TaskScreen::start(title, recipe, busy.clone());
+        self.last_busy = Some(busy);
+        self.task_profile = false;
+        self.screen = Screen::Task(task);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 进入「本地预览」任务面板：后台跑长驻的 `trunk serve`，返回首页时置取消标志停掉它。
+    fn try_start_web_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        if !Path::new("index.html").is_file() {
+            self.home_note =
+                Some("当前目录没有 index.html：先在 Web 平台新建项目或补上 trunk 入口".into());
+            cx.notify();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let recipe: TaskRecipe = Arc::new(move |out| {
+            let mut cmd = std::process::Command::new("trunk");
+            cmd.arg("serve");
+            match crate::output::run_command_cancellable(&mut cmd, out, &worker_cancel)? {
+                Some(status) if !status.success() => {
+                    anyhow::bail!("trunk serve 退出码：{status}");
+                }
+                Some(_) => {}
+                None => out.log("", LogLevel::Info, "预览已停止"),
+            }
+            Ok(())
+        });
+        let busy = Arc::new(AtomicBool::new(false));
+        let title = format!("本地预览（trunk serve） · {}", current_dir_name());
+        let task = TaskScreen::start(title, recipe, busy.clone());
+        self.last_busy = Some(busy);
+        self.preview_cancel = Some(cancel);
+        self.task_profile = false;
+        self.screen = Screen::Task(task);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 进入「构建 TUI」任务面板：后台跑 `cargo build`，产物隔离到 target/tui。
+    fn try_start_tui_build(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        let recipe: TaskRecipe = Arc::new(|out| {
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.args(["build", "--color", "never"]);
+            cmd.env("CARGO_TARGET_DIR", "target/tui");
+            let status = crate::output::run_command(&mut cmd, out)?;
+            if !status.success() {
+                anyhow::bail!("cargo build（TUI）退出码：{status}");
+            }
+            Ok(())
+        });
+        let busy = Arc::new(AtomicBool::new(false));
+        let title = format!("构建 TUI · {}", current_dir_name());
+        let task = TaskScreen::start(title, recipe, busy.clone());
+        self.last_busy = Some(busy);
+        self.task_profile = false;
+        self.screen = Screen::Task(task);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 列出 rgpui-tui 自带示例：后台跑 `rgpui term examples`，输出回显到日志区。
+    fn try_start_tui_examples(&mut self, cx: &mut Context<Self>) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rgpui"));
+        let recipe: TaskRecipe = Arc::new(move |out| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["term", "examples"]);
+            let status = crate::output::run_command(&mut cmd, out)?;
+            if !status.success() {
+                anyhow::bail!("rgpui term examples 退出码：{status}");
+            }
+            Ok(())
+        });
+        let busy = Arc::new(AtomicBool::new(false));
+        let title = "终端示例列表（rgpui-tui）".to_string();
+        let task = TaskScreen::start(title, recipe, busy.clone());
+        self.last_busy = Some(busy);
+        self.task_profile = false;
         self.screen = Screen::Task(task);
         self.home_note = None;
         cx.notify();
@@ -1013,6 +1433,14 @@ impl Console {
         cx.notify();
     }
 
+    /// 进入 Android 环境面板：只跑 Android 平台 doctor（SDK / NDK / 设备）。
+    /// 不依赖当前目录有没有工程，非项目目录也能查看与快捷配置。
+    fn try_start_android_env(&mut self, cx: &mut Context<Self>) {
+        self.screen = Screen::Doctor(DoctorScreen::start_android());
+        self.home_note = None;
+        cx.notify();
+    }
+
     /// 进入 doctor 检查面板：后台线程跑全平台检查，不依赖当前目录有没有项目。
     fn try_start_doctor(&mut self, cx: &mut Context<Self>) {
         self.screen = Screen::Doctor(DoctorScreen::start());
@@ -1020,9 +1448,109 @@ impl Console {
         cx.notify();
     }
 
-    /// 进入新建项目向导（先停在输入态）。
+    /// 进入目标选择屏：列出当前平台下 workspace 里可选的 crate。
+    fn try_start_target(&mut self, cx: &mut Context<Self>) {
+        if !self.has_targets() {
+            self.home_note = Some("当前目录不是多目标 workspace，无需选择目标".into());
+            cx.notify();
+            return;
+        }
+        // 切换工作目录是进程级的：后台会话（热更新 / 构建）在跑时切目录会让
+        // 内核的文件监听与 cargo 路径指向错的目标，必须先等它收尾。
+        if let Some(busy) = &self.last_busy
+            && busy.load(Ordering::SeqCst)
+        {
+            self.home_note = Some("后台会话仍在运行，完成后再切换目标".into());
+            cx.notify();
+            return;
+        }
+        let screen = TargetScreen::new(
+            self.workspace_root.clone(),
+            &self.targets,
+            self.home_platform,
+        );
+        self.screen = Screen::Target(screen);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 目标选择屏按键：↑↓/j k 选择，Enter 确认切换，q/Esc 返回首页。
+    fn target_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(screen) = (match &mut self.screen {
+            Screen::Target(screen) => Some(screen),
+            _ => None,
+        }) else {
+            return;
+        };
+        match key {
+            "j" | "down" => screen.select_next(),
+            "k" | "up" => screen.select_prev(),
+            "enter" | "l" | "space" => {
+                let dir = screen.chosen_dir().map(Path::to_path_buf);
+                let is_root = screen.selecting_root();
+                self.target_activate(dir, is_root, cx);
+                return;
+            }
+            "q" | "escape" => {
+                self.screen = Screen::Home;
+                self.home_note = None;
+                cx.notify();
+                return;
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// 确认目标：把工作目录切到选中 crate（或切回 workspace 根），
+    /// 更新项目信息与当前目标标记，然后回首页。
+    ///
+    /// 工作目录切换是进程级的，但所有内核都读当前目录的 Cargo.toml；切目录
+    /// 是让「选中的 crate」真正成为后续热更新 / 构建目标的唯一方式。后台会话
+    /// 运行时禁止切换（由 can_start_dev 的 busy 判断挡住入口）。
+    fn target_activate(&mut self, dir: Option<PathBuf>, is_root: bool, cx: &mut Context<Self>) {
+        let target_dir = if is_root {
+            self.workspace_root.clone()
+        } else {
+            match dir {
+                Some(dir) => dir,
+                None => {
+                    if let Screen::Target(screen) = &mut self.screen {
+                        screen.set_notice("无法解析目标目录");
+                        cx.notify();
+                    }
+                    return;
+                }
+            }
+        };
+        if let Err(error) = std::env::set_current_dir(&target_dir) {
+            if let Screen::Target(screen) = &mut self.screen {
+                screen.set_notice(format!("切换目录失败：{error}"));
+                cx.notify();
+            }
+            return;
+        }
+        // 目录已切：重新读项目信息（配置、状态徽标都随新目录刷新）。
+        self.project = load_project_info();
+        self.active_target = if is_root {
+            None
+        } else {
+            self.targets
+                .iter()
+                .find(|target| target.dir == target_dir)
+                .cloned()
+        };
+        let name = self.work_dir_name();
+        self.screen = Screen::Home;
+        self.home_note = Some(format!("当前目标：{name}（后续热更新 / 构建作用于此目录）"));
+        self.home_selected = 0;
+        cx.notify();
+    }
+
+    /// 进入新建项目向导（先停在输入态）：骨架按首页当前选中的平台生成。
     fn try_start_new(&mut self, cx: &mut Context<Self>) {
-        self.screen = Screen::NewProject(NewProjectScreen::new());
+        let kind = self.home_platform.project_kind();
+        self.screen = Screen::NewProject(NewProjectScreen::new(kind));
         self.home_note = None;
         cx.notify();
     }
@@ -1197,7 +1725,7 @@ impl Console {
         let rows = view_rows(window);
         match key {
             "r" => self.task_rerun(cx),
-            "t" => self.task_toggle_profile(cx),
+            "t" if self.task_profile => self.task_toggle_profile(cx),
             "q" | "escape" => self.task_leave(cx),
             "up" | "k" => self.log_scroll(1, cx),
             "down" | "j" => self.log_scroll(-1, cx),
@@ -1246,9 +1774,13 @@ impl Console {
         }
     }
 
-    /// 任务面板 `q` / Esc：返回首页；若任务仍在跑，保留 busy 标记直到后台线程结束。
+    /// 任务面板 `q` / Esc：返回首页；预览这类长驻任务置取消标志停掉子进程，
+    /// busy 标记保留到后台线程真正结束后才清。
     fn task_leave(&mut self, cx: &mut Context<Self>) {
         if matches!(self.screen, Screen::Task(_)) {
+            if let Some(cancel) = self.preview_cancel.take() {
+                cancel.store(true, Ordering::SeqCst);
+            }
             self.screen = Screen::Home;
             self.home_note = None;
             cx.notify();
@@ -1435,11 +1967,24 @@ impl Console {
         cx.notify();
     }
 
-    /// doctor 面板按键：滚动、`r` 重跑、`q` 返回。
+    /// doctor 面板按键：滚动、`r` 重跑、`c` Android 快捷配置、`q` 返回。
     fn doctor_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let rows = view_rows(window);
+        let is_android = matches!(&self.screen, Screen::Doctor(doc) if doc.is_android());
         match key {
-            "r" => self.try_start_doctor(cx),
+            "r" => {
+                if is_android {
+                    self.try_start_android_env(cx);
+                } else {
+                    self.try_start_doctor(cx);
+                }
+            }
+            "c" if is_android => {
+                if let Screen::Doctor(doc) = &mut self.screen {
+                    doc.quick_config_android();
+                }
+                cx.notify();
+            }
             "q" | "escape" => self.doctor_leave(cx),
             "up" | "k" => self.doctor_scroll(-1, rows, cx),
             "down" | "j" => self.doctor_scroll(1, rows, cx),
@@ -1554,7 +2099,7 @@ impl Console {
         let metrics = self.metrics_text(window);
         let selected = self.home_selected;
         let platform = self.home_platform;
-        let actions = actions_for(platform);
+        let actions = self.home_actions();
         let capacity = home_action_capacity(window, actions.len());
         let len = actions.len();
         let max_top = len.saturating_sub(capacity);
@@ -1694,7 +2239,16 @@ impl Console {
             .as_ref()
             .filter(|busy| busy.load(Ordering::SeqCst))
             .map(|_| "后台会话仍在运行…");
-        let footer_msg = note.or_else(|| busy_hint.map(str::to_string));
+        // 未选具体 crate 时常驻引导：workspace 根是 virtual manifest，必须先选目标。
+        let target_hint = if !self.target_ready() {
+            Some(
+                "多目标 workspace：先选目标 crate 再热更新 / 构建（根目录不可直接构建）"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let footer_msg = note.or(busy_hint.map(str::to_string)).or(target_hint);
 
         div()
             .size_full()
@@ -1748,15 +2302,15 @@ impl Console {
                                             .child(SharedString::from("当前项目")),
                                     )
                                     .child(widgets::status(
-                                        if self.project.has_project {
-                                            green_fg()
-                                        } else {
-                                            amber_fg()
+                                        match self.project.context {
+                                            ProjectContext::Root
+                                            | ProjectContext::WorkspaceMember => green_fg(),
+                                            ProjectContext::NoProject => amber_fg(),
                                         },
-                                        if self.project.has_project {
-                                            "Cargo 项目"
-                                        } else {
-                                            "非项目目录"
+                                        match self.project.context {
+                                            ProjectContext::Root => "Cargo 项目",
+                                            ProjectContext::WorkspaceMember => "Workspace 子目录",
+                                            ProjectContext::NoProject => "非项目目录",
                                         },
                                     )),
                             )
@@ -1772,7 +2326,7 @@ impl Console {
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(SharedString::from(self.project.dir_name.clone())),
+                                    .child(SharedString::from(self.project.dir_path.clone())),
                             )
                             .child(
                                 div()
@@ -1884,12 +2438,184 @@ impl Console {
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(SharedString::from(
-                                        "Tab / ←→ 切平台 · ↑↓ 选择 · Enter 执行 · F2 指标 · q 退出",
-                                    )),
+                                    .child(SharedString::from(format!(
+                                        "Tab / ←→ 切平台 · ↑↓ 选择 · Enter 执行 · F2 指标:{} · q 退出",
+                                        if self.runtime.is_visible() {
+                                            "开"
+                                        } else {
+                                            "关"
+                                        }
+                                    ))),
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// 目标选择屏视图：workspace 根目录 + 当前平台下可用的 crate 列表。
+    fn render_target(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.metrics_text(window);
+        let platform = self.home_platform;
+        let (len, selected, notice, root, entries) = {
+            let Screen::Target(screen) = &mut self.screen else {
+                return div().size_full().into_any_element();
+            };
+            (
+                screen.len(),
+                screen.selected(),
+                screen.notice().map(str::to_string),
+                screen.root().to_string_lossy().to_string(),
+                (0..screen.len())
+                    .filter_map(|index| {
+                        screen
+                            .entry_text(index)
+                            .map(|(a, b)| (index, a.to_string(), b))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let rows_per_page = view_rows(window);
+        let max_top = len.saturating_sub(rows_per_page);
+        let top = if selected >= max_top {
+            max_top
+        } else {
+            selected
+        };
+        let end = (top + rows_per_page).min(len);
+        let row_els: Vec<AnyElement> = entries
+            .into_iter()
+            .skip(top)
+            .take(end - top)
+            .map(|(index, label, detail)| {
+                let active = index == selected;
+                div()
+                    .w_full()
+                    .h(px(40.0))
+                    .bg(if active { selected_bg() } else { panel_bg() })
+                    .rounded(px(4.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Screen::Target(screen) = &mut this.screen {
+                                screen.select(index);
+                            }
+                            this.target_key("enter", cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .text_base()
+                            .text_color(if active { bright_fg() } else { accent_fg() })
+                            .child(SharedString::from(if active { "▸" } else { "•" })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(if active {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active { bright_fg() } else { text_fg() })
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(SharedString::from(label)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if active { bright_fg() } else { muted_fg() })
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(SharedString::from(detail)),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let has_notice = notice.is_some();
+        let footer_hint = notice.unwrap_or_else(|| {
+            "↑↓ / j k 选择 · Enter 进入目标 · q 返回 · 切换后热更新 / 构建作用于该 crate"
+                .to_string()
+        });
+        let status = if len > 1 {
+            (green_fg(), format!("{} 个可选目标", len - 1))
+        } else {
+            (amber_fg(), "当前平台无可用 crate".to_string())
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(widgets::header(
+                format!("选择目标 · {}", platform.label()),
+                div()
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(widgets::status(status.0, status.1)),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(muted_fg())
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(SharedString::from(format!("工作区：{root}"))),
+                    )
+                    .children(row_els),
+            )
+            .child(widgets::footer(
+                footer_hint,
+                if has_notice { amber_fg() } else { muted_fg() },
+                metrics,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(widgets::button(
+                        "q",
+                        "返回",
+                        ButtonKind::Warn,
+                        cx.listener(|this, _, _, cx| {
+                            this.screen = Screen::Home;
+                            this.home_note = None;
+                            cx.notify();
+                        }),
+                    )),
+            ))
             .into_any_element()
     }
 
@@ -2029,6 +2755,13 @@ impl Console {
         } else {
             "切到 Release"
         };
+        // 只有 APK 构建任务支持切档位；Web/TUI 任务底栏不显示 t 按钮。
+        let hints = if self.task_profile {
+            "r 重新构建 · t 切档位 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮"
+        } else {
+            "r 重新运行 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮"
+        };
+        let profile = self.task_profile;
 
         div()
             .size_full()
@@ -2060,7 +2793,7 @@ impl Console {
                     .children(log_rows),
             )
             .child(widgets::footer(
-                "r 重新构建 · t 切档位 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮",
+                hints,
                 muted_fg(),
                 metrics,
                 div()
@@ -2073,12 +2806,14 @@ impl Console {
                         ButtonKind::Primary,
                         cx.listener(|this, _, _, cx| this.task_rerun(cx)),
                     ))
-                    .child(widgets::button(
-                        "t",
-                        toggle_label,
-                        ButtonKind::Secondary,
-                        cx.listener(|this, _, _, cx| this.task_toggle_profile(cx)),
-                    ))
+                    .when(profile, |el| {
+                        el.child(widgets::button(
+                            "t",
+                            toggle_label,
+                            ButtonKind::Secondary,
+                            cx.listener(|this, _, _, cx| this.task_toggle_profile(cx)),
+                        ))
+                    })
                     .child(widgets::button(
                         "q",
                         "返回",
@@ -2554,7 +3289,7 @@ impl Console {
     fn render_doctor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let metrics = self.metrics_text(window);
         let rows_per_page = view_rows(window);
-        let (slice, summary, running, aborted, total, top) = {
+        let (slice, summary, running, aborted, total, top, title, notice, is_android) = {
             let Screen::Doctor(doc) = &mut self.screen else {
                 return div().size_full().into_any_element();
             };
@@ -2577,6 +3312,9 @@ impl Console {
                 doc.aborted(),
                 total,
                 top,
+                doc.title(),
+                doc.notice().map(str::to_string),
+                doc.is_android(),
             )
         };
         let (total_checks, failed) = summary;
@@ -2597,7 +3335,7 @@ impl Console {
             .flex()
             .flex_col()
             .child(widgets::header(
-                "环境检查 · doctor",
+                title,
                 div()
                     .flex()
                     .items_center()
@@ -2618,13 +3356,29 @@ impl Console {
                     .py(px(4.0))
                     .flex()
                     .flex_col()
+                    .when(notice.is_some(), |el| {
+                        el.child(
+                            div()
+                                .h(px(20.0))
+                                .text_xs()
+                                .text_color(amber_fg())
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(SharedString::from(notice.unwrap_or_default())),
+                        )
+                    })
                     .when(row_els.is_empty(), |el| {
                         el.child(widgets::empty_state("等待检查结果……"))
                     })
                     .children(row_els),
             )
             .child(widgets::footer(
-                "r 重新检查 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾",
+                if is_android {
+                    "r 重检 · c 快捷配置 SDK · q 返回 · ↑↓ / j k 滚动 · g/G 首尾"
+                } else {
+                    "r 重新检查 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾"
+                },
                 muted_fg(),
                 metrics,
                 div()
@@ -2635,8 +3389,27 @@ impl Console {
                         "r",
                         "重新检查",
                         ButtonKind::Primary,
-                        cx.listener(|this, _, _, cx| this.try_start_doctor(cx)),
+                        cx.listener(move |this, _, _, cx| {
+                            if is_android {
+                                this.try_start_android_env(cx);
+                            } else {
+                                this.try_start_doctor(cx);
+                            }
+                        }),
                     ))
+                    .when(is_android, |el| {
+                        el.child(widgets::button(
+                            "c",
+                            "快捷配置SDK",
+                            ButtonKind::Primary,
+                            cx.listener(|this, _, _, cx| {
+                                if let Screen::Doctor(doc) = &mut this.screen {
+                                    doc.quick_config_android();
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .child(widgets::button(
                         "q",
                         "返回",
@@ -2651,7 +3424,7 @@ impl Console {
     fn render_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let metrics = self.metrics_text(window);
         let rows = view_rows(window);
-        let (editing, running, succeeded, input, notice, created, log_lines) = {
+        let (editing, running, succeeded, input, notice, created, log_lines, kind) = {
             let Screen::NewProject(screen) = &self.screen else {
                 return div().size_full().into_any_element();
             };
@@ -2673,6 +3446,7 @@ impl Console {
                 screen.notice().map(str::to_string),
                 screen.created().map(str::to_string),
                 lines,
+                screen.kind(),
             )
         };
         let log_els: Vec<AnyElement> = log_lines
@@ -2696,7 +3470,7 @@ impl Console {
         let hint = if editing {
             "输入字母/数字/-/_（大写自动转小写） · Backspace 删除 · Enter 创建 · Esc 取消"
         } else if running {
-            "正在生成项目骨架（Cargo.toml / src / android/）……"
+            "正在按所选平台生成项目骨架（Cargo.toml / src，Android 另含 android/）……"
         } else {
             "Enter / q / Esc 返回首页"
         };
@@ -2724,7 +3498,7 @@ impl Console {
             .flex()
             .flex_col()
             .child(widgets::header(
-                "新建项目 · rgpui new",
+                format!("新建项目 · {} 平台", HomePlatform::from_kind(kind).label()),
                 widgets::status(status_color, status_text),
             ))
             .child(
@@ -2809,8 +3583,14 @@ impl Console {
                                 .py(px(6.0))
                                 .child(div().text_xs().text_color(green_fg()).child(
                                     SharedString::from(format!(
-                                        "下一步：cd {} 后运行 rgpui（控制台）或 rgpui android dev",
-                                        created.clone().unwrap_or_default()
+                                        "下一步：cd {} 后运行 {}",
+                                        created.clone().unwrap_or_default(),
+                                        match kind {
+                                            crate::new::ProjectKind::Android => "rgpui android dev",
+                                            crate::new::ProjectKind::Desktop => "cargo run",
+                                            crate::new::ProjectKind::Web => "trunk serve",
+                                            crate::new::ProjectKind::Tui => "rgpui term run",
+                                        }
                                     )),
                                 )),
                         )
@@ -2837,6 +3617,8 @@ impl Render for Console {
             self.render_doctor(window, cx)
         } else if matches!(self.screen, Screen::Config(_)) {
             self.render_config(window, cx)
+        } else if matches!(self.screen, Screen::Target(_)) {
+            self.render_target(window, cx)
         } else {
             self.render_new_project(window, cx)
         };
@@ -2987,7 +3769,10 @@ fn doctor_row((kind, text): (RowKind, String)) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::super::logbuf::{LineKind, LogBuffer};
-    use super::{DevScreen, WHEEL_STEP, home_actions_fitting, mpsc, wheel_log_delta};
+    use super::{
+        DevScreen, HomeAction, HomePlatform, ProjectContext, WHEEL_STEP, actions_for,
+        detect_project, home_actions_fitting, mpsc, wheel_log_delta,
+    };
     use crate::output::{DevEvent, LogLevel, Stage};
 
     /// 起一个不带真实内核的会话句柄（通道对端保留在结构体里）。
@@ -3168,6 +3953,41 @@ mod tests {
         assert_eq!(super::event_key(&event("space")).as_ref(), "space");
     }
 
+    /// 四个平台各有专属动作，且都带通用动作（场景 / doctor / 配置 / 新建 / 退出）；
+    /// 新建项目按平台映射成对应的工程骨架。
+    #[test]
+    fn platforms_have_distinct_actions_and_project_kinds() {
+        let android = actions_for(HomePlatform::Android, true, false, true, false);
+        let desktop = actions_for(HomePlatform::Desktop, true, false, true, false);
+        let web = actions_for(HomePlatform::Web, true, false, true, false);
+        let tui = actions_for(HomePlatform::Tui, true, false, true, false);
+        assert!(android.contains(&HomeAction::AndroidDev));
+        assert!(
+            android.contains(&HomeAction::AndroidEnv),
+            "Android 平台应有环境/设备配置入口"
+        );
+        assert!(desktop.contains(&HomeAction::DesktopDev));
+        assert!(web.contains(&HomeAction::WebBuild) && web.contains(&HomeAction::WebPreview));
+        assert!(tui.contains(&HomeAction::TuiBuild) && tui.contains(&HomeAction::TuiExamples));
+        for list in [&android, &desktop, &web, &tui] {
+            assert!(list.contains(&HomeAction::NewProject));
+            assert!(list.contains(&HomeAction::Quit));
+        }
+        assert_eq!(HomePlatform::ALL.len(), 4);
+        // 平台循环：next 一圈回到原点，prev 是 next 的逆。
+        for p in HomePlatform::ALL {
+            assert_eq!(p.next().prev(), p);
+        }
+        assert_eq!(
+            crate::new::ProjectKind::Web,
+            HomePlatform::Web.project_kind()
+        );
+        assert_eq!(
+            crate::new::ProjectKind::Tui,
+            HomePlatform::Tui.project_kind()
+        );
+    }
+
     /// 场景参数过长时输入态只保留末尾（带省略号与光标），非输入态原样返回。
     #[test]
     fn args_display_keeps_tail_and_cursor_while_editing() {
@@ -3179,5 +3999,127 @@ mod tests {
         assert!(shown.ends_with("▏"), "输入态应带光标：{shown}");
         assert_eq!(shown.chars().count(), 49, "省略号 + 47 字符 + 光标");
         assert!(shown.contains("xxxx"), "应保留参数末尾");
+    }
+
+    /// 非项目目录下只保留不依赖工程的动作，四个平台都不会摆出无效入口。
+    #[test]
+    fn actions_without_project_are_filtered() {
+        for platform in HomePlatform::ALL {
+            let list = actions_for(platform, false, false, true, false);
+            assert!(
+                list.iter().all(|action| !action.needs_project()),
+                "{platform:?} 非项目列表不应含依赖工程的动作：{list:?}"
+            );
+            // 通用动作里 doctor / 配置 / 新建 / 退出与工程无关，仍要保留。
+            assert!(list.contains(&HomeAction::Doctor));
+            assert!(list.contains(&HomeAction::Config));
+            assert!(list.contains(&HomeAction::NewProject));
+            assert!(list.contains(&HomeAction::Quit));
+        }
+        // 依赖工程的动作分类：dev / build / tools / scene 都在内，tui 示例不在。
+        assert!(HomeAction::AndroidDev.needs_project());
+        assert!(HomeAction::AndroidBuild.needs_project());
+        assert!(HomeAction::DesktopDev.needs_project());
+        assert!(HomeAction::WebBuild.needs_project());
+        assert!(HomeAction::TuiBuild.needs_project());
+        assert!(HomeAction::Scene.needs_project());
+        assert!(!HomeAction::TuiExamples.needs_project());
+        assert!(!HomeAction::Doctor.needs_project());
+    }
+
+    /// 多目标 workspace 未选具体 crate：过滤掉所有依赖具体目标的动作，
+    /// 把「选择目标 crate」置顶作为引导；通用动作（不依赖工程）仍保留。
+    #[test]
+    fn actions_require_target_before_dev_build() {
+        for platform in HomePlatform::ALL {
+            let list = actions_for(platform, true, true, false, false);
+            assert_eq!(
+                list.first(),
+                Some(&HomeAction::SelectTarget),
+                "{platform:?} 未选目标时选择目标应置顶"
+            );
+            assert!(
+                list.iter().all(|action| !action.needs_target()),
+                "{platform:?} 未选目标时不应含依赖具体 crate 的动作：{list:?}"
+            );
+            assert!(list.contains(&HomeAction::Doctor));
+            assert!(list.contains(&HomeAction::NewProject));
+            // 选中目标后 dev/build 恢复，选择目标退居其后。
+            let ready = actions_for(platform, true, true, true, true);
+            assert!(
+                ready.iter().any(|action| action.needs_target())
+                    || platform == HomePlatform::Tui && ready.contains(&HomeAction::TuiExamples),
+                "{platform:?} 选目标后应恢复平台动作：{ready:?}"
+            );
+            assert!(
+                !ready.contains(&HomeAction::NewProject),
+                "进入目标上下文应隐藏新建项目"
+            );
+            assert!(ready.contains(&HomeAction::SelectTarget));
+        }
+        // needs_target 分类：dev / build / tools 在内，示例 / 通用动作不在。
+        for action in [
+            HomeAction::AndroidDev,
+            HomeAction::AndroidBuild,
+            HomeAction::AndroidTools,
+            HomeAction::DesktopDev,
+            HomeAction::DesktopBuild,
+            HomeAction::WebBuild,
+            HomeAction::WebPreview,
+            HomeAction::TuiBuild,
+        ] {
+            assert!(action.needs_target(), "{action:?} 应依赖具体目标");
+        }
+        for action in [
+            HomeAction::Scene,
+            HomeAction::TuiExamples,
+            HomeAction::SelectTarget,
+            HomeAction::AndroidEnv,
+            HomeAction::Doctor,
+            HomeAction::Config,
+            HomeAction::NewProject,
+            HomeAction::Quit,
+        ] {
+            assert!(!action.needs_target(), "{action:?} 不应依赖具体目标");
+        }
+    }
+
+    /// 项目检测：当前目录有 Cargo.toml → Root；祖先有 workspace → WorkspaceMember；
+    /// 都没有 → NoProject。全部在临时目录里做，不碰真实工程。
+    #[test]
+    fn detect_project_classifies_three_contexts() {
+        let base =
+            std::env::temp_dir().join(format!("rgpui-detect-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("crates").join("member");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // 空目录：既无 Cargo.toml 也无 workspace。
+        let (ctx, _) = detect_project(&sub);
+        assert_eq!(ctx, ProjectContext::NoProject);
+
+        // 祖先 Cargo.toml 声明 workspace → 子目录算工程内。
+        std::fs::write(
+            base.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        let (ctx, root) = detect_project(&sub);
+        assert_eq!(ctx, ProjectContext::WorkspaceMember);
+        assert!(root.is_some());
+
+        // 当前目录自己有 Cargo.toml → 项目根，即便祖先也是 workspace。
+        std::fs::write(sub.join("Cargo.toml"), "[package]\nname = \"member\"\n").unwrap();
+        let (ctx, _) = detect_project(&sub);
+        assert_eq!(ctx, ProjectContext::Root);
+
+        // 祖先有 Cargo.toml 但不是 workspace → 非项目（cargo 在那里跑不起来）。
+        let plain = base.join("plain");
+        std::fs::create_dir_all(plain.join("child")).unwrap();
+        std::fs::write(plain.join("Cargo.toml"), "[package]\nname = \"plain\"\n").unwrap();
+        let (ctx, _) = detect_project(&plain.join("child"));
+        assert_eq!(ctx, ProjectContext::NoProject);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

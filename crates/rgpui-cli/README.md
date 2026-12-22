@@ -28,7 +28,7 @@ cargo install --path crates/rgpui-cli
 
 | 命令 | 作用 |
 |------|------|
-| `rgpui`（无参数，TTY） / `rgpui tui` | 进入 TUI 交互控制台：首页 + Android / 桌面热更新面板（`r` 立即热更新 / `R` 重启 / `q` 返回）+ 构建 Android APK 任务面板（后台 `android build`，`r` 重跑 / `t` 切换 Debug·Release）+ Android 工程维护面板（`sync` / `init` / `install` / `keystore` 动作菜单，↑↓ 选择 / Enter 运行 / `r` 重跑）+ 场景自检面板（编辑 `rgpui scene` 参数后 Enter 后台运行、`e` 改参数 / `r` 重跑 / `q` 返回，输出逐行回显）+ doctor 环境检查面板（后台检查、可滚动结果、`r` 重新检查）+ 配置屏（生效配置查看、`i` 生成默认 rgpui.toml）+ 新建项目向导（输入名称后台创建、回显日志），首页先选平台（Android / 桌面）再开发、桌面平台含 `cargo build` 任务，热更新面板连上目标应用后底栏显示**目标应用**的 CPU/内存（`F2` 切换、`RGPUI_TUI_PERF=0` 默认隐藏），支持鼠标点击/滚轮 |
+| `rgpui`（无参数，TTY） / `rgpui tui` | 进入 TUI 交互控制台：首页 + Android / 桌面热更新面板（`r` 立即热更新 / `R` 重启 / `q` 返回）+ 构建 Android APK 任务面板（后台 `android build`，`r` 重跑 / `t` 切换 Debug·Release）+ Android 工程维护面板（`sync` / `init` / `install` / `keystore` 动作菜单，↑↓ 选择 / Enter 运行 / `r` 重跑）+ 场景自检面板（编辑 `rgpui scene` 参数后 Enter 后台运行、`e` 改参数 / `r` 重跑 / `q` 返回，输出逐行回显）+ doctor 环境检查面板（后台检查、可滚动结果、`r` 重新检查）+ 配置屏（生效配置查看、`i` 生成默认 rgpui.toml）+ 新建项目向导（输入名称后台创建、回显日志），首页先选平台（Android / 桌面 / Web / TUI）再开发、桌面平台含 `cargo build` 任务、Web 平台含 trunk 构建/预览、TUI 平台含 cargo build 与示例列表、新建项目按所选平台裁剪骨架（Android 含 android/，桌面/TUI 只 Rust 工程，Web 含 trunk 入口），热更新面板连上目标应用后底栏显示**目标应用**的 CPU/内存（`F2` 切换、`RGPUI_TUI_PERF=0` 默认隐藏），支持鼠标点击/滚轮；多目标 workspace 未选具体 crate 时隐藏热更新/构建并引导先选目标、进入目标后隐藏「新建项目」、workspace 根新建项目自动登记 members；Android 平台含「Android 环境 / 设备」面板（SDK/NDK/设备检查、`c` 快捷配置 `ANDROID_HOME`）；`Ctrl+C`/SIGTERM 走正常退出码 0 |
 | `rgpui doctor [PLATFORM]` | 检查全部或指定平台环境 |
 | `rgpui new <name>` | 生成新的 rgpui 项目骨架（Cargo.toml + src + android/ + rgpui.toml） |
 | `rgpui config show` / `config init` | 显示合并后的生效配置 / 在当前目录生成 `rgpui.toml` |

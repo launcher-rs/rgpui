@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
-use crate::new::is_valid_crate_name;
+use crate::new::{ProjectKind, is_valid_crate_name};
 use crate::output::{LogLevel, Output, strip_ansi};
 
 /// 日志最多保留的行数（new 正常只有十几行，留足余量应对校验错误）。
@@ -51,11 +51,13 @@ pub struct NewProjectScreen {
     lines: VecDeque<NewLine>,
     /// 成功后创建出的项目名。
     created: Option<String>,
+    /// 当前首页选中的目标平台：决定生成哪些工程骨架。
+    kind: ProjectKind,
 }
 
 impl NewProjectScreen {
-    /// 进入输入态（尚未起后台线程）。
-    pub fn new() -> Self {
+    /// 进入输入态（尚未起后台线程）；`kind` 来自首页当前选中的目标平台。
+    pub fn new(kind: ProjectKind) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             rx,
@@ -65,7 +67,13 @@ impl NewProjectScreen {
             phase: Phase::Editing,
             lines: VecDeque::new(),
             created: None,
+            kind,
         }
+    }
+
+    /// 当前要生成的工程平台（渲染与后台创建共用）。
+    pub fn kind(&self) -> ProjectKind {
+        self.kind
     }
 
     /// 当前输入框内容。
@@ -150,6 +158,7 @@ impl NewProjectScreen {
         self.rx = rx;
         let worker_tx = tx.clone();
         let owned = name.to_string();
+        let kind = self.kind;
         let spawned = thread::Builder::new()
             .name("rgpui-new".into())
             .spawn(move || {
@@ -159,7 +168,7 @@ impl NewProjectScreen {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let (cfg, _) = crate::config::load(Path::new("."))
                         .map_err(|error| format!("{error:#}"))?;
-                    crate::new::run(&owned, &cfg, &out).map_err(|error| format!("{error:#}"))
+                    crate::new::run(&owned, &cfg, &out, kind).map_err(|error| format!("{error:#}"))
                 }))
                 .unwrap_or_else(|_| Err("创建过程异常退出".into()));
                 let _ = tx.send(NewEvent::Finished(result));
@@ -245,13 +254,14 @@ impl Output for NewOutput {
 #[cfg(test)]
 mod tests {
     use super::{NewEvent, NewProjectScreen, Phase};
+    use crate::new::ProjectKind;
     use crate::output::LogLevel;
     use std::sync::mpsc;
 
     /// 输入字符自动转小写并允许退格；非输入态忽略字符。
     #[test]
     fn input_edits_and_backspace() {
-        let mut screen = NewProjectScreen::new();
+        let mut screen = NewProjectScreen::new(ProjectKind::Android);
         for ch in "Demo_1".chars() {
             screen.push_char(ch.to_ascii_lowercase());
         }
@@ -266,7 +276,7 @@ mod tests {
     /// 不合法名字与已存在目录在启动线程前就被拦下，留在输入态并保留提示。
     #[test]
     fn invalid_name_is_rejected_before_spawning() {
-        let mut screen = NewProjectScreen::new();
+        let mut screen = NewProjectScreen::new(ProjectKind::Android);
         assert!(screen.start("Bad Name").is_err());
         assert!(screen.is_editing());
         // 当前进程的 Cargo.toml 一定存在，用 "." 之外的已存在目录名验证重复检查。
@@ -287,7 +297,7 @@ mod tests {
     #[test]
     fn events_fill_logs_and_finish_successfully() {
         let (tx, rx) = mpsc::channel();
-        let mut screen = NewProjectScreen::new();
+        let mut screen = NewProjectScreen::new(ProjectKind::Android);
         screen.rx = rx;
         screen.idle_tx = None;
         screen.input = "demo".into();
@@ -315,7 +325,7 @@ mod tests {
     #[test]
     fn failures_and_disconnects_end_in_failed_state() {
         let (tx, rx) = mpsc::channel();
-        let mut screen = NewProjectScreen::new();
+        let mut screen = NewProjectScreen::new(ProjectKind::Android);
         screen.rx = rx;
         screen.idle_tx = None;
         screen.phase = Phase::Running;
@@ -331,7 +341,7 @@ mod tests {
         );
 
         let (tx2, rx2) = mpsc::channel::<NewEvent>();
-        let mut screen2 = NewProjectScreen::new();
+        let mut screen2 = NewProjectScreen::new(ProjectKind::Android);
         screen2.rx = rx2;
         screen2.idle_tx = None;
         screen2.phase = Phase::Running;

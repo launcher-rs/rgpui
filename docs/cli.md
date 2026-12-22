@@ -57,7 +57,7 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 ├── tui                              显式进入同一个交互控制台（需要交互终端）
 ├── doctor [PLATFORM]                检查全部或指定平台环境
 ├── doctor plugin [路径] [--strict]   校验组件平台声明（schema=1 门禁，见 §3.1）
-├── new <name>                       生成新项目骨架（Cargo.toml + src + android/ + rgpui.toml）
+├── new <name> [--platform P]        生成新项目骨架（按平台裁剪：android 含 android/，其它只 Rust 工程）
 ├── config show | init               查看生效配置 / 生成默认 rgpui.toml
 ├── dev <子命令>                     桌面热更新与底层诊断（见 §5）
 ├── scene [选项] [--] [参数...]       无头场景自检入口（转发给应用的 scene bin）
@@ -92,20 +92,44 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 直接运行不带参数的 `rgpui`（或 `rgpui tui`）进入全屏控制台。控制台是跑在 `rgpui-tui` 上的普通 rgpui 应用，
 只做两件事：把内核事件画出来，把按键/鼠标点击转成指令；业务逻辑都在后台线程的内核里。
 
-- **首页：先选平台，再开发**。顶部「目标平台」一行两个标签：`Android`（设备 / 模拟器）与 `桌面`（当前开发机 OS）。
-  `←` / `→` 或鼠标点击切换平台（切换后选中项归零），`↑↓` / `j k` / 滚轮在动作间选择，`Enter` 执行，`q` / `Esc` 退出。
-  - Android 平台动作：热更新开发 / 构建 APK / Android 工程维护；
+- **首页：先选平台，再开发**。顶部「目标平台」一行四个标签：`Android`（设备 / 模拟器）、`桌面`（当前开发机 OS）、
+  `Web`（浏览器 / WASM）、`TUI`（终端渲染后端）。`←` / `→` 或鼠标点击切换平台（切换后选中项归零），
+  `↑↓` / `j k` / 滚轮在动作间选择，`Enter` 执行，`q` / `Esc` 退出。
+  - Android 平台动作：热更新开发 / 构建 APK / Android 工程维护 / Android 环境 / 设备（查看 SDK / NDK / 设备，快捷配置 `ANDROID_HOME`）；
   - 桌面平台动作：热更新开发（dev serve）/ 构建可执行文件（cargo build）。桌面热更新跑的是**当前 OS**，
     补丁链路 Windows 走 MSVC thin dll、Linux 走 ELF .so，其它平台给出提示（不假装有支持）；
-  - 两个平台共有的通用动作：场景自检（scene）/ 环境检查（doctor）/ 配置 / 新建项目 / 退出控制台。
-  终端太矮时动作列表随选中项滚动并提示上下剩余项数；非 rgpui 项目目录下进入开发 / 构建面板会提示先切到项目根目录。
+  - Web 平台动作：构建 WASM（trunk build）/ 本地预览（trunk serve，返回首页时自动停掉）；
+  - TUI 平台动作：构建 TUI（cargo build，产物隔离到 target/tui）/ 列出 rgpui-tui 自带示例；
+  - 四个平台共有的通用动作：场景自检（scene）/ 环境检查（doctor）/ 配置 / 新建项目 / 退出控制台。
+  - **新建项目按平台裁剪骨架**：Android 生成完整 `android/` 工程（Gradle / Manifest / Java 胶水 / trunk 入口），
+    桌面 / TUI 只生成 Rust 工程（`Cargo.toml` / `src` / `rgpui.toml`），Web 额外生成 `index.html` + `trunk.toml`。
+    命令行对应 `rgpui new <name> --platform <android|desktop|web|tui>`（默认 android）；TUI 向导按当前选中平台生成。
+    在 workspace 根目录新建时，新项目**自动登记到根 `Cargo.toml` 的 `members`**，且清单不声明独立 `[workspace]`
+    （避免嵌套 workspace 报错），生成后立即可被 `cargo metadata` 发现；在普通目录新建仍是独立工程。
+    首页在「已进入具体目标 crate」时隐藏「新建项目」入口——该入口只在 workspace 根 / 非项目目录这类尚未进入某个目标的场景出现。
+- **启动即检测工程上下文**：首页「当前项目」卡显示三类状态——`Cargo 项目`（当前目录有 `Cargo.toml`）、
+  `Workspace 子目录`（祖先目录有声明 `[workspace]` 的 `Cargo.toml`）、`非项目目录`，
+  卡上同时显示**当前目录的完整路径**。
+  非项目目录下热更新 / 构建 / 工程维护 / 场景自检这些依赖工程的动作**不显示**，只保留环境检查 / 配置 / 新建项目 / 退出，
+  并给出「未找到 Cargo.toml / workspace，先新建项目或 cd 到项目根目录」的引导——不会摆出点了必然失败的入口。
+  切到 workspace 子目录再启动即可正常使用全部动作。终端太矮时动作列表随选中项滚动并提示上下剩余项数。
   首页垂直节奏按文本模式默认字符格（10×20px）的整数倍排版，选中态用整行背景高亮 + 加粗标题表示，
   不画像素边框——文本模式一格只能放一个字符，像素边框线会随元素所在字符行相位时有时无。
   标题栏与底栏各占 1 个字符行、都不描边；版本号是右上角普通小字，项目概览卡无边框、三行文本各占一个字符行。
+- **workspace 多目标**：启动时用 `cargo metadata --offline --no-deps` 枚举 workspace 里的成员。
+  当发现 2 个以上可运行 / 可构建目标（有 bin 或 cdylib 的 crate）时，首页通用动作区会多出「选择目标 crate」。
+  进入该面板列出工作区根目录 + 当前平台下可用的 crate（Android 只列有 `android/` 工程 + cdylib 的成员，
+  桌面 / TUI 列有 bin 的成员，Web 列有 `index.html` / `trunk.toml` 的成员），每项标注包名与平台能力。
+  `↑↓` / `j k` 选择、`Enter` 确认后，控制台把**工作目录切到该 crate**，首页提示「当前目标：xxx」；
+  此后热更新 / 构建 / 工程维护等动作全部作用于这个 crate（内核读当前目录的 `Cargo.toml`）。
+  **未选定具体 crate 时**（还在 workspace 根，virtual manifest 不能构建），首页不显示热更新 / 构建 / 工程维护这些依赖具体目标的动作，
+  并把「选择目标 crate」置顶作引导，底栏常驻提示「先选目标 crate 再热更新 / 构建」；即使自动化路径绕过界面，
+  内核入口也会拦下并给出同样提示。选「工作区根目录」可切回启动目录。单 crate 项目与非 workspace 目录不显示该动作，行为与以前一致。
 - **目标应用指标**：进入热更新面板、应用连上后，底栏左侧显示**被开发应用**的
   `目标 CPU x.x% · 内存 xxMB · 绘制 x.xms`（内存超 1024MB 换算 GB；首次采样 CPU 显示 `—`）。
   这是**目标应用**的 CPU / 内存，不是控制台自己——首页等没有目标应用的面板不显示任何指标。
-  `F2` 全局切换，`RGPUI_TUI_PERF=0|off|false|no` 让默认隐藏。
+  `F2` 全局切换，`RGPUI_TUI_PERF=0|off|false|no` 让默认隐藏。首页底栏的 `F2 指标:开/关` 实时显示开关状态，
+  按 `F2` 还会给出一行「运行指标已开启 / 已关闭」的提示——即使没有目标应用，按键也有可见反馈。
   - 桌面目标：内核把连接上的 PID 经 `DevEvent::TargetProcess` 发给 TUI，采样线程用框架
     `ProcessStats::for_pid(pid)` 按 1Hz 读本机进程（`GetProcessTimes` + `GetProcessMemoryInfo` / `/proc/<pid>`）；
   - Android 目标：PID 是设备侧进程，采样线程走 `adb shell cat /proc/<pid>/stat|statm`，复用框架解析函数；
@@ -146,11 +170,19 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
   下方还有内容时提示剩余行数。`↑↓` / `j k` / `PgUp PgDn` / `g G` / 滚轮滚动，
   `r`（或点击按钮）重新检查，`q` / `Esc` 返回首页（后台检查随接收端丢弃自行停止）。
   检查不依赖当前目录是否有项目，首页直接可用。
+- **Android 环境 / 设备面板**：Android 平台首页的「Android 环境 / 设备」动作进入 Android 专项检查
+  （复用 doctor 内核，只跑 Android 平台），逐项显示 SDK（`ANDROID_HOME` / `ANDROID_SDK_ROOT`）、NDK、
+  Rust target、`cargo-ndk`、`llvm-strip`、设备连接（`adb devices`）状态，未通过项附修复命令。
+  面板标题为「Android 环境（SDK / NDK / 设备）」，`c`（或「快捷配置SDK」按钮）在常见位置探测 SDK
+  （含 `platform-tools/adb` 的目录），未设置 `ANDROID_HOME` 时自动设置到当前进程（子进程继承），
+  已设置但不生效时提示手动修正；`r` 重检、`q` 返回。与全平台 doctor 面板共用界面，重检范围按面板类型保持。
 - **新建项目向导**：在输入框里键入项目名（只收字母/数字/`-`/`_`，大写自动转小写；
   Backspace 删除，Enter 创建，Esc 取消），后台线程调用与 `rgpui new` 相同的内核生成
   `Cargo.toml` + `src/` + `android/` 并逐行回显创建日志与防错校验结果；创建中忽略按键，
   结束后 Enter / q / Esc 返回首页（成功时首页底部提示 `cd <name>` 后的下一步）。
 - **非终端行为**：无参数且 stdin/stdout 不是 TTY 时打印帮助；`rgpui tui` 显式调用且非终端时直接报错。
+- **优雅退出**：`Ctrl+C`（SIGINT）与 SIGTERM 不会让进程被信号粗暴终止（终端留下 `0xffffffff` 退出码）；
+  signal handler 只置原子标志，TUI 定时循环检测到后走正常 `app.quit()`，退出码为 0。面板内仍用 `q` / `Esc` 返回。
 - **自动化钩子**：`RGPUI_TUI_AUTO_QUIT_MS=<ms>` 定时退出；`RGPUI_TUI_ALLOW_NON_TTY=1` 允许非 TTY 下
   跑出帧（跳过 raw mode，输出重定向即可验收）；`RGPUI_TUI_AUTO_DEV=1` 启动即进入热更新面板；
   `RGPUI_TUI_AUTO_BUILD=1` 启动即进入构建任务面板；`RGPUI_TUI_AUTO_ANDROID_TOOLS=1` 启动即进入 Android 工程维护面板；
@@ -301,21 +333,27 @@ README 三处平台矩阵一致、`full` 必有 evidence 且文件存在、源�
 ### 3.2 `new` — 生成项目骨架
 
 ```bash
-rgpui new my_app
+rgpui new my_app                       # 默认 android：完整骨架
+rgpui new my_app --platform desktop    # 只生成 Rust 工程
+rgpui new my_app --platform web        # Rust 工程 + trunk 入口
+rgpui new my_app --platform tui        # 只生成 Rust 工程
 rgpui new my_app --package-prefix com.mycompany.
 rgpui new my_app --version 1.9.0
 ```
 
 - `<name>` 只允许小写字母、数字、`_`、`-`；目标目录已存在则拒绝覆盖。
+- `--platform` 决定生成哪些骨架（默认 `android`）：
+  - `android`：`Cargo.toml` + `src` + `index.html` / `trunk.toml` + 完整 `android/` 宿主 + `rgpui.toml`；
+  - `desktop` / `tui`：只生成 `Cargo.toml` + `src` + `rgpui.toml`（不需要 android/ 工程骨架）；
+  - `web`：Rust 工程 + `index.html` + `trunk.toml`，不含 android/。
 - `--package-prefix` 覆盖 `applicationId` 前缀（默认 `com.example.`）；`--version` 覆盖 rgpui 发布版本号
   （默认与当前 CLI 同版本，从 crates.io 拉取）。
-- 生成 `Cargo.toml`（依赖 crates.io 上的 rgpui 发布版本）、`src/lib.rs`（共享 UI + `android_main` 入口）、
-  `src/main.rs`（桌面 / Web 入口）、
-  `index.html` + `trunk.toml`（Web/WASM 入口）、完整 `android/` 宿主（Gradle、Manifest、资源、
-  `gradlew`、框架胶水 Java）以及 `rgpui.toml`（固化本次生效配置）。
-  `[lib].name` 默认为 `<包名>_lib`，桌面 / Web 入口按该 crate 名引用，避免 trunk 同名 artifact 冲突。
-- 生成后会做不变量校验：`lib_name` 与 Manifest 一致、`namespace == applicationId`、`minSdk >= 26`、
-  `abiFilters` 含主 ABI、使用 `RgpuiInputActivity` 等；校验失败会列出问题并报错。
+- 所有平台共用 `Cargo.toml`（依赖 crates.io 上的 rgpui 发布版本）、`src/lib.rs`（共享 UI）、
+  `src/main.rs`（桌面 / Web 入口）与 `rgpui.toml`（固化本次生效配置）。`[lib].name` 默认为 `<包名>_lib`，
+  桌面 / Web 入口按该 crate 名引用，避免 trunk 同名 artifact 冲突。
+- 生成后做不变量校验：所有平台检查 `lib_name` 与 bin 名不撞车；Android 额外校验 Manifest 一致、
+  `namespace == applicationId`、`minSdk >= 26`、`abiFilters` 含主 ABI、使用 `RgpuiInputActivity` 等；
+  校验失败会列出问题并报错。
 
 ### 3.3 `config` — 配置管理
 

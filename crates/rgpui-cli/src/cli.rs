@@ -63,6 +63,14 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
                         .long("version")
                         .value_name("V")
                         .help("rgpui 发布版本号（默认与当前 CLI 同版本，从 crates.io 拉取）"),
+                )
+                .arg(
+                    Arg::new("platform")
+                        .long("platform")
+                        .value_name("P")
+                        .value_parser(["android", "desktop", "web", "tui"])
+                        .default_value("android")
+                        .help("生成哪个平台的工程骨架（默认 android，含 android/ 工程；其它平台只生成 Rust 工程）"),
                 ),
         )
         .subcommand(
@@ -370,7 +378,13 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
             if let Some(v) = m.get_one::<String>("version") {
                 cfg.project.version = Some(v.clone());
             }
-            crate::new::run(name, &cfg, &crate::output::plain())
+            let kind = match m.get_one::<String>("platform").map(String::as_str) {
+                Some("desktop") => crate::new::ProjectKind::Desktop,
+                Some("web") => crate::new::ProjectKind::Web,
+                Some("tui") => crate::new::ProjectKind::Tui,
+                _ => crate::new::ProjectKind::Android,
+            };
+            crate::new::run(name, &cfg, &crate::output::plain(), kind)
         }
         Some(("config", m)) => match m.subcommand() {
             Some(("show", _)) => {

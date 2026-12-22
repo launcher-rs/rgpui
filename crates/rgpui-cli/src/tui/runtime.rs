@@ -28,6 +28,11 @@ impl RuntimeMonitor {
         self.visible
     }
 
+    /// 当前是否显示指标（底栏 F2 状态提示用，让按键有可见反馈）。
+    pub(super) fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     /// 状态栏文本：有目标样本时返回 `目标 CPU x.x% · 内存 xxMB · 绘制 x.xms`；
     /// 隐藏或没有目标应用时返回空串（不显示控制台自身指标）。
     pub(super) fn bar_text(&self, target: Option<ProcessSample>, draw_avg_ms: f64) -> String {
@@ -109,7 +114,9 @@ mod tests {
         );
         assert_eq!(monitor.bar_text(None, 1.0), "", "无目标不显示");
         assert!(!monitor.toggle(), "F2 切换后隐藏");
+        assert!(!monitor.is_visible(), "隐藏态可被底栏状态提示读到");
         assert_eq!(monitor.bar_text(Some(sample), 1.0), "", "隐藏时为空");
         assert!(monitor.toggle(), "再切换后显示");
+        assert!(monitor.is_visible(), "显示态可被底栏状态提示读到");
     }
 }

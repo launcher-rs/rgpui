@@ -22,10 +22,12 @@ mod logbuf;
 mod new_project;
 mod runtime;
 mod scene;
+mod target;
 mod target_monitor;
 mod task;
 mod theme;
 mod widgets;
+mod workspace;
 
 use std::io::IsTerminal as _;
 

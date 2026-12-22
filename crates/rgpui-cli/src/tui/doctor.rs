@@ -57,21 +57,38 @@ pub struct DoctorScreen {
     aborted: bool,
     /// 当前视口顶部对应的结果行下标。
     scroll_top: usize,
+    /// 只跑指定平台（Android 环境面板用）；None 为全平台 doctor。
+    only_platform: Option<&'static str>,
+    /// 快捷配置的结果提示（如已自动设置 ANDROID_HOME）。
+    notice: Option<String>,
 }
 
 impl DoctorScreen {
     /// 起后台线程跑全部平台检查，立即返回可渲染的界面状态。
     pub fn start() -> Self {
+        Self::start_for(None)
+    }
+
+    /// 只跑 Android 平台检查（SDK / NDK / Rust target / 设备与模拟器）。
+    #[allow(dead_code)]
+    pub fn start_android() -> Self {
+        Self::start_for(Some("android"))
+    }
+
+    /// 构造检查屏：`only_platform` 为 Some 时只跑该平台，否则跑全部。
+    fn start_for(only_platform: Option<&'static str>) -> Self {
         let (tx, rx) = mpsc::channel();
         let spawned = thread::Builder::new()
             .name("rgpui-doctor".into())
-            .spawn(move || run_checks(tx));
+            .spawn(move || run_checks(tx, only_platform));
         let mut screen = Self {
             rx,
             sections: Vec::new(),
             running: true,
             aborted: false,
             scroll_top: 0,
+            only_platform,
+            notice: None,
         };
         if let Err(error) = spawned {
             // 线程都起不来时仍返回可渲染状态，把错误列在结果区而不是 panic。
@@ -126,6 +143,54 @@ impl DoctorScreen {
     /// 是否仍在检查中。
     pub fn running(&self) -> bool {
         self.running
+    }
+
+    /// 是否为 Android 专项面板（决定 `r` 重跑范围与 `c` 快捷配置是否可用）。
+    pub fn is_android(&self) -> bool {
+        self.only_platform == Some("android")
+    }
+
+    /// 检查范围标题（渲染用）：Android 面板显示「Android 环境检查」，其余为全平台。
+    pub fn title(&self) -> &'static str {
+        if self.is_android() {
+            "Android 环境（SDK / NDK / 设备）"
+        } else {
+            "全平台环境检查"
+        }
+    }
+
+    /// 快捷配置的结果提示。
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// 快捷配置 Android SDK：在常见位置探测 SDK，设置到当前进程环境（子进程继承）。
+    /// 只补「未设置」的情况；已设置但无效时保留原值并提示手动检查，不擅自覆盖。
+    pub fn quick_config_android(&mut self) {
+        let existing = std::env::var("ANDROID_HOME")
+            .or_else(|_| std::env::var("ANDROID_SDK_ROOT"))
+            .ok();
+        if existing.is_some() {
+            self.notice = Some("ANDROID_HOME 已设置；若路径无效请手动修正后按 r 重检".into());
+            return;
+        }
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from);
+        match home.and_then(|h| guess_sdk_path(&h)) {
+            Some(path) => {
+                // SAFETY: 单线程 UI 主线程调用；设置环境变量只影响本进程及后续子进程。
+                unsafe { std::env::set_var("ANDROID_HOME", &path) };
+                self.notice = Some(format!(
+                    "已自动设置 ANDROID_HOME={}（按 r 重检；当前终端新开的进程需重启控制台才继承）",
+                    path.display()
+                ));
+            }
+            None => {
+                self.notice =
+                    Some("未找到常见 SDK 路径：请安装 Android SDK 或手动设置 ANDROID_HOME".into());
+            }
+        }
     }
 
     /// 检查线程是否异常中断（结果可能不完整）。
@@ -245,9 +310,33 @@ impl DoctorScreen {
     }
 }
 
+/// 按用户主目录探测常见 Android SDK 安装位置（第一位是 Windows 默认位置）。
+/// 只认含 platform-tools/adb 的目录，避免把空文件夹当有效 SDK。
+fn guess_sdk_path(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let candidates = [
+        home.join("AppData/Local/Android/Sdk"),
+        home.join("Android/Sdk"),
+        home.join("Android/sdk"),
+        std::path::PathBuf::from("/opt/android-sdk"),
+        std::path::PathBuf::from("/usr/local/android-sdk"),
+    ];
+    candidates.into_iter().find(|dir| {
+        let adb = dir
+            .join("platform-tools")
+            .join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        adb.is_file()
+    })
+}
+
 /// 后台线程：按注册表顺序跑各平台 doctor，边跑边把结果发给界面。
-fn run_checks(tx: Sender<DoctorEvent>) {
+/// `only_platform` 为 Some 时只跑该平台（Android 环境面板）。
+fn run_checks(tx: Sender<DoctorEvent>, only_platform: Option<&'static str>) {
     for platform in crate::platforms::registry() {
+        if let Some(name) = only_platform
+            && platform.name() != name
+        {
+            continue;
+        }
         let name = platform.name();
         let checks = platform.doctor().map_err(|error| format!("{error:#}"));
         if tx.send(DoctorEvent::Platform { name, checks }).is_err() {
@@ -260,7 +349,7 @@ fn run_checks(tx: Sender<DoctorEvent>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DoctorEvent, DoctorScreen, RowKind};
+    use super::{DoctorEvent, DoctorScreen, RowKind, guess_sdk_path};
     use crate::platform::Check;
     use std::sync::mpsc;
 
@@ -274,6 +363,8 @@ mod tests {
                 running: true,
                 aborted: false,
                 scroll_top: 0,
+                only_platform: None,
+                notice: None,
             },
             tx,
         )
@@ -385,5 +476,33 @@ mod tests {
         // 视口比内容还高时顶部只能是 0。
         screen.scroll_to_bottom(9999);
         assert_eq!(screen.scroll_top(), 0);
+    }
+
+    /// SDK 探测：只认含 platform-tools/adb 的目录，空文件夹不算有效 SDK。
+    #[test]
+    fn sdk_guess_requires_adb_binary() {
+        let base = std::env::temp_dir().join(format!("rgpui-sdk-guess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let sdk = home.join("AppData/Local/Android/Sdk");
+        std::fs::create_dir_all(sdk.join("platform-tools")).unwrap();
+        assert_eq!(guess_sdk_path(&home), None, "只有空目录不应算 SDK");
+        let adb = sdk
+            .join("platform-tools")
+            .join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        std::fs::write(&adb, "stub").unwrap();
+        assert_eq!(guess_sdk_path(&home), Some(sdk), "含 adb 的目录应被识别");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Android 检查屏标题与 notice 状态（快捷配置反馈）。
+    #[test]
+    fn android_doctor_title_and_notice() {
+        let (mut screen, _) = dummy();
+        assert_eq!(screen.title(), "全平台环境检查");
+        screen.only_platform = Some("android");
+        assert_eq!(screen.title(), "Android 环境（SDK / NDK / 设备）");
+        screen.notice = Some("已自动设置 ANDROID_HOME".into());
+        assert_eq!(screen.notice(), Some("已自动设置 ANDROID_HOME"));
     }
 }

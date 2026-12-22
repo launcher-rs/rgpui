@@ -6993,6 +6993,7 @@ dependencies = [
  "clap",
  "console",
  "dirs 6.0.0",
+ "libc",
  "object 0.39.1",
  "pdb",
  "rand 0.10.4",

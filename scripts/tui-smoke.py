@@ -70,6 +70,22 @@ def make_cargo_project(work: Path) -> None:
     (work / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
 
 
+def make_workspace(work: Path) -> None:
+    """建一个两成员 workspace（控制台据此发现多个可选目标）。"""
+    (work / "Cargo.toml").write_text(
+        '[workspace]\nresolver = "2"\nmembers = ["crates/app_a", "crates/app_b"]\n',
+        encoding="utf-8",
+    )
+    for name in ("app_a", "app_b"):
+        crate = work / "crates" / name
+        (crate / "src").mkdir(parents=True, exist_ok=True)
+        (crate / "Cargo.toml").write_text(
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n',
+            encoding="utf-8",
+        )
+        (crate / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+
 @dataclass
 class Scenario:
     name: str
@@ -87,8 +103,33 @@ def check_home_paging(work: Path, sq: str) -> None:
 
 
 def check_platform_switch(work: Path, sq: str) -> None:
-    """平台选择：→ 切到桌面，显示 dev serve 动作，副标题为本机 OS。"""
-    expect(sq, "目标平台", "桌面", "本机Windows", "胖构建", "启动桌面应用", "devserve")
+    """平台选择：四个标签都在；→ 切到桌面，显示 dev serve 动作，副标题为本机 OS。"""
+    expect(sq, "目标平台", "Android", "桌面", "Web", "TUI", "本机Windows", "devserve")
+    assert "胖构建" in sq and "启动桌面应用" in sq, "桌面平台应显示 dev serve 动作说明"
+
+
+def check_non_project_home(work: Path, sq: str) -> None:
+    """非项目目录：首页标记「非项目目录」并给出引导，且四个平台都不摆出无效动作。"""
+    expect(sq, "目标平台", "非项目目录", "未找到Cargo.toml", "新建项目", "环境检查", "配置")
+    for invalid in ("热更新开发", "构建APK", "构建WASM", "构建TUI", "本地预览"):
+        assert invalid not in sq, f"非项目目录不应显示无效动作：{invalid}"
+
+
+def check_current_dir_shown(work: Path, sq: str) -> None:
+    """首页项目卡显示当前目录完整路径（至少含盘符与场景临时目录名）。"""
+    expect(sq, "当前项目", "rgpui-tui-smoke-current_dir-", "C:")
+    # 完整路径应不止目录名：路径分隔符 / 盘符至少出现一个。
+    assert ":\\" in sq or ":/" in sq, f"首页应显示完整路径而非仅目录名：{work}"
+
+
+def check_web_platform(work: Path, sq: str) -> None:
+    """平台选择：→ → 切到 Web，显示 trunk 构建 / 预览动作与 WASM 副标题。"""
+    expect(sq, "目标平台", "浏览器/WASM", "构建WASM", "本地预览", "trunkbuild", "trunkserve")
+
+
+def check_tui_platform(work: Path, sq: str) -> None:
+    """平台选择：→ → → 切到 TUI，显示 cargo build 与示例列表动作。"""
+    expect(sq, "目标平台", "TUI", "终端渲染", "终端示例列表", "rgpui-tui", "target/tui")
 
 
 def check_perf_visible(work: Path, sq: str) -> None:
@@ -102,6 +143,30 @@ def check_perf_hidden(work: Path, sq: str) -> None:
     """RGPUI_TUI_PERF=0 时同样无指标：底栏没有绘制耗时，F2 提示与平台选择器仍在。"""
     expect(sq, "目标平台", "F2指标")
     assert "绘制" not in sq, "默认隐藏时不应出现绘制耗时指标"
+
+
+def check_f2_toggle(work: Path, sq: str) -> None:
+    """F2 切换：默认开 → 按一次关闭，底栏状态翻到「关」并给出可见反馈提示。"""
+    expect(sq, "运行指标已关闭")
+
+
+def check_target_screen(work: Path, sq: str) -> None:
+    """workspace 首页发现「选择目标 crate」；进入后列出工作区根与两个 crate。"""
+    expect(sq, "选择目标crate")
+    expect(sq, "选择目标", "工作区根目录", "app_a", "app_b")
+
+
+def check_target_switch(work: Path, sq: str) -> None:
+    """选中 app_a 后切换工作目录，首页显示当前目标为 app_a，并恢复桌面热更新动作。"""
+    expect(sq, "选择目标crate", "当前目标", "app_a")
+    expect(sq, "热更新开发", "胖构建", "启动桌面应用")
+
+
+def check_workspace_target_required(work: Path, sq: str) -> None:
+    """多目标 workspace 未选具体 crate：首页不显示构建/热更新动作，给出先选目标的引导。"""
+    expect(sq, "选择目标crate", "先选目标crate")
+    for invalid in ("热更新开发", "构建APK", "工程维护", "构建WASM", "构建TUI", "本地预览"):
+        assert invalid not in sq, f"未选目标时不应显示依赖具体 crate 的动作：{invalid}"
 
 
 def check_scene_args_failure(work: Path, sq: str) -> None:
@@ -165,6 +230,45 @@ def check_new_project(work: Path, sq: str) -> None:
     expect(sq, "新建项目", "smoke-app", "已创建项目smoke-app")
 
 
+def check_new_project_in_workspace(work: Path, sq: str) -> None:
+    """workspace 根新建项目：自动登记到 members，且成员清单不声明独立 [workspace]。"""
+    app = work / "ws-app"
+    assert (app / "Cargo.toml").is_file(), "应生成项目清单"
+    member_manifest = (app / "Cargo.toml").read_text(encoding="utf-8")
+    assert "[workspace]" not in member_manifest, "workspace 成员不应声明独立 [workspace]"
+    root_manifest = (work / "Cargo.toml").read_text(encoding="utf-8")
+    assert '"ws-app"' in root_manifest, f"根 Cargo.toml 的 members 应含 ws-app：{root_manifest}"
+    expect(sq, "新建项目", "已登记到workspace", "ws-app")
+
+
+def check_new_project_web(work: Path, sq: str) -> None:
+    """Web 平台新建项目：生成 trunk 入口与 Rust 工程，不生成 android/。"""
+    app = work / "web-app"
+    for rel in ("Cargo.toml", "src/main.rs", "rgpui.toml", "index.html", "trunk.toml"):
+        assert (app / rel).is_file(), f"Web 新建项目应生成 {rel}"
+    assert not (app / "android").exists(), "Web 平台不应生成 android/ 工程骨架"
+    expect(sq, "Web平台", "web-app", "已创建项目web-app")
+
+
+def check_new_project_desktop(work: Path, sq: str) -> None:
+    """桌面平台新建项目：只有 Rust 工程，不生成 android/ 与 web 入口。"""
+    app = work / "desk-app"
+    for rel in ("Cargo.toml", "src/main.rs", "rgpui.toml"):
+        assert (app / rel).is_file(), f"桌面新建项目应生成 {rel}"
+    assert not (app / "android").exists(), "桌面平台不应生成 android/ 工程骨架"
+    assert not (app / "index.html").exists(), "桌面平台不应生成 web 入口"
+    expect(sq, "桌面平台", "desk-app", "已创建项目desk-app")
+
+
+def check_android_env(work: Path, sq: str) -> None:
+    """Android 环境面板：只跑 Android 专项检查，提供 c 快捷配置 SDK。"""
+    expect(sq, "Android环境", "快捷配置SDK", "重新检查")
+    assert "SDK" in sq, "应展示 Android SDK 检查项"
+    assert "设备连接" in sq, "应展示设备 / 模拟器连接检查项"
+    # 按 c 后必有反馈（已设置 / 已自动设置 / 未找到），不依赖具体环境。
+    assert "ANDROID_HOME" in sq or "ANDROIDHOME" in sq, "快捷配置应给出 ANDROID_HOME 反馈"
+
+
 def check_doctor(work: Path, sq: str) -> None:
     """doctor 面板后台检查并逐项展示结果（✓ 通过 / ✗ 未通过 + 修复建议）。"""
     expect(sq, "环境检查", "重新检查")
@@ -182,13 +286,41 @@ def check_android_dev_failure(work: Path, sq: str) -> None:
 SCENARIOS: list[Scenario] = [
     Scenario(
         name="home_paging_and_exit",
-        keys="down " * 7 + "enter",
+        keys="down " * 9 + "enter",
         check=check_home_paging,
     ),
     Scenario(
         name="platform_switch",
+        setup=make_cargo_project,
         keys="wait:400 right wait:600 q wait:150 q",
         check=check_platform_switch,
+    ),
+    Scenario(
+        name="web_platform",
+        setup=make_cargo_project,
+        keys="wait:400 right right wait:600 q wait:150 q",
+        check=check_web_platform,
+    ),
+    Scenario(
+        name="tui_platform",
+        setup=make_cargo_project,
+        keys="wait:400 right right right wait:600 q wait:150 q",
+        check=check_tui_platform,
+    ),
+    Scenario(
+        name="non_project_home",
+        keys="wait:400 right right right wait:600 q wait:150 q",
+        check=check_non_project_home,
+    ),
+    Scenario(
+        name="current_dir",
+        keys="wait:400 q",
+        check=check_current_dir_shown,
+    ),
+    Scenario(
+        name="f2_toggle",
+        keys="wait:400 f2 wait:300 q",
+        check=check_f2_toggle,
     ),
     Scenario(
         name="perf_visible",
@@ -205,7 +337,7 @@ SCENARIOS: list[Scenario] = [
         name="scene_args_failure",
         setup=make_cargo_project,
         keys=(
-            "down down down enter wait:150 "
+            "down down down down enter wait:150 "
             + "backspace " * 6
             + "type:--exe space type:NoSuchToolXYZ enter wait:900 q wait:150 q"
         ),
@@ -215,7 +347,7 @@ SCENARIOS: list[Scenario] = [
         name="scene_help_scroll",
         setup=make_cargo_project,
         keys=(
-            "down down down enter wait:150 "
+            "down down down down enter wait:150 "
             + "backspace " * 6
             + "type:--help enter wait:800 g wait:200 G wait:200 q wait:150 q"
         ),
@@ -223,12 +355,12 @@ SCENARIOS: list[Scenario] = [
     ),
     Scenario(
         name="config_init",
-        keys="down " * 5 + "enter wait:200 i wait:300 i wait:300 q wait:150 q",
+        keys="down " * 2 + "enter wait:200 i wait:300 i wait:300 q wait:150 q",
         check=check_config_screen,
     ),
     Scenario(
         name="config_refuse",
-        keys="down " * 5 + "enter wait:200 i wait:300 i wait:300 r wait:200 q wait:150 q",
+        keys="down " * 2 + "enter wait:200 i wait:300 i wait:300 r wait:200 q wait:150 q",
         check=check_config_refuse,
     ),
     Scenario(
@@ -243,14 +375,65 @@ SCENARIOS: list[Scenario] = [
     Scenario(
         name="new_project",
         keys=(
-            "down " * 6
+            "down " * 3
             + "enter wait:150 type:smoke-app wait:100 enter wait:2000 q wait:150 q"
         ),
         check=check_new_project,
     ),
     Scenario(
+        name="new_project_in_workspace",
+        setup=make_workspace,
+        keys="wait:300 down down down down down enter wait:150 type:ws-app wait:100 enter wait:2000 q wait:150 q",
+        check=check_new_project_in_workspace,
+    ),
+    Scenario(
+        name="new_project_web",
+        setup=make_cargo_project,
+        keys=(
+            "right right wait:200 "
+            + "down " * 5
+            + "enter wait:150 type:web-app wait:100 enter wait:2000 q wait:150 q"
+        ),
+        check=check_new_project_web,
+    ),
+    Scenario(
+        name="new_project_desktop",
+        setup=make_cargo_project,
+        keys=(
+            "right wait:200 "
+            + "down " * 5
+            + "enter wait:150 type:desk-app wait:100 enter wait:2000 q wait:150 q"
+        ),
+        check=check_new_project_desktop,
+    ),
+    Scenario(
+        name="workspace_target_required",
+        setup=make_workspace,
+        keys="wait:400 q wait:150 q",
+        check=check_workspace_target_required,
+    ),
+    Scenario(
+        name="target_screen",
+        setup=make_workspace,
+        keys="wait:400 right wait:200 enter wait:600 q wait:150 q",
+        check=check_target_screen,
+    ),
+    Scenario(
+        name="target_switch",
+        setup=make_workspace,
+        keys="wait:400 right wait:200 enter wait:400 down enter wait:600 q wait:150 q",
+        check=check_target_switch,
+    ),
+    Scenario(
+        name="android_env",
+        setup=make_cargo_project,
+        keys="down down down enter wait:1500 c wait:200 q wait:150 q",
+        check=check_android_env,
+        timeout=20.0,
+    ),
+    Scenario(
         name="doctor",
-        keys="down " * 4 + "enter wait:7000 q wait:150 q",
+        keys="down " * 1 + "enter wait:7000 q wait:150 q",
         check=check_doctor,
         timeout=25.0,
     ),

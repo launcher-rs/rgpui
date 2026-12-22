@@ -23,7 +23,7 @@ rgpui --help
 
 **好处**
 
-- 一个命令覆盖开发常用动作：无参数进 TUI 控制台（首页快捷动作、Android / 桌面热更新面板 `r` 热更新 / `R` 重启、构建 Android APK 任务面板 `r` 重跑 / `t` 切换 Debug·Release、Android 工程维护面板 `↑↓` 选 `sync`/`init`/`install`/`keystore` 后 Enter 后台执行 / `r` 重跑、场景自检面板编辑 `scene` 参数后 Enter 运行 / `e` 改参数 / `r` 重跑、doctor 环境检查面板后台检查并滚动查看结果、配置屏查看生效配置并 `i` 生成默认 rgpui.toml、新建项目向导输入名称后台生成骨架、首页先选平台（Android / 桌面）再开发、桌面平台含 `cargo build` 任务、热更新面板连上目标应用后底栏显示**目标应用** CPU/内存（`F2` 切换），均支持鼠标点击/滚轮）、`doctor` 体检并给修复建议、`new` 生成项目、`<platform> build/run` 构建运行、`term` 跑终端示例、
+- 一个命令覆盖开发常用动作：无参数进 TUI 控制台（首页快捷动作、Android / 桌面热更新面板 `r` 热更新 / `R` 重启、构建 Android APK 任务面板 `r` 重跑 / `t` 切换 Debug·Release、Android 工程维护面板 `↑↓` 选 `sync`/`init`/`install`/`keystore` 后 Enter 后台执行 / `r` 重跑、场景自检面板编辑 `scene` 参数后 Enter 运行 / `e` 改参数 / `r` 重跑、doctor 环境检查面板后台检查并滚动查看结果、配置屏查看生效配置并 `i` 生成默认 rgpui.toml、新建项目向导输入名称后台生成骨架、首页先选平台（Android / 桌面 / Web / TUI）再开发、桌面平台含 `cargo build` 任务、Web 平台含 trunk 构建/预览、TUI 平台含 cargo build 与示例列表、新建项目按所选平台裁剪骨架（Android 含 android/，桌面/TUI 只 Rust 工程，Web 含 trunk 入口）、热更新面板连上目标应用后底栏显示**目标应用** CPU/内存（`F2` 切换）、多目标 workspace 未选具体 crate 时隐藏热更新/构建并引导先选目标、进入目标后隐藏「新建项目」、workspace 根新建自动登记 members、Android 平台「Android 环境 / 设备」面板检查 SDK/NDK/设备并 `c` 快捷配置 `ANDROID_HOME`、`Ctrl+C`/SIGTERM 走正常退出码 0，均支持鼠标点击/滚轮）、`doctor` 体检并给修复建议、`new` 生成项目、`<platform> build/run` 构建运行、`term` 跑终端示例、
   `config` 管理分层配置、`dev` 做热更新、`scene` 做无头自检。
 - 不侵入应用：不用就不装，卸载后生成的项目仍是普通 Cargo 工程，照常 `cargo build` / `cargo run`。
 - 平台可扩展：平台能力抽象成 `Platform` trait 与注册表，新增平台只加一个模块和一行注册。
