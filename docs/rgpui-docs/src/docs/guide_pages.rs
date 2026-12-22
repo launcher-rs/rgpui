@@ -501,8 +501,8 @@ pub(super) fn release_sections() -> Vec<Section> {
                     ),
                     code(
                         "演示与关闭",
-                        "不启用 tui feature 即不引入终端依赖；不调用 tui_application 仍走桌面后端；运行时可用 RGPUI_TUI_MODE=text 强制纯字符。统一 CLI 的 rgpui tui 提供 doctor / mode / examples / example / run，run 注入 RGPUI_BACKEND=tui 与 RGPUI_TUI_* 环境变量。",
-                        "rgpui tui doctor\nrgpui tui mode\nrgpui tui examples\nrgpui tui example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200\nrgpui tui run --package rgpui-tui --example hello",
+                        "不启用 tui feature 即不引入终端依赖；不调用 tui_application 仍走桌面后端；运行时可用 RGPUI_TUI_MODE=text 强制纯字符。统一 CLI 的 rgpui term 提供 doctor / mode / examples / example / run，run 注入 RGPUI_BACKEND=tui 与 RGPUI_TUI_* 环境变量。",
+                        "rgpui term doctor\nrgpui term mode\nrgpui term examples\nrgpui term example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200\nrgpui term run --package rgpui-tui --example hello",
                     ),
                 ]
             ),

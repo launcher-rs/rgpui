@@ -19,6 +19,8 @@ serde = { version = "1", features = ["derive"] }
 # rgpui-platform 的 desktop feature 改为默认关闭后，非 wasm 目标必须显式开启才能拿到
 # application()；wasm 目标保持关闭，避免把桌面端专用依赖带进文档站。
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+# 桌面端顶栏 logo 走 SVG 光栅化，需要 svg 特性；WASM 由浏览器直接渲染 data URI。
+rgpui = { path = "../../crates/rgpui", default-features = false, features = ["svg"] }
 rgpui-platform = { path = "../../crates/rgpui-platform", default-features = false, features = ["desktop"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]

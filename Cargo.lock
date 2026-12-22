@@ -6993,14 +6993,19 @@ dependencies = [
  "clap",
  "console",
  "dirs 6.0.0",
+ "libc",
  "object 0.39.1",
  "pdb",
  "rand 0.10.4",
+ "rgpui",
+ "rgpui-tui",
  "serde",
  "serde_json",
  "syn 3.0.10",
  "toml 1.2.3+spec-1.1.0",
  "tungstenite",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

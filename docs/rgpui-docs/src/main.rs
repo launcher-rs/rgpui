@@ -24,7 +24,7 @@ use rgpui::{
     ActiveTheme, AnyView, App, AppContext as _, Breadcrumb, BreadcrumbItem, Button, ButtonVariants,
     Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, Sizable,
     StatefulInteractiveElement, Styled, Theme, ThemeMode, TitlebarOptions, Window, WindowOptions,
-    div, h_flex, px, size, v_flex,
+    div, h_flex, img, px, size, v_flex,
 };
 
 mod demo_assets;
@@ -486,17 +486,8 @@ fn header(
             .items_center()
             .gap(px(8.0))
             .child(
-                div()
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .rounded(px(6.0))
-                    .bg(theme.primary)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(theme.primary_foreground)
-                    .child("R"),
+                // 顶栏品牌标：去背景的渐变 R（logo-mark.svg），桌面走 svg 特性，WASM 走 data URI。
+                img("images/logo-mark.svg").w(px(26.0)).h(px(24.0)),
             )
             .child(
                 div()

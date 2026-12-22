@@ -12,7 +12,7 @@ pub fn run(release: bool, cfg: &Config) -> Result<()> {
     let log_tag = crate::install::crate_name()?;
 
     // 安装
-    crate::install::run(release)?;
+    crate::install::run(release, &crate::output::plain())?;
 
     // 强制停止旧实例
     println!("\n{} 启动应用...", style("🚀").cyan());

@@ -18,10 +18,12 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
 use crate::config;
+use crate::output::{LogLevel, Output, plain};
 
 /// 主 CLI 的 `rgpui scene` 子命令把原样参数透传进来（`scene` 本身已被 clap 吃掉）。
 pub fn run(args: Vec<String>) -> Result<()> {
@@ -30,10 +32,38 @@ pub fn run(args: Vec<String>) -> Result<()> {
         print_help();
         return Ok(());
     }
+    // 行式入口沿用历史行为：子进程失败时透传其退出码，脚本/CI 才能正确判断自检结果。
+    match execute(&forward, &plain())? {
+        Some(code) => std::process::exit(code),
+        None => Ok(()),
+    }
+}
 
+/// TUI 控制台入口：与 [`run`] 共用参数解析与执行内核，输出走 [`Output`]，
+/// 失败以错误返回（带子进程退出码）而不是终止进程——面板后台线程不能把控制台带走。
+pub fn run_with(args: Vec<String>, out: &Arc<dyn Output>) -> Result<()> {
+    let forward = Forward::parse(args)?;
+    if forward.help {
+        for line in HELP.lines() {
+            out.log("", LogLevel::Info, line);
+        }
+        return Ok(());
+    }
+    match execute(&forward, out)? {
+        Some(code) => anyhow::bail!("场景工具退出码 {code}"),
+        None => Ok(()),
+    }
+}
+
+/// 执行一次转发：成功返回 `Ok(None)`，子进程失败返回其退出码 `Ok(Some(code))`。
+///
+/// 行式输出直接继承终端；TUI（`out.capture_child()`）把子进程 stdout/stderr 按行
+/// 转发进日志区，避免子进程输出冲毁整屏。
+fn execute(forward: &Forward, out: &Arc<dyn Output>) -> Result<Option<i32>> {
     let (cfg, _) = config::load(Path::new("."))?;
     let bin_path = forward
         .exe
+        .clone()
         .or_else(|| cfg.scene_bin_path().map(str::to_owned));
 
     let (mut command, label) = match bin_path {
@@ -68,14 +98,19 @@ pub fn run(args: Vec<String>) -> Result<()> {
 
     // 场景工具常在无头/CI 下运行，不让它继承 stdin（否则可能卡在交互提示上）。
     command.stdin(Stdio::null());
-    let status = command
-        .status()
-        .with_context(|| format!("启动场景工具失败：{label}"))?;
-    if !status.success() {
-        // 透传子进程的退出码，脚本/CI 才能正确判断自检是否失败。
-        std::process::exit(status.code().unwrap_or(1));
+    let status = if out.capture_child() {
+        crate::output::run_command(&mut command, out)
+            .with_context(|| format!("启动场景工具失败：{label}"))?
+    } else {
+        command
+            .status()
+            .with_context(|| format!("启动场景工具失败：{label}"))?
+    };
+    if status.success() {
+        Ok(None)
+    } else {
+        Ok(Some(status.code().unwrap_or(1)))
     }
-    Ok(())
 }
 
 /// CLI 自己消费的参数 + 要原样透传的参数。
@@ -113,9 +148,8 @@ fn take_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<Strin
     it.next().with_context(|| format!("{flag} 缺少参数"))
 }
 
-fn print_help() {
-    println!(
-        "\
+/// `rgpui scene` 帮助文案：行式入口直接打印，TUI 面板里按行写入日志区。
+const HELP: &str = "\
 用法: rgpui scene [转发选项] [--] [场景工具参数]
 
 rgpui 统一入口，把参数转发给「场景工具」做具名场景的无头自检：
@@ -141,8 +175,11 @@ PNG 截图、元素树/a11y 树 JSON、输入脚本、虚拟时钟时间线。
 示例:
   rgpui scene --list
   rgpui scene --scene hello --snap out.png --tree out.json
-  rgpui scene --package my-app --bin scene_tool -- --scene form --tree out.json"
-    );
+  rgpui scene --package my-app --bin scene_tool -- --scene form --tree out.json";
+
+/// 打印帮助（复制 [`HELP`]，保持行式输出与历史一致）。
+fn print_help() {
+    println!("{HELP}");
 }
 
 #[cfg(test)]
@@ -195,5 +232,84 @@ mod tests {
         assert!(Forward::parse(args(&["--exe"])).is_err());
         assert!(Forward::parse(args(&["--package"])).is_err());
         assert!(Forward::parse(args(&["--bin"])).is_err());
+    }
+
+    /// TUI 入口：`--help` 不启动子进程，帮助文案按行写入日志（面板里可滚动查看）。
+    #[test]
+    fn run_with_logs_help_lines() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out: std::sync::Arc<dyn Output> =
+            std::sync::Arc::new(crate::output::ChannelOutput::new(tx));
+        run_with(args(&["--help"]), &out).expect("帮助不应报错");
+        let texts: Vec<String> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                crate::output::DevEvent::Log { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|line| line.contains("用法: rgpui scene")),
+            "帮助首行应进入日志：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|line| line.contains("--scene <name>")),
+            "场景参数说明应进入日志：{texts:?}"
+        );
+    }
+
+    /// TUI 入口：失败不终止进程，而是返回带退出码的错误；子进程输出按行进日志。
+    #[cfg(windows)]
+    fn failing_and_echoing_args() -> (Vec<String>, Vec<String>) {
+        (
+            args(&["--exe", "cmd", "/C", "exit 3"]),
+            args(&["--exe", "cmd", "/C", "echo alpha&& echo beta 1>&2"]),
+        )
+    }
+
+    /// 非 Windows 的等价命令（sh）。
+    #[cfg(not(windows))]
+    fn failing_and_echoing_args() -> (Vec<String>, Vec<String>) {
+        (
+            args(&["--exe", "sh", "-c", "exit 3"]),
+            args(&["--exe", "sh", "-c", "echo alpha; echo beta 1>&2"]),
+        )
+    }
+
+    #[test]
+    fn run_with_reports_exit_code_as_error() {
+        let (failing, _) = failing_and_echoing_args();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let out: std::sync::Arc<dyn Output> =
+            std::sync::Arc::new(crate::output::ChannelOutput::new(tx));
+        let error = run_with(failing, &out).expect_err("非零退出码应返回错误");
+        assert!(
+            format!("{error:#}").contains('3'),
+            "错误应带退出码：{error:#}"
+        );
+    }
+
+    #[test]
+    fn run_with_captures_child_output_line_by_line() {
+        let (_, echoing) = failing_and_echoing_args();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out: std::sync::Arc<dyn Output> =
+            std::sync::Arc::new(crate::output::ChannelOutput::new(tx));
+        run_with(echoing, &out).expect("echo 命令应成功");
+        let lines: Vec<String> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                crate::output::DevEvent::Output(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            lines.iter().any(|line| line.trim() == "alpha"),
+            "stdout 应转发：{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.trim() == "beta"),
+            "stderr 应转发：{lines:?}"
+        );
     }
 }

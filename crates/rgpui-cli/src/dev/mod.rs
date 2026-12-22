@@ -22,7 +22,7 @@ mod guard;
 mod jump;
 #[cfg(target_os = "linux")]
 mod linux_serve;
-mod serve;
+pub(crate) mod serve;
 mod shim;
 mod stub;
 mod symbols;
@@ -32,6 +32,20 @@ mod watch;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+
+/// 交互界面发给开发内核的指令（行式 CLI 永远不发送）。
+///
+/// 桌面 `dev serve` 与 Android `android dev` 共用同一套语义，控制台面板
+/// 只需把按键转成这里的值；内核在等待与监视循环里主动轮询。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevCommand {
+    /// 不等保存，立刻重编译并下发补丁（TUI 的 `r`）。
+    Reload,
+    /// 重启应用并等它重连（TUI 的 `R`）。
+    Restart,
+    /// 结束会话（TUI 的 `q`）。
+    Quit,
+}
 
 /// 主 CLI 的 `rgpui dev` 子命令把原样参数透传进来（`dev` 本身已被 clap 吃掉）。
 pub fn run(mut args: Vec<String>) -> Result<()> {
@@ -93,7 +107,8 @@ fn cmd_build(args: Vec<String>) -> Result<()> {
         }
     }
 
-    let artifact = fat::build(&opts)?;
+    let out = crate::output::plain();
+    let artifact = fat::build(&opts, &out)?;
     println!("exe : {}", artifact.exe.display());
     match &artifact.pdb {
         Some(pdb) => println!("pdb : {}", pdb.display()),
@@ -199,7 +214,8 @@ fn cmd_link_probe(args: Vec<String>) -> Result<()> {
         }
     }
 
-    let probe = shim::probe(&opts)?;
+    let out = crate::output::plain();
+    let probe = shim::probe(&opts, &out)?;
     println!("\n垫片 {}", probe.shim.display());
     println!("抓到 {} 次链接：", probe.commands.len());
     for (index, cmd) in probe.commands.iter().enumerate() {
@@ -284,7 +300,8 @@ fn cmd_link_dll(args: Vec<String>) -> Result<()> {
         }
     }
 
-    let probe = shim::probe(&opts)?;
+    let out_io = crate::output::plain();
+    let probe = shim::probe(&opts, &out_io)?;
     let main = probe
         .main_link(opts.bin.as_deref())
         .context("没有抓到应用 exe 的链接命令")?;
@@ -309,7 +326,7 @@ fn cmd_link_dll(args: Vec<String>) -> Result<()> {
 
     // rustc 已经删掉临时对象目录：改用先前复制出来的持久副本。
     let argv_file = match &probe.objects_dir {
-        Some(objects) => shim::retarget_argv(&main.argv_file, objects)?,
+        Some(objects) => shim::retarget_argv(&main.argv_file, objects, &out_io)?,
         None => {
             println!("  注意：这次没留下对象文件副本（构建是增量命中的），重放只能用原路径");
             main.argv_file.clone()
@@ -324,6 +341,7 @@ fn cmd_link_dll(args: Vec<String>) -> Result<()> {
             real_linker: opts.real_linker,
             extra,
         },
+        &out_io,
     )?;
 
     println!(
@@ -392,7 +410,8 @@ fn cmd_patch(args: Vec<String>) -> Result<()> {
         }
     }
 
-    let probe = shim::probe(&opts)?;
+    let out_io = crate::output::plain();
+    let probe = shim::probe(&opts, &out_io)?;
     let main = probe
         .main_link(opts.bin.as_deref())
         .context("没有抓到应用 exe 的链接命令")?;
@@ -410,6 +429,7 @@ fn cmd_patch(args: Vec<String>) -> Result<()> {
             exe,
             aslr_reference: aslr,
         },
+        &out_io,
     )?;
 
     println!(
@@ -522,18 +542,7 @@ fn cmd_jump(args: Vec<String>) -> Result<()> {
 }
 
 fn cmd_serve(args: Vec<String>) -> Result<()> {
-    let mut opts = serve::Options {
-        package: None,
-        bin: None,
-        profile: "rgpui-hot".into(),
-        features: "hot-reload".into(),
-        target_dir: None,
-        port: 9898,
-        src: Vec::new(),
-        interval: std::time::Duration::from_millis(400),
-        exe: None,
-        no_spawn: false,
-    };
+    let mut opts = serve::Options::default();
 
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {

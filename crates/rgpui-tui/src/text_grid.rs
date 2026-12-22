@@ -716,6 +716,112 @@ mod tests {
         assert_eq!(scene_with_mask(40.0), "  A   ");
     }
 
+    /// 上层不透明 Quad 晚于字形绘制时应遮住下层文字（如右键菜单盖住日志），
+    /// 但更早绘制的背景 Quad 不能反过来遮住其后的文字。
+    #[test]
+    fn opaque_quad_painted_after_glyph_hides_underlying_text() {
+        use rgpui::{AtlasKey, DevicePixels, FontId, PlatformAtlas, PlatformTextSystem as _};
+        use std::borrow::Cow;
+
+        let text_system = TuiTextSystem::new(1.0, Some(10));
+        let glyph = text_system.glyph_for_char(FontId(1), 'A').unwrap();
+        let params = rgpui::RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: glyph,
+            font_size: rgpui::px(16.0),
+            subpixel_variant: rgpui::Point::new(0, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        text_system
+            .rasterize_glyph(
+                &params,
+                rgpui::Bounds {
+                    origin: rgpui::Point::new(DevicePixels(0), DevicePixels(0)),
+                    size: rgpui::size(DevicePixels(4), DevicePixels(4)),
+                },
+            )
+            .unwrap();
+
+        // 0 = 背景先画、1 = 不透明块后画、2 = 后画但只有 4px 高的圆角/边框细边带。
+        let render = |mode: u8| -> CharGrid {
+            let atlas = TuiAtlas::new();
+            let tile = atlas
+                .get_or_insert_with(&AtlasKey::Glyph(params.clone()), &mut || {
+                    Ok(Some((
+                        rgpui::size(DevicePixels(4), DevicePixels(4)),
+                        Cow::Owned(vec![255u8; 16]),
+                    )))
+                })
+                .unwrap()
+                .unwrap();
+            let sprite = rgpui::MonochromeSprite {
+                order: 0,
+                animation: rgpui::SpriteAnimationId::NONE,
+                bounds: rgpui::Bounds {
+                    origin: rgpui::Point::new(rgpui::ScaledPixels(20.0), rgpui::ScaledPixels(36.0)),
+                    size: rgpui::size(rgpui::ScaledPixels(4.0), rgpui::ScaledPixels(4.0)),
+                },
+                content_mask: text_grid_mask(60.0, 60.0),
+                color: rgpui::hsla(0.0, 0.0, 1.0, 1.0),
+                tile,
+                transformation: rgpui::TransformationMatrix::unit(),
+            };
+            let mut overlay = text_grid_quad(
+                rgpui::Bounds {
+                    origin: rgpui::Point::new(rgpui::ScaledPixels(20.0), rgpui::ScaledPixels(20.0)),
+                    size: rgpui::size(rgpui::ScaledPixels(10.0), rgpui::ScaledPixels(20.0)),
+                },
+                rgpui::hsla(0.0, 0.0, 0.2, 1.0),
+                text_grid_mask(60.0, 60.0),
+            );
+            if mode == 2 {
+                // 模拟 `Window::insert_quad` 给圆角 Quad 拆出的细边带：只覆盖格子顶部
+                // 4px，但 bounds 仍是整个 10×20 区域，不能被当成整格遮挡。
+                overlay.content_mask.bounds = rgpui::Bounds {
+                    origin: rgpui::Point::new(rgpui::ScaledPixels(0.0), rgpui::ScaledPixels(20.0)),
+                    size: rgpui::size(rgpui::ScaledPixels(60.0), rgpui::ScaledPixels(4.0)),
+                };
+            }
+            let mut scene = rgpui::Scene::default();
+            if mode == 1 || mode == 2 {
+                scene.insert_primitive(sprite);
+                scene.insert_primitive(overlay);
+            } else {
+                scene.insert_primitive(overlay);
+                scene.insert_primitive(sprite);
+            }
+            rasterize_text(
+                &scene,
+                &atlas,
+                &text_system,
+                TextGridConfig {
+                    cols: 6,
+                    rows: 3,
+                    cell_w: 10,
+                    cell_h: 20,
+                    include_underlines: true,
+                    include_borders: true,
+                    include_shadows: true,
+                },
+            )
+        };
+
+        // 背景先画、文字后画：字保留在格子里（不透明底只铺底色）。
+        let behind = render(0);
+        assert_eq!(behind.cells[6 + 2].text(), "A");
+        // 不透明面板后画：盖住先画的字形，不能从面板里透出来。
+        let covered = render(1);
+        assert_eq!(covered.cells[6 + 2].text(), " ");
+        assert_eq!(covered.cells[6 + 2].bg, [51, 51, 51]);
+        // 圆角拆出的细边带后画：只是同一格边缘的 4px 着色，不能遮掉整格文字
+        // （否则首页圆角动作行的标题会被误清空）。
+        let strip = render(2);
+        assert_eq!(strip.cells[6 + 2].text(), "A");
+    }
+
     fn rasterize_test_quad(quad: rgpui::Quad, cols: usize, rows: usize, borders: bool) -> CharGrid {
         let mut scene = rgpui::Scene::default();
         scene.insert_primitive(quad);
@@ -846,6 +952,53 @@ mod tests {
         assert_eq!(dashed.cells[4 + 3].text(), "┆");
         let row2: String = (0..4).map(|col| dashed.cells[8 + col].text()).collect();
         assert_eq!(row2, "└┄┄┘");
+    }
+
+    /// 只有 1 行高（≤1 字符格）的四边框矩形：上下边落在同一格行，只能画成一条横线，
+    /// 不能把左右竖边也塞进这一格拼成 `├──┤`。
+    #[test]
+    fn single_row_border_draws_one_line_instead_of_crossing_ends() {
+        let bounds = rgpui::Bounds {
+            origin: rgpui::Point::new(rgpui::ScaledPixels(0.0), rgpui::ScaledPixels(0.0)),
+            size: rgpui::size(rgpui::ScaledPixels(40.0), rgpui::ScaledPixels(20.0)),
+        };
+        let grid = rasterize_test_quad(
+            bordered_quad(
+                bounds,
+                text_grid_mask(40.0, 20.0),
+                rgpui::hsla(0.0, 0.0, 1.0, 1.0),
+            ),
+            4,
+            2,
+            true,
+        );
+        let row0: String = (0..4).map(|col| grid.cells[col].text()).collect();
+        let row1: String = (0..4).map(|col| grid.cells[4 + col].text()).collect();
+        assert_eq!(row0, "────");
+        assert_eq!(row1, "    ");
+    }
+
+    /// 只有 1 列宽（≤1 字符格）的四边框矩形：左右边落在同一列，只画一条竖线，
+    /// 不能与上下边在同一格拼成 `┼`。
+    #[test]
+    fn single_column_border_draws_one_line_instead_of_crossing_ends() {
+        let bounds = rgpui::Bounds {
+            origin: rgpui::Point::new(rgpui::ScaledPixels(0.0), rgpui::ScaledPixels(0.0)),
+            size: rgpui::size(rgpui::ScaledPixels(10.0), rgpui::ScaledPixels(40.0)),
+        };
+        let grid = rasterize_test_quad(
+            bordered_quad(
+                bounds,
+                text_grid_mask(40.0, 40.0),
+                rgpui::hsla(0.0, 0.0, 1.0, 1.0),
+            ),
+            4,
+            2,
+            true,
+        );
+        let col0: String = (0..2).map(|row| grid.cells[row * 4].text()).collect();
+        assert_eq!(col0, "││");
+        assert_eq!(grid.cells[1].text(), " ");
     }
 
     fn text_grid_shadow(mask: rgpui::ContentMask<rgpui::ScaledPixels>) -> rgpui::Shadow {
@@ -1095,6 +1248,8 @@ struct Glyph {
     style: GlyphStyle,
     /// 精灵的 content_mask 可见矩形；格子完全落在蒙版外时不得输出（滚动裁剪）。
     mask: Option<(f32, f32, f32, f32)>,
+    /// 绘制顺序：被更晚绘制的不透明图元盖住的字形不得漏到上层（如右键菜单）。
+    order: rgpui::DrawOrder,
 }
 
 /// 字符层的小型几何标记（列表圆点/方点、空心圆环等）。
@@ -1109,6 +1264,7 @@ struct MarkerGlyph {
     row: usize,
     color: [u8; 3],
     alpha: f32,
+    order: rgpui::DrawOrder,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1214,6 +1370,7 @@ struct CheckBoxGlyph {
     fill: [u8; 3],
     fill_alpha: f32,
     checked: bool,
+    order: rgpui::DrawOrder,
 }
 
 /// 复选框的几何判定：14px 左右的圆角方框（宽约 1.15~1.95 格、高约半格到一格）。
@@ -1271,6 +1428,7 @@ fn collect_checkboxes(
         rect: (f32, f32, f32, f32),
         fill: Option<([u8; 3], f32)>,
         border: Option<([u8; 3], f32)>,
+        order: rgpui::DrawOrder,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     for batch in scene.batches() {
@@ -1289,11 +1447,13 @@ fn collect_checkboxes(
                             rect,
                             fill: None,
                             border: None,
+                            order: quad.order,
                         });
                         candidates.len() - 1
                     }
                 };
                 let candidate = &mut candidates[index];
+                candidate.order = candidate.order.max(quad.order);
                 if let Some(rgba) =
                     PaintBackground::parse(&quad.background).and_then(|bg| bg.solid_color())
                     && rgba[3] > 0.0
@@ -1335,6 +1495,7 @@ fn collect_checkboxes(
                 fill,
                 fill_alpha,
                 checked: false,
+                order: candidate.order,
             })
         })
         .collect()
@@ -1389,6 +1550,7 @@ struct BorderPaint {
     color: [u8; 3],
     alpha: f32,
     dashed: bool,
+    order: rgpui::DrawOrder,
 }
 
 #[derive(Clone, Copy)]
@@ -1417,6 +1579,7 @@ impl Default for CellBorder {
 fn mark_border_strip(
     borders: &mut [CellBorder],
     cols: usize,
+    occluders: &[Option<rgpui::DrawOrder>],
     full_range: (usize, usize),
     target: (usize, usize, usize, usize),
     horizontal_line: bool,
@@ -1454,6 +1617,9 @@ fn mark_border_strip(
                 }
                 arms
             };
+            if is_occluded(occluders, cols, row, col, paint.order) {
+                continue;
+            }
             let cell = &mut borders[row * cols + col];
             cell.arms |= arms;
             cell.color = paint.color;
@@ -1553,6 +1719,97 @@ fn pen_origin(
     )
 }
 
+/// 收集每格「最晚覆盖它的不透明 Quad」绘制序。
+///
+/// 字符层把背景和文字分开画：所有 Quad 先把格子底色铺好，文字再统一反查落格。
+/// 但真实绘制是图元按 order 依次画——上层不透明面板（如右键菜单）会盖住下层文字。
+/// 这里记录遮挡顺序，后续字形/边框/标记只保留绘制序晚于遮挡层的那些，避免下层
+/// 日志文字从菜单里透出来（文本层没有像素遮挡，背景色块本身压不住下层字形）。
+fn collect_occluders(
+    scene: &Scene,
+    cell_w: usize,
+    cell_h: usize,
+    cols: usize,
+    rows: usize,
+    include_borders: bool,
+) -> Vec<Option<rgpui::DrawOrder>> {
+    let cell_w_f = cell_w.max(1) as f32;
+    let cell_h_f = cell_h.max(1) as f32;
+    let mut occluders = vec![None; cols * rows];
+    for batch in scene.batches() {
+        let rgpui::PrimitiveBatch::Quads(range) = batch else {
+            continue;
+        };
+        for quad in &scene.quads[range] {
+            if include_borders
+                && (marker_shape(quad, cell_w, cell_h).is_some()
+                    || checkbox_geometry(quad, cell_w, cell_h).is_some())
+            {
+                continue;
+            }
+            let Some(background) = PaintBackground::parse(&quad.background) else {
+                continue;
+            };
+            let Some(color) = background.solid_color() else {
+                continue;
+            };
+            if color[3].clamp(0.0, 1.0) < 1.0 - 1e-3 {
+                continue;
+            }
+            let mut left = quad.bounds.origin.x.as_f32();
+            let mut top = quad.bounds.origin.y.as_f32();
+            let mut right = left + quad.bounds.size.width.as_f32();
+            let mut bottom = top + quad.bounds.size.height.as_f32();
+            let mask = &quad.content_mask.bounds;
+            let mask_w = mask.size.width.as_f32();
+            let mask_h = mask.size.height.as_f32();
+            if mask_w > 0.0 && mask_h > 0.0 {
+                let mask_left = mask.origin.x.as_f32();
+                let mask_top = mask.origin.y.as_f32();
+                left = left.max(mask_left);
+                top = top.max(mask_top);
+                right = right.min(mask_left + mask_w);
+                bottom = bottom.min(mask_top + mask_h);
+                if right <= left || bottom <= top {
+                    continue;
+                }
+            }
+            // 带圆角的 Quad 在 `Window::insert_quad` 里会被拆成「内部 + 四条细边带」，
+            // 边带只是 1~4px 的圆角/边框着色区域，不能代表整格遮挡——否则会把同一
+            // 字符格里的上层文字误判成被盖住。只认尺寸至少接近一格的整块背景。
+            if right - left < cell_w_f * 0.75 || bottom - top < cell_h_f * 0.75 {
+                continue;
+            }
+            let (x0, x1) = cell_range(left, right - left, cell_w, cols);
+            let (y0, y1) = cell_range(top, bottom - top, cell_h, rows);
+            for row in y0..y1 {
+                for col in x0..x1 {
+                    let slot = &mut occluders[row * cols + col];
+                    if slot.is_none_or(|order| quad.order > order) {
+                        *slot = Some(quad.order);
+                    }
+                }
+            }
+        }
+    }
+    occluders
+}
+
+/// 该格是否被绘制序更晚的不透明 Quad 完全遮住（下层字形不得漏出）。
+fn is_occluded(
+    occluders: &[Option<rgpui::DrawOrder>],
+    cols: usize,
+    row: usize,
+    col: usize,
+    order: rgpui::DrawOrder,
+) -> bool {
+    occluders
+        .get(row * cols + col)
+        .copied()
+        .flatten()
+        .is_some_and(|occluder| occluder > order)
+}
+
 pub(crate) fn rasterize_text(
     scene: &Scene,
     atlas: &TuiAtlas,
@@ -1575,6 +1832,7 @@ pub(crate) fn rasterize_text(
     } else {
         Vec::new()
     };
+    let occluders = collect_occluders(scene, cell_w, cell_h, cols, rows, include_borders);
 
     // 1. Quad 层：填充背景色（按 content_mask 裁剪并按 alpha 混合到当前格底色）。
     //    非纯色背景按格子中心采样；字符层没有像素精度，渐变/棋盘格只表达近似色。
@@ -1595,6 +1853,7 @@ pub(crate) fn rasterize_text(
                             row,
                             color,
                             alpha,
+                            order: quad.order,
                         });
                     }
                     continue;
@@ -1733,6 +1992,7 @@ pub(crate) fn rasterize_text(
                                 row,
                                 color,
                                 alpha,
+                                order: quad.order,
                             });
                         }
                         continue;
@@ -1763,68 +2023,84 @@ pub(crate) fn rasterize_text(
                     let q_top = quad.bounds.origin.y.as_f32();
                     let q_right = q_left + quad.bounds.size.width.as_f32();
                     let q_bottom = q_top + quad.bounds.size.height.as_f32();
+                    // 文本层只能整格表达边框：四边吸附到 Quad 覆盖字符格的
+                    // 外沿（顶/底取首末行，左/右取首末列）。若按 1px 像素带所在
+                    // 格去画，边框落在字符格内的位置会随元素坐标相位变化，同一
+                    // 尺寸的元素会时而是 2 行框、时而少一边，或四边挤进同一格
+                    // 拼成 ├─┤。
                     let (qx0, qx1) = cell_range(q_left, q_right - q_left, cell_w, cols);
                     let (qy0, qy1) = cell_range(q_top, q_bottom - q_top, cell_h, rows);
                     let (vis_x0, vis_x1) = cell_range(vis_left, vis_right - vis_left, cell_w, cols);
                     let (vis_y0, vis_y1) = cell_range(vis_top, vis_bottom - vis_top, cell_h, rows);
-
+                    let (x0, x1) = (vis_x0.max(qx0), vis_x1.min(qx1));
+                    let (y0, y1) = (vis_y0.max(qy0), vis_y1.min(qy1));
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
                     let paint = BorderPaint {
                         color: rgb,
                         alpha,
                         dashed,
+                        order: quad.order,
                     };
-                    let mut mark_horizontal = |y0_px: f32, y1_px: f32| {
-                        let (strip_y0, strip_y1) = cell_range(y0_px, y1_px - y0_px, cell_h, rows);
-                        let y0 = strip_y0.max(vis_y0);
-                        let y1 = strip_y1.min(vis_y1);
-                        mark_border_strip(
-                            &mut borders,
-                            cols,
-                            (qx0, qx1),
-                            (vis_x0, vis_x1, y0, y1),
-                            true,
-                            paint,
-                        );
+                    // 只有边带在可见区里仍然露出时才画这一边（滚动裁剪后不能凭空补边）。
+                    let top_visible = w_t > 0.0 && (q_top + w_t) > vis_top && q_top < vis_bottom;
+                    let bottom_visible =
+                        w_b > 0.0 && q_bottom > vis_top && (q_bottom - w_b) < vis_bottom;
+                    let left_visible = w_l > 0.0 && (q_left + w_l) > vis_left && q_left < vis_right;
+                    let right_visible =
+                        w_r > 0.0 && q_right > vis_left && (q_right - w_r) < vis_right;
+                    let horizontal = top_visible || bottom_visible;
+                    let vertical = left_visible || right_visible;
+                    let one_row = qy1.saturating_sub(qy0) <= 1;
+                    let one_col = qx1.saturating_sub(qx0) <= 1;
+                    // 只有 1 行高时上下边落在同一行、只有 1 列宽时左右边落在同一列；
+                    // 若两轴都画会拼出 ├ / ┤，让存在边框的那一轴独占。
+                    let (draw_horizontal, draw_vertical) = if one_row {
+                        (horizontal, !horizontal && vertical)
+                    } else if one_col {
+                        (horizontal && !vertical, vertical)
+                    } else {
+                        (true, true)
                     };
-                    if w_t > 0.0 {
-                        let sy0 = q_top.max(vis_top);
-                        let sy1 = (q_top + w_t).min(vis_bottom);
-                        if sy1 > sy0 {
-                            mark_horizontal(sy0, sy1);
+                    if draw_horizontal {
+                        let paint_h = |borders: &mut [CellBorder], row: usize| {
+                            mark_border_strip(
+                                borders,
+                                cols,
+                                &occluders,
+                                (qx0, qx1),
+                                (x0, x1, row, row + 1),
+                                true,
+                                paint,
+                            );
+                        };
+                        if top_visible {
+                            paint_h(&mut borders, qy0);
+                        }
+                        if bottom_visible && !(one_row && top_visible) {
+                            let row = if one_row { qy0 } else { qy1 - 1 };
+                            paint_h(&mut borders, row);
                         }
                     }
-                    if w_b > 0.0 {
-                        let sy0 = (q_bottom - w_b).max(vis_top);
-                        let sy1 = q_bottom.min(vis_bottom);
-                        if sy1 > sy0 {
-                            mark_horizontal(sy0, sy1);
+                    if draw_vertical {
+                        let paint_v = |borders: &mut [CellBorder], col: usize| {
+                            mark_border_strip(
+                                borders,
+                                cols,
+                                &occluders,
+                                (qy0, qy1),
+                                (col, col + 1, y0, y1),
+                                false,
+                                paint,
+                            );
+                        };
+                        if left_visible {
+                            paint_v(&mut borders, qx0);
                         }
-                    }
-                    let mut mark_vertical = |x0_px: f32, x1_px: f32| {
-                        let (strip_x0, strip_x1) = cell_range(x0_px, x1_px - x0_px, cell_w, cols);
-                        let x0 = strip_x0.max(vis_x0);
-                        let x1 = strip_x1.min(vis_x1);
-                        mark_border_strip(
-                            &mut borders,
-                            cols,
-                            (qy0, qy1),
-                            (x0, x1, vis_y0, vis_y1),
-                            false,
-                            paint,
-                        );
-                    };
-                    if w_l > 0.0 {
-                        let sx0 = q_left.max(vis_left);
-                        let sx1 = (q_left + w_l).min(vis_right);
-                        if sx1 > sx0 {
-                            mark_vertical(sx0, sx1);
-                        }
-                    }
-                    if w_r > 0.0 {
-                        let sx0 = (q_right - w_r).max(vis_left);
-                        let sx1 = q_right.min(vis_right);
-                        if sx1 > sx0 {
-                            mark_vertical(sx0, sx1);
+                        if right_visible && !(one_col && left_visible) {
+                            let col = if one_col { qx0 } else { qx1 - 1 };
+                            paint_v(&mut borders, col);
                         }
                     }
                 }
@@ -1865,6 +2141,9 @@ pub(crate) fn rasterize_text(
                     );
                     for row in y0..y1 {
                         for col in x0..x1 {
+                            if is_occluded(&occluders, cols, row, col, underline.order) {
+                                continue;
+                            }
                             grid.cells[row * cols + col].underline = true;
                         }
                     }
@@ -1875,6 +2154,9 @@ pub(crate) fn rasterize_text(
 
     // 1d. 应用小型几何标记的近似字形：此时背景与边框已就位，用格底色混合前景。
     for marker in markers {
+        if is_occluded(&occluders, cols, marker.row, marker.col, marker.order) {
+            continue;
+        }
         let bg = grid.cells[marker.row * cols + marker.col].bg;
         let fg = blend_rgb(marker.color, bg, marker.alpha);
         let mut encoded = [0u8; 4];
@@ -1901,6 +2183,7 @@ pub(crate) fn rasterize_text(
                             fg: to_u8(sprite.color.to_rgb()),
                             style: text_system.style_for_glyph(glyph),
                             mask: visible_mask(&sprite.content_mask),
+                            order: sprite.order,
                         });
                     }
                 }
@@ -1919,6 +2202,7 @@ pub(crate) fn rasterize_text(
                             fg: to_u8(sprite.color.to_rgb()),
                             style: text_system.style_for_glyph(glyph),
                             mask: visible_mask(&sprite.content_mask),
+                            order: sprite.order,
                         });
                     }
                 }
@@ -1949,6 +2233,7 @@ pub(crate) fn rasterize_text(
                             fg: [255, 255, 255],
                             style: text_system.style_for_glyph(glyph),
                             mask: visible_mask(&sprite.content_mask),
+                            order: sprite.order,
                         });
                     }
                 }
@@ -2013,6 +2298,12 @@ pub(crate) fn rasterize_text(
             Option<(f32, f32, f32, f32)>,
         )> = Vec::new();
         for glyph in &sorted {
+            // 被更晚绘制的不透明面板盖住的字形（例如右键菜单下的日志）不能漏出。
+            let glyph_col = glyph.x.max(0.0) as usize / cell_w.max(1);
+            let glyph_row = glyph.y.max(0.0) as usize / cell_h.max(1);
+            if is_occluded(&occluders, cols, glyph_row, glyph_col, glyph.order) {
+                continue;
+            }
             if let Some(last) = clusters
                 .last_mut()
                 .filter(|(x, _, _, _, _)| (*x - glyph.x).abs() < 0.5)
@@ -2050,6 +2341,9 @@ pub(crate) fn rasterize_text(
 
     // 5. 复选框最后落字符：文字层已就位，方框用 ☐ / ☑ 单独占一个标记格。
     for checkbox in checkboxes {
+        if is_occluded(&occluders, cols, checkbox.row, checkbox.col, checkbox.order) {
+            continue;
+        }
         let bg = grid.cells[checkbox.row * cols + checkbox.col].bg;
         let (ch, color, alpha) = if checkbox.checked {
             ('☑', checkbox.fill, checkbox.fill_alpha)

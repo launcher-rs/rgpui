@@ -3,7 +3,7 @@
 > 面向：想让同一套 rgpui 元素/布局/事件代码直接跑在终端里的开发者。
 > 相关 crate：`crates/rgpui-tui`（README、DESIGN.md、REPLICATION.md）、`crates/rgpui-platform`（`tui` / `tui-text` feature）。
 > 演示：`crates/rgpui-tui/examples/` 下的 11 个示例，以及 `rgpui-platform` 的 `platform_switch` 示例。
-> CLI 入口：`rgpui tui doctor / mode / examples / example <name> / run`（见 `docs/cli.md` §4.4）。
+> CLI 入口：`rgpui term doctor / mode / examples / example <name> / run`（见 `docs/cli.md` §4.4）。
 
 ## 1. 它是什么
 
@@ -60,12 +60,12 @@
 用统一 CLI（需先 `cargo install --path crates/rgpui-cli`，在仓库内运行）：
 
 ```bash
-rgpui tui doctor                               # 检查终端 TTY / TERM / 输出模式 / 字符格 / 字体
-rgpui tui mode                                 # 打印探测到的输出模式与原因
-rgpui tui examples                             # 列出全部 11 个示例
-rgpui tui example showcase                     # 运行示例（转发 cargo run -p rgpui-tui --example）
-rgpui tui example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
-rgpui tui run --package rgpui-tui --example hello   # 等价写法
+rgpui term doctor                               # 检查终端 TTY / TERM / 输出模式 / 字符格 / 字体
+rgpui term mode                                 # 打印探测到的输出模式与原因
+rgpui term examples                             # 列出全部 11 个示例
+rgpui term example showcase                     # 运行示例（转发 cargo run -p rgpui-tui --example）
+rgpui term example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
+rgpui term run --package rgpui-tui --example hello   # 等价写法
 ```
 
 也可以直接用 cargo：
@@ -183,7 +183,7 @@ iTerm2 按 `TERM_PROGRAM_VERSION` 在 KGP（≥ 3.6.9）与 OSC 1337 间选择�
 ## 7. 演示与验收
 
 - `crates/rgpui-tui/examples/` 的 11 个示例覆盖最小帧、交互、输入、列表/表格、图表、阴影/emoji、增量传输、文本样式与原生图表。
-- CLI 的 `rgpui tui` 提供同一套入口：`doctor` / `mode` / `examples` / `example` / `build` / `run`，不会改变应用后端选择（详见 [`docs/cli.md`](cli.md) §4.4）。
+- CLI 的 `rgpui term` 提供同一套入口：`doctor` / `mode` / `examples` / `example` / `build` / `run`，不会改变应用后端选择（详见 [`docs/cli.md`](cli.md) §4.4）。
 - `rgpui-platform` 的 `platform_switch` 验证同一份业务代码在 GUI / TUI 后端之间切换。
 - `crates/rgpui-tui/README.md` 记录每项能力的完成状态、探测规则与已知限制；`REPLICATION.md` 记录 ratatui 复刻结论与能力边界。
 

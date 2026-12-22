@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="images/logo.svg" alt="rgpui logo" width="96" height="96">
+</p>
+
 # rgpui-book
 
 > rgpui GPU 加速 UI 框架学习指南

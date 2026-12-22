@@ -1,19 +1,30 @@
+use std::sync::Arc;
+
 use anyhow::Result;
 use console::style;
 
 use crate::config::Config;
+use crate::output::{LogLevel, Output};
 
 /// `rgpui android install` — adb install
-pub fn run(release: bool) -> Result<()> {
+pub fn run(release: bool, out: &Arc<dyn Output>) -> Result<()> {
     let apk = apk_path(release);
     if !std::path::Path::new(&apk).exists() {
         anyhow::bail!("APK 不存在: {}，请先运行 rgpui android build", apk);
     }
 
-    println!("{} 安装 APK 到设备...", style("📱").cyan());
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("{} 安装 APK 到设备...", style("📱").cyan()),
+    );
 
-    if crate::adb::run_adb(&["install", "-r", "-d", &apk])? {
-        println!("{} 安装成功", style("✅").green());
+    if crate::adb::run_adb_out(&["install", "-r", "-d", &apk], out)? {
+        out.log(
+            "",
+            LogLevel::Ok,
+            &format!("{} 安装成功", style("✅").green()),
+        );
         Ok(())
     } else {
         anyhow::bail!("adb install 失败")

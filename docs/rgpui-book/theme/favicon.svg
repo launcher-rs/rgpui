@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 1024 1024" role="img" aria-label="rgpui logo">
+  <title>rgpui logo</title>
+  <defs>
+    <!-- 与 IC_LAUNCHER_BACKGROUND_XML 一致：Android angle=315，从左上到右下。 -->
+    <linearGradient id="rgpui-icon-bg" x1="0" y1="0" x2="1024" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#00A5F8" />
+      <stop offset="0.5" stop-color="#4914FF" />
+      <stop offset="1" stop-color="#9010F5" />
+    </linearGradient>
+    <clipPath id="rgpui-icon-clip">
+      <rect width="1024" height="1024" rx="232" />
+    </clipPath>
+  </defs>
+  <g clip-path="url(#rgpui-icon-clip)">
+    <rect width="1024" height="1024" fill="url(#rgpui-icon-bg)" />
+    <!-- 与 IC_LAUNCHER_FOREGROUND_XML 一致：白色连笔 R（右下腿卷出 u 环）。 -->
+    <path
+      fill="#FFFFFF"
+      d="M362 343H598C670 343 725 390 729 455 732 527 672 591 598 591H543L642 689C661 708 684 718 706 716 722 715 729 706 725 693 722 682 713 673 708 664 701 653 703 641 711 632 721 621 737 618 751 626 776 640 791 666 788 696 784 747 739 778 674 778 618 778 577 761 540 722L450 631C439 620 431 615 422 615L399 727C393 759 376 775 344 775H295L327 614C337 557 383 514 444 514H575C605 514 626 498 626 475C626 452 607 436 579 436H444C404 436 369 443 339 457L357 351C358 346 359 343 362 343Z" />
+  </g>
+</svg>

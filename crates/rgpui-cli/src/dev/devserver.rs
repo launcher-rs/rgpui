@@ -20,7 +20,9 @@
 //! 「旧 RVA + ASLR 偏移」，偏移只有进程自己知道；编译期猜不了，基址重启后也会变。
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,6 +64,8 @@ struct Client {
 pub struct Server {
     addr: SocketAddr,
     clients: Arc<Mutex<HashMap<u64, Client>>>,
+    /// 停止标志：Drop 时置位，accept 线程退出并释放 listener（端口随之释放）。
+    stop: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -70,26 +74,51 @@ impl Server {
         let listener = TcpListener::bind(bind)
             .with_context(|| format!("devserver 绑不上 {bind}（端口被占？）"))?;
         let addr = listener.local_addr().context("读不到本地端口")?;
+        // 非阻塞 + 轮询停止标志：让 accept 线程能在 Server drop 后退出，
+        // 否则线程永久持有 listener，热更新面板返回再进入会报端口被占。
+        listener
+            .set_nonblocking(true)
+            .context("devserver listener 设非阻塞失败")?;
         let clients: Arc<Mutex<HashMap<u64, Client>>> = Arc::new(Mutex::new(HashMap::new()));
         let registry = clients.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
 
         std::thread::Builder::new()
             .name("rgpui-devserver".into())
             .spawn(move || {
-                for (index, stream) in listener.incoming().flatten().enumerate() {
-                    let id = index as u64 + 1;
-                    let registry = registry.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name(format!("rgpui-ws-{id}"))
-                        .spawn(move || serve_client(id, stream, registry));
-                    if let Err(error) = spawned {
-                        eprintln!("[devserver] 起连接线程失败：{error}");
+                let mut index = 0u64;
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            index += 1;
+                            let id = index;
+                            let registry = registry.clone();
+                            let spawned = std::thread::Builder::new()
+                                .name(format!("rgpui-ws-{id}"))
+                                .spawn(move || serve_client(id, stream, registry));
+                            if let Err(error) = spawned {
+                                eprintln!("[devserver] 起连接线程失败：{error}");
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(error) => {
+                            eprintln!("[devserver] accept 失败，停止监听：{error}");
+                            break;
+                        }
                     }
                 }
+                // listener 在此处 drop，端口释放。
             })
             .context("起 devserver 线程失败")?;
 
-        Ok(Self { addr, clients })
+        Ok(Self {
+            addr,
+            clients,
+            stop,
+        })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -143,6 +172,13 @@ impl Server {
             }
         }
         sent
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // 只置位、不 join：accept 线程最多 20ms 后醒来退出并释放 listener。
+        self.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -219,7 +255,29 @@ fn parse_query(query: &str) -> ClientInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_query;
+    use super::{Server, parse_query};
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    /// Server drop 后必须释放监听端口：否则热更新面板 q 返回再进入会报「端口被占用」。
+    /// 这里绑定系统分配的端口，drop 后反复尝试重绑同一地址直到成功（线程退出有轮询间隔）。
+    #[test]
+    fn dropping_server_releases_port() {
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = Server::start(bind).expect("首次绑定应成功");
+        let bound = server.addr();
+        drop(server);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match std::net::TcpListener::bind(bound) {
+                Ok(_) => break,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("Server drop 后端口 {bound} 未释放：{error}"),
+            }
+        }
+    }
 
     #[test]
     fn reads_aslr_and_pid_from_query() {

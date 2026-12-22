@@ -32,6 +32,7 @@ impl Platform for Android {
             &cfg,
             opts.features.as_deref(),
             opts.profile.as_deref(),
+            &crate::output::plain(),
         )
     }
 
@@ -215,85 +216,75 @@ impl Platform for Android {
         let splash = cfg.splash() && !no_splash;
         match name {
             "dev" => {
-                let default_abi = cfg.primary_abi();
-                let src: Vec<PathBuf> = matches
+                let mut opts = crate::dev::android_serve::Options::from_config(&cfg);
+                if let Some(package) = matches.get_one::<String>("package") {
+                    opts.package = Some(package.clone());
+                }
+                if let Some(app_id) = matches.get_one::<String>("app-id") {
+                    opts.app_id = Some(app_id.clone());
+                }
+                if let Some(abi) = matches.get_one::<String>("abi") {
+                    opts.abi = abi.clone();
+                }
+                if let Some(api) = matches.get_one::<String>("api") {
+                    opts.api = api.parse().context("--api 必须是合法整数")?;
+                }
+                if let Some(features) = matches.get_one::<String>("features") {
+                    opts.features = features.clone();
+                }
+                if let Some(port) = matches.get_one::<String>("port") {
+                    opts.port = port.parse().context("--port 不是合法端口")?;
+                }
+                opts.src = matches
                     .get_many::<String>("src")
                     .map(|values| values.map(PathBuf::from).collect())
                     .unwrap_or_default();
-                let app_id = matches.get_one::<String>("app-id").cloned().or_else(|| {
-                    // 热更新只支持 debug 构建（debug_assertions），默认按 Gradle debug 包名启动
-                    // （模板带 applicationIdSuffix = ".debug"）；读不到时回退 crate 名。
-                    crate::install::package_name(&cfg, false).ok()
-                });
-                crate::dev::android_serve::run(crate::dev::android_serve::Options {
-                    package: matches.get_one::<String>("package").cloned(),
-                    app_id,
-                    abi: matches
-                        .get_one::<String>("abi")
-                        .cloned()
-                        .unwrap_or(default_abi),
-                    api: matches
-                        .get_one::<String>("api")
-                        .map(|value| value.parse())
-                        .transpose()
-                        .context("--api 必须是合法整数")?
-                        .unwrap_or_else(|| cfg.platform_api()),
-                    features: matches
-                        .get_one::<String>("features")
-                        .cloned()
-                        .unwrap_or_else(|| "hot-reload".into()),
-                    port: matches
-                        .get_one::<String>("port")
-                        .map(|value| value.parse())
-                        .transpose()
-                        .context("--port 不是合法端口")?
-                        .unwrap_or(9898),
-                    src,
-                    interval: Duration::from_millis(
-                        matches
-                            .get_one::<String>("interval")
-                            .map(|value| value.parse())
-                            .transpose()
-                            .context("--interval 不是合法毫秒数")?
-                            .unwrap_or(250),
-                    ),
-                    no_spawn: matches.get_flag("no-spawn"),
-                    no_install: matches.get_flag("no-install"),
-                    debug_symbols: cfg.debug_symbols(),
-                })
+                if let Some(interval) = matches.get_one::<String>("interval") {
+                    opts.interval = Duration::from_millis(
+                        interval.parse().context("--interval 不是合法毫秒数")?,
+                    );
+                }
+                opts.no_spawn = matches.get_flag("no-spawn");
+                opts.no_install = matches.get_flag("no-install");
+                crate::dev::android_serve::run(opts)
             }
             "install" => {
                 let release = matches.get_flag("release");
                 if let Some(abi) = matches.get_one::<String>("abi") {
                     let mut cfg = cfg;
                     cfg.android.abis = Some(vec![abi.clone()]);
-                    return crate::install::run(release);
+                    return crate::install::run(release, &crate::output::plain());
                 }
-                crate::install::run(release)
+                crate::install::run(release, &crate::output::plain())
             }
             "init" => crate::android::init(
                 &cfg,
                 matches.get_flag("force"),
                 splash,
                 matches.get_flag("fix-cargo"),
+                &crate::output::plain(),
             ),
             "sync" => crate::android::sync(
                 matches.get_flag("dry-run"),
                 matches.get_flag("migrate-package"),
                 matches.get_flag("fix-manifest"),
                 splash,
+                &crate::output::plain(),
             ),
-            "keystore" => crate::keystore::run(crate::keystore::KeystoreOptions {
-                alias: matches.get_one::<String>("alias").cloned(),
-                validity_days: matches
-                    .get_one::<String>("validity")
-                    .map(|value| value.parse())
-                    .transpose()
-                    .context("--validity 必须是正整数（天数）")?
-                    .unwrap_or(9125),
-                password: matches.get_one::<String>("password").cloned(),
-                force: matches.get_flag("force"),
-            }),
+            "keystore" => crate::keystore::run(
+                crate::keystore::KeystoreOptions {
+                    alias: matches.get_one::<String>("alias").cloned(),
+                    validity_days: matches
+                        .get_one::<String>("validity")
+                        .map(|value| value.parse())
+                        .transpose()
+                        .context("--validity 必须是正整数（天数）")?
+                        .unwrap_or(9125),
+                    password: matches.get_one::<String>("password").cloned(),
+                    force: matches.get_flag("force"),
+                },
+                &crate::output::plain(),
+            ),
             other => anyhow::bail!("android 不认识子命令 {other}"),
         }
     }

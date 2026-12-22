@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::output::{LogLevel, Output};
 use crate::proc::output_with_timeout;
 
 /// 探测类 adb 调用的超时。`adb devices` 在设备半连接 / adb server 端口被占用时会
@@ -34,16 +36,25 @@ pub fn find_adb() -> Option<String> {
 /// 失败时把 adb 自己的 stdout/stderr 打出来——`adb install` 的真实原因
 /// （签名冲突、设备离线、USB 安装被拒等）全在子进程输出里，只报布尔值无法诊断。
 pub fn run_adb(args: &[&str]) -> anyhow::Result<bool> {
+    run_adb_out(args, &crate::output::plain())
+}
+
+/// 同 [`run_adb`]，但失败信息写进指定 [`Output`]（TUI 会话不能直接写 stderr）。
+pub fn run_adb_out(args: &[&str], out: &Arc<dyn Output>) -> anyhow::Result<bool> {
     let adb = find_adb()
         .ok_or_else(|| anyhow::anyhow!("adb 未找到，请安装 platform-tools 或设置 ANDROID_HOME"))?;
     let output = Command::new(&adb).args(args).output()?;
     if !output.status.success() {
-        eprintln!(
-            "adb {} 失败（{}）：\n{}{}",
-            args.first().copied().unwrap_or("<none>"),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "adb {} 失败（{}）：\n{}{}",
+                args.first().copied().unwrap_or("<none>"),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
         );
     }
     Ok(output.status.success())

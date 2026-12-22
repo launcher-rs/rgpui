@@ -9,6 +9,9 @@ use console::style;
 use rand::RngExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+
+use crate::output::{LogLevel, Output};
 
 /// `rgpui android keystore` 的参数。
 pub struct KeystoreOptions {
@@ -22,8 +25,20 @@ pub struct KeystoreOptions {
     pub force: bool,
 }
 
+impl KeystoreOptions {
+    /// 面板用默认参数：别名取 lib 名、有效期 25 年、口令自动生成、不覆盖已有证书。
+    pub fn with_defaults() -> Self {
+        Self {
+            alias: None,
+            validity_days: 9125,
+            password: None,
+            force: false,
+        }
+    }
+}
+
 /// 生成 Android release 签名证书并写入 `android/keystore.properties`。
-pub fn run(opts: KeystoreOptions) -> Result<()> {
+pub fn run(opts: KeystoreOptions, out: &Arc<dyn Output>) -> Result<()> {
     let project_dir = PathBuf::from(".");
     let cargo_toml = project_dir.join("Cargo.toml");
     if !cargo_toml.exists() {
@@ -74,7 +89,11 @@ pub fn run(opts: KeystoreOptions) -> Result<()> {
         None => (generate_password(24), true),
     };
 
-    println!("{} 生成 Android release 签名证书...", style("🔐").cyan());
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("{} 生成 Android release 签名证书...", style("🔐").cyan()),
+    );
 
     let keytool = find_keytool()?;
     if opts.force && store_path.exists() {
@@ -124,24 +143,56 @@ pub fn run(opts: KeystoreOptions) -> Result<()> {
     let props = render_properties(&store_name, &password, &alias);
     crate::new::write_file(&props_path, &props)?;
 
-    println!("  {} 证书: {}", style("✓").green(), store_path.display());
-    println!("  {} 配置: {}", style("✓").green(), props_path.display());
-    println!("  {} 别名: {}", style("✓").green(), alias);
-    println!("  {} 有效期: {} 天", style("✓").green(), opts.validity_days);
+    out.log(
+        "",
+        LogLevel::Ok,
+        &format!("  {} 证书: {}", style("✓").green(), store_path.display()),
+    );
+    out.log(
+        "",
+        LogLevel::Ok,
+        &format!("  {} 配置: {}", style("✓").green(), props_path.display()),
+    );
+    out.log(
+        "",
+        LogLevel::Ok,
+        &format!("  {} 别名: {}", style("✓").green(), alias),
+    );
+    out.log(
+        "",
+        LogLevel::Ok,
+        &format!("  {} 有效期: {} 天", style("✓").green(), opts.validity_days),
+    );
     if generated {
-        println!("  {} 自动生成的口令: {}", style("!").yellow(), password);
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!("  {} 自动生成的口令: {}", style("!").yellow(), password),
+        );
     }
-    println!(
-        "  {} 请立即把证书文件与口令备份到安全位置；丢失后无法为已发布应用升级。",
-        style("!").yellow()
+    out.log(
+        "",
+        LogLevel::Warn,
+        &format!(
+            "  {} 请立即把证书文件与口令备份到安全位置；丢失后无法为已发布应用升级。",
+            style("!").yellow()
+        ),
     );
-    println!(
-        "  {} 两个文件都已被 .gitignore 忽略，切勿提交到仓库。",
-        style("i").cyan()
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!(
+            "  {} 两个文件都已被 .gitignore 忽略，切勿提交到仓库。",
+            style("i").cyan()
+        ),
     );
-    println!(
-        "\n下一步：运行 {} 构建正式包",
-        style("rgpui android build --release").bold()
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!(
+            "\n下一步：运行 {} 构建正式包",
+            style("rgpui android build --release").bold()
+        ),
     );
     Ok(())
 }

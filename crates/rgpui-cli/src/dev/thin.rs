@@ -9,12 +9,14 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
 use crate::dev::shim::{self, LinkCommand};
 use crate::dev::stub;
 use crate::dev::symbols;
+use crate::output::{self, LogLevel, Output};
 
 /// msvc 下 thin 链接固定要的系统库（照 dx 的 `thin_link_args`）。
 const SYSTEM_LIBS: [&str; 8] = [
@@ -48,7 +50,12 @@ pub struct Outcome {
     pub success: bool,
 }
 
-pub fn run(probe: &shim::Probe, main: &LinkCommand, opts: &Options) -> Result<Outcome> {
+pub fn run(
+    probe: &shim::Probe,
+    main: &LinkCommand,
+    opts: &Options,
+    out: &Arc<dyn Output>,
+) -> Result<Outcome> {
     let objects_dir = probe
         .objects_dir
         .as_ref()
@@ -119,17 +126,25 @@ pub fn run(probe: &shim::Probe, main: &LinkCommand, opts: &Options) -> Result<Ou
     let argv_file = opts.dll.with_file_name("patch-argv.txt");
     write_argv(&argv_file, &argv)?;
 
-    println!(
-        "tip 对象 {} 个；缺失符号 {} 个（stub 解析 {}，跳过 {}）",
-        tip.len(),
-        missing.len(),
-        stub_report.resolved,
-        stub_report.skipped.len()
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!(
+            "tip 对象 {} 个；缺失符号 {} 个（stub 解析 {}，跳过 {}）",
+            tip.len(),
+            missing.len(),
+            stub_report.resolved,
+            stub_report.skipped.len()
+        ),
     );
     if !stub_report.skipped.is_empty() {
-        println!("  跳过示例（符号表里查不到，多为外部导入）：");
+        out.log(
+            "",
+            LogLevel::Info,
+            "  跳过示例（符号表里查不到，多为外部导入）：",
+        );
         for name in stub_report.skipped.iter().take(5) {
-            println!("    {name}");
+            out.log("", LogLevel::Info, &format!("    {name}"));
         }
     }
 
@@ -145,9 +160,7 @@ pub fn run(probe: &shim::Probe, main: &LinkCommand, opts: &Options) -> Result<Ou
     if let Some(env_file) = sibling_env(&main.argv_file) {
         cmd.env("RGPUI_SHIM_ENV_FILE", env_file);
     }
-    cmd.stdout(std::process::Stdio::inherit());
-    cmd.stderr(std::process::Stdio::inherit());
-    let status = cmd.status().context("启动垫片失败")?;
+    let status = output::run_command_io(&mut cmd, out, true, true).context("启动垫片失败")?;
 
     let dll_pdb = opts.dll.with_extension("pdb");
     Ok(Outcome {

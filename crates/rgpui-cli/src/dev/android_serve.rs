@@ -7,6 +7,13 @@
 //! Android：cargo ndk build → patch .so ── adb push 到设备 ── WebSocket 下发 lib = 设备路径
 //! ```
 //!
+//! # 内核与界面分离
+//!
+//! [`run_with`] 是唯一的内核：构建、补丁、重启、监视都在这里，事件写进
+//! [`Output`]（行式 CLI 是 [`crate::output::PlainOutput`]，TUI 控制台是
+//! 事件通道），交互指令经 `control` 闭包轮询（[`DevCommand`]）。
+//! 行式 `run` 永远不接收指令；TUI 面板只负责把事件画出来、把按键转成指令。
+//!
 //! # 为什么必须 push 到设备
 //!
 //! `subsecond::apply_patch` 在 Android 上走 `android_memmap_dlopen(&table.lib)`：
@@ -33,6 +40,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -45,11 +53,14 @@ use crate::dev::serve;
 use crate::dev::symbols;
 use crate::dev::watch::{self, Watcher};
 use crate::install;
+use crate::output::{self, LogLevel, Output, Stage, TargetKind};
 
 /// 设备和主机共用的一份约定：补丁 so 与地址文件的存放位置。
 const DEVICE_DIR: &str = "/data/local/tmp/rgpui";
 const DEVICE_PATCH: &str = "/data/local/tmp/rgpui/patch.so";
 const DEVICE_ADDR: &str = "/data/local/tmp/rgpui/devserver.addr";
+/// 日志来源前缀（行式输出显示为 `[android-dev] ...`）。
+const SOURCE: &str = "android-dev";
 
 pub struct Options {
     /// cargo 的 `-p`（默认取当前目录的 crate 名）。
@@ -80,12 +91,45 @@ pub struct Options {
     pub debug_symbols: bool,
 }
 
+impl Options {
+    /// 按项目配置生成默认选项（CLI 参数与 TUI 面板都在此基础上覆盖）。
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        Self {
+            package: None,
+            app_id: crate::install::package_name(cfg, false).ok(),
+            abi: cfg.primary_abi(),
+            api: cfg.platform_api(),
+            features: "hot-reload".to_string(),
+            port: 9898,
+            src: Vec::new(),
+            interval: Duration::from_millis(250),
+            no_spawn: false,
+            no_install: false,
+            debug_symbols: cfg.debug_symbols(),
+        }
+    }
+}
+
+/// 交互界面发给开发内核的指令（行式 CLI 永远不发送）；定义在 [`crate::dev`] 与桌面共用。
+pub use crate::dev::DevCommand;
+
+/// 行式入口（`rgpui android dev`）：事件直接打印，不响应交互指令。
 pub fn run(opts: Options) -> Result<()> {
+    run_with(opts, &output::plain(), || None)
+}
+
+/// 内核入口：所有事件与日志写入 `out`；循环与等待期间轮询 `control` 取指令。
+pub fn run_with(
+    opts: Options,
+    out: &Arc<dyn Output>,
+    mut control: impl FnMut() -> Option<DevCommand>,
+) -> Result<()> {
     let root = std::env::current_dir().context("读不到当前目录")?;
     let state = root.join(".rgpui").join("android");
     std::fs::create_dir_all(&state).with_context(|| format!("建不了 {}", state.display()))?;
 
-    preflight(&opts)?;
+    out.stage(Stage::Preflight);
+    preflight(&opts, out)?;
 
     // 先把设备里的 debug 包装成「当前源码」：热更新的跳板表地址来自这次编译的基线 so，
     // 若设备里装的 APK 来自旧源码，地址会整体错位（日志说装载成功但界面不变）。
@@ -97,25 +141,35 @@ pub fn run(opts: Options) -> Result<()> {
         // 既多编一遍又可能让基线 so 与 APK 内的 so 代码布局不一致。
         cfg.android.abis = Some(vec![opts.abi.clone()]);
         cfg.android.platform_api = Some(opts.api);
-        println!(
-            "[android-dev] 构建并安装 debug APK（profile=dev, features={}）……",
-            opts.features
+        out.stage(Stage::BuildingApk);
+        out.log(
+            SOURCE,
+            LogLevel::Info,
+            &format!(
+                "构建并安装 debug APK（profile=dev, features={}）……",
+                opts.features
+            ),
         );
-        crate::build::run(false, &cfg, Some(&opts.features), Some("dev"))
+        crate::build::run(false, &cfg, Some(&opts.features), Some("dev"), out)
             .context("android dev 自动构建 debug APK 失败（可加 --no-install 复用已安装的包）")?;
-        crate::install::run(false)
+        out.stage(Stage::InstallingApk);
+        crate::install::run(false, out)
             .context("android dev 自动安装 debug APK 失败（可加 --no-install 复用已安装的包）")?;
     }
 
+    out.stage(Stage::StartingServer);
     // 先建设备目录、转发端口、写好地址文件，再起应用：应用只探测一次地址。
-    if !adb::run_adb(&["shell", "mkdir", "-p", DEVICE_DIR])? {
+    if !adb::run_adb_out(&["shell", "mkdir", "-p", DEVICE_DIR], out)? {
         bail!("在设备上建 {DEVICE_DIR} 失败");
     }
-    if !adb::run_adb(&[
-        "reverse",
-        &format!("tcp:{}", opts.port),
-        &format!("tcp:{}", opts.port),
-    ])? {
+    if !adb::run_adb_out(
+        &[
+            "reverse",
+            &format!("tcp:{}", opts.port),
+            &format!("tcp:{}", opts.port),
+        ],
+        out,
+    )? {
         bail!(
             "adb reverse tcp:{} 失败（设备连不上主机 devserver）",
             opts.port
@@ -124,25 +178,27 @@ pub fn run(opts: Options) -> Result<()> {
 
     let bind = SocketAddr::from(([127, 0, 0, 1], opts.port));
     let server = Server::start(bind)?;
-    println!(
-        "[android-dev] devserver ws://{}（adb reverse 已转发）",
-        server.addr()
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        &format!("devserver ws://{}（adb reverse 已转发）", server.addr()),
     );
 
     let addr_file = state.join("devserver.addr");
     std::fs::write(&addr_file, format!("{}\n", server.endpoint()))
         .with_context(|| format!("写不了 {}", addr_file.display()))?;
-    if !adb::run_adb(&["push", &addr_file.to_string_lossy(), DEVICE_ADDR])? {
+    if !adb::run_adb_out(&["push", &addr_file.to_string_lossy(), DEVICE_ADDR], out)? {
         bail!("push 地址文件到 {DEVICE_ADDR} 失败");
     }
-    println!(
-        "[android-dev] 地址已推送：{} → {}",
-        server.endpoint(),
-        DEVICE_ADDR
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        &format!("地址已推送：{} → {}", server.endpoint(), DEVICE_ADDR),
     );
 
     // 首次构建基线 so：运行中的应用就是这套符号布局，跳板表的「旧地址」来自它。
-    let baseline = build_so(&opts, &state, "baseline")?;
+    out.stage(Stage::BuildingBaseline);
+    let baseline = build_so(&opts, &state, "baseline", out)?;
     let baseline_copy = state.join("app.so");
     std::fs::copy(&baseline, &baseline_copy).with_context(|| {
         format!(
@@ -154,10 +210,14 @@ pub fn run(opts: Options) -> Result<()> {
     let old = symbols::load_elf(&baseline_copy)?;
     jump::main_elf_address(&baseline_copy)
         .with_context(|| format!("基线 {} 不能当热更新基线", baseline_copy.display()))?;
-    println!(
-        "[android-dev] 基线：{} · {} 个符号",
-        baseline_copy.display(),
-        old.symbols.len()
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        &format!(
+            "基线：{} · {} 个符号",
+            baseline_copy.display(),
+            old.symbols.len()
+        ),
     );
 
     let app_id = opts
@@ -166,16 +226,39 @@ pub fn run(opts: Options) -> Result<()> {
         .or_else(|| opts.package.clone())
         .unwrap_or_else(|| install::crate_name().unwrap_or_default());
     if !opts.no_spawn && !app_id.is_empty() {
-        start_app(&app_id)?;
+        out.stage(Stage::StartingApp);
+        start_app(&app_id, out)?;
     }
 
-    println!("[android-dev] 等应用连接（需在 connect() 前调 ensure_aslr_anchor）……");
-    let client = wait_for_client(&server, Duration::from_secs(120));
-    match &client {
-        Some(client) => println!("[android-dev] 已接上：{}", client.summary()),
-        None => eprintln!(
-            "[android-dev] 120 秒没等到应用。补丁会在它连上后照常下发；\
-             检查应用是否带 hot-reload feature 打包、是否调了 connect()、logcat 里的 ASLR 锚点是否非零。"
+    out.stage(Stage::WaitingApp);
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        "等应用连接（需在 connect() 前调 ensure_aslr_anchor）……",
+    );
+    let mut last_client = None;
+    match wait_for_client(&server, Duration::from_secs(120), &mut control) {
+        WaitOutcome::Quit => {
+            out.stage(Stage::Stopped);
+            return Ok(());
+        }
+        WaitOutcome::Client(Some(client)) => {
+            out.connected(&client.summary());
+            if let Some(pid) = client.pid {
+                out.target_process(pid, TargetKind::Android);
+            }
+            out.log(
+                SOURCE,
+                LogLevel::Ok,
+                &format!("已接上：{}", client.summary()),
+            );
+            last_client = Some(client);
+        }
+        WaitOutcome::Client(None) => out.log(
+            SOURCE,
+            LogLevel::Warn,
+            "120 秒没等到应用。补丁会在它连上后照常下发；\
+             检查应用是否带 hot-reload feature 打包、是否调了 connect()、logcat 里的 ASLR 锚点是否非零。",
         ),
     }
 
@@ -186,13 +269,48 @@ pub fn run(opts: Options) -> Result<()> {
     };
     let mut watcher = Watcher::new(dirs.clone())?;
     let mut fingerprints = fingerprint_baseline(&dirs);
-    println!(
-        "[android-dev] 盯 {} 个源码文件，保存即打补丁（结构改动需重装 APK）。Ctrl+C 退出。",
-        fingerprints.len()
+    out.log(
+        SOURCE,
+        LogLevel::Info,
+        &format!(
+            "盯 {} 个源码文件，保存即打补丁（结构改动需重装 APK）。Ctrl+C 退出。",
+            fingerprints.len()
+        ),
     );
+    out.stage(Stage::Watching);
 
     loop {
-        std::thread::sleep(opts.interval);
+        // 间隔内每 25ms 看一眼指令：r/R/q 必须即时响应，不能等满整个轮询间隔。
+        let deadline = Instant::now() + opts.interval;
+        let mut pending = None;
+        while Instant::now() < deadline {
+            if let Some(command) = control() {
+                pending = Some(command);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        match pending {
+            Some(DevCommand::Quit) => {
+                out.stage(Stage::Stopped);
+                return Ok(());
+            }
+            Some(DevCommand::Reload) => {
+                manual_reload(&opts, &state, &server, &old, out);
+                out.stage(Stage::Watching);
+                continue;
+            }
+            Some(DevCommand::Restart) => {
+                if !restart_app(&opts, &app_id, &server, last_client, out, &mut control) {
+                    return Ok(());
+                }
+                // 重启后运行的是已安装 APK 里的基线代码，指纹要回到基线才能把此前的改动重新算进去。
+                fingerprints = fingerprint_baseline(&dirs);
+                out.stage(Stage::Watching);
+                continue;
+            }
+            None => {}
+        }
 
         let changed = watcher.tick();
         if changed.is_empty() {
@@ -206,7 +324,11 @@ pub fn run(opts: Options) -> Result<()> {
             }
         }
 
-        println!("\n[android-dev] 检测到改动：{}", watch::describe(&changed));
+        out.log(
+            SOURCE,
+            LogLevel::Info,
+            &format!("检测到改动：{}", watch::describe(&changed)),
+        );
         let mut report = Report::default();
         let mut updates = Vec::new();
         for path in &changed {
@@ -227,54 +349,182 @@ pub fn run(opts: Options) -> Result<()> {
         }
         if report.needs_restart() {
             for change in &report.structural {
-                println!(
-                    "  ↻ {}：{}（要重装 APK，实体状态会丢）",
-                    change.slot.display(),
-                    change.verb
+                out.log(
+                    SOURCE,
+                    LogLevel::Info,
+                    &format!(
+                        "  ↻ {}：{}（要重装 APK，实体状态会丢）",
+                        change.slot.display(),
+                        change.verb
+                    ),
                 );
             }
-            println!(
-                "[android-dev] 结构改动不能热补丁：停止本命令后重新运行 `rgpui android dev` \
-                 （会自动重装 debug APK 并重启应用）。"
+            out.log(
+                SOURCE,
+                LogLevel::Info,
+                "结构改动不能热补丁：停止本命令后重新运行 `rgpui android dev` \
+                 （会自动重装 debug APK 并重启应用）。",
             );
+            out.stage(Stage::NeedsRestart);
             continue;
         }
         if report.is_silent() {
-            println!("[android-dev] 内容没变，跳过（多半是编辑器临时写入）");
+            out.log(
+                SOURCE,
+                LogLevel::Info,
+                "内容没变，跳过（多半是编辑器临时写入）",
+            );
             continue;
         }
         let Some(client) = server.patchable() else {
-            eprintln!("[android-dev] 跳过：没有可补丁的应用（未连接 / aslr 为 0）");
+            out.log(
+                SOURCE,
+                LogLevel::Warn,
+                "跳过：没有可补丁的应用（未连接 / aslr 为 0）",
+            );
             continue;
         };
-        match rebuild_and_send(&opts, &state, &server, client, &old) {
-            Ok(()) => commit_fingerprints(&mut fingerprints, updates),
+        last_client = Some(client);
+        match rebuild_and_send(&opts, &state, &server, client, &old, out) {
+            Ok(()) => {
+                commit_fingerprints(&mut fingerprints, updates);
+                out.stage(Stage::Watching);
+            }
             Err(error) => {
-                eprintln!("[android-dev] 补丁失败：{error:#}（指纹保留，下次保存会重试）")
+                out.log(
+                    SOURCE,
+                    LogLevel::Error,
+                    &format!("补丁失败：{error:#}（指纹保留，下次保存会重试）"),
+                );
+                out.stage(Stage::Watching);
             }
         }
     }
 }
 
+/// 等应用连上 devserver；等待期间只有 `Quit` 会提前结束等待。
+enum WaitOutcome {
+    Client(Option<ClientInfo>),
+    Quit,
+}
+
+fn wait_for_client(
+    server: &Server,
+    timeout: Duration,
+    control: &mut dyn FnMut() -> Option<DevCommand>,
+) -> WaitOutcome {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(client) = server.patchable() {
+            return WaitOutcome::Client(Some(client));
+        }
+        while let Some(command) = control() {
+            if command == DevCommand::Quit {
+                return WaitOutcome::Quit;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    WaitOutcome::Client(None)
+}
+
 /// 起应用：强制停旧实例再 start。Activity 与 `run` 命令一致。
-fn start_app(package: &str) -> Result<()> {
+fn start_app(package: &str, out: &Arc<dyn Output>) -> Result<()> {
     let activity = format!("{package}/launcher.rgpui.RgpuiInputActivity");
-    let _ = adb::run_adb(&["shell", "am", "force-stop", package]);
+    let _ = adb::run_adb_out(&["shell", "am", "force-stop", package], out);
     std::thread::sleep(Duration::from_millis(500));
-    if !adb::run_adb(&["shell", "am", "start", "-n", &activity])? {
+    if !adb::run_adb_out(&["shell", "am", "start", "-n", &activity], out)? {
         bail!("adb shell am start {activity} 失败");
     }
-    println!("[android-dev] 已启动 {activity}");
+    out.log(SOURCE, LogLevel::Info, &format!("已启动 {activity}"));
     Ok(())
+}
+
+/// 重启应用并等它重连。返回 `false` 表示等待期间收到了 `Quit`。
+fn restart_app(
+    _opts: &Options,
+    app_id: &str,
+    server: &Server,
+    last_client: Option<ClientInfo>,
+    out: &Arc<dyn Output>,
+    control: &mut dyn FnMut() -> Option<DevCommand>,
+) -> bool {
+    if app_id.is_empty() {
+        out.log(
+            SOURCE,
+            LogLevel::Warn,
+            "无法重启：没解析出应用包名（用 --app-id 指定）",
+        );
+        return true;
+    }
+    out.stage(Stage::Restarting);
+    // 旧连接的写线程可能还挂在 channel 上；不先摘掉，重启后会先匹配到旧的 pid。
+    if let Some(pid) = last_client.and_then(|client| client.pid) {
+        server.forget(pid);
+    }
+    out.log(SOURCE, LogLevel::Info, "重启应用……");
+    if let Err(error) = start_app(app_id, out) {
+        out.log(SOURCE, LogLevel::Error, &format!("重启失败：{error:#}"));
+        return true;
+    }
+    match wait_for_client(server, Duration::from_secs(120), control) {
+        WaitOutcome::Quit => false,
+        WaitOutcome::Client(Some(client)) => {
+            out.connected(&client.summary());
+            if let Some(pid) = client.pid {
+                out.target_process(pid, TargetKind::Android);
+            }
+            out.log(
+                SOURCE,
+                LogLevel::Ok,
+                &format!("已重连：{}", client.summary()),
+            );
+            true
+        }
+        WaitOutcome::Client(None) => {
+            out.log(
+                SOURCE,
+                LogLevel::Warn,
+                "重启后 120 秒没等到应用重连；补丁会在它连上后照常下发。",
+            );
+            true
+        }
+    }
+}
+
+/// 手动触发一次补丁（不依赖源码改动）。失败只记日志，不中断监视循环。
+fn manual_reload(
+    opts: &Options,
+    state: &Path,
+    server: &Server,
+    old: &symbols::SymbolTable,
+    out: &Arc<dyn Output>,
+) {
+    let Some(client) = server.patchable() else {
+        out.log(
+            SOURCE,
+            LogLevel::Warn,
+            "没有可补丁的应用（未连接 / aslr 为 0），等应用连上再试",
+        );
+        return;
+    };
+    out.log(SOURCE, LogLevel::Info, "手动触发：重编译并热更新");
+    if let Err(error) = rebuild_and_send(opts, state, server, client, old, out) {
+        out.log(
+            SOURCE,
+            LogLevel::Error,
+            &format!("补丁失败：{error:#}（下次保存会重试）"),
+        );
+    }
 }
 
 /// 构建 app so（带 hot-reload feature，不 strip），返回产物路径。
 ///
 /// `cargo ndk -t <abi> -o <state>/<tag> build -p <pkg>` 的产物在
 /// `<state>/<tag>/<abi>/lib<pkg>.so`；用扫描代替拼名字，避免 `-`/`_` 差异。
-fn build_so(opts: &Options, state: &Path, tag: &str) -> Result<PathBuf> {
-    let out = state.join(tag);
-    let args = build_so_args(opts, &out);
+fn build_so(opts: &Options, state: &Path, tag: &str, out: &Arc<dyn Output>) -> Result<PathBuf> {
+    let out_dir = state.join(tag);
+    let args = build_so_args(opts, &out_dir);
 
     // 与 `rgpui android build` 保持同一套 dev 编译参数：不生成 DWARF、只编 --lib，
     // 这样 cargo 会复用同一产物，基线 so 与已装 APK 内 so 的函数地址才对得上。
@@ -283,14 +533,13 @@ fn build_so(opts: &Options, state: &Path, tag: &str) -> Result<PathBuf> {
     if !opts.debug_symbols {
         cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
     }
-    let status = cmd
-        .status()
-        .context("cargo ndk 启动失败（需要安装 cargo-ndk）")?;
+    let status =
+        output::run_command(&mut cmd, out).context("cargo ndk 启动失败（需要安装 cargo-ndk）")?;
     if !status.success() {
         bail!("cargo ndk build 失败（tag={tag}）");
     }
-    find_so_in(&out.join(&opts.abi))
-        .with_context(|| format!("{} 下没找到 .so（cargo ndk 产物）", out.display()))
+    find_so_in(&out_dir.join(&opts.abi))
+        .with_context(|| format!("{} 下没找到 .so（cargo ndk 产物）", out_dir.display()))
 }
 
 /// 组装 `cargo ndk build` 参数。
@@ -342,8 +591,11 @@ fn rebuild_and_send(
     server: &Server,
     client: ClientInfo,
     old: &symbols::SymbolTable,
+    out: &Arc<dyn Output>,
 ) -> Result<()> {
-    let patch = build_so(opts, state, "patch")?;
+    out.stage(Stage::Rebuilding);
+    let patch = build_so(opts, state, "patch", out)?;
+    out.stage(Stage::Patching);
 
     // 锚点必须三个字段同源：map 两侧的 st_value + 各自 so 里 main 的 st_value。
     let new = symbols::load_elf(&patch)?;
@@ -352,7 +604,7 @@ fn rebuild_and_send(
 
     // 关键：push 到设备，且把 jump_table.lib 改写成设备路径。
     // subsecond 在应用进程里 read 这个路径，写主机路径必定失败。
-    if !adb::run_adb(&["push", &patch.to_string_lossy(), DEVICE_PATCH])? {
+    if !adb::run_adb_out(&["push", &patch.to_string_lossy(), DEVICE_PATCH], out)? {
         bail!("push {} 到 {DEVICE_PATCH} 失败", patch.display());
     }
     let table = jump::native(
@@ -368,14 +620,18 @@ fn rebuild_and_send(
     let _ = std::fs::write(state.join("last-jump.json"), &text);
 
     let sent = server.send_to(client.pid, &text);
-    println!(
-        "[android-dev] 补丁已下发：跳板 {} 条 · so {} KB · {} → {} · {sent} 个连接",
-        table.map.len(),
-        std::fs::metadata(&patch)
-            .map(|m| m.len() / 1024)
-            .unwrap_or(0),
-        patch.file_name().unwrap_or_default().to_string_lossy(),
-        DEVICE_PATCH,
+    out.log(
+        SOURCE,
+        LogLevel::Ok,
+        &format!(
+            "补丁已下发：跳板 {} 条 · so {} KB · {} → {} · {sent} 个连接",
+            table.map.len(),
+            std::fs::metadata(&patch)
+                .map(|m| m.len() / 1024)
+                .unwrap_or(0),
+            patch.file_name().unwrap_or_default().to_string_lossy(),
+            DEVICE_PATCH,
+        ),
     );
     if sent == 0 {
         bail!("没有一个连接收到补丁（应用刚断开？）");
@@ -384,7 +640,7 @@ fn rebuild_and_send(
 }
 
 /// 启动前的人话预检。缺工具早失败胜过等应用 120 秒。
-fn preflight(opts: &Options) -> Result<()> {
+fn preflight(opts: &Options, out: &Arc<dyn Output>) -> Result<()> {
     if adb::find_adb().is_none() {
         bail!("adb 未找到：装 platform-tools 或设置 ANDROID_HOME");
     }
@@ -408,20 +664,13 @@ fn preflight(opts: &Options) -> Result<()> {
         _ => bail!("cargo ndk 不可用（cargo install cargo-ndk）"),
     }
     if opts.features.is_empty() {
-        eprintln!("[preflight] features 为空：应用可能没开 hot-reload 埋点，补丁下发后会静默无效");
+        out.log(
+            "preflight",
+            LogLevel::Warn,
+            "features 为空：应用可能没开 hot-reload 埋点，补丁下发后会静默无效",
+        );
     }
     Ok(())
-}
-
-fn wait_for_client(server: &Server, timeout: Duration) -> Option<ClientInfo> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(client) = server.patchable() {
-            return Some(client);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    None
 }
 
 fn fingerprint_baseline(dirs: &[PathBuf]) -> HashMap<PathBuf, Analysis> {
@@ -451,12 +700,19 @@ fn commit_fingerprints(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEVICE_PATCH, Options, find_so_in};
+    use super::{
+        DEVICE_PATCH, DevCommand, Options, WaitOutcome, find_so_in, restart_app, wait_for_client,
+    };
+    use crate::dev::devserver::Server;
     use crate::dev::jump;
     use crate::dev::serve::payload;
     use crate::dev::symbols::SymbolTable;
+    use crate::output::{ChannelOutput, DevEvent, Output};
     use std::collections::HashMap;
+    use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::mpsc;
     use std::time::Duration;
 
     #[test]
@@ -529,5 +785,48 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         assert_eq!(find_so_in(&PathBuf::from(&dir)), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 等待应用期间收到 Quit 必须立刻返回，不能等满超时。
+    #[test]
+    fn wait_for_client_yields_to_quit_command() {
+        let server = Server::start(SocketAddr::from(([127, 0, 0, 1], 0))).expect("起 devserver");
+        let mut polled = 0;
+        let outcome = wait_for_client(&server, Duration::from_secs(30), &mut || {
+            polled += 1;
+            (polled >= 2).then_some(DevCommand::Quit)
+        });
+        assert!(matches!(outcome, WaitOutcome::Quit));
+    }
+
+    /// 没有应用连接时，重启只记一条警告并保持会话，不退出也不 panic。
+    #[test]
+    fn restart_without_app_id_warns_and_continues() {
+        let server = Server::start(SocketAddr::from(([127, 0, 0, 1], 0))).expect("起 devserver");
+        let (tx, rx) = mpsc::channel();
+        let out: Arc<dyn Output> = Arc::new(ChannelOutput::new(tx));
+        let opts = Options {
+            package: None,
+            app_id: None,
+            abi: "arm64-v8a".into(),
+            api: 26,
+            features: "hot-reload".into(),
+            port: 0,
+            src: Vec::new(),
+            interval: Duration::from_millis(50),
+            no_spawn: true,
+            no_install: true,
+            debug_symbols: false,
+        };
+        let keep_running = restart_app(&opts, "", &server, None, &out, &mut || None);
+        assert!(keep_running, "缺包名不应结束会话");
+        let events: Vec<DevEvent> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DevEvent::Log { level: crate::output::LogLevel::Warn, text } if text.contains("无法重启")
+            )),
+            "应给出无法重启的警告：{events:?}"
+        );
     }
 }

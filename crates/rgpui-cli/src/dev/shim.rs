@@ -11,8 +11,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+
+use crate::output::{self, LogLevel, Output};
 
 /// 抓一次链接命令的结果。
 pub struct Probe {
@@ -90,7 +93,7 @@ fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("rgpui-shim-cache")
 }
 
-pub fn probe(opts: &ProbeOptions) -> Result<Probe> {
+pub fn probe(opts: &ProbeOptions, out: &Arc<dyn Output>) -> Result<Probe> {
     let shim = locate_shim()?;
     let log_dir = std::env::temp_dir().join(format!("rgpui-shim-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&log_dir);
@@ -141,14 +144,22 @@ pub fn probe(opts: &ProbeOptions) -> Result<Probe> {
         cmd.env("RGPUI_SHIM_REAL", real);
     }
     cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::inherit());
 
-    println!(
-        "$ cargo build --profile {} --features {}",
-        opts.profile, opts.features
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!(
+            "$ cargo build --profile {} --features {}",
+            opts.profile, opts.features
+        ),
     );
-    println!("  （链接器 = {}）", shim.display());
-    let status = cmd.status().context("启动 cargo 失败")?;
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("  （链接器 = {}）", shim.display()),
+    );
+    // stdout 是空转（JSON 由垫片记录），只把 stderr（cargo 进度与编译错误）转给界面。
+    let status = output::run_command_io(&mut cmd, out, false, true).context("启动 cargo 失败")?;
     if !status.success() {
         bail!("构建失败（{status}），垫片的记录留在 {}", log_dir.display());
     }
@@ -162,9 +173,13 @@ pub fn probe(opts: &ProbeOptions) -> Result<Probe> {
                 log_dir.display()
             );
         }
-        println!(
-            "cargo 没有重新链接（增量命中），复用上次抓到的 {} 次调用",
-            cached.len()
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "cargo 没有重新链接（增量命中），复用上次抓到的 {} 次调用",
+                cached.len()
+            ),
         );
         // 上次保留下来的对象副本和这份 argv 是配套的，一并返回。
         let objects = cache_dir().join("objs");
@@ -186,12 +201,16 @@ pub fn probe(opts: &ProbeOptions) -> Result<Probe> {
         }
     }
 
-    println!(
-        "抓取到 {} 次链接调用，日志 {}",
-        commands.len(),
-        log_dir.display()
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!(
+            "抓取到 {} 次链接调用，日志 {}",
+            commands.len(),
+            log_dir.display()
+        ),
     );
-    let objects_dir = keep_dir.and_then(|dir| persist_objects(&dir));
+    let objects_dir = keep_dir.and_then(|dir| persist_objects(&dir, out));
     Ok(Probe {
         shim,
         commands,
@@ -213,7 +232,7 @@ pub struct ProbeOptions {
 }
 
 /// 把临时目录里留下的对象文件搬进持久缓存（下次增量命中时还能用）。
-fn persist_objects(src: &Path) -> Option<PathBuf> {
+fn persist_objects(src: &Path, out: &Arc<dyn Output>) -> Option<PathBuf> {
     let dest = cache_dir().join("objs");
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::create_dir_all(&dest).ok()?;
@@ -237,12 +256,16 @@ fn persist_objects(src: &Path) -> Option<PathBuf> {
     if kept == 0 {
         return None;
     }
-    println!("留下 {kept} 个对象文件副本：{}", dest.display());
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("留下 {kept} 个对象文件副本：{}", dest.display()),
+    );
     Some(dest)
 }
 
 /// 把 argv 里的对象路径改成持久副本（原路径的临时目录已被 rustc 删掉）。
-pub fn retarget_argv(argv_file: &Path, objects: &Path) -> Result<PathBuf> {
+pub fn retarget_argv(argv_file: &Path, objects: &Path, out: &Arc<dyn Output>) -> Result<PathBuf> {
     let text = std::fs::read_to_string(argv_file)
         .with_context(|| format!("读不到 argv：{}", argv_file.display()))?;
     // 同一次构建里每批链接的 obj 分在不同子目录（`objs/<seq>/`）。
@@ -264,7 +287,7 @@ pub fn retarget_argv(argv_file: &Path, objects: &Path) -> Result<PathBuf> {
         }
     };
 
-    let mut out = String::new();
+    let mut body = String::new();
     let mut swapped = 0;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -289,9 +312,9 @@ pub fn retarget_argv(argv_file: &Path, objects: &Path) -> Result<PathBuf> {
             }
             None => inner,
         };
-        out.push('"');
-        out.push_str(&value.replace('"', "\\\""));
-        out.push_str("\"\n");
+        body.push('"');
+        body.push_str(&value.replace('"', "\\\""));
+        body.push_str("\"\n");
     }
     // 文件名要保留序号：垫片靠它找到同序号的 `env-NNN.txt`（LIB / PATH）。
     let stem = argv_file
@@ -299,8 +322,12 @@ pub fn retarget_argv(argv_file: &Path, objects: &Path) -> Result<PathBuf> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "argv-000".into());
     let dest = argv_file.with_file_name(format!("{stem}-retargeted.txt"));
-    std::fs::write(&dest, out).with_context(|| format!("写不了 {}", dest.display()))?;
-    println!("对象路径改指持久副本：{swapped} 个 → {}", dest.display());
+    std::fs::write(&dest, body).with_context(|| format!("写不了 {}", dest.display()))?;
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("对象路径改指持久副本：{swapped} 个 → {}", dest.display()),
+    );
     Ok(dest)
 }
 
@@ -323,7 +350,11 @@ pub struct LinkDllOutcome {
     pub rewritten: Option<PathBuf>,
 }
 
-pub fn link_dll(shim: &Path, opts: &LinkDllOptions) -> Result<LinkDllOutcome> {
+pub fn link_dll(
+    shim: &Path,
+    opts: &LinkDllOptions,
+    out: &Arc<dyn Output>,
+) -> Result<LinkDllOutcome> {
     let log_dir = std::env::temp_dir().join(format!("rgpui-shim-patch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&log_dir);
 
@@ -338,15 +369,16 @@ pub fn link_dll(shim: &Path, opts: &LinkDllOptions) -> Result<LinkDllOutcome> {
     if let Some(extra) = &opts.extra {
         cmd.env("RGPUI_SHIM_EXTRA", extra);
     }
-    cmd.stdout(Stdio::inherit());
-    cmd.stderr(Stdio::inherit());
-
-    let status = cmd.status().context("启动垫片失败")?;
+    let status = output::run_command_io(&mut cmd, out, true, true).context("启动垫片失败")?;
     let success = status.success();
     if !success {
-        println!(
-            "（改写后的参数在 {}，可对照看 /DLL 与 /OUT 是否如预期）",
-            log_dir.join("last-argv.txt").display()
+        out.log(
+            "",
+            LogLevel::Warn,
+            &format!(
+                "（改写后的参数在 {}，可对照看 /DLL 与 /OUT 是否如预期）",
+                log_dir.join("last-argv.txt").display()
+            ),
         );
     }
 

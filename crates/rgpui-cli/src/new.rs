@@ -2,11 +2,40 @@ use anyhow::Result;
 use console::style;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::Config;
+use crate::output::{LogLevel, Output};
 
-/// `rgpui new <name>` — 创建新的 rgpui 移动端项目。
-pub fn run(name: &str, cfg: &Config) -> Result<()> {
+/// 新建工程的目标平台：决定生成哪些骨架文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectKind {
+    /// 完整工程：Rust 源码 + Web 入口 + `android/` 工程骨架。
+    Android,
+    /// 桌面工程：Rust 源码 + `rgpui.toml`，不含 Android / Web 资源。
+    Desktop,
+    /// Web 工程：Rust 源码 + `index.html` + `trunk.toml`，不含 `android/`。
+    Web,
+    /// 终端工程：Rust 源码 + `rgpui.toml`，不含 Android / Web 资源。
+    Tui,
+}
+
+impl ProjectKind {
+    /// 是否生成 `android/` 工程骨架（Gradle / Manifest / Java 胶水）。
+    fn android(self) -> bool {
+        matches!(self, Self::Android)
+    }
+
+    /// 是否生成 Web/WASM 入口资源（`index.html` / `trunk.toml`）。
+    fn web(self) -> bool {
+        matches!(self, Self::Android | Self::Web)
+    }
+}
+
+/// `rgpui new <name>` — 按目标平台创建新的 rgpui 工程。
+///
+/// 输出统一走 [`Output`]：行式 CLI 照旧打印，TUI 向导捕获成日志事件。
+pub fn run(name: &str, cfg: &Config, out: &Arc<dyn Output>, kind: ProjectKind) -> Result<()> {
     // 校验项目名
     if !is_valid_crate_name(name) {
         anyhow::bail!(
@@ -20,98 +49,121 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         anyhow::bail!("目录 '{}' 已存在，请换个名字或先删除", name);
     }
 
-    let package_id = format!("{}{}", cfg.package_prefix(), name.replace('-', "_"));
+    // 当前目录是 workspace 根时，新项目作为成员加入：清单不声明独立 [workspace]，
+    // 并在生成成功后把相对路径登记到根的 members，直接能被 cargo metadata 发现。
+    let cwd = std::env::current_dir()?;
+    let in_workspace = detect_workspace_root(&cwd);
+
     // lib 名与 bin 名错开：trunk 按 target.name 选 wasm artifact，同名会在
     // `trunk build` 时报「found more than one target artifact」。Android 的
     // .so 名、Manifest lib_name、Java loadLibrary 都统一读这个字段。
     let lib_name = format!("{}_lib", name.replace('-', "_"));
 
-    println!("{} 创建项目 {} ...", style("📦").cyan(), style(name).bold());
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("{} 创建项目 {} ...", style("📦").cyan(), style(name).bold()),
+    );
 
-    // 创建目录结构
-    let dirs = [
-        "src",
-        "android/app/src/main/res/values",
-        "android/app/src/main/res/drawable",
-        "android/app/src/main/res/xml",
-        "android/app/src/main/res/mipmap-anydpi-v26",
-        "android/gradle/wrapper",
-    ];
+    // 创建目录结构：src 是所有平台共用的；android/ 只在需要工程骨架时生成。
+    let mut dirs = vec!["src"];
+    if kind.android() {
+        dirs.extend([
+            "android/app/src/main/res/values",
+            "android/app/src/main/res/drawable",
+            "android/app/src/main/res/xml",
+            "android/app/src/main/res/mipmap-anydpi-v26",
+            "android/gradle/wrapper",
+        ]);
+    }
     for d in &dirs {
         fs::create_dir_all(project_dir.join(d))?;
     }
 
-    // 生成所有文件
-    write_file(&project_dir.join("Cargo.toml"), &cargo_toml(name, cfg))?;
+    // 通用文件：所有平台都要 Rust 工程清单、视图代码与桌面 / Web 入口。
+    write_file(
+        &project_dir.join("Cargo.toml"),
+        &cargo_toml(name, cfg, !in_workspace),
+    )?;
     write_file(&project_dir.join("src/lib.rs"), &lib_rs(name, &lib_name))?;
     write_file(&project_dir.join("src/main.rs"), &main_rs(&lib_name))?;
-    write_file(&project_dir.join("index.html"), &index_html(name))?;
-    write_file(&project_dir.join("trunk.toml"), TRUNK_TOML)?;
-    write_file(
-        &project_dir.join("android/build.gradle.kts"),
-        &root_build_gradle(),
-    )?;
-    write_file(
-        &project_dir.join("android/settings.gradle.kts"),
-        &settings_gradle(name),
-    )?;
-    write_file(
-        &project_dir.join("android/app/build.gradle.kts"),
-        &app_build_gradle(&package_id, name, cfg),
-    )?;
-    write_file(
-        &project_dir.join("android/app/src/main/AndroidManifest.xml"),
-        &android_manifest(&lib_name),
-    )?;
-    write_file(
-        &project_dir.join("android/app/src/main/res/values/colors.xml"),
-        COLORS_XML,
-    )?;
-    write_file(
-        &project_dir.join("android/app/src/main/res/values/styles.xml"),
-        STYLES_XML,
-    )?;
-    write_file(
-        &project_dir.join("android/app/src/main/res/drawable/rgpui_splash_window.xml"),
-        SPLASH_WINDOW_XML,
-    )?;
-    write_file(
-        &project_dir.join("android/app/src/main/res/drawable/ic_launcher_background.xml"),
-        IC_LAUNCHER_BACKGROUND_XML,
-    )?;
-    write_file(
-        &project_dir.join("android/app/src/main/res/drawable/ic_launcher_foreground.xml"),
-        IC_LAUNCHER_FOREGROUND_XML,
-    )?;
-    // FileProvider 路径配置：RgpuiImagePicker 拍照与 open_with_system 依赖它。
-    write_file(
-        &project_dir.join("android/app/src/main/res/xml/file_paths.xml"),
-        FILE_PATHS_XML,
-    )?;
-    write_file(
-        &project_dir.join("android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"),
-        IC_LAUNCHER_XML,
-    )?;
-    write_file(
-        &project_dir.join("android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml"),
-        IC_LAUNCHER_ROUND_XML,
-    )?;
-    write_file(
-        &project_dir.join("android/gradle/wrapper/gradle-wrapper.properties"),
-        GRADLE_WRAPPER_PROPERTIES,
-    )?;
-    // gradle.properties 必不能少：缺 android.useAndroidX 时 AGP 8.x 会直接
-    // `checkDebugAarMetadata` 失败；JVM 参数也在这里统一给。
-    write_file(
-        &project_dir.join("android/gradle.properties"),
-        GRADLE_PROPERTIES,
-    )?;
-    write_file(&project_dir.join("android/.gitignore"), ANDROID_GITIGNORE)?;
     write_file(&project_dir.join(".gitignore"), PROJECT_GITIGNORE)?;
-    write_file(
-        &project_dir.join("android/keystore.properties.example"),
-        KEYSTORE_PROPERTIES_EXAMPLE,
-    )?;
+
+    // Web/WASM 入口：只有需要浏览器产物的平台才生成 trunk 配置与 index.html。
+    if kind.web() {
+        write_file(&project_dir.join("index.html"), &index_html(name))?;
+        write_file(&project_dir.join("trunk.toml"), TRUNK_TOML)?;
+    }
+
+    // Android 工程骨架：Gradle / Manifest / 资源 / Java 胶水 / wrapper。
+    // 桌面 / Web / TUI 工程不需要 android/，不生成这些文件，也不跑 Android 校验。
+    if kind.android() {
+        let package_id = format!("{}{}", cfg.package_prefix(), name.replace('-', "_"));
+        write_file(
+            &project_dir.join("android/build.gradle.kts"),
+            &root_build_gradle(),
+        )?;
+        write_file(
+            &project_dir.join("android/settings.gradle.kts"),
+            &settings_gradle(name),
+        )?;
+        write_file(
+            &project_dir.join("android/app/build.gradle.kts"),
+            &app_build_gradle(&package_id, name, cfg),
+        )?;
+        write_file(
+            &project_dir.join("android/app/src/main/AndroidManifest.xml"),
+            &android_manifest(&lib_name),
+        )?;
+        write_file(
+            &project_dir.join("android/app/src/main/res/values/colors.xml"),
+            COLORS_XML,
+        )?;
+        write_file(
+            &project_dir.join("android/app/src/main/res/values/styles.xml"),
+            STYLES_XML,
+        )?;
+        write_file(
+            &project_dir.join("android/app/src/main/res/drawable/rgpui_splash_window.xml"),
+            SPLASH_WINDOW_XML,
+        )?;
+        write_file(
+            &project_dir.join("android/app/src/main/res/drawable/ic_launcher_background.xml"),
+            IC_LAUNCHER_BACKGROUND_XML,
+        )?;
+        write_file(
+            &project_dir.join("android/app/src/main/res/drawable/ic_launcher_foreground.xml"),
+            IC_LAUNCHER_FOREGROUND_XML,
+        )?;
+        // FileProvider 路径配置：RgpuiImagePicker 拍照与 open_with_system 依赖它。
+        write_file(
+            &project_dir.join("android/app/src/main/res/xml/file_paths.xml"),
+            FILE_PATHS_XML,
+        )?;
+        write_file(
+            &project_dir.join("android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"),
+            IC_LAUNCHER_XML,
+        )?;
+        write_file(
+            &project_dir.join("android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml"),
+            IC_LAUNCHER_ROUND_XML,
+        )?;
+        write_file(
+            &project_dir.join("android/gradle/wrapper/gradle-wrapper.properties"),
+            GRADLE_WRAPPER_PROPERTIES,
+        )?;
+        // gradle.properties 必不能少：缺 android.useAndroidX 时 AGP 8.x 会直接
+        // `checkDebugAarMetadata` 失败；JVM 参数也在这里统一给。
+        write_file(
+            &project_dir.join("android/gradle.properties"),
+            GRADLE_PROPERTIES,
+        )?;
+        write_file(&project_dir.join("android/.gitignore"), ANDROID_GITIGNORE)?;
+        write_file(
+            &project_dir.join("android/keystore.properties.example"),
+            KEYSTORE_PROPERTIES_EXAMPLE,
+        )?;
+    }
 
     // 生成项目级 rgpui.toml（把本次生效配置固化下来，便于后续自定义）。
     let project_cfg = Config {
@@ -144,47 +196,132 @@ pub fn run(name: &str, cfg: &Config) -> Result<()> {
         &toml::to_string_pretty(&project_cfg).expect("配置序列化不可能失败"),
     )?;
 
-    // 复制二进制模板（gradlew / gradle-wrapper.jar）
-    let template_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/templates/android");
-    copy_file(
-        &template_dir.join("gradlew"),
-        &project_dir.join("android/gradlew"),
-    )?;
-    // gradlew 必须可执行：模板在 git 里是 644（Windows 无 +x 概念），
-    // 不显式 chmod 的话生成工程在 Linux/macOS 下 `./android/gradlew` 会 Permission denied。
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(
-            project_dir.join("android/gradlew"),
-            std::fs::Permissions::from_mode(0o755),
+    // Android 二进制模板与 Java 胶水：只在生成 android/ 工程时复制。
+    if kind.android() {
+        let package_id = format!("{}{}", cfg.package_prefix(), name.replace('-', "_"));
+        let template_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/templates/android");
+        copy_file(
+            &template_dir.join("gradlew"),
+            &project_dir.join("android/gradlew"),
         )?;
+        // gradlew 必须可执行：模板在 git 里是 644（Windows 无 +x 概念），
+        // 不显式 chmod 的话生成工程在 Linux/macOS 下 `./android/gradlew` 会 Permission denied。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                project_dir.join("android/gradlew"),
+                std::fs::Permissions::from_mode(0o755),
+            )?;
+        }
+        copy_file(
+            &template_dir.join("gradlew.bat"),
+            &project_dir.join("android/gradlew.bat"),
+        )?;
+        copy_file(
+            &template_dir.join("gradle/wrapper/gradle-wrapper.jar"),
+            &project_dir.join("android/gradle/wrapper/gradle-wrapper.jar"),
+        )?;
+        // 框架胶水 Java（含输入法、通知、权限、选择器等）
+        crate::android::copy_glue_java(&project_dir, &lib_name, false, false, cfg.splash(), out)?;
+
+        // 防错校验：lib_name / packageId / minSdk / abiFilters / 输入法 Activity。
+        validate_project(&project_dir, name, &lib_name, &package_id, cfg, out)?;
+    } else {
+        // 非 Android 工程只校验 Rust 侧不变量：lib/bin 名不能撞车（trunk 靠它选 wasm artifact）。
+        validate_rust_targets(&project_dir, name, &lib_name, out)?;
     }
-    copy_file(
-        &template_dir.join("gradlew.bat"),
-        &project_dir.join("android/gradlew.bat"),
-    )?;
-    copy_file(
-        &template_dir.join("gradle/wrapper/gradle-wrapper.jar"),
-        &project_dir.join("android/gradle/wrapper/gradle-wrapper.jar"),
-    )?;
-    // 框架胶水 Java（含输入法、通知、权限、选择器等）
-    crate::android::copy_glue_java(&project_dir, &lib_name, false, false, cfg.splash())?;
 
-    // 防错校验
-    validate_project(&project_dir, name, &lib_name, &package_id, cfg)?;
+    // 登记到 workspace：成员路径用相对根目录的 name（项目就建在 cwd/name）。
+    // 若根 Cargo.toml 写入失败，项目文件已生成但不进 workspace，明确报错让用户补登记。
+    if in_workspace {
+        let added = register_workspace_member(&cwd.join("Cargo.toml"), name)?;
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "  {} {}",
+                style("✓").green(),
+                if added {
+                    format!("已登记到 workspace：members += \"{name}\"")
+                } else {
+                    format!("已在 workspace.members 中（{name}），跳过重复登记")
+                }
+            ),
+        );
+    }
 
-    println!(
-        "\n{} 项目 {} 已创建！\n",
-        style("✅").green(),
-        style(name).bold().green()
+    out.log(
+        "",
+        LogLevel::Ok,
+        &format!(
+            "\n{} 项目 {} 已创建！\n",
+            style("✅").green(),
+            style(name).bold().green()
+        ),
     );
-    println!("下一步：");
-    println!("  {} cd {}", style("1.").bold(), name);
-    println!("  {} rgpui android build", style("2.").bold());
-    println!("  {} rgpui android run", style("3.").bold());
+    out.log("", LogLevel::Info, "下一步：");
+    out.log(
+        "",
+        LogLevel::Info,
+        &format!("  {} cd {}", style("1.").bold(), name),
+    );
+    // 下一步命令按平台给：桌面 / TUI 用 cargo，Web 用 trunk/Android 用 rgpui android。
+    let next = match kind {
+        ProjectKind::Android => ["rgpui android build", "rgpui android run"],
+        ProjectKind::Desktop => ["cargo run", "rgpui doctor"],
+        ProjectKind::Web => ["trunk build", "trunk serve"],
+        ProjectKind::Tui => ["cargo run", "rgpui term examples"],
+    };
+    for (index, command) in next.iter().enumerate() {
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!("  {} {command}", style(format!("{}.", index + 2)).bold()),
+        );
+    }
 
     Ok(())
+}
+
+/// 非 Android 工程的最小校验：Cargo.toml 的 [lib] 名要与约定一致，且不能与 bin 名撞车。
+/// 这两条对所有平台都成立（trunk 按 target.name 选 wasm artifact），但不依赖 android/ 文件。
+fn validate_rust_targets(
+    dir: &Path,
+    name: &str,
+    lib_name: &str,
+    out: &Arc<dyn Output>,
+) -> Result<()> {
+    let cargo = fs::read_to_string(dir.join("Cargo.toml"))?;
+    let mut errors = Vec::new();
+    if !cargo.contains(&format!("name = \"{}\"", lib_name)) {
+        errors.push(format!("Cargo.toml [lib] 缺少 name = \"{}\"", lib_name));
+    }
+    if lib_name == name.replace('-', "_") {
+        errors.push(format!(
+            "[lib].name 不能与 bin 名 `{name}` 相同，否则 trunk build 无法区分产物"
+        ));
+    }
+    if errors.is_empty() {
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "  {} 防错校验通过（lib_name / bin 名错开）",
+                style("✓").green()
+            ),
+        );
+        Ok(())
+    } else {
+        for error in &errors {
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("  {} {}", style("✗").red(), error),
+            );
+        }
+        anyhow::bail!("项目校验失败，{} 个问题", errors.len())
+    }
 }
 
 pub(crate) fn write_file(path: &Path, content: &str) -> Result<()> {
@@ -203,6 +340,43 @@ pub(crate) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 当前目录是否是一个 workspace 根（Cargo.toml 含 `[workspace]`）。
+/// 只读检测，供 `run` 决定新项目是独立工程还是 workspace 成员。
+pub(crate) fn detect_workspace_root(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("Cargo.toml"))
+        .map(|text| text.contains("[workspace]"))
+        .unwrap_or(false)
+}
+
+/// 把相对路径 `member` 登记到 workspace 根 Cargo.toml 的 `members` 数组。
+/// 用 toml 解析改写而非正则，避免破坏注释与其它字段；已存在则不重复添加。
+/// 返回是否真的写入了改动。
+pub(crate) fn register_workspace_member(root_manifest: &Path, member: &str) -> Result<bool> {
+    let text = fs::read_to_string(root_manifest)?;
+    let mut doc: toml::Value = toml::from_str(&text)?;
+    let table = doc
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("workspace Cargo.toml 顶层不是 table"))?;
+    let workspace = table
+        .entry("workspace")
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let ws_table = workspace
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("[workspace] 不是 table"))?;
+    let members = ws_table
+        .entry("members")
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    let list = members
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("workspace.members 不是数组"))?;
+    if list.iter().any(|value| value.as_str() == Some(member)) {
+        return Ok(false);
+    }
+    list.push(toml::Value::String(member.to_string()));
+    fs::write(root_manifest, toml::to_string_pretty(&doc)?)?;
+    Ok(true)
+}
+
 pub(crate) fn is_valid_crate_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -217,6 +391,7 @@ fn validate_project(
     lib_name: &str,
     package_id: &str,
     cfg: &Config,
+    out: &Arc<dyn Output>,
 ) -> Result<()> {
     let mut errors = Vec::new();
 
@@ -287,14 +462,18 @@ fn validate_project(
     }
 
     if errors.is_empty() {
-        println!(
-            "  {} 防错校验通过（lib_name / packageId / minSdk / abiFilters / 输入法 Activity）",
-            style("✓").green()
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!(
+                "  {} 防错校验通过（lib_name / packageId / minSdk / abiFilters / 输入法 Activity）",
+                style("✓").green()
+            ),
         );
         Ok(())
     } else {
         for e in &errors {
-            println!("  {} {}", style("✗").red(), e);
+            out.log("", LogLevel::Info, &format!("  {} {}", style("✗").red(), e));
         }
         anyhow::bail!("项目校验失败，{} 个问题", errors.len());
     }
@@ -302,18 +481,23 @@ fn validate_project(
 
 // ── 模板内容 ────────────────────────────────────────────────────────────────
 
-fn cargo_toml(name: &str, cfg: &Config) -> String {
+/// `standalone` 为 true 时生成独立工程（自带 `[workspace]`），false 时作为
+/// workspace 成员（不声明 `[workspace]`，由外层 Cargo.toml 接管）——嵌套 workspace
+/// 在未声明 `workspace.exclude` 时会报「package is a member of wrong workspace」。
+fn cargo_toml(name: &str, cfg: &Config, standalone: bool) -> String {
     let dep = cfg.dependency_spec();
     let edition = cfg.edition();
     // Cargo 的 [lib] 目标名不能带连字符，且必须与 bin 名错开（trunk 按 target.name
     // 区分 wasm artifact）：`demo-app` 的 cdylib 是 libdemo_app_lib.so。
     // AndroidManifest 的 lib_name 与 RgpuiInputActivity 的 loadLibrary 都按这个口径。
     let lib_name = format!("{}_lib", name.replace('-', "_"));
+    let workspace_line = if standalone {
+        "# 独立工程：即使生成在另一个 workspace 目录内也不被外层 Cargo.toml 接管。\n[workspace]\n\n"
+    } else {
+        ""
+    };
     format!(
-        r#"# 独立工程：即使生成在另一个 workspace 目录内也不被外层 Cargo.toml 接管。
-[workspace]
-
-[package]
+        r#"{workspace_line}[package]
 name = "{name}"
 version = "0.1.0"
 edition = "{edition}"
@@ -894,13 +1078,48 @@ pub(crate) const GLUE_JAVA_FILES: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
+    /// 工程骨架生成会切换当前目录，用进程内互斥锁串行化这类用例。
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 在独立临时目录里按平台跑 `run`，返回生成目录供断言。
+    fn generate_in_temp(name: &str, kind: ProjectKind) -> std::path::PathBuf {
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "rgpui-new-kind-{}-{}-{}",
+            std::process::id(),
+            kind_name(kind),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("建临时目录");
+        let cwd = std::env::current_dir().expect("当前目录");
+        std::env::set_current_dir(&root).expect("切到临时目录");
+        let out = crate::output::plain();
+        let result = super::run(name, &Config::default(), &out, kind);
+        std::env::set_current_dir(&cwd).expect("恢复当前目录");
+        result.expect("生成工程应成功");
+        root.join(name)
+    }
+
+    fn kind_name(kind: ProjectKind) -> &'static str {
+        match kind {
+            ProjectKind::Android => "android",
+            ProjectKind::Desktop => "desktop",
+            ProjectKind::Web => "web",
+            ProjectKind::Tui => "tui",
+        }
+    }
+
     use super::{
         FILE_PATHS_XML, GRADLE_PROPERTIES, IC_LAUNCHER_BACKGROUND_XML, IC_LAUNCHER_FOREGROUND_XML,
-        IC_LAUNCHER_ROUND_XML, IC_LAUNCHER_XML, PROJECT_GITIGNORE, STYLES_XML, TRUNK_TOML,
-        android_manifest, app_build_gradle, cargo_toml, index_html, lib_rs, main_rs,
-        root_build_gradle, settings_gradle,
+        IC_LAUNCHER_ROUND_XML, IC_LAUNCHER_XML, PROJECT_GITIGNORE, ProjectKind, STYLES_XML,
+        TRUNK_TOML, android_manifest, app_build_gradle, cargo_toml, detect_workspace_root,
+        index_html, lib_rs, main_rs, register_workspace_member, root_build_gradle, settings_gradle,
     };
     use crate::config::Config;
+    use std::fs;
 
     /// Android 构建产物统一到仓库根 target/android，与 Rust 的 target/ 合并管理。
     #[test]
@@ -956,7 +1175,7 @@ mod tests {
     /// （无 LTO、16 codegen units、不 strip）导致 APK 偏大。
     #[test]
     fn generated_cargo_has_release_and_size_profiles() {
-        let manifest = cargo_toml("demo", &Config::default());
+        let manifest = cargo_toml("demo", &Config::default(), true);
         assert!(
             manifest.contains("[profile.release]") && manifest.contains("[profile.size]"),
             "模板应带 release 与 size 两档 profile"
@@ -979,7 +1198,7 @@ mod tests {
 
     #[test]
     fn generated_manifest_does_not_depend_on_ios_placeholder() {
-        let manifest = cargo_toml("demo", &Config::default());
+        let manifest = cargo_toml("demo", &Config::default(), true);
         assert!(
             !manifest.contains("rgpui-ios"),
             "iOS 占位 crate 不应进入生成项目的依赖图"
@@ -1013,7 +1232,7 @@ mod tests {
     /// 既与 Android lib_name 对齐，也避开 trunk 的 lib/bin 同名 artifact 冲突。
     #[test]
     fn generated_cargo_lib_name_normalizes_hyphens() {
-        let manifest = cargo_toml("demo-app", &Config::default());
+        let manifest = cargo_toml("demo-app", &Config::default(), true);
         assert!(
             manifest.contains("[lib]\nname = \"demo_app_lib\""),
             "带连字符的包名应生成下划线 + _lib 的 lib name"
@@ -1143,7 +1362,7 @@ mod tests {
     #[test]
     fn generated_cargo_defaults_to_released_version() {
         let cfg = Config::default();
-        let manifest = cargo_toml("demo", &cfg);
+        let manifest = cargo_toml("demo", &cfg, true);
         let version = crate::config::DEFAULT_VERSION;
         for line in [
             format!("rgpui = \"{version}\""),
@@ -1166,7 +1385,7 @@ mod tests {
     fn generated_cargo_can_override_release_version() {
         let mut cfg = Config::default();
         cfg.project.version = Some("1.8.6".into());
-        let manifest = cargo_toml("demo", &cfg);
+        let manifest = cargo_toml("demo", &cfg, true);
         assert!(manifest.contains("rgpui = \"1.8.6\""));
         assert!(manifest.contains("rgpui-android = \"1.8.6\""));
     }
@@ -1175,7 +1394,7 @@ mod tests {
     #[test]
     fn generated_project_wires_hot_reload() {
         let cfg = Config::default();
-        let manifest = cargo_toml("demo", &cfg);
+        let manifest = cargo_toml("demo", &cfg, true);
         assert!(
             manifest.contains("hot-reload = [\"rgpui/hot-reload\"]"),
             "Cargo.toml 应转发 hot-reload feature：\n{manifest}"
@@ -1220,6 +1439,149 @@ mod tests {
             assert!(icon.contains("@drawable/ic_launcher_background"));
             assert!(icon.contains("@drawable/ic_launcher_foreground"));
             assert!(icon.contains("<monochrome"));
+        }
+    }
+
+    /// 所有平台都生成 Rust 工程清单、源码与 rgpui.toml。
+    #[test]
+    fn every_platform_has_rust_project() {
+        for kind in [
+            ProjectKind::Android,
+            ProjectKind::Desktop,
+            ProjectKind::Web,
+            ProjectKind::Tui,
+        ] {
+            let dir = generate_in_temp("demo", kind);
+            for rel in [
+                "Cargo.toml",
+                "src/lib.rs",
+                "src/main.rs",
+                "rgpui.toml",
+                ".gitignore",
+            ] {
+                assert!(dir.join(rel).is_file(), "{kind:?} 应生成 {rel}");
+            }
+        }
+    }
+
+    /// Android 才生成 android/ 工程骨架；桌面 / Web / TUI 不生成，也不生成 Java 胶水。
+    #[test]
+    fn only_android_has_android_skeleton() {
+        let android = generate_in_temp("demo", ProjectKind::Android);
+        assert!(
+            android.join("android/app/build.gradle.kts").is_file(),
+            "Android 应生成完整 android/ 工程"
+        );
+        assert!(android.join("android/gradlew").is_file());
+
+        for kind in [ProjectKind::Desktop, ProjectKind::Web, ProjectKind::Tui] {
+            let dir = generate_in_temp("demo", kind);
+            assert!(!dir.join("android").exists(), "{kind:?} 不应生成 android/");
+        }
+    }
+
+    /// workspace 成员清单不声明独立 [workspace]（否则嵌套 workspace 报错）；
+    /// 独立工程仍自带 [workspace]，放进别的目录也不被外层接管。
+    #[test]
+    fn workspace_member_manifest_has_no_own_workspace() {
+        let member = cargo_toml("demo", &Config::default(), false);
+        assert!(
+            !member.contains("[workspace]"),
+            "成员清单不应声明独立 workspace"
+        );
+        assert!(member.starts_with("[package]"));
+        let standalone = cargo_toml("demo", &Config::default(), true);
+        assert!(standalone.starts_with("# 独立工程") && standalone.contains("[workspace]"));
+    }
+
+    /// workspace 根检测：Cargo.toml 含 [workspace] 即为根；普通项目与非项目返回 false。
+    #[test]
+    fn workspace_root_detection() {
+        let base = std::env::temp_dir().join(format!("rgpui-new-ws-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        assert!(!detect_workspace_root(&base), "空目录不是 workspace");
+        fs::write(base.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        assert!(
+            !detect_workspace_root(&base),
+            "普通 package 不是 workspace 根"
+        );
+        fs::write(
+            base.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        assert!(
+            detect_workspace_root(&base),
+            "含 [workspace] 即为 workspace 根"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 追加成员到 workspace.members：新成员写入、重复成员不重复、其它字段保留。
+    #[test]
+    fn register_member_appends_and_dedups() {
+        let base = std::env::temp_dir().join(format!("rgpui-new-ws-member-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let manifest = base.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/app_a\"]\n\n[profile.release]\nlto = true\n",
+        )
+        .unwrap();
+
+        assert!(
+            register_workspace_member(&manifest, "demo").unwrap(),
+            "首次应写入"
+        );
+        let text = fs::read_to_string(&manifest).unwrap();
+        assert!(
+            text.contains("demo") && text.contains("crates/app_a"),
+            "新旧成员都要在：{text}"
+        );
+        assert!(
+            text.contains("resolver") && text.contains("lto"),
+            "其它字段应保留：{text}"
+        );
+
+        assert!(
+            !register_workspace_member(&manifest, "demo").unwrap(),
+            "重复登记应跳过"
+        );
+        let text2 = fs::read_to_string(&manifest).unwrap();
+        assert_eq!(
+            text2.matches("\"demo\"").count(),
+            1,
+            "demo 不应重复：{text2}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Web 与 Android 带 trunk 入口；桌面 / TUI 不带（它们不产出 wasm）。
+    #[test]
+    fn web_entry_only_for_web_platforms() {
+        for kind in [ProjectKind::Android, ProjectKind::Web] {
+            let dir = generate_in_temp("demo", kind);
+            assert!(
+                dir.join("index.html").is_file(),
+                "{kind:?} 应生成 index.html"
+            );
+            assert!(
+                dir.join("trunk.toml").is_file(),
+                "{kind:?} 应生成 trunk.toml"
+            );
+        }
+        for kind in [ProjectKind::Desktop, ProjectKind::Tui] {
+            let dir = generate_in_temp("demo", kind);
+            assert!(
+                !dir.join("index.html").exists(),
+                "{kind:?} 不应生成 index.html"
+            );
+            assert!(
+                !dir.join("trunk.toml").exists(),
+                "{kind:?} 不应生成 trunk.toml"
+            );
         }
     }
 }

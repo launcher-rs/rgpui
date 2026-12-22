@@ -23,7 +23,7 @@ rgpui --help
 
 **好处**
 
-- 一个命令覆盖开发常用动作：`doctor` 体检并给修复建议、`new` 生成项目、`<platform> build/run` 构建运行、`tui` 跑终端示例、
+- 一个命令覆盖开发常用动作：无参数进 TUI 控制台（首页快捷动作、Android / 桌面热更新面板 `r` 热更新 / `shift+r` 两段确认重启 / 字符格级框选日志（中文/emoji 2 格、窗口坐标精确换算，热更新 / 构建任务 / 工程维护 / 场景自检面板通用，布局对齐字符格边界、选中底色精确贴合选中字符不溢格；首页当前项目路径同样可拖选 `c`/`Ctrl+C` 复制）`c`/`Ctrl+C` 复制并右上角 toast / 右键菜单复制所选·此行·全选·全部（菜单不透字） / `q` 返回保留会话 / `x` 退出释放端口、构建 Android APK 任务面板 `r` 重跑 / `t` 切换 Debug·Release、Android 工程维护面板 `↑↓` 选 `sync`/`init`/`install`/`keystore` 后 Enter 后台执行 / `r` 重跑、场景自检面板编辑 `scene` 参数后 Enter 运行 / `e` 改参数 / `r` 重跑、doctor 环境检查面板后台检查并滚动查看结果、配置屏查看生效配置并 `i` 生成默认 rgpui.toml、新建项目向导输入名称后台生成骨架、首页先选平台（Android / 桌面 / Web / TUI）再开发、桌面平台含 `cargo build` 任务、Web 平台含 trunk 构建/预览、TUI 平台含 cargo build 与示例列表、新建项目按所选平台裁剪骨架（Android 含 android/，桌面/TUI 只 Rust 工程，Web 含 trunk 入口）、热更新面板连上目标应用后底栏显示**目标应用** CPU/内存（Android 只显示内存，因空闲 app CPU 恒为 0；`F2` 切换）、多目标 workspace 未选具体 crate 时隐藏热更新/构建并引导先选目标（目标面板列出全部成员，未含 Android 工程的可选中后再进工程维护添加）、进入目标后隐藏「新建项目」、workspace 根新建自动登记 members、Android 平台「Android 环境 / 设备」面板检查 SDK/NDK/设备并 `c` 快捷配置 `ANDROID_HOME`、交互式 `Ctrl+C` 一律复制不退出（退出走 `q`/`x`），外部 SIGINT/SIGTERM 仍走正常退出码 0，均支持鼠标点击/滚轮）、`doctor` 体检并给修复建议、`new` 生成项目、`<platform> build/run` 构建运行、`term` 跑终端示例、
   `config` 管理分层配置、`dev` 做热更新、`scene` 做无头自检。
 - 不侵入应用：不用就不装，卸载后生成的项目仍是普通 Cargo 工程，照常 `cargo build` / `cargo run`。
 - 平台可扩展：平台能力抽象成 `Platform` trait 与注册表，新增平台只加一个模块和一行注册。
@@ -45,19 +45,20 @@ rgpui --help
 ## 17.3 命令总览
 
 ```text
-rgpui
+rgpui                                无参数（交互终端）= TUI 控制台
+├── tui                              显式进入交互控制台
 ├── doctor [PLATFORM]                检查全部或指定平台环境
 ├── doctor plugin [路径] [--strict]   校验组件平台声明（schema=1 门禁）
 ├── new <name>                       生成新项目骨架
 ├── config show | init               查看生效配置 / 生成 rgpui.toml
 ├── dev <子命令>                     桌面热更新与底层诊断
 ├── scene [选项] [--] [参数...]       无头场景自检转发入口
-└── <platform>                       android | ios | windows | linux | macos | web | tui
+└── <platform>                       android | ios | windows | linux | macos | web | term
     ├── doctor                       平台环境检查（省略子命令时默认执行它）
     ├── build / run [通用参数]       构建 / 构建并运行
     ├── android 额外有 dev / install / init / sync
     ├── web 走 trunk（doctor 检查 wasm target / trunk / index.html）
-    └── tui 额外有 examples / example / mode（run 支持 TUI 输出开关）
+    └── term 额外有 examples / example / mode（run 支持终端渲染输出开关）
 ```
 
 通用参数：`--release`、`--target <triple|abi>`、`--bin <bin>`、`--no-strip`（Android 跳过 strip）；
@@ -79,17 +80,21 @@ rgpui windows run --bin hello       # 构建后执行产物，阻塞到应用退
 ### 终端（TUI）
 
 ```bash
-rgpui tui doctor                    # TTY / TERM / 输出模式 / 字符格 / 字体检查
-rgpui tui mode                      # 只打印探测到的输出模式与原因
-rgpui tui examples                  # 列出 11 个自带示例
-rgpui tui example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
-rgpui tui run --package rgpui-tui --example hello
-rgpui tui run --bin my_tui_app      # 注入 RGPUI_BACKEND=tui 后 cargo run
+rgpui term doctor                    # TTY / TERM / 输出模式 / 字符格 / 字体检查
+rgpui term mode                      # 只打印探测到的输出模式与原因
+rgpui term examples                  # 列出 11 个自带示例
+rgpui term example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
+rgpui term run --package rgpui-tui --example hello
+rgpui term run --bin my_tui_app      # 注入 RGPUI_BACKEND=tui 后 cargo run
 ```
 
 `tui` 不是交叉编译目标：`build` / `run` 转发给 `cargo`，`run` 注入 `RGPUI_BACKEND=tui` 与对应的
 `RGPUI_TUI_*` 环境变量。应用需在入口选择 `tui_application()` / `tui_platform()`（或读取 `RGPUI_BACKEND`），
 CLI 不会把普通 GUI 应用自动变成 TUI；后端细节见第 14 章。
+
+交互控制台（`rgpui` / `rgpui tui`）的端到端冒烟见仓库根 `python scripts/tui-smoke.py`：
+用 `RGPUI_TUI_AUTO_KEYS` 按脚本经真实窗口派发注入按键与滚轮，在临时目录里跑首页/配置屏/场景自检/
+Android 工程维护/新建项目/doctor/热更新失败态等场景。
 
 ### Android
 
@@ -131,6 +136,8 @@ rgpui scene --exe ./target/debug/scene_tool -- --list
 
 CLI 只消费 `--exe/-e`、`--package/-p`、`--bin/-b` 与 `--`，其余参数原样转发给应用的场景工具
 （默认仓库自带的 `rgpui-tooling` / `scene_tool_demo`）。子进程 stdin 为 null，退出码原样透传。
+控制台「场景自检（scene）」面板走同一内核：输入参数（默认 `--list`）后 Enter 后台运行、`e` 改参数、`r` 重跑，
+子进程输出按行进入可滚动日志区。
 
 ### 热更新 `rgpui dev` / `rgpui android dev`
 
@@ -168,9 +175,9 @@ cargo uninstall rgpui-cli           # 卸载 rgpui 与 rgpui-linker
 - **`android install` 报 APK 不存在**：先 `rgpui android build`，或直接 `rgpui android run`。
 - **`dev serve` 找不到 exe/pdb**：检查 profile 调试信息，用 `rgpui dev build` / `rgpui dev symbols` 定位。
 - **`scene` 没反应**：先 `rgpui scene --list` 确认转发目标，必要时在 `[scene]` 或命令行指定工具。
-- **`rgpui tui run` 没进终端界面**：确认应用入口使用 `rgpui-platform` 的 `tui` feature + `tui_application()`，
-  或读取 `RGPUI_BACKEND=tui`；用 `rgpui tui doctor` / `rgpui tui mode` 查看终端能力与输出模式。
-- **`rgpui tui example` 找不到包**：它从当前目录执行 `cargo run -p rgpui-tui --example ...`，需在 rgpui 仓库内运行。
+- **`rgpui term run` 没进终端界面**：确认应用入口使用 `rgpui-platform` 的 `tui` feature + `tui_application()`，
+  或读取 `RGPUI_BACKEND=tui`；用 `rgpui term doctor` / `rgpui term mode` 查看终端能力与输出模式。
+- **`rgpui term example` 找不到包**：它从当前目录执行 `cargo run -p rgpui-tui --example ...`，需在 rgpui 仓库内运行。
 
 | 内容 | 位置 |
 |------|------|

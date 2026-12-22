@@ -18,8 +18,16 @@ serde = { version = "1.0", features = ["derive"] }
 # 对齐 workspace 的 1.2：支持跨行内联表（Cargo.toml 里 metadata 常用这种写法）。
 toml.workspace = true
 dirs = "6.0"
+# 交互控制台（`rgpui` 无参数 / `rgpui tui`）：控制台是普通 rgpui 应用，跑在 rgpui-tui 后端上。
+rgpui = { workspace = true, features = ["charts"] }
+rgpui-tui.workspace = true
 # 生成 Android release keystore 时随机口令用
 rand.workspace = true
+# TUI 捕获 SIGINT/SIGTERM 走正常退出（退出码 0），不被信号粗暴终止
+libc.workspace = true
+# 日志选区按终端字符格换算：中文/emoji 2 格、组合字符 0 格，与后端 text_grid 同规则
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
 
 # ---- 热更新（原 rgpui-dev）----
 serde_json.workspace = true

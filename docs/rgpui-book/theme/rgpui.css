@@ -1,0 +1,15 @@
+/* rgpui Book 顶栏品牌标：与 docs 顶栏共用去背景的渐变 R（logo-mark.svg）。 */
+.menu-title {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+}
+
+.menu-title::before {
+    content: "";
+    flex: 0 0 auto;
+    width: 27px;
+    height: 24px;
+    background: url("../images/logo-mark.svg") center / contain no-repeat;
+}
