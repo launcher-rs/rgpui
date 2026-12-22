@@ -41,6 +41,10 @@ name = "svg_effects"
 path = "examples/svg_effects.rs"
 
 [[example]]
+name = "anim_timeline"
+path = "examples/anim_timeline.rs"
+
+[[example]]
 name = "gpu_checkerboard"
 path = "examples/gpu_checkerboard.rs"
 required-features = ["gpu"]

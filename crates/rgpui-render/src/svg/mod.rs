@@ -46,4 +46,4 @@ pub mod bench {
     pub use super::animated::bench::BenchAnimated;
     pub use super::renderer::bench::BenchGeometry;
 }
-pub use renderer::{GlowQuality, SvgGlow, SvgPath};
+pub use renderer::{GlowQuality, SvgGlow, SvgPath, SvgTransform};

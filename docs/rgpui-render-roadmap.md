@@ -44,7 +44,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 ### 1.2 仓库内现成模块
 
-- `rgpui-render::svg`：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（本分支新增：解析/路径几何跨帧与跨元素 LRU 缓存、发光质量档位、径向/锥形画刷与多停止点线性渐变分段绘制、`criterion` 基准）。`rgpui-render::gpu`：`GpuContext`、`GpuTexture`（借窗口 GPU 设备 + 同设备离屏纹理 + RGBA8 上传 + `surface()` 呈现；Windows D3D11 与 Linux/Android wgpu，其它平台降级）。
+- `rgpui-render::svg`：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（本分支新增：解析/路径几何跨帧与跨元素 LRU 缓存、发光质量档位、径向/锥形画刷与多停止点线性渐变分段绘制、`criterion` 基准）。`rgpui-render::gpu`：`GpuContext`、`GpuTexture`（借窗口 GPU 设备 + 同设备离屏纹理 + RGBA8 上传 + `surface()` 呈现；Windows D3D11 与 Linux/Android wgpu，其它平台降级）。`rgpui-render::anim`：`Timeline`/`Track`/`Tween`/`Easing`/`TimelinePlayer`/`TimelineBind`（复用核心缓动与 Spring，含事件、序列/并行与元素绑定）与 `SvgTransform`。
 - `rgpui-character`：桌宠/角色运行时雏形——`AnimationClip`/`AnimationPlayer`（序列帧）、`Behavior` 状态机、`PhysicsConfig`、`RenderCommand`、`AssetManager`、`CharacterRuntime`。可提炼为通用精灵动画与行为层。
 - `rgpui-3d`：`Scenix3D` 离屏渲染到 `RenderImage`，与 `rgpui` 已有衔接；可与 2D 层组合（3D 背景 + 2D HUD）。
 - 核心 `components/effects`：`aurora`、`confetti`、`particle_emitter`、`ripple`、`shimmer`、`marquee`、`pulse_indicator` 等轻量 CPU/渐变特效，可作为无 GPU 环境的降级方案；重特效应迁往 `rgpui-render` 的 GPU 实现。
@@ -164,7 +164,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 - [ ] **RTT 后处理管线**：`EffectChain`（离屏纹理池、可分离高斯/Kawase 模糊、Bloom、色调、色差、噪点/溶解）；`SvgPath` 大半径发光自动切换 RTT；TUI/DOM 降级。
 - [ ] **`SpriteBatch`**：图集纹理、实例化四边形、平移/旋转/缩放、tint、UV 矩形、z 排序、相机正交变换、裁剪；配套 `Atlas`/`SpriteSheet` 类型与 `rgpui` CLI 图集打包。
 - [ ] **GPU 粒子系统**：CPU 模拟（发射器/力场/生命周期渐变/碰撞边界）+ GPU 实例化渲染；后续迁移计算着色器；与核心轻量 `particle_emitter` 的边界写清楚。
-- [ ] **`anim` 时间轴模块**：关键帧轨道（位置/缩放/旋转/颜色/路径参数）、缓动曲线（复用核心 easing/Spring）、时间轴事件、Tween/序列/并行动画；驱动任意 `SvgPath`/`AnimatedSvg` 属性与普通 `IntoElement`。
+- [x] **`anim` 时间轴模块**：关键帧轨道（位置/缩放/旋转/颜色/路径参数）、缓动曲线（复用核心 easing/Spring）、时间轴事件、Tween/序列/并行动画；驱动任意 `SvgPath`/`AnimatedSvg` 属性与普通 `IntoElement`（`TimelinePlayer` / `TimelineBind`，配合 `SvgPath::transform`；示例 `examples/anim_timeline.rs` 实机截图确认。不做 path 命令 morph，留给 P3 Lottie）。
 - [ ] **Shader 效果槽研究稿**：WGSL 标准 + `naga` 交叉编译 HLSL/MSL 的可行性验证（至少一个模糊/噪点 shader 在三端出图或给出明确阻塞）。
 - [ ] **文本渲染增强**：MSDF/SDF 字形图集用于游戏内大字号缩放文本（先用 `cosmic-text` 排版与 `image` 字形生成验证）；与核心文本系统边界清晰。
 - [ ] 示例：`examples/effects_showcase`（辉光卡片、扫光按钮、溶解转场、粒子烟花），实机截图回归。

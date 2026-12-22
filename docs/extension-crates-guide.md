@@ -108,7 +108,7 @@ impl RenderOnce for GlowChip {
 
 ## 5. 可以做的增强库方向
 
-- `rgpui-render`：矢量特效（已落地）、GPU 模糊/泛光、自定义 Shader、粒子、Lottie 子集；
+- `rgpui-render`：矢量特效与关键帧时间轴（已落地）、`GpuContext` 借设备与离屏纹理（已落地）、GPU 模糊/泛光、自定义 Shader、粒子、Lottie 子集；
 - `rgpui-play` / `rgpui-audio`（规划）：轻量 2D 小游戏运行时、音频；完整生态调查与长期 TODO 见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)；
 - 专业数据可视化：金融 K 线/热力图、地图叠加（核心 `charts` 之外的专用渲染）；
 - 媒体与内容：数学公式/Markdown 增强、PDF/视频预览画布；

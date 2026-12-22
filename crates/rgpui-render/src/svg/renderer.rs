@@ -42,6 +42,88 @@ impl GlowQuality {
     }
 }
 
+/// 矢量路径的仿射变换：在 SVG 视口坐标系内平移，绕视口中心缩放与旋转。
+///
+/// 可用于由 [`crate::anim`] 时间轴驱动位置、缩放与旋转动画；变换为正交变换，
+/// 与等比视口映射叠加后仍保持矢量锐利，不需要 CPU 光栅化。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SvgTransform {
+    /// 水平平移（视口单位）。
+    pub translate_x: f32,
+    /// 垂直平移（视口单位）。
+    pub translate_y: f32,
+    /// 缩放倍率（会钳制到至少 1e-3，避免退化成零面积）。
+    pub scale: f32,
+    /// 顺时针旋转角（度）。
+    pub rotation_deg: f32,
+}
+
+impl Default for SvgTransform {
+    fn default() -> Self {
+        Self {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale: 1.0,
+            rotation_deg: 0.0,
+        }
+    }
+}
+
+impl SvgTransform {
+    /// 设置平移（视口单位）。
+    pub fn translation(mut self, x: f32, y: f32) -> Self {
+        self.translate_x = x;
+        self.translate_y = y;
+        self
+    }
+
+    /// 设置缩放倍率。
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale.max(1e-3);
+        self
+    }
+
+    /// 设置顺时针旋转角（度）。
+    pub fn rotation(mut self, degrees: f32) -> Self {
+        self.rotation_deg = degrees;
+        self
+    }
+
+    /// 是否为恒等变换（用于 DOM 回退时省略 `<g transform>`）。
+    #[cfg(any(feature = "dom-backend", test))]
+    pub(crate) fn is_identity(&self) -> bool {
+        self.translate_x == 0.0
+            && self.translate_y == 0.0
+            && self.scale == 1.0
+            && self.rotation_deg == 0.0
+    }
+
+    /// 用于缓存键的四分量位模式（f32 位模式，兼容 NaN）。
+    pub(crate) fn bits(&self) -> [u32; 4] {
+        [
+            self.translate_x.to_bits(),
+            self.translate_y.to_bits(),
+            self.scale.to_bits(),
+            self.rotation_deg.to_bits(),
+        ]
+    }
+
+    /// 把视口坐标变换到新的视口坐标（绕视口中心缩放/旋转，再平移）。
+    fn apply(&self, x: f32, y: f32, view_box: &Bounds<f32>) -> (f32, f32) {
+        let cx = view_box.origin.x + view_box.size.width * 0.5;
+        let cy = view_box.origin.y + view_box.size.height * 0.5;
+        let scale = self.scale.max(1e-3);
+        let dx = (x - cx) * scale;
+        let dy = (y - cy) * scale;
+        let radians = self.rotation_deg.to_radians();
+        let (cos, sin) = (radians.cos(), radians.sin());
+        (
+            cx + dx * cos - dy * sin + self.translate_x,
+            cy + dx * sin + dy * cos + self.translate_y,
+        )
+    }
+}
+
 /// 轮廓发光的渲染状态。
 ///
 /// 发光由多层圆角描边由外向内叠加近似高斯衰减，保持矢量清晰度且跨渲染后端可用；
@@ -260,13 +342,15 @@ fn parse_svg_path(data: &str) -> Vec<SvgCommand> {
     commands
 }
 
-/// 将视口坐标映射到元素内的实际像素坐标（等比缩放并居中）。
+/// 将视口坐标映射到元素内的实际像素坐标（先应用仿射变换，再等比缩放并居中）。
 fn transform_point(
     vx: f32,
     vy: f32,
     view_box: &Bounds<f32>,
     bounds: &Bounds<Pixels>,
+    transform: SvgTransform,
 ) -> rgpui::Point<Pixels> {
+    let (vx, vy) = transform.apply(vx, vy, view_box);
     let scale_x = bounds.size.width / px(1.0) / view_box.size.width;
     let scale_y = bounds.size.height / px(1.0) / view_box.size.height;
     let scale = scale_x.min(scale_y);
@@ -291,6 +375,7 @@ fn build_svg_path(
     bounds: &Bounds<Pixels>,
     style: PathStyle,
     auto_close: bool,
+    transform: SvgTransform,
 ) -> Option<Path> {
     let mut builder = PathBuilder::default().with_style(style);
     let (mut current_x, mut current_y) = (0.0_f32, 0.0_f32);
@@ -303,7 +388,7 @@ fn build_svg_path(
                 if auto_close && open {
                     builder.close();
                 }
-                let pt = transform_point(*x, *y, view_box, bounds);
+                let pt = transform_point(*x, *y, view_box, bounds, transform);
                 builder.move_to(pt);
                 current_x = *x;
                 current_y = *y;
@@ -316,7 +401,7 @@ fn build_svg_path(
                 }
                 let fx = if x.is_nan() { current_x } else { *x };
                 let fy = if y.is_nan() { current_y } else { *y };
-                let pt = transform_point(fx, fy, view_box, bounds);
+                let pt = transform_point(fx, fy, view_box, bounds, transform);
                 builder.line_to(pt);
                 current_x = fx;
                 current_y = fy;
@@ -325,9 +410,9 @@ fn build_svg_path(
                 if !open {
                     continue;
                 }
-                let control1 = transform_point(*x1, *y1, view_box, bounds);
-                let control2 = transform_point(*x2, *y2, view_box, bounds);
-                let end = transform_point(*x, *y, view_box, bounds);
+                let control1 = transform_point(*x1, *y1, view_box, bounds, transform);
+                let control2 = transform_point(*x2, *y2, view_box, bounds, transform);
+                let end = transform_point(*x, *y, view_box, bounds, transform);
                 builder.cubic_bezier_to(end, control1, control2);
                 current_x = *x;
                 current_y = *y;
@@ -336,8 +421,8 @@ fn build_svg_path(
                 if !open {
                     continue;
                 }
-                let control = transform_point(*cx1, *cy1, view_box, bounds);
-                let end = transform_point(*x, *y, view_box, bounds);
+                let control = transform_point(*cx1, *cy1, view_box, bounds, transform);
+                let end = transform_point(*x, *y, view_box, bounds, transform);
                 builder.curve_to(end, control);
                 current_x = *x;
                 current_y = *y;
@@ -452,7 +537,7 @@ impl PreparedPaths {
                             line_join: LineJoin::Round,
                             miter_limit: 4.0,
                         });
-                        build_svg_path(commands, &view_box, bounds, style, false)
+                        build_svg_path(commands, &view_box, bounds, style, false, data.transform)
                             .map(|path| GlowLayerPath { alpha, path })
                     })
                     .collect()
@@ -465,12 +550,12 @@ impl PreparedPaths {
                 line_width: data.stroke_width,
                 ..Default::default()
             });
-            build_svg_path(commands, &view_box, bounds, style, false)
+            build_svg_path(commands, &view_box, bounds, style, false, data.transform)
         });
 
         let fill = data.fill.as_ref().and_then(|_| {
             let style = PathStyle::Fill(FillOptions::default());
-            build_svg_path(commands, &view_box, bounds, style, true)
+            build_svg_path(commands, &view_box, bounds, style, true, data.transform)
         });
 
         Self {
@@ -487,8 +572,8 @@ impl PreparedPaths {
 /// 首次绘制构建 1 份填充 + 1 份描边 + N 层发光轮廓，之后每帧只复用。
 #[derive(Default)]
 pub(crate) struct PathBuildCache {
-    /// 上次构建对应的布局 bounds 位模式。
-    key: Option<[u32; 4]>,
+    /// 上次构建对应的布局 bounds 与变换位模式。
+    key: Option<[u32; 8]>,
     /// 已构建的路径集合。
     paths: Arc<PreparedPaths>,
     /// 累计重建次数（供测试验证缓存命中，不参与渲染逻辑）。
@@ -496,9 +581,9 @@ pub(crate) struct PathBuildCache {
 }
 
 impl PathBuildCache {
-    /// 获取与 `bounds` 匹配的预构建路径；布局变化时重建。
+    /// 获取与 `bounds` 和变换匹配的预构建路径；任一变化时重建。
     fn paths(&mut self, data: &SvgPaintData, bounds: &Bounds<Pixels>) -> Arc<PreparedPaths> {
-        let key = bounds_key(bounds);
+        let key = bounds_and_transform_key(bounds, data.transform);
         if self.key != Some(key) {
             self.key = Some(key);
             self.paths = Arc::new(PreparedPaths::build(data, bounds));
@@ -508,14 +593,20 @@ impl PathBuildCache {
     }
 }
 
-/// 布局 bounds 的稳定键（f32 位模式，兼容 NaN 比较）。
-fn bounds_key(bounds: &Bounds<Pixels>) -> [u32; 4] {
-    [
+/// 布局 bounds 与变换的稳定键（f32 位模式，兼容 NaN 比较）。
+fn bounds_and_transform_key(bounds: &Bounds<Pixels>, transform: SvgTransform) -> [u32; 8] {
+    let mut key = [
         bounds.origin.x.as_f32().to_bits(),
         bounds.origin.y.as_f32().to_bits(),
         bounds.size.width.as_f32().to_bits(),
         bounds.size.height.as_f32().to_bits(),
-    ]
+        0,
+        0,
+        0,
+        0,
+    ];
+    key[4..].copy_from_slice(&transform.bits());
+    key
 }
 
 /// 单帧绘制所需的数据。
@@ -531,6 +622,8 @@ pub(crate) struct SvgPaintData {
     pub(crate) stroke_width: f32,
     /// 轮廓发光。
     pub(crate) glow: Option<SvgGlow>,
+    /// 仿射变换（位置 / 缩放 / 旋转）。
+    pub(crate) transform: SvgTransform,
     /// 跨帧共享的路径构建缓存；`None` 时走跨元素全局缓存（静态元素复用）。
     cache: Option<Rc<RefCell<PathBuildCache>>>,
 }
@@ -590,6 +683,8 @@ pub struct SvgPath {
     stroke_width: f32,
     /// 轮廓发光。
     glow: Option<SvgGlow>,
+    /// 仿射变换（位置 / 缩放 / 旋转）。
+    transform: SvgTransform,
     /// 预解析几何（仅动画构建器注入，避免每帧重复解析）。
     geometry: Option<SvgGeometry>,
     /// 跨帧共享的路径缓存（仅动画构建器注入）。
@@ -608,6 +703,7 @@ impl SvgPath {
             stroke: None,
             stroke_width: 1.0,
             glow: None,
+            transform: SvgTransform::default(),
             geometry: None,
             cache: None,
             style: StyleRefinement::default(),
@@ -677,6 +773,14 @@ impl SvgPath {
         }
         self
     }
+
+    /// 设置路径的仿射变换（平移 / 缩放 / 旋转，视口坐标系内绕中心变换）。
+    ///
+    /// 适合由 [`crate::anim`] 时间轴逐帧更新位置、缩放与旋转，不触发 CPU 光栅化。
+    pub fn transform(mut self, transform: SvgTransform) -> Self {
+        self.transform = transform;
+        self
+    }
 }
 
 impl Styled for SvgPath {
@@ -709,6 +813,7 @@ impl RenderOnce for SvgPath {
             self.stroke.clone(),
             self.stroke_width,
             self.glow,
+            self.transform,
         );
 
         let paint_data = SvgPaintData {
@@ -717,6 +822,7 @@ impl RenderOnce for SvgPath {
             stroke: self.stroke,
             stroke_width: self.stroke_width,
             glow: self.glow,
+            transform: self.transform,
             cache: self.cache,
         };
 
@@ -768,8 +874,15 @@ impl RenderOnce for SvgPath {
         // 纯 DOM 模式下用 data URI 的 `<img>` 呈现 SVG 路径（viewBox 等比缩放）。
         #[cfg(feature = "dom-backend")]
         let svg = {
-            let (dom_path, dom_view_box, dom_fill, dom_stroke, dom_stroke_width, dom_glow) =
-                dom_data;
+            let (
+                dom_path,
+                dom_view_box,
+                dom_fill,
+                dom_stroke,
+                dom_stroke_width,
+                dom_glow,
+                dom_transform,
+            ) = dom_data;
             svg.with_dom(move |bounds, _window, _cx| {
                 use std::fmt::Write as _;
 
@@ -823,7 +936,23 @@ impl RenderOnce for SvgPath {
                 if !defs.is_empty() {
                     let _ = write!(markup, "<defs>{defs}</defs>");
                 }
-                markup.push_str(&body);
+                // SVG 变换列表从右到左应用：先绕视口中心缩放/旋转，再平移。
+                if dom_transform.is_identity() {
+                    markup.push_str(&body);
+                } else {
+                    let cx = dom_view_box.origin.x + dom_view_box.size.width * 0.5;
+                    let cy = dom_view_box.origin.y + dom_view_box.size.height * 0.5;
+                    let _ = write!(
+                        markup,
+                        "<g transform=\"translate({} {}) rotate({}) scale({}) translate({} {})\">{body}</g>",
+                        cx + dom_transform.translate_x,
+                        cy + dom_transform.translate_y,
+                        dom_transform.rotation_deg,
+                        dom_transform.scale.max(1e-3),
+                        -cx,
+                        -cy
+                    );
+                }
                 markup.push_str("</svg>");
                 svg_img_node(bounds, markup)
             })
@@ -973,8 +1102,9 @@ mod tests {
 
     use super::{
         GLOW_LAYER_ALPHA, GLOW_LAYER_COUNT, GlowQuality, MAX_GLOW_LAYERS, MIN_GLOW_LAYERS,
-        PathBuildCache, SvgCommand, SvgGeometry, SvgGlow, SvgPaint, SvgPaintData, build_svg_path,
-        glow_layer_specs, parse_svg_path,
+        PathBuildCache, SvgCommand, SvgGeometry, SvgGlow, SvgPaint, SvgPaintData, SvgTransform,
+        bounds_and_transform_key, build_svg_path, glow_layer_specs, parse_svg_path,
+        transform_point,
     };
     use rgpui::{Bounds, FillOptions, PathStyle, StrokeOptions, point, px, rgb, size};
 
@@ -1067,6 +1197,7 @@ mod tests {
             stroke: Some(SvgPaint::solid(rgb(0x000000))),
             stroke_width: 2.0,
             glow: Some(SvgGlow::new(rgb(0x00ffff), px(8.0))),
+            transform: SvgTransform::default(),
             cache: Some(cache.clone()),
         };
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(120.0), px(100.0)));
@@ -1099,6 +1230,7 @@ mod tests {
             stroke: Some(SvgPaint::solid(rgb(0x000000))),
             stroke_width: 2.0,
             glow: Some(SvgGlow::new(rgb(0x00ffff), px(6.0))),
+            transform: SvgTransform::default(),
             cache: None,
         };
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(140.0), px(120.0)));
@@ -1129,6 +1261,7 @@ mod tests {
             &bounds,
             PathStyle::Fill(FillOptions::default()),
             true,
+            SvgTransform::default(),
         );
         let stroke = build_svg_path(
             &commands,
@@ -1136,6 +1269,7 @@ mod tests {
             &bounds,
             PathStyle::Stroke(StrokeOptions::default()),
             false,
+            SvgTransform::default(),
         );
         assert!(fill.is_some());
         assert!(stroke.is_some());
@@ -1145,9 +1279,35 @@ mod tests {
                 &view_box,
                 &bounds,
                 PathStyle::Fill(FillOptions::default()),
-                true
+                true,
+                SvgTransform::default()
             )
             .is_none()
+        );
+    }
+
+    /// 仿射变换：绕视口中心缩放/旋转后平移，缓存键随变换变化。
+    #[test]
+    fn svg_transform_changes_point_mapping_and_cache_key() {
+        let view_box = Bounds::new(point(0.0_f32, 0.0_f32), size(100.0_f32, 100.0_f32));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(100.0)));
+        let identity = SvgTransform::default();
+        let rotated = identity.rotation(90.0).scale(2.0).translation(10.0, 0.0);
+        assert!(identity.is_identity());
+        assert!(!rotated.is_identity());
+        assert!(SvgTransform::default().scale(0.0).scale >= 1e-3);
+
+        let center = transform_point(50.0, 50.0, &view_box, &bounds, rotated);
+        assert!(close(center.x.as_f32(), 60.0));
+        assert!(close(center.y.as_f32(), 50.0));
+        // (50,0) 相对中心 dy=-50，放大 2 倍后旋转 90° → dx=100，再加平移 10 → x=160。
+        let top = transform_point(50.0, 0.0, &view_box, &bounds, rotated);
+        assert!(close(top.x.as_f32(), 160.0));
+        assert!(close(top.y.as_f32(), 50.0));
+
+        assert_ne!(
+            bounds_and_transform_key(&bounds, identity),
+            bounds_and_transform_key(&bounds, rotated)
         );
     }
 
@@ -1232,6 +1392,7 @@ pub mod bench {
                 stroke_width: 2.0,
                 glow: (glow_radius > 0.0)
                     .then(|| SvgGlow::new(rgb(0x00ffff), px(glow_radius)).with_layers(glow_layers)),
+                transform: SvgTransform::default(),
                 cache: None,
             }
         }

@@ -43,7 +43,7 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 |------|------|------|
 | SVG / Vector 图形渲染 | 已落地 | `rgpui_render::svg::SvgPath` 自有路径解析与画刷模型：纯色 / 线性 / 径向 / 锥形渐变填充与描边、单路径合并、轮廓发光；绘制走 `rgpui` 公开的 GPU 路径图元 |
 | 高级 SVG 动画支持 | 已落地 | `rgpui_render::svg::AnimatedSvg`：流光、呼吸、高光扫过，统一周期与全局时钟锁相 |
-| 图形变换与时间轴动画 | 基础能力已具备 | 复用 `rgpui` 的 `with_animation` / `Animation` 与 `Svg` 的定时变换 |
+| 图形变换与时间轴动画 | 已落地 | `rgpui_render::anim` 关键帧时间轴（轨道 / 缓动 / 事件 / 序列与并行 / 元素绑定）+ `SvgPath::transform`；底层复用核心 `Animation`、缓动与 `Spring` |
 | Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` / `RadialGradientSpec` / `ConicGradientSpec` 渐变已可用；GPU 级模糊与泛光（RTT 后处理）计划中 |
 | 窗口 GPU 上下文 | 已落地 | `rgpui_render::gpu::GpuContext`：绘制阶段借窗口渲染设备（Windows D3D11 / Linux·Android wgpu）、创建同设备离屏纹理、上传 RGBA8、经 `surface()` 呈现；macOS / Web / TUI 安全降级 |
 | Shader 特效支持 | 计划 | 复用 wgpu / Metal / D3D11 管线，自定义后处理与材质着色器 |
@@ -100,7 +100,7 @@ AnimatedSvg::new(LOGO_R_PATH)
 ### 性能与缓存
 
 - **动画元素**：`AnimatedSvg` 在渲染时解析 path 一次；首次绘制按布局尺寸预构建填充、描边与各发光层轮廓，之后动画帧只更新渐变角度、画刷与透明度，**不重复解析或展开描边**（布局变化才重建）。跨帧缓存按 `AnimatedSvg` 实例隔离。
-- **静态元素**：`SvgPath` 共享两级全局 LRU 缓存（容量各 64，`Arc` 共享）——解析结果按 `(path, view_box)` 缓存、预构建路径按 `(path, view_box, bounds, stroke_width, 发光半径/层数, 填充/描边/发光位标记)` 缓存。父组件重渲染时不会重复解析或构建几何；`AnimatedSvg` 的首次解析也复用该解析缓存。
+- **静态元素**：`SvgPath` 共享两级全局 LRU 缓存（容量各 64，`Arc` 共享）——解析结果按 `(path, view_box)` 缓存、预构建路径按 `(path, view_box, bounds, stroke_width, 发光半径/层数, 仿射变换, 填充/描边/发光位标记)` 缓存。父组件重渲染时不会重复解析或构建几何；`AnimatedSvg` 的首次解析也复用该解析缓存。
 - **基准**：`criterion` 基准位于 `crates/rgpui-render/benches/svg.rs`，通过非稳定 feature `bench-internals` 暴露 `#[doc(hidden)]` 钩子：
   ```bash
   cargo bench -p rgpui-render --features bench-internals --bench svg --offline
@@ -113,7 +113,47 @@ AnimatedSvg::new(LOGO_R_PATH)
       .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
   ```
 
-公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（均可从 crate 根或 `rgpui_render::svg` 导入）、`gpu::{GpuContext, GpuTexture}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`gpu::{GpuContext, GpuTexture}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+
+### 关键帧时间轴（轨道 · 事件 · 序列/并行）
+
+`anim` 模块建立在核心 `rgpui::Animation`、缓动与 `Spring` 之上，补上「多轨关键帧 + 事件 + 组合」这一层；它与 `AnimatedSvg` 的内置周期动画互补，适合带明确阶段、段级缓动与事件回调的场景：
+
+```rust
+use std::time::Duration;
+use rgpui::prelude::*;
+use rgpui_render::anim::{self as anim, TimelineBind as _};
+use rgpui_render::{SvgPath, SvgTransform};
+
+const SCALE: anim::TrackId = anim::TrackId(1);
+const FILL: anim::TrackId = anim::TrackId(2);
+
+let timeline = anim::Tween::new(SCALE, 0.5_f32, 1.0_f32, Duration::from_millis(800))
+    .easing(anim::Easing::spring(rgpui::animation::Spring::wobbly(), Duration::from_millis(800)))
+    .into_timeline()
+    .then(
+        anim::Tween::new(FILL, rgb(0x00a5f8), rgb(0xc026d3), Duration::from_millis(800))
+            .into_timeline(),
+    )
+    .repeat(anim::Repeat::Infinite);
+
+// 逐帧构建任意元素（支持事件回调与计数循环）
+anim::TimelinePlayer::new(ElementId::Name("logo".into()), timeline, move |frame| {
+    SvgPath::new(LOGO_R_PATH)
+        .transform(SvgTransform::default().scale(frame.float(SCALE, 1.0)))
+        .fill(frame.color(FILL, rgb(0x00a5f8).into()))
+});
+
+// 或直接在已有元素上逐帧改属性（不重建元素树）
+div().bind_timeline(ElementId::Name("card".into()), timeline, |element, frame| {
+    element.bg(frame.color(FILL, rgb(0x00a5f8).into()))
+});
+```
+
+- **轨道值**：`Value::Float`（缩放/旋转/透明度/描边宽度/发光强度/渐变角度等路径参数）、`Value::Point`（二维位移）、`Value::Color`（RGBA 空间插值）；颜色与位移轨道分别由 `Frame::color` / `Frame::point` 读取。
+- **段级缓动**：每个关键帧独立指定 `Easing`，支持核心全部缓动函数与 `Easing::spring(Spring, duration)`（预采样核心弹簧解析解，帧率无关）。
+- **组合与边界**：`Timeline::then` / `sequence` 串联、`parallel` 并行、`delay` 平移、`event` 注册事件；`TimelinePlayer::on_event` 在到达时间点时回调每个循环一次。不做 SVG path 命令 morph（属 P3 Lottie 管线）。
+- **降级**：驱动走核心 `AnimationExt::with_animation`，自动遵循 `App::reduce_motion()`；示例 `cargo run -p rgpui-render --example anim_timeline` 已实机运行截图确认。
 
 ### GPU 上下文（借设备 · 离屏纹理 · `surface()` 呈现）
 
@@ -179,6 +219,7 @@ fn paint_offscreen(window: &mut Window, bounds: Bounds<Pixels>, pixels_rgba: &[u
 ```bash
 cargo run -p rgpui-render --example svg_effects
 cargo run -p rgpui-render --example gpu_checkerboard
+cargo run -p rgpui-render --example anim_timeline
 ```
 
 技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`；**生态调查、小游戏支持与长期 TODO** 见 [`docs/rgpui-render-roadmap.md`](../../docs/rgpui-render-roadmap.md)。

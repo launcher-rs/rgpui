@@ -104,6 +104,8 @@ struct BuildKey {
     glow_radius: u32,
     /// 发光层数（无发光时为 0）。
     glow_layers: u8,
+    /// 仿射变换（平移 / 缩放 / 旋转）位模式。
+    transform: [u32; 4],
     /// 需要构建的部件位标记：bit0 填充、bit1 描边、bit2 发光层。
     parts: u8,
 }
@@ -195,6 +197,7 @@ pub(crate) fn cached_paths(
             .filter(|glow| glow.radius.as_f32() > 0.0 && glow.layers() > 0)
             .map(|glow| glow.layers())
             .unwrap_or(0),
+        transform: data.transform.bits(),
         parts: (data.fill.is_some() as u8)
             | ((data.stroke.is_some() as u8) << 1)
             | (((data.glow.is_some()
