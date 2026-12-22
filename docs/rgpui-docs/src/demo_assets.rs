@@ -17,6 +17,8 @@ impl AssetSource for DemoAssetSource {
             "images/demo-1.svg" => Some(include_bytes!("../assets/images/demo-1.svg")),
             "images/demo-2.svg" => Some(include_bytes!("../assets/images/demo-2.svg")),
             "images/demo-3.svg" => Some(include_bytes!("../assets/images/demo-3.svg")),
+            "images/logo.svg" => Some(include_bytes!("../assets/images/logo.svg")),
+            "images/logo-mark.svg" => Some(include_bytes!("../assets/images/logo-mark.svg")),
             _ => None,
         };
         Ok(data.map(Cow::Borrowed))
@@ -27,6 +29,8 @@ impl AssetSource for DemoAssetSource {
             "images/demo-1.svg".into(),
             "images/demo-2.svg".into(),
             "images/demo-3.svg".into(),
+            "images/logo.svg".into(),
+            "images/logo-mark.svg".into(),
         ])
     }
 }

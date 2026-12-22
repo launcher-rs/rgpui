@@ -183,8 +183,11 @@ Gradle 8.7 发行版（约 130MB，需联网）。本机另装了一份 Gradle
 
 ## 6. 图标
 
+![rgpui Android 默认图标](../../assets/logo.svg)
+
 示例与 `rgpui new` / `rgpui android init` 生成的工程都内置**纯 XML 自适应图标**
-（无 PNG，开箱即用），使用 rgpui 官方 logo（青蓝→蓝→紫渐变 + 白色连笔 R）：
+（无 PNG，开箱即用），使用 rgpui 官方 logo（青蓝→蓝→紫渐变 + 白色连笔 R）。
+上述预览 SVG 保存在 `assets/logo.svg`，与 `new.rs` 里的图标常量一致：
 
 - `res/drawable/ic_launcher_background.xml`：全屏线性渐变背景（`<shape>` gradient，
   兼容不渲染 vector 渐变的厂商启动器）。

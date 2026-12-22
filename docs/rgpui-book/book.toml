@@ -9,5 +9,6 @@ src = "."
 [output.html]
 default-theme = "light"
 preferred-dark-theme = "navy"
+additional-css = ["theme/rgpui.css"]
 git-repository-url = "https://github.com/launcher-rs/rgpui"
 edit-url-template = "https://github.com/launcher-rs/rgpui/edit/main/docs/rgpui-book/{path}"
