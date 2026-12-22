@@ -1,6 +1,8 @@
 # rgpui 渲染特效增强研究与性能评估
 
-> 对应分支：`feat/rgpui-render`。目标：在 `rgpui` 现有界面渲染能力之上，验证「矢量 SVG 特效」的工程可行性，并评估 Glow / Blur / Shader / 粒子 / Lottie / 动图位图等 SVG 之外的技术路线与性能代价，作为新 crate [`rgpui-render`](../crates/rgpui-render/README.md) 的设计依据。
+> 对应分支：`feat/rgpui-render`。目标：在 `rgpui` 现有界面渲染能力之上，验证「矢量 SVG 特效」的工程可行性，并评估 Glow / Blur / Shader / 粒子 / Lottie / 动图位图等 SVG 之外的技术路线与性能代价，作为新 crate [`rgpui-render`](https://github.com/launcher-rs/rgpui-render) 的设计依据。
+>
+> 本文件为主仓历史快照；`rgpui-render` 已拆分为独立仓库，最新研究与路线图见 [`docs/rendering-effects-research.md`](https://github.com/launcher-rs/rgpui-render/blob/main/docs/rendering-effects-research.md)。下文 `crates/rgpui-render/` 均指拆分前的历史路径。
 
 ## 1. 结论摘要
 

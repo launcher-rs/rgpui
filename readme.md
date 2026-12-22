@@ -81,7 +81,7 @@ rgpui 是一个 GPU 加速跨平台 UI 框架，支持 Windows、Linux（X11/Way
 - **主题热重载**：ThemeWatcher / ThemeManager / `Theme::apply_named`
 - **性能监控**：FPS HUD（帧率/CPU/内存实时监控）
 - **Markdown 渲染**：rgpui-markdown（Callout/脚注/代码块 renderer hook）
-- **高级渲染扩展**：rgpui-render（独立扩展库、不改核心；矢量 SVG 渐变/发光/流光/扫光特效，GPU 路径绘制；借窗口设备 + 离屏纹理呈现的 `GpuContext`、关键帧时间轴 `anim`、RTT 后处理链 `effects`、2D 精灵批 `sprite`、确定性粒子系统 `particle`；规划 Shader、GPU 实例化与 Lottie）
+- **高级渲染扩展**：[rgpui-render](https://github.com/launcher-rs/rgpui-render)（已拆分为独立 Git 仓库与独立发版、不改核心；矢量 SVG 渐变/发光/流光/扫光特效，GPU 路径绘制；借窗口设备 + 离屏纹理呈现的 `GpuContext`、关键帧时间轴 `anim`、RTT 后处理链 `effects`、2D 精灵批 `sprite`、确定性粒子系统 `particle`；规划 Shader、GPU 实例化与 Lottie）
 
 ### 平台特有
 - **Windows**：Mica/Acrylic 毛玻璃、鼠标穿透（NCHITTEST）、自动启动、窗口扩展样式
@@ -107,7 +107,6 @@ crates/
 ├── rgpui-macros/       # 过程宏
 ├── rgpui-markdown/     # Markdown 渲染（pulldown-cmark）
 ├── rgpui-platform/     # 平台选择入口（桌面 / Android / TUI）
-├── rgpui-render/       # 高级渲染扩展（SVG 特效 / 动画 / 视觉特效）
 ├── rgpui-term/         # 终端组件
 ├── rgpui-tooling/      # 无头场景导出与检查器工具库
 ├── rgpui-tui/          # 终端渲染后端（六种输出模式）
@@ -155,7 +154,7 @@ cargo run -p showcase --bin <名称>   # 运行核心示例（见 examples/READM
 - [Android 接入指南](docs/mobile/android-guide.md)：宿主工程、NDK 工具链、Gradle、签名、真机能力与边界
 - [文档内联编辑 EditorInput](docs/rgpui-book/18-editor-input.md)：与 `Input` 的区别、`EditorMetrics` 度量字段、点击进入编辑与对齐要点（另见[编辑器输入指南](docs/editor-input-guide.md)）
 - [渲染特效研究](docs/rendering-effects-research.md)：SVG 渐变/发光/流光实现、Glow/Blur/Shader/粒子/Lottie 路线与性能评估
-- [rgpui-render 路线图与生态调查](docs/rgpui-render-roadmap.md)：2D 实时视觉/小游戏运行时 TODO、可集成 Rust 生态盘点与跨后端 GPU 策略
+- [rgpui-render 路线图与生态调查](https://github.com/launcher-rs/rgpui-render/blob/main/docs/roadmap.md)：2D 实时视觉/小游戏运行时 TODO、可集成 Rust 生态盘点与跨后端 GPU 策略（主仓快照见 [docs/rgpui-render-roadmap.md](docs/rgpui-render-roadmap.md)）
 - [增强扩展库指南](docs/extension-crates-guide.md)：如何在不改核心的前提下编写第三方 `rgpui-*` 增强库
 - [保留模式](docs/retained-mode.md)：行为变化、实测收益与应用层契约
 - [框架级热更新](docs/hot-reload.md)：用法、实测数据、硬边界与已知问题

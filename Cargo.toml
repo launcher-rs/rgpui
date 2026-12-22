@@ -15,7 +15,6 @@ members = [
     "crates/rgpui-macros",
     "crates/rgpui-markdown",
     "crates/rgpui-platform",
-    "crates/rgpui-render",
     "crates/rgpui-term",
     "crates/rgpui-tooling",
     "crates/rgpui-tui",
