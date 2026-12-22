@@ -1,0 +1,21 @@
+[package]
+name = "rgpui-render"
+description = "rgpui 的高级渲染扩展库：矢量图形、SVG 动画、视觉效果与实时渲染"
+publish = true
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+repository = "https://github.com/launcher-rs/rgpui"
+
+[lints]
+workspace = true
+
+[dependencies]
+rgpui = { workspace = true }
+
+[dev-dependencies]
+rgpui-platform = { workspace = true, features = ["desktop", "font-kit"] }
+
+[[example]]
+name = "svg_effects"
+path = "examples/svg_effects.rs"

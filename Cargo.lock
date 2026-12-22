@@ -7190,6 +7190,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgpui-render"
+version = "1.9.0"
+dependencies = [
+ "rgpui",
+ "rgpui-platform",
+]
+
+[[package]]
 name = "rgpui-term"
 version = "1.9.0"
 dependencies = [
