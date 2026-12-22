@@ -3,8 +3,6 @@
 > 调查时间：2026-12。范围：把 `rgpui-render` 从「矢量 SVG 特效层」推进为 rgpui 的 **2D 实时视觉与交互运行时**，重点服务动态 UI、桌宠/角色、数据可视化与 **2D 小游戏**。
 >
 > 约束不变：核心 `rgpui` 保持精简；增强库只依赖 `rgpui` 公开 API；CI 使用 `--offline`，新增依赖前必须确认本地缓存与 CI 均可拉取。既有技术路线评估见 [`rendering-effects-research.md`](rendering-effects-research.md)。
->
-> 本文件为主仓历史快照；`rgpui-render` 已拆分为独立仓库，最新路线图见 [`docs/roadmap.md`](https://github.com/launcher-rs/rgpui-render/blob/main/docs/roadmap.md)。
 
 ## 0. 北极星与三个赌注
 
@@ -213,7 +211,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 - [`docs/rendering-effects-research.md`](rendering-effects-research.md)：SVG 链路对比、特效/动图技术评估与性能模型。
 - [`docs/extension-crates-guide.md`](extension-crates-guide.md)：增强库编写边界与最小骨架。
-- [`rgpui-render/README.md`](https://github.com/launcher-rs/rgpui-render/blob/main/README.md)：当前能力、示例与 API 一览（独立仓库）。
+- [`crates/rgpui-render/README.md`](../crates/rgpui-render/README.md)：当前能力、示例与 API 一览。
 - [`crates/rgpui/src/window.rs`](../crates/rgpui/src/window.rs)：`paint_*`、`with_render_device`、`paint_surface`。
 - [`crates/rgpui/src/elements/surface/mod.rs`](../crates/rgpui/src/elements/surface/mod.rs)：外部表面与 `SurfaceProducer`/`PlaybackClock`。
 - [`crates/rgpui-wgpu/src/surface_producer.rs`](../crates/rgpui-wgpu/src/surface_producer.rs)：借设备生成 wgpu 纹理帧的参考实现。

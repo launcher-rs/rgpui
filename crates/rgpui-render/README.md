@@ -1,0 +1,311 @@
+# rgpui-render
+
+rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基于 GPU 加速的 2D / 视觉渲染能力。它扩展了 rgpui 默认的 UI 渲染能力，支持矢量图形、动画、视觉特效以及未来的实时渲染能力。
+
+依赖方向只有 `应用 → rgpui-render → rgpui`：本库只使用 `rgpui` 公开的图元与扩展点（`canvas`、`PathBuilder`、`Window::paint_path`、`Background`、`with_animation` 等），**不向核心添加任何组件或 API**。核心保持精简，其他团队也可以按同样的边界平行编写更多增强库（指南见仓库 `docs/extension-crates-guide.md`）。
+
+> rgpui-render is an advanced GPU-accelerated rendering extension for rgpui, providing vector graphics, SVG animation, visual effects, shaders, and real-time rendering capabilities for modern desktop applications and lightweight interactive experiences.
+
+中文一句话定位：
+
+> rgpui-render 是 rgpui 生态的 GPU 高级渲染层，让桌面应用具备动态 UI、矢量动画、视觉特效以及轻量游戏渲染能力。
+
+## 在生态中的位置
+
+三个名字对应清晰的层次：`rgpui` 管「界面」，`rgpui-render` 管「动态视觉」，`rgpui-3d` 管「三维世界」。
+
+```text
+                      ┌──────────────────────────────────────────────┐
+   rgpui              │  UI Components · Layout · Events             │
+   界面层              │  布局、交互、主题、无障碍、平台窗口             │
+                      └──────────────────────┬───────────────────────┘
+                                             │ 同一套元素 / 绘制管线
+                      ┌──────────────────────▼───────────────────────┐
+   rgpui-render       │  SVG · Animation · Effects · Sprite · Particle│
+   动态视觉层          │  矢量图形、时间轴动画、发光渐变、精灵与粒子      │
+                      └──────────────────────┬───────────────────────┘
+                                             │ 共享 GPU 设备与纹理
+                      ┌──────────────────────▼───────────────────────┐
+   rgpui-3d           │  Scenes · Cameras · Meshes · Lighting        │
+   三维世界层          │  三维场景、模型、材质、相机                    │
+                      └──────────────────────────────────────────────┘
+```
+
+设计目标：
+
+- `rgpui` 负责应用界面、布局和交互；
+- `rgpui-render` 负责更高级的视觉表现（树：`rgpui — UI Components / Layout / Events`；`rgpui-render — SVG / Animation / Effects / Shader / Particle`）；
+- `rgpui-3d` 负责三维世界。
+
+## 主要功能
+
+| 能力 | 状态 | 说明 |
+|------|------|------|
+| SVG / Vector 图形渲染 | 已落地 | `rgpui_render::svg::SvgPath` 自有路径解析与画刷模型：纯色 / 线性 / 径向 / 锥形渐变填充与描边、单路径合并、轮廓发光；绘制走 `rgpui` 公开的 GPU 路径图元 |
+| 高级 SVG 动画支持 | 已落地 | `rgpui_render::svg::AnimatedSvg`：流光、呼吸、高光扫过，统一周期与全局时钟锁相 |
+| 图形变换与时间轴动画 | 已落地 | `rgpui_render::anim` 关键帧时间轴（轨道 / 缓动 / 事件 / 序列与并行 / 元素绑定）+ `SvgPath::transform`；底层复用核心 `Animation`、缓动与 `Spring` |
+| Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` / `RadialGradientSpec` / `ConicGradientSpec` 渐变已可用；`SvgPath` 大半径发光自动切换 RTT 计划中 |
+| RTT 后处理链 | 已落地 | `rgpui_render::effects::EffectChain` / `EffectSurface`：离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、确定性噪点与溶解、暗角；经 `GpuContext` 上传呈现，无 GPU 设备时安全降级 |
+| 窗口 GPU 上下文 | 已落地 | `rgpui_render::gpu::GpuContext`：绘制阶段借窗口渲染设备（Windows D3D11 / Linux·Android wgpu）、创建同设备离屏纹理、上传 RGBA8、经 `surface()` 呈现；macOS / Web / TUI 安全降级 |
+| 2D 精灵批渲染 | 已落地 | `rgpui_render::sprite::{Atlas, SpriteSheet, SpriteBatch, SpriteSurface}`：图集与网格帧、正交相机、平移/旋转/缩放、tint/UV 翻转、z 排序与裁剪；CPU 侧批量烘焙四边形并光栅化后单次上传呈现 |
+| Shader 特效支持 | 计划 | 复用 wgpu / Metal / D3D11 管线，自定义后处理与材质着色器 |
+| Particle 粒子系统 | 已落地 | `rgpui_render::particle`：发射器形状、重力/阻尼/径向/涡旋力场、边界反弹、生命周期颜色与尺寸渐变、确定性固定步长模拟与统一实例数据，经精灵批单次上传呈现；GPU 实例化 shader 与 compute 粒子计划中 |
+| 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
+| 面向小游戏的实时渲染 | 部分落地 | `sprite` 精灵批与 `particle` 粒子系统已可用；输入映射、场景层、碰撞与瓦片地图归属后续 `rgpui-play`，与 `rgpui` 共用窗口与事件 |
+
+## 当前已落地：矢量 SVG 特效层
+
+特效实现全部留在 `rgpui-render` 内：路径解析、单路径构建、发光分层、画刷模型与 DOM 回退都由本 crate 负责，只调用 `rgpui` 公开的路径图元。不是位图序列帧：任意缩放保持锐利，动画每帧只重算路径参数与渐变停止点，不触发 CPU 光栅化。
+
+**静态特效**（`SvgPath`）：
+
+```rust
+use rgpui::prelude::*;
+use rgpui::{hsla, px};
+use rgpui_render::{LinearGradientSpec, SvgPath};
+
+SvgPath::new(LOGO_R_PATH)
+    .view_box(287.0, 330.0, 512.0, 461.0)
+    .fill(LinearGradientSpec::brand())      // 纯色 / 线性 / 径向 / 锥形渐变
+    .glow(hsla(0.62, 1.0, 0.62, 0.8), px(10.0))
+    .w(px(180.0))
+    .h(px(160.0))
+```
+
+**内置动画**（`AnimatedSvg`）：
+
+```rust
+use std::time::Duration;
+use rgpui::prelude::*;
+use rgpui::{hsla, px};
+use rgpui_render::{AnimatedSvg, LinearGradientSpec};
+
+AnimatedSvg::new(LOGO_R_PATH)
+    .view_box(287.0, 330.0, 512.0, 461.0)
+    .gradient(LinearGradientSpec::brand())  // #00A5F8 → #4914FF → #9010F5
+    .glow(hsla(0.62, 1.0, 0.65, 1.0), px(18.0))
+    .flow()                                 // 渐变角度随周期旋转（流光）
+    .pulse()                                // 发光强度呼吸
+    .cycle(Duration::from_secs(4))
+    .w(px(180.0))
+    .h(px(160.0))
+```
+
+- **纯色 / 渐变**：`.fill(...)` / `.stroke(...)` 接受 `Hsla`、`Rgba`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（或任意 `Into<SvgPaint>`）；
+- **线性渐变**：`.fill(LinearGradientSpec::brand())`，最多保留 16 个停止点；超过 GPU 单次 4 个停止点上限时按段拆分绘制（每段 ≤4 点，边界淡入淡出后段覆盖），位置重复（硬切换）时退化为单次 4 点；径向 / 锥形渐变与核心着色器一致取前 4 个停止点；
+- **流光**：`.flow()` 让线性渐变角度（或锥形起始角）在每个周期内旋转 360°；
+- **发光呼吸**：`.glow(color, radius).pulse()`；
+- **高光扫过**：`.fill(base).sheen(highlight)`，沿 `.sheen_angle()` 方向扫过一道高光带；
+- **描边光晕**：`.no_fill().stroke(color).stroke_width(w).glow(...)`；
+- 尊重系统「减少动态效果」：开启时静态呈现，不请求动画帧；未启用任何动态效果时不注册动画。
+
+### 性能与缓存
+
+- **动画元素**：`AnimatedSvg` 在渲染时解析 path 一次；首次绘制按布局尺寸预构建填充、描边与各发光层轮廓，之后动画帧只更新渐变角度、画刷与透明度，**不重复解析或展开描边**（布局变化才重建）。跨帧缓存按 `AnimatedSvg` 实例隔离。
+- **静态元素**：`SvgPath` 共享两级全局 LRU 缓存（容量各 64，`Arc` 共享）——解析结果按 `(path, view_box)` 缓存、预构建路径按 `(path, view_box, bounds, stroke_width, 发光半径/层数, 仿射变换, 填充/描边/发光位标记)` 缓存。父组件重渲染时不会重复解析或构建几何；`AnimatedSvg` 的首次解析也复用该解析缓存。
+- **基准**：`criterion` 基准位于 `crates/rgpui-render/benches/svg.rs`，通过非稳定 feature `bench-internals` 暴露 `#[doc(hidden)]` 钩子：
+  ```bash
+  cargo bench -p rgpui-render --features bench-internals --bench svg --offline
+  ```
+  覆盖解析、解析缓存命中、路径构建（无发光 / 8 层 / 12 层）、构建缓存命中、静态 `SvgPath` 帧绘制与动画元素帧配置重建；基线数字记录在 [`docs/rendering-effects-research.md`](../../docs/rendering-effects-research.md) §5。
+- **发光质量档位**：`SvgGlow` 支持 `with_quality(GlowQuality::{Low, Medium, High})`（4 / 8 / 12 层）或 `with_layers(1..=16)`；每层透明度按总层数自动归一化，降档后整体亮度基本不变、开销显著降低。
+  ```rust
+  use rgpui_render::{GlowQuality, SvgGlow};
+  SvgPath::new(LOGO_R_PATH)
+      .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
+  ```
+
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`、`sprite::{Atlas, AtlasRegion, Camera2D, ClipRect, OrthoTransform, Sprite, SpriteBatch, SpriteError, SpriteQuad, SpriteSheet, SpriteSurface}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+
+### 关键帧时间轴（轨道 · 事件 · 序列/并行）
+
+`anim` 模块建立在核心 `rgpui::Animation`、缓动与 `Spring` 之上，补上「多轨关键帧 + 事件 + 组合」这一层；它与 `AnimatedSvg` 的内置周期动画互补，适合带明确阶段、段级缓动与事件回调的场景：
+
+```rust
+use std::time::Duration;
+use rgpui::prelude::*;
+use rgpui_render::anim::{self as anim, TimelineBind as _};
+use rgpui_render::{SvgPath, SvgTransform};
+
+const SCALE: anim::TrackId = anim::TrackId(1);
+const FILL: anim::TrackId = anim::TrackId(2);
+
+let timeline = anim::Tween::new(SCALE, 0.5_f32, 1.0_f32, Duration::from_millis(800))
+    .easing(anim::Easing::spring(rgpui::animation::Spring::wobbly(), Duration::from_millis(800)))
+    .into_timeline()
+    .then(
+        anim::Tween::new(FILL, rgb(0x00a5f8), rgb(0xc026d3), Duration::from_millis(800))
+            .into_timeline(),
+    )
+    .repeat(anim::Repeat::Infinite);
+
+// 逐帧构建任意元素（支持事件回调与计数循环）
+anim::TimelinePlayer::new(ElementId::Name("logo".into()), timeline, move |frame| {
+    SvgPath::new(LOGO_R_PATH)
+        .transform(SvgTransform::default().scale(frame.float(SCALE, 1.0)))
+        .fill(frame.color(FILL, rgb(0x00a5f8).into()))
+});
+
+// 或直接在已有元素上逐帧改属性（不重建元素树）
+div().bind_timeline(ElementId::Name("card".into()), timeline, |element, frame| {
+    element.bg(frame.color(FILL, rgb(0x00a5f8).into()))
+});
+```
+
+- **轨道值**：`Value::Float`（缩放/旋转/透明度/描边宽度/发光强度/渐变角度等路径参数）、`Value::Point`（二维位移）、`Value::Color`（RGBA 空间插值）；颜色与位移轨道分别由 `Frame::color` / `Frame::point` 读取。
+- **段级缓动**：每个关键帧独立指定 `Easing`，支持核心全部缓动函数与 `Easing::spring(Spring, duration)`（预采样核心弹簧解析解，帧率无关）。
+- **组合与边界**：`Timeline::then` / `sequence` 串联、`parallel` 并行、`delay` 平移、`event` 注册事件；`TimelinePlayer::on_event` 在到达时间点时回调每个循环一次。不做 SVG path 命令 morph（属 P3 Lottie 管线）。
+- **降级**：驱动走核心 `AnimationExt::with_animation`，自动遵循 `App::reduce_motion()`；示例 `cargo run -p rgpui-render --example anim_timeline` 已实机运行截图确认。
+
+### GPU 上下文（借设备 · 离屏纹理 · `surface()` 呈现）
+
+`gpu` 模块（默认开启的 `gpu` feature；需要纯 SVG 依赖图时可用 `default-features = false` 关闭）为后续 RTT 后处理、精灵批渲染、GPU 粒子提供统一的最小 GPU 抽象：
+
+```rust
+use rgpui::prelude::*;
+use rgpui_render::gpu::GpuContext;
+
+// 只能在元素的绘制阶段（Element::paint）调用
+fn paint_offscreen(window: &mut Window, bounds: Bounds<Pixels>, pixels_rgba: &[u8]) {
+    let Some(gpu) = GpuContext::from_window(window) else {
+        return; // macOS / Web / TUI 或设备忙：降级显示占位图，不 panic
+    };
+    let texture = gpu.create_texture(320, 240).expect("创建离屏纹理");
+    gpu.upload_rgba(&texture, pixels_rgba).expect("上传紧凑 RGBA8 像素");
+    texture.paint(window, bounds); // 经 surface() 贴回窗口，自动保活纹理到呈现完成
+}
+```
+
+| 平台 | 后端 | 设备与纹理 | 验证状态 |
+|------|------|------------|----------|
+| Windows | D3D11 | 借 `WindowsRenderDevice`，在窗口设备上建 `B8G8R8A8` 本地纹理（local 快路径，跳过共享句柄导入） | 单测 + 示例实机运行截图确认（滚动棋盘格） |
+| Linux / Android | wgpu | 借 `WgpuRenderDevice`，建 `Rgba8Unorm` 纹理走 `SurfaceSource::WgpuTexture` | 已写无头渲染端到端单测（`aarch64-linux-android --tests` 交叉编译通过，未在本机运行）；真机运行与截图待补 |
+| macOS / iOS / Web / TUI | 无 | `GpuContext::from_window` 返回 `None` | 明确降级，不 panic |
+
+- **像素格式**：`upload_rgba` 统一接受紧凑 RGBA8（`width × height × 4`）；Windows 后端内部转换为 BGRA8 上传。
+- **生命周期**：纹理必须存活到本帧 GPU 采样完成；`GpuTexture::paint` 通过 `Window::release_surface_after_present` 自动把 `Arc` 保活登记到呈现后队列。手工使用 `surface_source()` 时需自行保活。
+- **线程与时序**：`with_render_device` / `paint_surface` 只允许在绘制阶段调用；借出的设备句柄只在窗口 UI 线程使用，`GpuContext` / `GpuTexture` 不应跨线程发送。
+- **示例**：`cargo run -p rgpui-render --example gpu_checkerboard`，在窗口设备上创建 192×144 离屏纹理，持续上传滚动棋盘格与高亮竖条并贴回窗口。
+
+### RTT 后处理链（离屏缓冲池 · 模糊 / Bloom / 色差 / 溶解）
+
+`effects` 模块建立在 `gpu` 之上，对调用方提供的紧凑 RGBA8 帧依次应用多个效果并复用内部缓冲池；可在 `default-features = false` 下独立使用 `EffectChain`（无 GPU 依赖），开启 `gpu` feature 时用 `EffectSurface` 直接呈现：
+
+```rust
+use rgpui::prelude::*;
+use rgpui_render::effects::{Effect, EffectSurface};
+
+// 保存在视图状态中跨帧复用；在 Element::paint 中调用
+fn paint_post(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    surface: &mut EffectSurface,
+    source_rgba: &[u8],
+    elapsed: std::time::Duration,
+) {
+    let bloom = 0.8 + 0.4 * (elapsed.as_secs_f32() * 2.0).sin();
+    let _ = surface.render(window, bounds, source_rgba, &[
+        Effect::Bloom { threshold: 0.4, intensity: bloom, radius: 6.0 },
+        Effect::ChromaticAberration { offset: 1.5 },
+        Effect::Vignette { strength: 0.35 },
+    ]);
+}
+```
+
+- **效果集**：`Blur { radius, quality }`（`BlurQuality::{Fast, Balanced, High}` 对应 1/2/3 次可分离滑动窗口盒式模糊，复杂度与半径无关，预乘 Alpha 空间避免黑边）、`Bloom`（阈值提取 + 模糊 + 叠加）、`ChromaticAberration`（红/蓝通道反向水平偏移）、`ColorGrade`（曝光/对比度/饱和度）、`Noise`（确定性种子噪点）、`Dissolve`（确定性阈值溶解与边缘发光带）、`Vignette`（径向暗角）。
+- **缓冲池**：`EffectChain` 在尺寸不变时复用上一帧输出与暂存缓冲（池上限 8）；`EffectSurface::render` 检测到尺寸变化会重建同设备纹理；`EffectError` 明确报告长度不符、尺寸非法或无 GPU 设备。
+- **与 `anim` 组合**：`Timeline::sample_at` 可直接驱动 `Bloom.intensity` / `Dissolve.progress` / `ChromaticAberration.offset` 等数值参数。
+- **边界与降级**：当前处理调用方提供的 RGBA8 图像；`SvgPath` 大半径发光自动重定向到 RTT 需核心离屏渲染目标 API，暂未实现。不支持借设备的平台（macOS / iOS / Web / TUI）`EffectSurface::from_window` 返回 `None`，调用方降级显示静态内容。
+- **示例**：`cargo run -p rgpui-render --example effects_showcase`，两张并排画布由时间轴驱动 Bloom/色差/暗角与溶解/噪点/调色，Windows 实机截图确认。
+
+### 2D 精灵批渲染（图集 · 正交相机 · z 排序 · 裁剪）
+
+`sprite` 模块提供轻量 2D 渲染原语：`Atlas` 保存 RGBA8 图集与命名区域，`SpriteSheet` 按均匀网格切分帧动画，`SpriteBatch` 累积精灵并烘焙为统一 [`SpriteQuad`] 几何，再光栅化到 RGBA8 缓冲；`SpriteSurface` 借窗口 GPU 设备完成单次纹理上传与呈现。
+
+```rust
+use rgpui::prelude::*;
+use rgpui_render::sprite::{Atlas, Camera2D, ClipRect, Sprite, SpriteBatch, SpriteSurface};
+
+// 保存在视图状态中跨帧复用，在 Element::paint 中调用
+fn paint_sprites(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    surface: &mut SpriteSurface,
+    atlas: &Atlas,
+    batch: &mut SpriteBatch,
+) {
+    batch.clear();
+    batch.push(
+        Sprite::new(atlas.region("hero").unwrap())
+            .position(120.0, 90.0)
+            .rotation(0.4)
+            .scale_uniform(1.5)
+            .tint([255, 230, 200, 255])
+            .z(1.0),
+    );
+    let camera = Camera2D::new([120.0, 90.0], 1.0, 0.0);
+    let clip = ClipRect { x: 8, y: 8, width: 224, height: 164 };
+    let _ = surface.render(window, bounds, atlas, batch, camera, Some(clip), [9, 14, 30, 255]);
+}
+```
+
+- **几何与排序**：`SpriteBatch::build(atlas, camera, clip)` 返回按 z 升序稳定排序的 `Vec<SpriteQuad>`（含目标像素坐标四角、图集 UV、tint），可做视口/裁剪包围盒剔除；`Camera2D::transform` 提供正交仿射矩阵（平移、缩放、旋转）。
+- **光栅化**：预乘 Alpha 双线性采样并限制在图集区域内部（避免相邻帧渗色），支持 src-over 混合、tint、UV 翻转与裁剪；关闭 `gpu` feature 时仍可直接调用 `SpriteBatch::render_rgba`。
+- **边界与降级**：四边形几何/排序/光栅化在 CPU 侧完成，再通过 `GpuContext` 单次上传同设备纹理；D3D11 / wgpu 的 GPU 实例化 shader 绘制尚未落地（roadmap P1 后续项）。`SpriteSurface::from_window` 在 macOS / iOS / Web / TUI 返回 `None`，调用方降级显示静态内容。
+- **示例**：`cargo run -p rgpui-render --example sprite_batch`，程序化生成 2×2 图集与 49 个精灵（旋转、呼吸缩放、帧动画、z 交错、裁剪），Windows 实机截图确认。
+
+### 2D 粒子系统（`particle`）
+
+`rgpui_render::particle` 在 `SpriteBatch` 之上提供确定性粒子模拟，面向桌宠特效、庆祝动效与轻量 2D 场景：
+
+- **发射器与力场**：`EmitterShape`（点/圆盘/圆环/矩形/线段）与 `Force`（重力、线性阻尼、径向吸引/排斥、涡旋切向力），`WorldBounds` 支持世界边界反弹；`ColorRamp` 与 `ParticleConfig::size_curve` 定义生命周期渐变。
+- **确定性模拟**：`ParticleSystem::step(dt)` 以 1/120s 固定步长推进，单帧最多推进 0.25s 防止补帧螺旋；同一配置与种子在任意平台产出一致轨迹。`ParticleSystem::emit` 支持手动爆发，`capacity` 限制同时存活数量。
+- **统一实例数据**：`ParticleSystem::instances` / `fill_batch` 导出与后端无关的 `ParticleInstance`（位置、尺寸、旋转、tint、z），既可转成 `Sprite` 交给 `SpriteBatch`，也为未来 GPU 实例化与 compute 粒子预留格式。
+- **呈现与降级**：`ParticleSurface::render_all` 合并多个发射器到同一图集与单次 GPU 纹理上传；`render_buffer_all` 支持无窗口环境的 CPU 光栅化测试；`from_window` 在 macOS / iOS / Web / TUI 返回 `None` 降级。核心轻量 `particle_emitter` 面向少量无碰撞 UI 装饰，本模块面向确定性模拟与图集批渲染的场景特效。
+- **示例**：`cargo run -p rgpui-render --example particle_system`，喷泉（重力 + 阻尼 + 边界反弹）与旋涡（环发射 + 涡旋 + 径向吸引）共享一次 GPU 上传，Windows 实机截图确认 371→376 粒子动态变化。
+
+### 独立扩展，不侵入核心
+
+| 层 | 职责 | 依赖方向 |
+|----|------|----------|
+| `rgpui` | 界面、布局、事件、主题、GPU 路径/精灵/动画时钟等**基础图元** | 不依赖任何增强库 |
+| `rgpui-render` | 矢量 SVG 特效与动画、精灵批与粒子系统（未来：Shader、Lottie） | 只依赖 `rgpui` 公开 API |
+| 第三方 `rgpui-*` | 各自领域的增强库（图表、粒子、视频、动效等） | 同样只依赖 `rgpui` 公开 API |
+
+- 应用按需引入 `rgpui-render`，不使用的应用不增加任何编译/运行成本；
+- 核心 `rgpui` 中的 `SVGRenderer` 保持原有纯色实现，不被本 crate 的特效 API 污染；
+- 可选 `dom-backend` feature：开启后（需同步开启 `rgpui/dom-backend`）输出等价 SVG `<img>` 回退——线性渐变输出 `<linearGradient>`（完整停止点列表）、径向输出 `<radialGradient>`、锥形退化为沿起始角度的线性渐变、发光输出 `<filter><feGaussianBlur>`。
+
+## 特点
+
+- 基于 Rust 与 wgpu 构建（Windows 走 D3D11/HLSL、macOS 走 Metal、Linux 走 wgpu/WGSL，TUI 另有 CPU 回退）；
+- GPU 加速渲染，渐变与路径覆盖度在着色器中逐像素计算；
+- 跨平台支持，与 `rgpui` 共享同一窗口、主题与事件循环；
+- 与 `rgpui` 无缝集成：特效组件是普通 `IntoElement`，可直接放进布局；
+- 支持从桌面 UI 到轻量 2D 应用 / 小游戏的扩展。
+
+## 应用场景
+
+- 动态 Logo 与标题栏效果
+- AI 状态动画（思考中、生成中、完成）
+- 高级 UI 特效（按钮流光、卡片光晕、加载指示）
+- 桌宠与交互动画
+- 2D 小游戏
+- 实时数据可视化
+
+## 示例与研究
+
+```bash
+cargo run -p rgpui-render --example svg_effects
+cargo run -p rgpui-render --example gpu_checkerboard
+cargo run -p rgpui-render --example anim_timeline
+cargo run -p rgpui-render --example effects_showcase
+cargo run -p rgpui-render --example sprite_batch
+cargo run -p rgpui-render --example particle_system
+```
+
+技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`；**生态调查、小游戏支持与长期 TODO** 见 [`docs/rgpui-render-roadmap.md`](../../docs/rgpui-render-roadmap.md)。
+
+## License
+
+Apache-2.0
