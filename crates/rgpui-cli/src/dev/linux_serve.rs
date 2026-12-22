@@ -36,7 +36,7 @@ use crate::dev::jump;
 use crate::dev::serve::{self, Options, WaitOutcome};
 use crate::dev::symbols::{self, SymbolTable};
 use crate::dev::watch::{self, Watcher};
-use crate::output::{LogLevel, Output, Stage};
+use crate::output::{LogLevel, Output, Stage, TargetKind};
 
 /// 日志来源前缀（行式输出显示为 `[linux-dev] ...`）。
 const SOURCE: &str = "linux-dev";
@@ -114,6 +114,9 @@ pub fn run_with(
     match &client {
         Some(client) => {
             out.connected(&client.summary());
+            if let Some(pid) = client.pid {
+                out.target_process(pid, TargetKind::Local);
+            }
             out.log(
                 SOURCE,
                 LogLevel::Ok,
@@ -572,6 +575,9 @@ fn restart_app(
     match serve::wait_for_client_until(server, app, Duration::from_secs(120), old_pid, control) {
         WaitOutcome::Client(Some(client)) => {
             out.connected(&client.summary());
+            if let Some(pid) = client.pid {
+                out.target_process(pid, TargetKind::Local);
+            }
             out.log(
                 SOURCE,
                 LogLevel::Ok,

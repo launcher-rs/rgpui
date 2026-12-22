@@ -2,6 +2,7 @@
 //!
 //! 各面板统一用这里的组件拼装，保证标题栏 / 底栏高度、内边距与按钮外观一致。
 
+use rgpui::prelude::FluentBuilder as _;
 use rgpui::{
     AnyElement, App, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Rgba, SharedString, Styled, Window, div, px,
@@ -90,15 +91,18 @@ pub(super) fn scroll_hint(text: impl Into<SharedString>) -> AnyElement {
         .into_any_element()
 }
 
-/// 底部操作栏：左侧提示（可高亮为注意），右侧动作按钮组。
+/// 底部操作栏：左侧运行指标 + 提示（窄终端优先省略提示、保住指标），右侧动作按钮组。
 ///
 /// 不画顶边框：字符层会把 1px 边折成整行 `─` 色带，挤占提示或按钮所在行；
-/// 用 panel_bg 与页面底色区分层次。
+/// 用 panel_bg 与页面底色区分层次。`metrics` 为空串时不占位（`F2` 隐藏指标时）。
 pub(super) fn footer(
     hints: impl Into<SharedString>,
     hints_color: Rgba,
+    metrics: impl Into<SharedString>,
     actions: impl IntoElement,
 ) -> AnyElement {
+    let hints = hints.into();
+    let metrics = metrics.into();
     div()
         .h(px(FOOTER_H))
         .w_full()
@@ -112,12 +116,30 @@ pub(super) fn footer(
         .child(
             div()
                 .flex_1()
-                .text_xs()
-                .text_color(hints_color)
-                .whitespace_nowrap()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
                 .overflow_hidden()
-                .text_ellipsis()
-                .child(hints.into()),
+                .when(!metrics.as_ref().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(accent_fg())
+                            .whitespace_nowrap()
+                            .child(metrics),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(hints_color)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(hints),
+                ),
         )
         .child(
             div()

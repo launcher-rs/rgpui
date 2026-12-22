@@ -682,8 +682,11 @@ pub use index_path::*;
 pub use menu::*;
 /// 重导出根视图
 pub use root::*;
-/// 重导出运行时采样类型（GpuInfo、set_gpu_info 等）
-pub use runtime_stats::{GpuInfo, gpu_info, set_gpu_info};
+/// 重导出运行时采样类型（GPU 信息 + 进程指标采样/调度）
+pub use runtime_stats::{
+    GpuInfo, PROCESS_SAMPLE_INTERVAL, ProcessMonitor, ProcessSample, ProcessSampler, ProcessStats,
+    gpu_info, parse_proc_stat_ticks, parse_proc_statm_rss_pages, set_gpu_info,
+};
 pub use size::*;
 /// 重导出订阅系统类型（Subscription、SubscriberSet 等）
 pub use subscription::*;

@@ -92,13 +92,26 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 直接运行不带参数的 `rgpui`（或 `rgpui tui`）进入全屏控制台。控制台是跑在 `rgpui-tui` 上的普通 rgpui 应用，
 只做两件事：把内核事件画出来，把按键/鼠标点击转成指令；业务逻辑都在后台线程的内核里。
 
-- **首页**：显示当前目录项目信息与快捷动作（`Android 热更新开发` / `桌面热更新开发（dev serve）` / `构建 Android APK` /
-  `Android 工程维护` / `场景自检（scene）` / `环境检查（doctor）` / `配置（查看 / 初始化）` / `新建项目` / `退出控制台`）。
-  `↑↓` / `j k` / 滚轮选择，`Enter` 执行，鼠标左键点击，`q` / `Esc` 退出；终端太矮时动作列表随选中项滚动并提示上下剩余项数。
-  非 rgpui 项目目录下进入开发/构建面板会提示先切到项目根目录。
+- **首页：先选平台，再开发**。顶部「目标平台」一行两个标签：`Android`（设备 / 模拟器）与 `桌面`（当前开发机 OS）。
+  `←` / `→` 或鼠标点击切换平台（切换后选中项归零），`↑↓` / `j k` / 滚轮在动作间选择，`Enter` 执行，`q` / `Esc` 退出。
+  - Android 平台动作：热更新开发 / 构建 APK / Android 工程维护；
+  - 桌面平台动作：热更新开发（dev serve）/ 构建可执行文件（cargo build）。桌面热更新跑的是**当前 OS**，
+    补丁链路 Windows 走 MSVC thin dll、Linux 走 ELF .so，其它平台给出提示（不假装有支持）；
+  - 两个平台共有的通用动作：场景自检（scene）/ 环境检查（doctor）/ 配置 / 新建项目 / 退出控制台。
+  终端太矮时动作列表随选中项滚动并提示上下剩余项数；非 rgpui 项目目录下进入开发 / 构建面板会提示先切到项目根目录。
   首页垂直节奏按文本模式默认字符格（10×20px）的整数倍排版，选中态用整行背景高亮 + 加粗标题表示，
   不画像素边框——文本模式一格只能放一个字符，像素边框线会随元素所在字符行相位时有时无。
   标题栏与底栏各占 1 个字符行、都不描边；版本号是右上角普通小字，项目概览卡无边框、三行文本各占一个字符行。
+- **目标应用指标**：进入热更新面板、应用连上后，底栏左侧显示**被开发应用**的
+  `目标 CPU x.x% · 内存 xxMB · 绘制 x.xms`（内存超 1024MB 换算 GB；首次采样 CPU 显示 `—`）。
+  这是**目标应用**的 CPU / 内存，不是控制台自己——首页等没有目标应用的面板不显示任何指标。
+  `F2` 全局切换，`RGPUI_TUI_PERF=0|off|false|no` 让默认隐藏。
+  - 桌面目标：内核把连接上的 PID 经 `DevEvent::TargetProcess` 发给 TUI，采样线程用框架
+    `ProcessStats::for_pid(pid)` 按 1Hz 读本机进程（`GetProcessTimes` + `GetProcessMemoryInfo` / `/proc/<pid>`）；
+  - Android 目标：PID 是设备侧进程，采样线程走 `adb shell cat /proc/<pid>/stat|statm`，复用框架解析函数；
+  - 绘制耗时是控制台 UI 自身的 `Window::frame_stats().avg_ms`（CPU 侧布局 + 场景构建，不含终端光栅化）。
+  采样在后台线程，adb 调用不阻塞界面；目标 PID 变化（应用重启）会重建采样器。详见
+  `skills/rgpui/references/fps-hud.md`。
 - **Android 热更新面板**：状态条（阶段 + 设备连接摘要）、可滚动日志区（`↑↓` / `PgUp PgDn` / `g G` / 滚轮）、
   底部按键与按钮：
   - `r`（或点击按钮）：立刻重编译并热更新（不等保存）；
@@ -145,13 +158,15 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
   并按给定参数（空或 `1` 用默认 `--list`）立即运行；`RGPUI_TUI_AUTO_DOCTOR=1` 启动即进入 doctor 检查面板；
   `RGPUI_TUI_AUTO_CONFIG=1` 启动即进入配置屏；`RGPUI_TUI_AUTO_NEW=<name>` 启动即自动
   以 `<name>` 走新建项目流程（在空目录里跑可验收生成的项目骨架）；
+  `RGPUI_TUI_PERF=0|off|false|no` 让运行指标状态栏默认隐藏（`F2` 仍可重新打开）；
   `RGPUI_TUI_AUTO_KEYS="<脚本>"` 在启动后按脚本顺序通过窗口派发注入真实按键 / 滚轮
-  （空白分隔：单字符或 `up` / `down` / `left` / `right` / `enter` / `escape` / `space` / `tab` /
+  （空白分隔：单字符或 `f2` / `up` / `down` / `left` / `right` / `enter` / `escape` / `space` / `tab` /
   `backspace` / `home` / `end` / `pageup` / `pagedown`（`esc` / `pgup` / `pgdn` 为别名）、
   `wait:<ms>`、`type:<文本>`、`wheel-up` / `wheel-down`、`key:<组合键>`），
   与上面的 `AUTO_*` 配合可自动走完「首页 → 面板 → 按键 → 返回」。
-  仓库脚本 `python scripts/tui-smoke.py` 用它在临时目录跑 9 个端到端场景
-  （首页翻页退出、场景自检输入与滚动、配置屏生成/拒绝覆盖、Android 工程维护、新建项目、doctor、热更新失败态）。
+  仓库脚本 `python scripts/tui-smoke.py` 用它在临时目录跑 12 个端到端场景
+  （首页翻页退出、平台切换、首页不显示自身指标 + 环境变量隐藏、场景自检输入与滚动、
+  配置屏生成/拒绝覆盖、Android 工程维护、新建项目、doctor、热更新失败态）。
 
 ### 桌面平台（Windows / Linux / macOS）
 

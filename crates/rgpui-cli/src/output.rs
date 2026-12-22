@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread;
 
+use rgpui::runtime_stats::ProcessSample;
+
 /// 日志级别（决定行式输出的流向与 TUI 的着色）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
@@ -95,8 +97,26 @@ pub enum DevEvent {
     Stage(Stage),
     /// 应用已连接（调试信息摘要）。
     Connected(String),
+    /// 目标应用进程已就绪，TUI 据此采样它的 CPU / 内存。
+    TargetProcess {
+        /// 目标 PID：桌面为本机进程，Android 为设备上的进程。
+        pid: u32,
+        /// 目标类型，决定采样走本机 API 还是 adb。
+        kind: TargetKind,
+    },
+    /// 目标应用的一次资源采样结果（由采样线程周期产生）。
+    TargetStats(ProcessSample),
     /// 会话结束（`Some` 为错误信息）。
     Ended(Option<String>),
+}
+
+/// 目标应用类型：决定资源采样走本机系统 API 还是 adb 设备命令。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetKind {
+    /// 桌面 dev serve 启动的本机子进程。
+    Local,
+    /// Android 设备 / 模拟器上的应用进程（PID 是设备侧 PID）。
+    Android,
 }
 
 /// 输出目的地：内核只依赖这个 trait，不关心终端长什么样。
@@ -114,6 +134,9 @@ pub trait Output: Send + Sync {
 
     /// 应用连接成功（默认忽略）。
     fn connected(&self, _summary: &str) {}
+
+    /// 目标应用进程就绪（默认忽略）。TUI 据此启动资源采样线程。
+    fn target_process(&self, _pid: u32, _kind: TargetKind) {}
 
     /// 是否捕获子进程 stdout/stderr。行式为 `false`（继承终端保留进度与颜色），
     /// TUI 必须为 `true`（否则子进程输出会冲毁整屏）。
@@ -174,6 +197,10 @@ impl Output for ChannelOutput {
 
     fn connected(&self, summary: &str) {
         let _ = self.tx.send(DevEvent::Connected(summary.to_string()));
+    }
+
+    fn target_process(&self, pid: u32, kind: TargetKind) {
+        let _ = self.tx.send(DevEvent::TargetProcess { pid, kind });
     }
 
     fn capture_child(&self) -> bool {

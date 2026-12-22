@@ -157,7 +157,10 @@ impl TaskScreen {
         match event {
             DevEvent::Log { level, text } => self.logs.push_level(level, &text),
             DevEvent::Output(line) => self.logs.push(LineKind::Child, &line),
-            DevEvent::Stage(_) | DevEvent::Connected(_) => {}
+            DevEvent::Stage(_)
+            | DevEvent::Connected(_)
+            | DevEvent::TargetProcess { .. }
+            | DevEvent::TargetStats(_) => {}
             DevEvent::Ended(error) => match error {
                 Some(message) => {
                     self.logs.push_level(LogLevel::Error, &message);

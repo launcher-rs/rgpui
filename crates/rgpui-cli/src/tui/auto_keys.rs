@@ -4,7 +4,7 @@
 //! `window.dispatch_event` 注入，走的是与真实终端完全相同的焦点与按键派发链路。
 //!
 //! 语法：空白分隔的步骤，依次执行：
-//! - 单字符（如 `j`、`R`、`q`）或命名键（`up` / `down` / `enter` / `escape` /
+//! - 单字符（如 `j`、`R`、`q`）或命名键（`f2` / `up` / `down` / `enter` / `escape` /
 //!   `space` / `tab` / `backspace` / `home` / `end` / `pageup` / `pagedown`；
 //!   `esc` / `pgup` / `pgdn` 为别名）；
 //! - `wait:<ms>`：等待后台任务输出或帧刷新；
@@ -78,7 +78,8 @@ fn token_step(token: &str) -> Option<AutoStep> {
     // 否则脚本里拼错的 token 会被注入成无意义的按键。
     if !matches!(
         canonical,
-        "up" | "down"
+        "f2" | "up"
+            | "down"
             | "left"
             | "right"
             | "enter"

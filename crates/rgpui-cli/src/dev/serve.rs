@@ -51,11 +51,11 @@ use crate::dev::thin;
 use crate::dev::watch;
 #[cfg(not(target_os = "linux"))]
 use crate::dev::watch::Watcher;
-#[cfg(not(target_os = "linux"))]
-use crate::output::LogLevel;
 use crate::output::Output;
 #[cfg(not(target_os = "linux"))]
 use crate::output::Stage;
+#[cfg(not(target_os = "linux"))]
+use crate::output::{LogLevel, TargetKind};
 
 /// 日志来源前缀（行式输出显示为 `[serve] ...`）。
 const SOURCE: &str = "serve";
@@ -173,6 +173,9 @@ pub fn run_with(
         match client {
             Some(client) => {
                 out.connected(&client.summary());
+                if let Some(pid) = client.pid {
+                    out.target_process(pid, TargetKind::Local);
+                }
                 out.log(
                     SOURCE,
                     LogLevel::Ok,
@@ -689,6 +692,9 @@ fn restart_app(
     match wait_for_client_until(server, app, Duration::from_secs(120), old_pid, control) {
         WaitOutcome::Client(Some(client)) => {
             out.connected(&client.summary());
+            if let Some(pid) = client.pid {
+                out.target_process(pid, TargetKind::Local);
+            }
             out.log(
                 SOURCE,
                 LogLevel::Ok,

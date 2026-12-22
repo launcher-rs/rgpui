@@ -77,12 +77,31 @@ class Scenario:
     check: Callable[[Path, str], None]
     setup: Callable[[Path], None] | None = None
     timeout: float = 20.0
+    env: dict[str, str] | None = None
 
 
 def check_home_paging(work: Path, sq: str) -> None:
-    """首页下移 8 项后进入「退出控制台」：能找到该动作并正常退出。"""
-    expect(sq, "退出控制台")
+    """首页选平台后下移到「退出控制台」：能找到该动作并正常退出。"""
+    expect(sq, "目标平台", "Android", "桌面", "退出控制台")
     assert not (work / "rgpui.toml").exists()
+
+
+def check_platform_switch(work: Path, sq: str) -> None:
+    """平台选择：→ 切到桌面，显示 dev serve 动作，副标题为本机 OS。"""
+    expect(sq, "目标平台", "桌面", "本机Windows", "胖构建", "启动桌面应用", "devserve")
+
+
+def check_perf_visible(work: Path, sq: str) -> None:
+    """首页不显示控制台自己的指标（目标应用未连接），但保留 F2 切换提示与平台选择器。"""
+    expect(sq, "目标平台", "F2指标")
+    assert "目标 CPU" not in sq, "首页没有目标应用，不应显示指标"
+    assert "绘制" not in sq, "首页不显示控制台自己的绘制耗时"
+
+
+def check_perf_hidden(work: Path, sq: str) -> None:
+    """RGPUI_TUI_PERF=0 时同样无指标：底栏没有绘制耗时，F2 提示与平台选择器仍在。"""
+    expect(sq, "目标平台", "F2指标")
+    assert "绘制" not in sq, "默认隐藏时不应出现绘制耗时指标"
 
 
 def check_scene_args_failure(work: Path, sq: str) -> None:
@@ -147,9 +166,12 @@ def check_new_project(work: Path, sq: str) -> None:
 
 
 def check_doctor(work: Path, sq: str) -> None:
-    """doctor 面板后台检查并展示汇总（未通过项或全部通过）。"""
+    """doctor 面板后台检查并逐项展示结果（✓ 通过 / ✗ 未通过 + 修复建议）。"""
     expect(sq, "环境检查", "重新检查")
-    assert re.search(r"(\d+/\d+|全部通过)", sq), "doctor 应展示检查汇总"
+    # 面板复用 doctor 内核逐项输出，没有「N/N」汇总行；检查项以 ✓/✗ 标记、
+    # 并按平台分组（android / windows / linux / macos），这些是稳定特征。
+    assert "✓" in sq or "✗" in sq, "doctor 应展示检查项结果（✓/✗）"
+    assert "android" in sq.lower(), "doctor 应按平台分组展示检查项"
 
 
 def check_android_dev_failure(work: Path, sq: str) -> None:
@@ -160,14 +182,30 @@ def check_android_dev_failure(work: Path, sq: str) -> None:
 SCENARIOS: list[Scenario] = [
     Scenario(
         name="home_paging_and_exit",
-        keys="down " * 8 + "enter",
+        keys="down " * 7 + "enter",
         check=check_home_paging,
+    ),
+    Scenario(
+        name="platform_switch",
+        keys="wait:400 right wait:600 q wait:150 q",
+        check=check_platform_switch,
+    ),
+    Scenario(
+        name="perf_visible",
+        keys="wait:400 q",
+        check=check_perf_visible,
+    ),
+    Scenario(
+        name="perf_hidden",
+        keys="wait:400 q",
+        check=check_perf_hidden,
+        env={"RGPUI_TUI_PERF": "0"},
     ),
     Scenario(
         name="scene_args_failure",
         setup=make_cargo_project,
         keys=(
-            "down down down down enter wait:150 "
+            "down down down enter wait:150 "
             + "backspace " * 6
             + "type:--exe space type:NoSuchToolXYZ enter wait:900 q wait:150 q"
         ),
@@ -177,7 +215,7 @@ SCENARIOS: list[Scenario] = [
         name="scene_help_scroll",
         setup=make_cargo_project,
         keys=(
-            "down down down down enter wait:150 "
+            "down down down enter wait:150 "
             + "backspace " * 6
             + "type:--help enter wait:800 g wait:200 G wait:200 q wait:150 q"
         ),
@@ -185,19 +223,19 @@ SCENARIOS: list[Scenario] = [
     ),
     Scenario(
         name="config_init",
-        keys="down " * 6 + "enter wait:200 i wait:300 i wait:300 q wait:150 q",
+        keys="down " * 5 + "enter wait:200 i wait:300 i wait:300 q wait:150 q",
         check=check_config_screen,
     ),
     Scenario(
         name="config_refuse",
-        keys="down " * 6 + "enter wait:200 i wait:300 i wait:300 r wait:200 q wait:150 q",
+        keys="down " * 5 + "enter wait:200 i wait:300 i wait:300 r wait:200 q wait:150 q",
         check=check_config_refuse,
     ),
     Scenario(
         name="android_tools",
         setup=make_cargo_project,
         keys=(
-            "down down down enter wait:200 enter wait:700 down enter wait:1800 "
+            "down down enter wait:200 enter wait:700 down enter wait:1800 "
             "r wait:700 q wait:150 q"
         ),
         check=check_android_tools,
@@ -205,14 +243,14 @@ SCENARIOS: list[Scenario] = [
     Scenario(
         name="new_project",
         keys=(
-            "down " * 7
+            "down " * 6
             + "enter wait:150 type:smoke-app wait:100 enter wait:2000 q wait:150 q"
         ),
         check=check_new_project,
     ),
     Scenario(
         name="doctor",
-        keys="down " * 5 + "enter wait:7000 q wait:150 q",
+        keys="down " * 4 + "enter wait:7000 q wait:150 q",
         check=check_doctor,
         timeout=25.0,
     ),
@@ -254,6 +292,8 @@ def run_scenario(binary: Path, scenario: Scenario) -> tuple[bool, str]:
                 "RGPUI_TUI_AUTO_KEYS": scenario.keys,
             }
         )
+        if scenario.env:
+            env.update(scenario.env)
         try:
             proc = subprocess.run(
                 [str(binary), "tui"],

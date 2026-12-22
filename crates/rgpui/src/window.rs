@@ -7527,7 +7527,9 @@ impl Window {
         if throttle {
             self.runtime_sampler.last_sample = Some(now);
             if let Some(sample) = self.runtime_sampler.clock.sample() {
-                self.runtime_cpu = Some(sample.cpu_percent);
+                if let Some(cpu_percent) = sample.cpu_percent {
+                    self.runtime_cpu = Some(cpu_percent);
+                }
                 self.runtime_mem_mb = Some(sample.memory_mb);
             }
         }

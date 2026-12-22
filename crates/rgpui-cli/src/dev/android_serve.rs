@@ -53,7 +53,7 @@ use crate::dev::serve;
 use crate::dev::symbols;
 use crate::dev::watch::{self, Watcher};
 use crate::install;
-use crate::output::{self, LogLevel, Output, Stage};
+use crate::output::{self, LogLevel, Output, Stage, TargetKind};
 
 /// 设备和主机共用的一份约定：补丁 so 与地址文件的存放位置。
 const DEVICE_DIR: &str = "/data/local/tmp/rgpui";
@@ -244,6 +244,9 @@ pub fn run_with(
         }
         WaitOutcome::Client(Some(client)) => {
             out.connected(&client.summary());
+            if let Some(pid) = client.pid {
+                out.target_process(pid, TargetKind::Android);
+            }
             out.log(
                 SOURCE,
                 LogLevel::Ok,
@@ -468,6 +471,9 @@ fn restart_app(
         WaitOutcome::Quit => false,
         WaitOutcome::Client(Some(client)) => {
             out.connected(&client.summary());
+            if let Some(pid) = client.pid {
+                out.target_process(pid, TargetKind::Android);
+            }
             out.log(
                 SOURCE,
                 LogLevel::Ok,

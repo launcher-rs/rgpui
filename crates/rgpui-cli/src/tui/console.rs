@@ -30,7 +30,9 @@ use super::config_screen::ConfigScreen;
 use super::doctor::{DoctorScreen, RowKind};
 use super::logbuf::{LineKind, LogBuffer, LogLine};
 use super::new_project::NewProjectScreen;
+use super::runtime::RuntimeMonitor;
 use super::scene::{self as scene_screen, SceneScreen};
+use super::target_monitor::TargetMonitor;
 use super::task::{TaskRecipe, TaskScreen, TaskState};
 use super::theme::{
     LINE_H, accent_fg, amber_fg, bg_base, border_color, bright_fg, green_fg, muted_fg, panel_bg,
@@ -62,6 +64,8 @@ const HOME_FOOTER_H: f32 = 40.0;
 const HOME_CARD_H: f32 = 60.0;
 /// 首页「快捷动作」小标题高度（像素，1 行字符格）。
 const HOME_LABEL_H: f32 = 20.0;
+/// 首页平台选择器高度（像素，1 行字符格）。
+const HOME_PLATFORM_H: f32 = 20.0;
 /// 首页内容区内边距（像素，1 行字符格）。
 const HOME_CONTENT_PAD: f32 = 20.0;
 /// 首页内容区子块间距（像素，1 行字符格）：卡片 / 小标题 / 动作列表之间各空一行。
@@ -76,43 +80,145 @@ const SCENE_INPUT_H: f32 = 72.0;
 /// 4 个动作各占 1 行字符格（20px），上下各留 1 行内边距。
 const TOOLS_MENU_H: f32 = 120.0;
 
-/// 首页快捷动作（标题, 说明）。说明只描述做什么，快捷键进入面板后再看。
-/// 顺序即列表顺序，`home_activate` 按索引分派。
-const HOME_ACTIONS: [(&str, &str); 9] = [
-    (
-        "Android 热更新开发",
-        "构建并安装 debug APK → 启动应用 → 监看源码并热更新",
-    ),
-    (
-        "桌面热更新开发（dev serve）",
-        "胖构建 → 启动桌面应用 → 监看源码并打补丁",
-    ),
-    (
-        "构建 Android APK",
-        "后台跑 rgpui android build（需项目根目录）",
-    ),
-    (
-        "Android 工程维护",
-        "sync / init / install / keystore 四个维护动作后台执行",
-    ),
-    (
-        "场景自检（scene）",
-        "输入参数（默认 --list 列出场景）后台跑 rgpui scene 自检",
-    ),
-    (
-        "环境检查（doctor）",
-        "后台检查所有平台工具链与设备，结果列表展示",
-    ),
-    (
-        "配置（查看 / 初始化）",
-        "查看生效配置（与 rgpui config show 同源），可生成默认 rgpui.toml",
-    ),
-    (
-        "新建项目",
-        "输入项目名，在当前目录生成 Cargo.toml + src + android/ 工程骨架",
-    ),
-    ("退出控制台", "回到 shell"),
+/// 首页目标平台：先选平台，再开发。选中的平台决定动作列表的前几项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomePlatform {
+    /// Android 设备 / 模拟器。
+    Android,
+    /// 当前开发机的桌面应用（Windows / Linux）。
+    Desktop,
+}
+
+impl HomePlatform {
+    /// 平台切换顺序（Tab / ←→ 循环）。
+    const ALL: [Self; 2] = [Self::Android, Self::Desktop];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Android => "Android",
+            Self::Desktop => "桌面",
+        }
+    }
+
+    /// 平台副标题：让用户明白桌面跑的是当前 OS，不是可挑的第三个目标。
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Android => "设备 / 模拟器",
+            Self::Desktop => {
+                #[cfg(target_os = "windows")]
+                {
+                    "本机 Windows"
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    "本机 Linux"
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                {
+                    "本机（仅 Windows / Linux 支持热更新）"
+                }
+            }
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Android => Self::Desktop,
+            Self::Desktop => Self::Android,
+        }
+    }
+
+    fn prev(self) -> Self {
+        self.next()
+    }
+}
+
+/// 首页动作标签：分派用（选中索引 → 标签 → 具体入口）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeAction {
+    /// Android 热更新开发。
+    AndroidDev,
+    /// 构建 Android APK。
+    AndroidBuild,
+    /// Android 工程维护。
+    AndroidTools,
+    /// 桌面热更新开发（dev serve）。
+    DesktopDev,
+    /// 构建桌面可执行文件（cargo build）。
+    DesktopBuild,
+    /// 场景自检。
+    Scene,
+    /// 环境检查。
+    Doctor,
+    /// 配置查看 / 初始化。
+    Config,
+    /// 新建项目。
+    NewProject,
+    /// 退出控制台。
+    Quit,
+}
+
+impl HomeAction {
+    /// (标题, 说明)。说明只描述做什么，快捷键进入面板后再看。
+    fn text(self) -> (&'static str, &'static str) {
+        match self {
+            Self::AndroidDev => (
+                "热更新开发",
+                "构建并安装 debug APK → 启动应用 → 监看源码并热更新",
+            ),
+            Self::AndroidBuild => ("构建 APK", "后台跑 rgpui android build（需项目根目录）"),
+            Self::AndroidTools => (
+                "工程维护",
+                "sync / init / install / keystore 四个维护动作后台执行",
+            ),
+            Self::DesktopDev => (
+                "热更新开发（dev serve）",
+                "胖构建 → 启动桌面应用 → 监看源码并打补丁",
+            ),
+            Self::DesktopBuild => ("构建可执行文件", "后台跑 cargo build（本机桌面程序）"),
+            Self::Scene => (
+                "场景自检（scene）",
+                "输入参数（默认 --list 列出场景）后台跑 rgpui scene 自检",
+            ),
+            Self::Doctor => (
+                "环境检查（doctor）",
+                "后台检查所有平台工具链与设备，结果列表展示",
+            ),
+            Self::Config => (
+                "配置（查看 / 初始化）",
+                "查看生效配置（与 rgpui config show 同源），可生成默认 rgpui.toml",
+            ),
+            Self::NewProject => (
+                "新建项目",
+                "输入项目名，在当前目录生成 Cargo.toml + src + android/ 工程骨架",
+            ),
+            Self::Quit => ("退出控制台", "回到 shell"),
+        }
+    }
+}
+
+/// 通用动作（两个平台都有，排在平台动作之后）。
+const COMMON_ACTIONS: [HomeAction; 5] = [
+    HomeAction::Scene,
+    HomeAction::Doctor,
+    HomeAction::Config,
+    HomeAction::NewProject,
+    HomeAction::Quit,
 ];
+
+/// 给定平台返回完整动作列表：平台专属动作在前，通用动作在后。
+fn actions_for(platform: HomePlatform) -> Vec<HomeAction> {
+    let mut list = match platform {
+        HomePlatform::Android => vec![
+            HomeAction::AndroidDev,
+            HomeAction::AndroidBuild,
+            HomeAction::AndroidTools,
+        ],
+        HomePlatform::Desktop => vec![HomeAction::DesktopDev, HomeAction::DesktopBuild],
+    };
+    list.extend_from_slice(&COMMON_ACTIONS);
+    list
+}
 
 /// 当前展示的屏幕。
 enum Screen {
@@ -263,22 +369,24 @@ fn android_tools_log_rows(window: &Window) -> usize {
         .max(1.0)) as usize
 }
 
-/// 给定视口高度时首页快捷动作最多能完整显示几项（至少 1 项、至多全部）。
-fn home_actions_fitting(viewport_h: f32) -> usize {
+/// 给定视口高度时首页快捷动作最多能完整显示几项（至少 1 项）。
+/// `total` 为当前平台的动作总数，用于把容量夹到实际项数。
+fn home_actions_fitting(viewport_h: f32, total: usize) -> usize {
     let fixed = HOME_HEADER_H
         + HOME_FOOTER_H
         + HOME_CARD_H
+        + HOME_PLATFORM_H
         + HOME_LABEL_H
         + HOME_CONTENT_PAD * 2.0
-        + HOME_CONTENT_GAP * 2.0;
+        + HOME_CONTENT_GAP * 3.0;
     let avail = (viewport_h - fixed).max(0.0);
     let count = ((avail + HOME_ACTION_GAP) / (HOME_ACTION_H + HOME_ACTION_GAP)).floor();
-    (count.max(1.0) as usize).min(HOME_ACTIONS.len())
+    (count.max(1.0) as usize).min(total.max(1))
 }
 
 /// 首页快捷动作列表在当前视口下能显示几项（渲染与翻页共用）。
-fn home_action_capacity(window: &Window) -> usize {
-    home_actions_fitting(window.viewport_size().height.as_f32())
+fn home_action_capacity(window: &Window, total: usize) -> usize {
+    home_actions_fitting(window.viewport_size().height.as_f32(), total)
 }
 
 /// 滚轮增量 → 日志类缓冲（`scroll_back` 语义）的滚动步数。
@@ -345,6 +453,12 @@ struct DevScreen {
     ended: bool,
     /// 面板标题（「Android 热更新 · 目录」/「桌面热更新 · 目录」）。
     title: String,
+    /// 事件发送端副本：给目标采样线程回传 TargetStats 用。
+    ev_tx: Sender<DevEvent>,
+    /// 目标应用资源采样线程（连上后启动，PID 变化时重建）。
+    target_monitor: Option<TargetMonitor>,
+    /// 最近一次目标应用采样（供状态栏显示，缺数据为 None）。
+    target_stats: Option<rgpui::runtime_stats::ProcessSample>,
 }
 
 impl DevScreen {
@@ -361,6 +475,8 @@ impl DevScreen {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         busy.store(true, Ordering::SeqCst);
         let worker_busy = busy;
+        // 留一份发送端给目标采样线程回传 TargetStats。
+        let monitor_tx = ev_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("rgpui-dev-tui".into())
             .spawn(move || {
@@ -384,6 +500,9 @@ impl DevScreen {
                 connected: None,
                 ended: true,
                 title,
+                ev_tx: _tx,
+                target_monitor: None,
+                target_stats: None,
             };
             screen.push_system(LogLevel::Error, &format!("无法启动内核线程：{error}"));
             return screen;
@@ -396,6 +515,9 @@ impl DevScreen {
             connected: None,
             ended: false,
             title,
+            ev_tx: monitor_tx,
+            target_monitor: None,
+            target_stats: None,
         }
     }
 
@@ -427,8 +549,22 @@ impl DevScreen {
             DevEvent::Output(line) => self.logs.push(LineKind::Child, &line),
             DevEvent::Stage(stage) => self.stage = stage,
             DevEvent::Connected(summary) => self.connected = Some(summary),
+            DevEvent::TargetProcess { pid, kind } => {
+                // 同一 PID 不重复起采样线程；PID 变化（重启）时重建。
+                let same = self
+                    .target_monitor
+                    .as_ref()
+                    .is_some_and(|m| m.pid() == pid && m.kind() == kind);
+                if !same {
+                    self.target_monitor = Some(TargetMonitor::start(pid, kind, self.ev_tx.clone()));
+                    self.target_stats = None;
+                }
+            }
+            DevEvent::TargetStats(sample) => self.target_stats = Some(sample),
             DevEvent::Ended(error) => {
                 self.ended = true;
+                self.target_monitor = None;
+                self.target_stats = None;
                 match error {
                     Some(error) => {
                         self.stage = Stage::Failed;
@@ -442,6 +578,11 @@ impl DevScreen {
                 }
             }
         }
+    }
+
+    /// 最近一次目标应用采样（供状态栏显示）。
+    fn target_stats(&self) -> Option<rgpui::runtime_stats::ProcessSample> {
+        self.target_stats
     }
 
     /// 排空事件通道；有事件返回 `true`。
@@ -460,6 +601,8 @@ struct Console {
     focus: FocusHandle,
     project: ProjectInfo,
     home_selected: usize,
+    /// 首页当前选中的目标平台（先选平台，再开发）。
+    home_platform: HomePlatform,
     /// 快捷动作列表顶部对应的动作下标（小终端下随选中项滚动）。
     home_scroll: usize,
     home_note: Option<String>,
@@ -468,6 +611,8 @@ struct Console {
     last_busy: Option<Arc<AtomicBool>>,
     /// Android APK 构建任务当前档位：`false` = Debug，`true` = Release（面板里 `t` 切换）。
     build_release: bool,
+    /// 状态栏运行指标（CPU / 内存 / 绘制耗时），`F2` 切换显示。
+    runtime: RuntimeMonitor,
 }
 
 impl Console {
@@ -501,11 +646,13 @@ impl Console {
             focus: cx.focus_handle(),
             project: load_project_info(),
             home_selected: 0,
+            home_platform: HomePlatform::Android,
             home_scroll: 0,
             home_note: None,
             screen: Screen::Home,
             last_busy: None,
             build_release: false,
+            runtime: RuntimeMonitor::new(),
         };
         // 自动化验收钩子：`RGPUI_TUI_AUTO_DEV=1` / `RGPUI_TUI_AUTO_BUILD=1` /
         // `RGPUI_TUI_AUTO_ANDROID_TOOLS=1` / `RGPUI_TUI_AUTO_SCENE[=<args>]` /
@@ -547,6 +694,17 @@ impl Console {
         console
     }
 
+    /// 状态栏指标文本：显示**目标应用**的 CPU / 内存（仅在 dev 面板连上目标后），
+    /// 绘制耗时取 `Window::frame_stats()` 的平均值（CPU 侧布局 + 场景构建）。
+    /// 首页等无目标应用的面板不显示任何指标——不看控制台自己。
+    fn metrics_text(&self, window: &Window) -> String {
+        let target = match &self.screen {
+            Screen::Dev(dev) => dev.target_stats(),
+            _ => None,
+        };
+        self.runtime.bar_text(target, window.frame_stats().avg_ms)
+    }
+
     /// 把当前屏幕通道里的事件全部应用到界面状态。
     fn tick(&mut self, cx: &mut Context<Self>) {
         let changed = match &mut self.screen {
@@ -558,6 +716,8 @@ impl Console {
             Screen::NewProject(form) => form.drain(),
             Screen::Config(_) | Screen::Home => false,
         };
+        // 目标应用采样在后台线程进行，结果经 DevEvent::TargetStats 由 drain 消费；
+        // 这里不再轮询控制台自身进程。
         if changed {
             cx.notify();
         }
@@ -570,6 +730,12 @@ impl Console {
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event_key(event);
         let key: &str = key.as_ref();
+        // F2 全局切换运行指标：所有面板都可用，文本输入视图也不拦截。
+        if key == "f2" {
+            self.runtime.toggle();
+            cx.notify();
+            return;
+        }
         if matches!(self.screen, Screen::Home) {
             self.home_key(key, cx);
         } else if matches!(self.screen, Screen::Dev(_)) {
@@ -602,7 +768,7 @@ impl Console {
         let log_delta = wheel_log_delta(delta.y);
         if matches!(self.screen, Screen::Home) {
             // 首页：滚轮上下移动选中项（与 j/k 一致，动作列表随选中项滚动）。
-            let len = HOME_ACTIONS.len();
+            let len = actions_for(self.home_platform).len();
             self.home_selected = if log_delta > 0 {
                 (self.home_selected + len - 1) % len
             } else {
@@ -643,7 +809,7 @@ impl Console {
     }
 
     fn home_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        let len = HOME_ACTIONS.len();
+        let len = actions_for(self.home_platform).len();
         match key {
             "j" | "down" => {
                 self.home_selected = (self.home_selected + 1) % len;
@@ -655,6 +821,18 @@ impl Console {
                 self.home_note = None;
                 cx.notify();
             }
+            // 平台切换：Tab / ← / → 在 Android 与桌面之间切换，选中项归零。
+            "tab" | "right" | "left" => {
+                self.home_platform = if key == "left" {
+                    self.home_platform.prev()
+                } else {
+                    self.home_platform.next()
+                };
+                self.home_selected = 0;
+                self.home_scroll = 0;
+                self.home_note = None;
+                cx.notify();
+            }
             "enter" | "l" | "space" => self.home_activate(cx),
             "q" | "escape" => cx.quit(),
             _ => {}
@@ -662,17 +840,21 @@ impl Console {
     }
 
     fn home_activate(&mut self, cx: &mut Context<Self>) {
-        match self.home_selected {
-            0 => self.try_start_dev(cx),
-            1 => self.try_start_desktop(cx),
-            2 => self.try_start_build(cx),
-            3 => self.try_start_android_tools(cx),
-            4 => self.try_start_scene(cx),
-            5 => self.try_start_doctor(cx),
-            6 => self.try_start_config(cx),
-            7 => self.try_start_new(cx),
-            8 => cx.quit(),
-            _ => {}
+        let list = actions_for(self.home_platform);
+        let Some(action) = list.get(self.home_selected).copied() else {
+            return;
+        };
+        match action {
+            HomeAction::AndroidDev => self.try_start_dev(cx),
+            HomeAction::AndroidBuild => self.try_start_build(cx),
+            HomeAction::AndroidTools => self.try_start_android_tools(cx),
+            HomeAction::DesktopDev => self.try_start_desktop(cx),
+            HomeAction::DesktopBuild => self.try_start_desktop_build(cx),
+            HomeAction::Scene => self.try_start_scene(cx),
+            HomeAction::Doctor => self.try_start_doctor(cx),
+            HomeAction::Config => self.try_start_config(cx),
+            HomeAction::NewProject => self.try_start_new(cx),
+            HomeAction::Quit => cx.quit(),
         }
     }
 
@@ -770,6 +952,29 @@ impl Console {
             if release { "Release" } else { "Debug" },
             current_dir_name()
         );
+        let task = TaskScreen::start(title, recipe, busy.clone());
+        self.last_busy = Some(busy);
+        self.screen = Screen::Task(task);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 进入「构建桌面可执行文件」任务面板：后台跑 `cargo build`（本机桌面程序）。
+    fn try_start_desktop_build(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        let recipe: TaskRecipe = Arc::new(|out| {
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.args(["build", "--color", "never"]);
+            let status = crate::output::run_command(&mut cmd, out)?;
+            if !status.success() {
+                anyhow::bail!("cargo build 退出码：{status}");
+            }
+            Ok(())
+        });
+        let busy = Arc::new(AtomicBool::new(false));
+        let title = format!("构建桌面可执行文件 · {}", current_dir_name());
         let task = TaskScreen::start(title, recipe, busy.clone());
         self.last_busy = Some(busy);
         self.screen = Screen::Task(task);
@@ -1346,9 +1551,12 @@ impl Console {
 
     /// 首页视图（项目概要 + 可随视口滚动的快捷动作列表）。
     fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.metrics_text(window);
         let selected = self.home_selected;
-        let capacity = home_action_capacity(window);
-        let len = HOME_ACTIONS.len();
+        let platform = self.home_platform;
+        let actions = actions_for(platform);
+        let capacity = home_action_capacity(window, actions.len());
+        let len = actions.len();
         let max_top = len.saturating_sub(capacity);
         // 让选中项始终留在可见窗口里；窗口变大时把偏移夹回合法范围。
         let top = if selected < self.home_scroll {
@@ -1362,11 +1570,12 @@ impl Console {
         self.home_scroll = top;
         let end = (top + capacity).min(len);
 
-        let rows: Vec<AnyElement> = HOME_ACTIONS[top..end]
+        let rows: Vec<AnyElement> = actions[top..end]
             .iter()
             .enumerate()
-            .map(|(offset, (title, desc))| {
+            .map(|(offset, action)| {
                 let index = top + offset;
+                let (title, desc) = action.text();
                 let active = index == selected;
                 let bg = if active { selected_bg() } else { panel_bg() };
                 let title_fg = if active { bright_fg() } else { text_fg() };
@@ -1419,7 +1628,7 @@ impl Console {
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(SharedString::from(*title)),
+                                    .child(SharedString::from(title)),
                             )
                             .child(
                                 div()
@@ -1428,7 +1637,7 @@ impl Console {
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(SharedString::from(*desc)),
+                                    .child(SharedString::from(desc)),
                             ),
                     )
                     .into_any_element()
@@ -1442,6 +1651,42 @@ impl Console {
             (false, true) => format!("↓ {} 项", len - end),
             (false, false) => String::new(),
         };
+
+        // 平台选择器：两个标签并排，选中标签高亮；Tab / ←→ 切换，也可鼠标点击。
+        let platform_tabs = HomePlatform::ALL
+            .iter()
+            .map(|p| {
+                let active = *p == platform;
+                let p = *p;
+                div()
+                    .h(px(HOME_PLATFORM_H))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .bg(if active { selected_bg() } else { panel_bg() })
+                    .text_color(if active { bright_fg() } else { muted_fg() })
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .child(SharedString::from(if active { "●" } else { "○" }))
+                    .child(SharedString::from(p.label()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.home_platform = p;
+                            this.home_selected = 0;
+                            this.home_scroll = 0;
+                            this.home_note = None;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<AnyElement>>();
 
         let note = self.home_note.clone();
         let busy_hint = self
@@ -1546,6 +1791,29 @@ impl Console {
                     .child(
                         div()
                             .w_full()
+                            .h(px(HOME_PLATFORM_H))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg())
+                                    .whitespace_nowrap()
+                                    .child(SharedString::from("目标平台")),
+                            )
+                            .children(platform_tabs)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg())
+                                    .whitespace_nowrap()
+                                    .child(SharedString::from(platform.subtitle())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
                             .h(px(HOME_LABEL_H))
                             .flex()
                             .items_center()
@@ -1554,7 +1822,10 @@ impl Console {
                                 div()
                                     .text_xs()
                                     .text_color(muted_fg())
-                                    .child(SharedString::from("快捷动作")),
+                                    .child(SharedString::from(format!(
+                                        "{} 动作",
+                                        platform.label()
+                                    ))),
                             )
                             .when(!more.is_empty(), |el| el.child(widgets::scroll_hint(more))),
                     )
@@ -1592,17 +1863,31 @@ impl Console {
                         },
                     ))
                     .child(
-                        div().h(px(20.0)).flex().items_center().child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg())
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(SharedString::from(
-                                    "↑↓ / j k 选择 · Enter 执行 · 鼠标点击 · q 退出",
-                                )),
-                        ),
+                        div()
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .when(!metrics.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(accent_fg())
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(metrics)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg())
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(SharedString::from(
+                                        "Tab / ←→ 切平台 · ↑↓ 选择 · Enter 执行 · F2 指标 · q 退出",
+                                    )),
+                            ),
                     ),
             )
             .into_any_element()
@@ -1610,6 +1895,7 @@ impl Console {
 
     /// 热更新面板视图。
     fn render_dev(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.metrics_text(window);
         let rows = view_rows(window);
         let Screen::Dev(dev) = &self.screen else {
             return div().size_full().into_any_element();
@@ -1680,6 +1966,7 @@ impl Console {
             .child(widgets::footer(
                 log_hints,
                 hints_color,
+                metrics,
                 div()
                     .flex()
                     .items_center()
@@ -1709,6 +1996,7 @@ impl Console {
 
     /// 一次性任务面板视图（如构建 Android APK）：状态条 + 可滚动日志 + 底部按钮。
     fn render_task(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.metrics_text(window);
         let rows = view_rows(window);
         let (title, state, back, log_rows) = {
             let Screen::Task(task) = &self.screen else {
@@ -1774,6 +2062,7 @@ impl Console {
             .child(widgets::footer(
                 "r 重新构建 · t 切档位 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · 滚轮",
                 muted_fg(),
+                metrics,
                 div()
                     .flex()
                     .items_center()
@@ -1803,6 +2092,7 @@ impl Console {
     /// Android 工程维护面板视图：四个动作（↑↓ 选择 / Enter 或点击运行）、
     /// 可滚动日志区与底栏按钮。
     fn render_android_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.metrics_text(window);
         let rows = android_tools_log_rows(window);
         let (title, selected, notice, state, back, log_rows) = {
             let Screen::AndroidTools(tools) = &self.screen else {
@@ -1960,6 +2250,7 @@ impl Console {
             .child(widgets::footer(
                 hints,
                 hints_color,
+                metrics,
                 div()
                     .flex()
                     .items_center()
@@ -1988,6 +2279,7 @@ impl Console {
 
     /// 场景自检面板视图：参数输入卡 + 可滚动日志区 + 底部按钮。
     fn render_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.metrics_text(window);
         let rows = scene_log_rows(window);
         let (editing, args, state, back, log_rows) = {
             let Screen::Scene(scene) = &self.screen else {
@@ -2161,12 +2453,13 @@ impl Console {
                             .children(log_rows),
                     ),
             )
-            .child(widgets::footer(hints, muted_fg(), actions))
+            .child(widgets::footer(hints, muted_fg(), metrics, actions))
             .into_any_element()
     }
 
     /// 配置屏视图：生效配置列表 + 生成 / 重读 / 返回按钮。
     fn render_config(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.metrics_text(window);
         let rows_per_page = view_rows(window);
         let (total, top, slice, has_file, notice) = {
             let Screen::Config(screen) = &mut self.screen else {
@@ -2230,6 +2523,7 @@ impl Console {
             .child(widgets::footer(
                 footer_text,
                 if has_notice { amber_fg() } else { muted_fg() },
+                metrics,
                 div()
                     .flex()
                     .items_center()
@@ -2258,6 +2552,7 @@ impl Console {
 
     /// doctor 检查面板视图：状态条 + 可滚动结果列表 + 底部按钮。
     fn render_doctor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.metrics_text(window);
         let rows_per_page = view_rows(window);
         let (slice, summary, running, aborted, total, top) = {
             let Screen::Doctor(doc) = &mut self.screen else {
@@ -2331,6 +2626,7 @@ impl Console {
             .child(widgets::footer(
                 "r 重新检查 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾",
                 muted_fg(),
+                metrics,
                 div()
                     .flex()
                     .items_center()
@@ -2353,6 +2649,7 @@ impl Console {
 
     /// 新建项目向导视图：项目名输入框 + 后台创建日志 + 底部提示/按钮。
     fn render_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.metrics_text(window);
         let rows = view_rows(window);
         let (editing, running, succeeded, input, notice, created, log_lines) = {
             let Screen::NewProject(screen) = &self.screen else {
@@ -2519,7 +2816,7 @@ impl Console {
                         )
                     }),
             )
-            .child(widgets::footer(hint, muted_fg(), action))
+            .child(widgets::footer(hint, muted_fg(), metrics, action))
             .into_any_element()
     }
 }
@@ -2690,14 +2987,15 @@ fn doctor_row((kind, text): (RowKind, String)) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::super::logbuf::{LineKind, LogBuffer};
-    use super::{DevScreen, HOME_ACTIONS, WHEEL_STEP, home_actions_fitting, mpsc, wheel_log_delta};
+    use super::{DevScreen, WHEEL_STEP, home_actions_fitting, mpsc, wheel_log_delta};
     use crate::output::{DevEvent, LogLevel, Stage};
 
     /// 起一个不带真实内核的会话句柄（通道对端保留在结构体里）。
     fn dummy_screen() -> DevScreen {
         let (ev_tx, ev_rx) = mpsc::channel();
         let (cmd_tx, _cmd_rx) = mpsc::channel();
-        // 保留事件发送端，防止通道提前断开。
+        // 保留事件发送端，防止通道提前断开；字段里也持有一份。
+        let screen_tx = ev_tx.clone();
         std::mem::forget(ev_tx);
         DevScreen {
             rx: ev_rx,
@@ -2707,6 +3005,9 @@ mod tests {
             connected: None,
             ended: false,
             title: "测试面板".into(),
+            ev_tx: screen_tx,
+            target_monitor: None,
+            target_stats: None,
         }
     }
 
@@ -2767,6 +3068,9 @@ mod tests {
             connected: None,
             ended: false,
             title: "测试面板".into(),
+            ev_tx: ev_tx.clone(),
+            target_monitor: None,
+            target_stats: None,
         };
         assert!(!screen.drain(), "没有事件时不应报告变化");
         ev_tx
@@ -2832,9 +3136,9 @@ mod tests {
     /// 足够高时全部显示，窗口太矮至少留 1 项。
     #[test]
     fn home_actions_fitting_respects_viewport_height() {
-        assert_eq!(home_actions_fitting(480.0), 6);
-        assert_eq!(home_actions_fitting(900.0), HOME_ACTIONS.len());
-        assert_eq!(home_actions_fitting(120.0), 1);
+        assert_eq!(home_actions_fitting(480.0, 8), 5);
+        assert_eq!(home_actions_fitting(900.0, 8), 8);
+        assert_eq!(home_actions_fitting(120.0, 8), 1);
     }
 
     /// rgpui 约定滚轮向上为正：向上滚日志看更旧的行（`scroll_back` 增大），
