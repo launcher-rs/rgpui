@@ -95,7 +95,17 @@ AnimatedSvg::new(LOGO_R_PATH)
 - **描边光晕**：`.no_fill().stroke(color).stroke_width(w).glow(...)`；
 - 尊重系统「减少动态效果」：开启时静态呈现，不请求动画帧；未启用任何动态效果时不注册动画。
 
-公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`SvgPaint`、`LinearGradientSpec`（均可从 crate 根或 `rgpui_render::svg` 导入）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+### 性能与质量档位
+
+- **解析一次 + 几何缓存**：`AnimatedSvg` 在渲染时解析 path 一次；首次绘制按布局尺寸预构建填充、描边与各发光层轮廓，之后动画帧只更新渐变角度、画刷与透明度，**不重复解析或展开描边**（布局变化才重建）。缓存按 `AnimatedSvg` 实例隔离，静态 `SvgPath` 无额外共享状态。
+- **发光质量档位**：`SvgGlow` 支持 `with_quality(GlowQuality::{Low, Medium, High})`（4 / 8 / 12 层）或 `with_layers(1..=16)`；每层透明度按总层数自动归一化，降档后整体亮度基本不变、开销显著降低。
+  ```rust
+  use rgpui_render::{GlowQuality, SvgGlow};
+  SvgPath::new(LOGO_R_PATH)
+      .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
+  ```
+
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`（均可从 crate 根或 `rgpui_render::svg` 导入）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
 
 ### 独立扩展，不侵入核心
 
@@ -132,7 +142,7 @@ AnimatedSvg::new(LOGO_R_PATH)
 cargo run -p rgpui-render --example svg_effects
 ```
 
-技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`。
+技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`；**生态调查、小游戏支持与长期 TODO** 见 [`docs/rgpui-render-roadmap.md`](../../docs/rgpui-render-roadmap.md)。
 
 ## License
 

@@ -1,0 +1,215 @@
+# rgpui-render 生态调查与长期 TODO
+
+> 调查时间：2026-12。范围：把 `rgpui-render` 从「矢量 SVG 特效层」推进为 rgpui 的 **2D 实时视觉与交互运行时**，重点服务动态 UI、桌宠/角色、数据可视化与 **2D 小游戏**。
+>
+> 约束不变：核心 `rgpui` 保持精简；增强库只依赖 `rgpui` 公开 API；CI 使用 `--offline`，新增依赖前必须确认本地缓存与 CI 均可拉取。既有技术路线评估见 [`rendering-effects-research.md`](rendering-effects-research.md)。
+
+## 0. 北极星与三个赌注
+
+**北极星**：让写一个可玩的 2D 场景，和写一个 rgpui 界面一样自然——同一个窗口、同一套事件与主题、同一个合成时钟，不需要另起一个游戏引擎项目。
+
+三个大胆判断：
+
+1. **不引入重型 C++ 渲染栈**（Skia / Rive Runtime / ThorVG），也不和 Bevy 拼 3D 编辑器。Rust + wgpu + 平台原生能力的组合已足够做 2D；`rgpui-render` 做「薄而完整」的运行时，把矢量、特效、动画、精灵、粒子、输入、游戏循环串成一套 API。
+2. **GPU 自定义渲染今天就能以扩展库身份落地**：核心已公开 `Window::with_render_device`（借窗口 GPU 设备）与 `Window::paint_surface` / `SurfaceSource::WgpuTexture`（贴回自有纹理），`rgpui-wgpu::BorrowedWgpuTextureProducer` 已跑通「借设备 → 建纹理 → 贴进窗口」链路。这意味着 Sprite 批渲染、GPU 粒子、RTT 后处理、Lottie 光栅化都可以留在 `rgpui-render` 内，不必膨胀核心。
+3. **小游戏是最佳试金石**：桌宠、小游戏、动态 Logo 共享同一批底层能力（精灵/图集、粒子、相机、时间轴、输入、音频、存档）。先把这批能力做成独立 crate，未来桌面应用的「可交互演示 / 引导 / 小组件」直接复用。
+
+建议的 crate 家族（避免单体臃肿，可按需引入）：
+
+```text
+rgpui（界面/布局/事件/主题/基础图元）
+  ├── rgpui-render   2D 渲染与视觉：SVG/矢量、特效、粒子、精灵批渲染、Shader、RTT、Lottie
+  ├── rgpui-play     轻量 2D 小游戏运行时（暂名）：固定步长循环、场景栈、相机、碰撞、瓦片地图、输入映射、存档
+  ├── rgpui-audio    音频（暂名）：BGM/SFX/混音/2D 声像
+  └── rgpui-3d       三维世界（既有）
+```
+
+`rgpui-play` 与 `rgpui-audio` 依赖 `rgpui-render`/`rgpui`，**不反向依赖核心**；不需要游戏的桌面应用只引入 `rgpui-render` 即可。
+
+## 1. 现有可复用资产盘点
+
+### 1.1 核心公开图元（扩展库已在用/可直接用）
+
+| 能力 | 公开入口 | 对游戏/特效的意义 |
+|------|----------|-------------------|
+| 自绘画布 | `canvas(prepaint, paint)`、`Canvas::with_dom`、`Canvas::a11y*` | 所有自定义渲染元素的载体 |
+| GPU 路径 | `PathBuilder`、`PathStyle`、`Window::paint_path`、`Background`（纯色/4 停止点线性·径向·锥形渐变） | 矢量图形、发光描边、特效层基础 |
+| 四边形/图片/字形 | `Window::paint_quad`、`paint_image`、`paint_emoji`、`paint_glyph`、`img()`、`RenderImage::new(Frame)` | 位图精灵、序列帧、图标、UI 内嵌 |
+| 外部表面 | `Window::paint_surface`、`SurfaceSource`（`WgpuTexture`/CoreVideo/dma-buf）、`surface()`、`SurfaceProducer`、`PlaybackClock`、`FrameLease` | **自定义 GPU 渲染器呈现帧的现成通道** |
+| 借设备 | `Window::with_render_device` → `rgpui_wgpu::WgpuRenderDevice`（Linux/Android）、`rgpui_windows::WindowsRenderDevice`（D3D11） | 同设备创建纹理/管线，避免跨设备拷贝 |
+| 动画 | `Animation`、`AnimationExt::with_animation`、`repeat_synced()`、`with_max_fps()`、`App::reduce_motion()`、`animation::{Spring, easing}` | 驱动补间/呼吸/流光/游戏节拍；尊重减少动效与焦点节流 |
+| 输入与手势 | `KeyDownEvent`、`MouseButton`、`TouchEvent`/`TouchPhase`、`GestureDetector`、`ScrollPhysics`、焦点/命中测试 | 键鼠与触屏已具备；手柄是空白 |
+| 主题与无障碍 | `ActiveTheme`、`StyleRefinement`、accesskit 集成 | 游戏 UI 与桌面 UI 风格统一 |
+| 离屏/测试 | `Window::render_to_image()`、headless app、视觉测试上下文、`guards` 守卫测试 | 渲染回归与截图验证基础 |
+
+### 1.2 仓库内现成模块
+
+- `rgpui-render::svg`：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`（本分支新增解析缓存、路径几何缓存、发光质量档位）。
+- `rgpui-character`：桌宠/角色运行时雏形——`AnimationClip`/`AnimationPlayer`（序列帧）、`Behavior` 状态机、`PhysicsConfig`、`RenderCommand`、`AssetManager`、`CharacterRuntime`。可提炼为通用精灵动画与行为层。
+- `rgpui-3d`：`Scenix3D` 离屏渲染到 `RenderImage`，与 `rgpui` 已有衔接；可与 2D 层组合（3D 背景 + 2D HUD）。
+- 核心 `components/effects`：`aurora`、`confetti`、`particle_emitter`、`ripple`、`shimmer`、`marquee`、`pulse_indicator` 等轻量 CPU/渐变特效，可作为无 GPU 环境的降级方案；重特效应迁往 `rgpui-render` 的 GPU 实现。
+
+### 1.3 缺口清单（按小游戏闭环排序）
+
+1. **GPU 批渲染/图集**：`paint_image` 单张提交，没有公开的旋转/仿射/实例化/UV 矩形/atlas 批绘制；`Surface` 贴帧适合整帧呈现，不适合逐个精灵。
+2. **跨后端自定义 GPU 渲染**：Windows 是 D3D11、macOS 是 Metal（且目前**未实现** `with_render_device`）、Linux/Android 是 wgpu；扩展库需要一个统一入口或明确的呈现路径。
+3. **RTT 后处理**：Blur/Glow/Bloom、色调映射、混合模式、Shader 效果槽。
+4. **游戏循环**：固定步长 + 插值 + 失焦暂停/后台降频 + 确定性随机。
+5. **输入映射**：动作映射、手柄（`gilrs`）、虚拟摇杆/触屏按钮、重绑定、回放。
+6. **2D 碰撞/物理、瓦片地图、相机**：小游戏关卡与手感的基础。
+7. **音频**：无任何音频层。
+8. **资源管线**：图集打包、字体子集、压缩纹理、资源 pak、异步加载与热重载；`rgpui` CLI 目前无资产管理子命令。
+9. **动画与骨骼**：关键帧/时间轴/状态机/骨骼（Lottie/Spine）缺失。
+10. **动图格式**：`img()` 已支持 GIF/动画 WebP；APNG 解码器在依赖树中但未接线。
+11. **性能遥测**：无 FPS/帧时间/GPU 时间 HUD 与基准套件。
+
+## 2. 生态调查：值得集成或借鉴的项目
+
+> 许可证来自本地缓存 `Cargo.toml` 或 crates.io 元数据。**本地缓存**列表示 `~/.cargo/registry` 已有对应版本，CI `--offline` 可直接使用（仍需同步 `Cargo.lock`）；未缓存的 crate 要走的路径是 `vendor/` 或 feature 门控 + CI 缓存确认。
+
+### 2.1 GPU / 2D 渲染
+
+| 项目 | 版本 / 许可证 | 本地缓存 | 可提供什么 | 代价与风险 | 建议 |
+|------|---------------|----------|------------|------------|------|
+| `wgpu` | 31（workspace 已锁）；MIT/Apache | 是（30/31） | 跨平台 GPU 设备、渲染/计算管线 | 核心 Windows/macOS 未走 wgpu；与 D3D11/Metal 设备互操作需共享纹理 | 作为 `rgpui-render` GPU 模块的统一后端（wgpu 后端平台原生可用），其它后端走 `SurfaceSource` 共享纹理 |
+| `naga` | 31；MIT/Apache | 是 | WGSL 解析、校验、转 HLSL/MSL/SPIR-V | 仅着色器翻译，不含管线封装 | 用作未来「WGSL 写一次，三端跑」的跨编译层（见 §3.1） |
+| `lyon` | 1.0.19；MIT/Apache | 是（核心已用） | 路径构建/描边展开（已通过 `PathBuilder` 暴露） | 描边展开在 CPU | 继续通过核心路径图元复用；无需新依赖 |
+| `tiny-skia` / `resvg` / `usvg` | 0.12 / 0.50；BSD-3 / MIT·Apache | 是（核心已用） | 软件光栅化、SVG 解析渲染 | CPU 光栅化成本；单色 mask 丢失渐变 | 用作无 GPU 环境降级和静态 SVG 预处理 |
+| `vello_cpu` / `vello_gpu` | 0.0.8 缓存；新版 0.3 未缓存；MIT/Apache | 部分 | Sparse Strips 的 CPU SIMD / GPU 2D 光栅器，支持模糊圆角矩形、混合、裁剪 | 2026 年 Vello 主线已从 compute 转向 sparse strips；API 仍在变；版本跨度大 | **中期评估**：可替代 Lottie/复杂矢量场景的 CPU 光栅后端，不替代自身轻量路径管线 |
+| `kurbo` | 0.13；MIT/Apache | 是 | 2D 曲线/仿射/描边几何 | 与核心 `Point<Pixels>` 坐标系需转换 | 可选数学补充，用于贝塞尔求交/偏移/裁剪 |
+| `skia-safe` | ——；BSD-3 | 否 | 工业级 2D（渐变、滤镜、文本） | 15–25MB 二进制膨胀、跨平台编译复杂、遮挡 GPU 管线 | **不采纳**；参考其 API 设计即可 |
+
+### 2.2 动画 / 骨骼 / Lottie
+
+| 项目 | 版本 / 许可证 | 本地缓存 | 可提供什么 | 代价与风险 | 建议 |
+|------|---------------|----------|------------|------------|------|
+| `velato` | 0.12；MIT/Apache | 否 | Lottie JSON 解析 + `RenderSink` trait（可接到自有渲染器） | 文本、图片嵌入、高级形状/效果尚不支持；依赖需 vendor | **P3 重点**：先用自研子集或引入 `velato` 解析器 + 自有 `RenderSink`（输出核心路径图元），不绑定 Vello |
+| `rlottie` | 0.5；MIT（C++ 绑定） | 否 | 官方 Lottie 运行时封装 | C++ 构建、跨平台交叉编译 | 不优先；作为 `velato` 覆盖不足时的对照 |
+| `rive-rs` / `rive-bevy` | 实验；C++ runtime 绑定 | 否 | Rive 状态机 + 矢量动画 | 需要 C++ `rive-runtime`、子模块与工具链；重 | 远期只做适配器评估，不进默认 feature |
+| `spine2d` / `spine_runtime` | 0.6 / 0.2；MIT·Apache 或 Spine 专有许可 | 否 | 2D 骨骼动画运行时（网格蒙皮、IK、事件） | 非官方移植；**Spine 运行时有独立授权条款，必须法务确认** | 远期评估；优先自研轻量帧动画状态机（可基于 `rgpui-character`） |
+| `rgpui` 自带 | `Spring`、easing、`Animation`、`with_animation` | 是 | 弹簧/缓动/全局锁相时钟 | 缺关键帧时间轴（多轨道、插值、事件） | 在 `rgpui-render::anim` 封装关键帧时间轴与 Tween，复用核心曲线与时钟 |
+
+### 2.3 物理 / 输入 / 音频 / 地图 / ECS
+
+| 领域 | 候选 | 版本 / 许可证 | 本地缓存 | 评估与建议 |
+|------|------|---------------|----------|------------|
+| 物理 | `rapier2d` | 0.36.1；Apache-2.0 | 否 | 工业级 2D 刚体/关节/射线；依赖 `parry2d`/`glam`/`nalgebra` 一批 crate。建议 `rgpui-play` 的 `physics-rapier` 可选 feature（vendor 后启用）；默认自带轻量 AABB/圆/SAT + 网格宽相，覆盖 80% 小游戏需求 |
+| 输入 | `gilrs` | 0.11.2；MIT/Apache | 否 | 跨平台手柄事实标准；建议 `gamepad` feature，先做键盘/触屏 + 动作映射 |
+| 音频 | `cpal` / `symphonia` / `kira` / `rodio` | cpal 0.18、symphonia 0.6 缓存；kira 0.12、rodio 0.23 未缓存 | 部分 | 建议独立 `rgpui-audio`：优先 `kira`（游戏向混音/音效池，MIT/Apache），解码用 `symphonia`（MPL-2.0，已缓存）或 `rodio`；先定义自己的 `AudioBackend` trait，避免 API 被单体库绑死 |
+| 瓦片地图 | `tiled`（rs-tiled） | 0.16.1；MIT | 否 | 支持 TMX/TSX 与 JSON（TMJ/TSJ），`ResourceReader` 可嵌入资源；建议 vendor 后直接接入，或先用 `quick-xml`（已缓存）自研 TMX 子集 |
+| ECS | `hecs` / `bevy_ecs` / `shipyard` | —— | 否 | **不内置完整 ECS**。`rgpui-play` 用 `slotmap`（已缓存）+ 组件表起步，保留 `ecs-hecs` 扩展口；避免把游戏架构强加给桌面 UI 应用 |
+| 粒子 | `bevy_hanabi` | 0.20；MIT/Apache | 否 | 依赖 Bevy + wgpu 30 + naga_oil，不能直接用于纯 rgpui；**借鉴其 GPU 粒子设计**（表达式初始化/更新、Gradient over lifetime），自研实例化粒子 |
+| 纹理压缩 | KTX2/Basis（`basis-universal` 等） | —— | 否 | 远期；先用 PNG/WebP 图集，移动端再评估压缩纹理 |
+
+### 2.4 位图动图与资源格式
+
+- **GIF / 动画 WebP**：`img()` 已解码为多帧 `RenderImage`（`gif` 0.14、`image-webp` 0.2 已缓存）。
+- **APNG**：`png` 0.18 的 `ApngDecoder` 已在依赖树里，缺的是 `ImageFormat::Png` 分支接入 `into_frames()` 的接线与测试；**低成本、高收益**。
+- **AVIF 序列**：默认未开启 `image` 的 avif 特性，解码慢、依赖重；不做默认支持。
+- **框架序列/图集**：与 `rgpui-character::AnimationClip`、`RenderImage` 多帧模型天然兼容；由 `rgpui` CLI 打包 atlas + JSON 清单。
+- **序列化/存档**：`serde`、`ron`、`postcard`、`bincode`、`serde_json`、`quick-xml` 均已缓存（注意 `bincode` 1.x MIT，`ron`/`postcard` MIT·Apache）。
+
+## 3. 关键架构判断
+
+### 3.1 跨后端 GPU 策略（最重要、也最容易被低估）
+
+现状是**异构后端**：Linux/Android 用 `rgpui-wgpu`（wgpu 30/31），Windows 用 D3D11（HLSL），macOS 用 Metal（MSL；且 `with_render_device` 尚未实现），TUI 走 CPU，DOM 走浏览器。
+
+- **近期（P1）**：自定义 GPU 渲染只承诺在 **wgpu 后端**（Linux/Android）原生执行：借 `WgpuRenderDevice` 建纹理/管线，经 `SurfaceSource::WgpuTexture` / `surface()` 贴回窗口。Windows 先走「独立 wgpu 设备 + 共享纹理（DXGI shared handle）→ `paint_surface`」或降级到 CPU 路径，必须在文档写明；macOS 先补核心平台能力（`with_render_device` 返回 `MetalRenderDevice` 或走 CoreVideo 帧）。
+- **中期（P2）**：定义 `rgpui-render` 自己的最小 GPU 抽象（设备借出探测、离屏纹理、渲染通道、呈现），优先支持 wgpu 后端，其它后端按「原生 device handle + 薄封装」补齐；**不改核心既有渲染管线**，只要求平台提供设备借出与表面导入。
+- **长期战略项**：若要让自定义 Shader 在 D3D11/Metal/wgpu 三端一致，可选两条路：
+  1. 着色器以 WGSL 为唯一源码，构建期用 `naga` 交叉编译为 HLSL（SM5）与 MSL，再由各后端管线加载；
+  2. 推动核心桌面后端统一到 wgpu（大工程，收益是公开 wgpu 设备/管线、减少三套着色器维护，需专门立项评估）。
+- **降级原则**：任何 GPU 能力在 TUI / DOM / 无设备环境自动退回 CPU 光栅（`tiny-skia`/`vello_cpu`）或静态呈现，不 panic；遵循 `guards` 与跨后端记录要求。
+
+### 3.2 游戏循环与生命周期
+
+不侵入核心事件循环：`rgpui-play` 的 `GameView` 用 `with_animation` + `Animation::repeat_synced()`（必要时 `with_max_fps`）驱动节拍，内部维护固定步长累加器（默认 1/60s，上限补帧 5 次，`dt` 上限 250ms 防螺旋死亡），渲染相位做插值；失焦/不可见暂停累加器、`reduce_motion` 时降低非必要动效。状态用明确枚举而非布尔堆叠（`Running/Paused/Menu/Transition`）。
+
+### 3.3 资源与工具链
+
+`rgpui` CLI 增加 `assets` 子命令：`pack`（图集/字体子集/音频转码/资源 pak + 清单校验）、`preview`（本地预览 Lottie/图集/地图）、`new --template game2d`。运行时 `AssetServer` 走 `BackgroundExecutor` 异步加载（前台线程不阻塞），支持内存/文件/zip 三种 `ResourceReader`，开发模式可文件监听热重载。资源格式坚持开放：PNG/WebP、SVG、Lottie JSON、Tiled TMX/JSON、JSON 配置。
+
+### 3.4 渲染分层
+
+1. **静态/轻量 UI**：继续用核心元素与 `Svg`（CPU 一次光栅化 + Sprite）；不要用游戏渲染器画普通按钮。
+2. **矢量特效**：`rgpui-render::svg`（当前）+ 径向/锥形/多段渐变 + 关键帧时间轴；大发光半径切 RTT Bloom。
+3. **2D 场景/精灵**：自研 `SpriteBatch`（图集、实例化四边形、per-instance 变换/色 tint/UV 矩形、z 序、相机矩阵、裁剪矩形），渲染到自有 wgpu 纹理后经 `surface()` 呈现；UI 叠加仍用 rgpui 元素。
+4. **重度特效**：GPU 粒子、后处理链、可选自定义 Shader 槽。
+5. **不做的**：完整 3D、通用游戏编辑器、多语言脚本运行时——分别留给 `rgpui-3d` 与第三方。
+
+### 3.5 依赖与离线 CI 策略
+
+- 已有缓存：`wgpu 31`、`naga 31`、`lyon 1.0.19`、`tiny-skia 0.12`、`resvg/usvg 0.50`、`image 0.25.10`、`gif 0.14`、`image-webp 0.2`、`png 0.18`、`criterion 0.8`、`kurbo 0.13`、`vello_cpu 0.0.8`、`cosmic-text 0.19`、`cpal 0.18`、`symphonia 0.6`、`slotmap`、`serde`、`ron`、`postcard`、`bincode`、`quick-xml` 等。
+- **未缓存**：`rapier2d`、`gilrs`、`kira`、`rodio`、`velato`、`tiled`、`spine2d`、`hecs` 等。引入前必须先在目标 CI 环境验证拉取（vendor 或预置 registry 缓存），并放入非默认 feature。
+- 首批新能力尽量零新依赖自研（动作映射、AABB 碰撞、TMX 子集、粒子/批渲染、时间轴），把外部库留给「自研性价比低」的模块（物理、音频解码、Lottie 解析）。
+
+## 4. 大胆 TODO（按阶段）
+
+### P0 — 当下（本次分支已完成 + 1–2 周内）
+
+- [x] `rgpui-render::svg` 解析一次 + 路径几何跨帧缓存（`PathBuildCache`，布局变化才重建，动画帧只换画刷/透明度）。
+- [x] `GlowQuality`（Low 4 / Medium 8 / High 12）+ `SvgGlow::with_layers(1..=16)`，透明度按层数归一化，脉冲动画不重建路径。
+- [ ] `criterion` 基准（依赖已缓存）：解析、`PathBuilder` 构建、缓存命中、`Path::bin`、每帧绘制；产出基线数字并写入研究文档。
+- [ ] 静态 `SvgPath` 的跨元素解析/几何缓存（按 path 哈希 LRU），避免父组件重渲染时重复解析/构建。
+- [ ] `SvgPaint` 扩展径向/锥形渐变与 >4 停止点的分段渐变（复用核心着色器）。
+- [ ] APNG 接入 `img()` 多帧解码（`ApngDecoder` 已在依赖树），补测试与示例。
+- [ ] 核心平台补齐：macOS `with_render_device`（`MetalRenderDevice`）或明确降级文档；Windows `WindowsRenderDevice` 共享纹理导出路径验证。
+- [ ] `rgpui-render::gpu::GpuContext` 探测与封装（借设备 + 离屏纹理 + 呈现），先用 `surface()` 跑通一个纯色/棋盘格帧演示；Linux/Android 真机截图验证。
+
+### P1 — 视觉特效与 2D 渲染核心（3–6 周）
+
+- [ ] **RTT 后处理管线**：`EffectChain`（离屏纹理池、可分离高斯/Kawase 模糊、Bloom、色调、色差、噪点/溶解）；`SvgPath` 大半径发光自动切换 RTT；TUI/DOM 降级。
+- [ ] **`SpriteBatch`**：图集纹理、实例化四边形、平移/旋转/缩放、tint、UV 矩形、z 排序、相机正交变换、裁剪；配套 `Atlas`/`SpriteSheet` 类型与 `rgpui` CLI 图集打包。
+- [ ] **GPU 粒子系统**：CPU 模拟（发射器/力场/生命周期渐变/碰撞边界）+ GPU 实例化渲染；后续迁移计算着色器；与核心轻量 `particle_emitter` 的边界写清楚。
+- [ ] **`anim` 时间轴模块**：关键帧轨道（位置/缩放/旋转/颜色/路径参数）、缓动曲线（复用核心 easing/Spring）、时间轴事件、Tween/序列/并行动画；驱动任意 `SvgPath`/`AnimatedSvg` 属性与普通 `IntoElement`。
+- [ ] **Shader 效果槽研究稿**：WGSL 标准 + `naga` 交叉编译 HLSL/MSL 的可行性验证（至少一个模糊/噪点 shader 在三端出图或给出明确阻塞）。
+- [ ] **文本渲染增强**：MSDF/SDF 字形图集用于游戏内大字号缩放文本（先用 `cosmic-text` 排版与 `image` 字形生成验证）；与核心文本系统边界清晰。
+- [ ] 示例：`examples/effects_showcase`（辉光卡片、扫光按钮、溶解转场、粒子烟花），实机截图回归。
+
+### P2 — 小游戏运行时 `rgpui-play`（6–12 周）
+
+- [ ] `GameLoop`：固定步长 + 插值、失焦/暂停/后台降频、确定性 RNG、帧预算提示；`Time` 资源。
+- [ ] 轻量场景层：`Scene`/`Node`/`Transform2D`/`Camera2D`（follow、deadzone、shake、bounds、parallax）；场景栈与转场；无 ECS 起步（`slotmap` + 组件数组），预留 `hecs` 桥。
+- [ ] 输入：`ActionMap`（键鼠/触屏/手柄统一动作）、`gilrs` 可选 feature、虚拟摇杆/触屏按钮组件、重绑定、输入回放与录制。
+- [ ] 碰撞：AABB/圆/OBB-SAT、射线、分层掩码、空间网格宽相；`rapier2d` 可选 feature（vendor 后启用）。
+- [ ] 瓦片地图：TMX/TSJ 加载（`tiled` 或 `quick-xml` 子集）、瓦片图集、动画瓦片、对象层/碰撞层、分块裁剪与大图渲染。
+- [ ] 精灵与动画：帧动画状态机（整合/升级 `rgpui-character`）、动画事件、Sprite 图集动画、九宫格。
+- [ ] **音频 `rgpui-audio`**：`AudioBackend` trait + `kira` 实现（或 rodio）；BGM 流式、SFX 池、总线/静音、2D 声像；解码 `symphonia`（MPL-2.0）注意许可证清单；无音频设备降级静默。
+- [ ] 存档：`serde` + `ron`/`postcard`、版本迁移、校验与原子写入；`rgpui` CLI `assets pack` 与 `ResourceReader`。
+- [ ] 示例：`examples/breakout`（弹球）或 `examples/pet_playground`（桌宠互动），实机运行 + 截图 + 性能记录；`rgpui new --template game2d` 脚手架。
+
+### P3 — 长期与平台级能力（3–6 个月）
+
+- [ ] **Lottie 管线**：Phase 1 自研子集（形状层/纯色描边/渐变/修剪路径/关键帧/easing，输出核心 `paint_path`）；Phase 2 评估引入 `velato` 解析器 + 自有 `RenderSink`（不引入 Vello 依赖）；Phase 3 覆盖文本/图片/遮罩/效果。
+- [ ] **骨骼动画适配器**：Spine（许可审查后，非默认 feature）/ Rive（仅接口评估）；保持与 `rgpui-render::anim` 共用时间轴。
+- [ ] **GPU 计算能力**：compute 粒子、GPU 碰撞宽相、纹理图集烘焙；移动端带宽与省电策略。
+- [ ] **统一 Shader 能力**（视战略决策）：WGSL→HLSL/MSL 交叉编译落地，或推动桌面后端统一 wgpu。
+- [ ] **资产与工具链**：KTX2/Basis 压缩纹理、图集/Lottie/地图预览器、热重载、性能 HUD（FPS/帧时间/draw call/GPU 时间）、确定性回放调试器。
+- [ ] **平台覆盖**：Web（WASM/WebGPU 降级链）、Android/iOS 触控与安全区、手柄与震动。
+- [ ] **生态与文档**：`rgpui-render` / `rgpui-play` 独立版本节奏、API 参考、迁移指南、第三方增强库清单（延续 [`extension-crates-guide.md`](extension-crates-guide.md)）。
+
+## 5. 验收指标（KPI）
+
+- **帧预算**：1080p、1000 个动画精灵（同图集）或 10,000 粒子，CPU 场景准备 < 4ms、稳定 60fps（Linux/Android wgpu 后端为基线；Windows 另行记录）。
+- **SVG 特效**：单个 `AnimatedSvg`（8 层发光）动画帧零解析、零 `PathBuilder` 重建；`GlowQuality::Low` 相比 `High` GPU 绘制层数减半/三分之二。
+- **二进制与依赖**：`rgpui` 核心不新增任何依赖；`rgpui-render` 默认 feature 不引入解码器/游戏运行时；新增依赖必须记录体积与许可证。
+- **可访问性与降级**：所有动画遵循 `reduce_motion`；TUI/DOM/无 GPU 设备可降级或静态呈现，不 panic；跨后端支持矩阵写入 README。
+- **工程门禁**：`cargo fmt --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`guards` 测试、关键路径单测与示例截图回归。
+
+## 6. 待拍板的问题
+
+1. 是否接受为 `rapier2d` / `gilrs` / `kira` / `tiled` / `velato` 建立仓库内 `vendor/`（或 CI 依赖缓存）？这决定小游戏能力是「可选 feature 真接入」还是「先自研薄实现」。
+2. 小游戏运行时做成独立 `rgpui-play` crate，还是先作为 `rgpui-render::play` 模块孵化再拆出？（建议独立 crate，避免依赖与版本耦合。）
+3. Shader 长期路线：接受「WGSL + naga 交叉编译」，还是评估把 Windows/macOS 桌面渲染统一到 wgpu？（后者是平台级重构，需要单独立项。）
+4. Lottie 先做自研子集，还是直接 vendor `velato`（覆盖更全，但需适配其 `RenderSink` 与缺失特性）？
+
+## 7. 相关文件
+
+- [`docs/rendering-effects-research.md`](rendering-effects-research.md)：SVG 链路对比、特效/动图技术评估与性能模型。
+- [`docs/extension-crates-guide.md`](extension-crates-guide.md)：增强库编写边界与最小骨架。
+- [`crates/rgpui-render/README.md`](../crates/rgpui-render/README.md)：当前能力、示例与 API 一览。
+- [`crates/rgpui/src/window.rs`](../crates/rgpui/src/window.rs)：`paint_*`、`with_render_device`、`paint_surface`。
+- [`crates/rgpui/src/elements/surface/mod.rs`](../crates/rgpui/src/elements/surface/mod.rs)：外部表面与 `SurfaceProducer`/`PlaybackClock`。
+- [`crates/rgpui-wgpu/src/surface_producer.rs`](../crates/rgpui-wgpu/src/surface_producer.rs)：借设备生成 wgpu 纹理帧的参考实现。
+- [`crates/rgpui-character/src/`](../crates/rgpui-character/src/)：角色/精灵动画雏形。

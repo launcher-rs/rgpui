@@ -155,6 +155,7 @@ cargo run -p showcase --bin <名称>   # 运行核心示例（见 examples/READM
 - [Android 接入指南](docs/mobile/android-guide.md)：宿主工程、NDK 工具链、Gradle、签名、真机能力与边界
 - [文档内联编辑 EditorInput](docs/rgpui-book/18-editor-input.md)：与 `Input` 的区别、`EditorMetrics` 度量字段、点击进入编辑与对齐要点（另见[编辑器输入指南](docs/editor-input-guide.md)）
 - [渲染特效研究](docs/rendering-effects-research.md)：SVG 渐变/发光/流光实现、Glow/Blur/Shader/粒子/Lottie 路线与性能评估
+- [rgpui-render 路线图与生态调查](docs/rgpui-render-roadmap.md)：2D 实时视觉/小游戏运行时 TODO、可集成 Rust 生态盘点与跨后端 GPU 策略
 - [增强扩展库指南](docs/extension-crates-guide.md)：如何在不改核心的前提下编写第三方 `rgpui-*` 增强库
 - [保留模式](docs/retained-mode.md)：行为变化、实测收益与应用层契约
 - [框架级热更新](docs/hot-reload.md)：用法、实测数据、硬边界与已知问题

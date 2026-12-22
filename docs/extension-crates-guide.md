@@ -98,7 +98,7 @@ impl RenderOnce for GlowChip {
 - **命名与版本**：crate 名 `rgpui-<domain>`（`rgpui-render`、`rgpui-3d` 等）；依赖 `rgpui = { path = "../rgpui", version = "1.9" }`，与大版本线同步；仓库内增强库加入根 workspace `members`。
 - **feature 门控**：重依赖（解码器、shader、网络）放到非默认 feature；DOM 回退用独立 feature 转发 `rgpui/dom-backend`。
 - **不反向依赖**：核心 Cargo.toml/源码不出现增强库名称；增强库不访问 `pub(crate)`。
-- **性能**：解析/布局结果缓存，避免在每帧 `render` 中重复解析字符串（`AnimatedSvg` 目前的重复解析已列为 P1 优化）；减少每帧临时分配；大半径 blur/glow 优先后处理而非无限堆叠层数。
+- **性能**：解析/布局结果缓存，避免在每帧 `render` 中重复解析字符串；减少每帧临时分配；大半径 blur/glow 优先后处理而非无限堆叠层数。参考 `rgpui-render` 的 `SvgGeometry` + `PathBuildCache`（解析一次、按布局缓存路径、动画帧只换画刷）与 `GlowQuality` 档位设计。
 - **跨后端**：Windows（HLSL/D3D11）、Linux（WGSL/wgpu）、macOS（Metal）、TUI、DOM 回退行为可能不同；新着色器必须三端实现或明确降级并写进文档（例如 Metal 目前只取前两个渐变停止点）。
 - **动效可访问性**：遵循 `App::reduce_motion()`；避免闪烁/高频动画；装饰性元素提供 `a11y_label`。
 - **测试**：解析、几何、状态机等纯逻辑写单测；回归测试走真实事件/渲染序列，不用墙钟 `sleep` 断言时长；跨 crate 行为用 workspace `cargo check` 验证。
@@ -107,6 +107,7 @@ impl RenderOnce for GlowChip {
 ## 5. 可以做的增强库方向
 
 - `rgpui-render`：矢量特效（已落地）、GPU 模糊/泛光、自定义 Shader、粒子、Lottie 子集；
+- `rgpui-play` / `rgpui-audio`（规划）：轻量 2D 小游戏运行时、音频；完整生态调查与长期 TODO 见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)；
 - 专业数据可视化：金融 K 线/热力图、地图叠加（核心 `charts` 之外的专用渲染）；
 - 媒体与内容：数学公式/Markdown 增强、PDF/视频预览画布；
 - 交互与游戏：虚拟摇杆、精灵动画编辑器、物理可视化；

@@ -6,8 +6,12 @@
 //!
 //! - [`SvgPath`]：静态矢量路径元素，支持纯色/线性渐变填充与描边、轮廓发光；
 //! - [`AnimatedSvg`]：在 `SvgPath` 之上的动画构建器，提供流光、发光呼吸与高光扫过；
-//! - [`SvgGlow`]：发光配置（颜色、半径、强度）；
+//! - [`SvgGlow`] / [`GlowQuality`]：发光配置（颜色、半径、强度与叠加层数/质量档位）；
 //! - [`LinearGradientSpec`] / [`SvgPaint`]：画刷模型。
+//!
+//! 性能特性：`AnimatedSvg` 在渲染时解析一次 path，并按布局尺寸缓存预构建的填充、
+//! 描边与发光层路径；动画帧只更新渐变与透明度，不重复解析或展开描边轮廓。
+//! 发光层数可用 [`SvgGlow::with_quality`] 或 [`SvgGlow::with_layers`] 按场景调节。
 //!
 //! 示例：
 //!
@@ -34,4 +38,4 @@ mod renderer;
 
 pub use animated::AnimatedSvg;
 pub use paint::{LinearGradientSpec, SvgPaint};
-pub use renderer::{SvgGlow, SvgPath};
+pub use renderer::{GlowQuality, SvgGlow, SvgPath};

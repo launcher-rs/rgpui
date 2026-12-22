@@ -3,6 +3,10 @@
 //! 只依赖 `rgpui` 公开的绘制图元（`canvas`、`PathBuilder`、`Window::paint_path`、
 //! `Background` 渐变与主题色），不向核心添加任何组件或 API。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use rgpui::prelude::ActiveTheme as _;
 use rgpui::{
     App, Bounds, FillOptions, Hsla, IntoElement, LineCap, LineJoin, ParentElement, Path,
@@ -11,6 +15,32 @@ use rgpui::{
 };
 
 use super::paint::SvgPaint;
+
+/// 发光质量档位：用叠加层数换取平滑度与性能。
+///
+/// 层数越多，光晕由外向内衰减越平滑，但每帧需要展开并绘制更多描边路径；
+/// 小尺寸或同屏大量动画元素建议降低档位。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlowQuality {
+    /// 4 层描边：最快，适合小图标与数量较多的发光元素。
+    Low,
+    /// 8 层描边：默认档位，兼顾效果与开销。
+    #[default]
+    Medium,
+    /// 12 层描边：最平滑，适合大尺寸主视觉。
+    High,
+}
+
+impl GlowQuality {
+    /// 该档位使用的叠加层数。
+    pub const fn layers(self) -> u8 {
+        match self {
+            Self::Low => 4,
+            Self::Medium => 8,
+            Self::High => 12,
+        }
+    }
+}
 
 /// 轮廓发光的渲染状态。
 ///
@@ -24,15 +54,18 @@ pub struct SvgGlow {
     pub radius: Pixels,
     /// 发光强度倍率，0.0 为不发光，1.0 为默认亮度（会被钳制到 0.0..=1.0）。
     pub intensity: f32,
+    /// 描边叠加层数（1..=16）；层数越多越平滑，也越消耗几何构建与填充率。
+    layers: u8,
 }
 
 impl SvgGlow {
-    /// 创建默认强度的发光。
+    /// 创建默认强度的发光（默认 8 层）。
     pub fn new(color: impl Into<Hsla>, radius: Pixels) -> Self {
         Self {
             color: color.into(),
             radius,
             intensity: 1.0,
+            layers: GLOW_LAYER_COUNT as u8,
         }
     }
 
@@ -41,24 +74,49 @@ impl SvgGlow {
         self.intensity = intensity.clamp(0.0, 1.0);
         self
     }
+
+    /// 设置发光叠加层数（钳制到 1..=16）。
+    ///
+    /// 每层透明度会按总层数自动归一化，降低层数时整体亮度基本不变、边缘更硬；
+    /// 升高层数时衰减更平滑。需要固定档位时可用 [`Self::with_quality`]。
+    pub fn with_layers(mut self, layers: u8) -> Self {
+        self.layers = layers.clamp(MIN_GLOW_LAYERS, MAX_GLOW_LAYERS);
+        self
+    }
+
+    /// 按质量档位设置叠加层数。
+    pub fn with_quality(mut self, quality: GlowQuality) -> Self {
+        self.layers = quality.layers();
+        self
+    }
+
+    /// 当前叠加层数。
+    pub fn layers(&self) -> u8 {
+        self.layers
+    }
 }
 
 /// 发光分层数量：层数越多衰减越平滑，但每帧描边展开也越贵。
 const GLOW_LAYER_COUNT: usize = 8;
-/// 每层叠加的透明度系数（逐层累积后边缘处接近 0.6）。
+/// 单层叠加的基线透明度（默认 8 层时逐层累积，边缘处接近 0.57）。
 const GLOW_LAYER_ALPHA: f32 = 0.10;
+/// 允许的最小/最大发光层数。
+const MIN_GLOW_LAYERS: u8 = 1;
+const MAX_GLOW_LAYERS: u8 = 16;
 
-/// 生成发光描边层：从最宽（扩散半径）到最窄，返回 `(描边宽度, 该层透明度)`。
+/// 生成发光描边层：从最宽（扩散半径）到最窄，返回 `(描边宽度, 该层基础透明度)`。
 ///
-/// 与绘制顺序一致：先画最宽的一层（最淡），后画窄层叠加出由外向内的亮度渐变。
-fn glow_layer_specs(radius: Pixels, intensity: f32) -> impl Iterator<Item = (Pixels, f32)> {
+/// 不乘发光强度：强度在绘制时逐帧相乘，这样脉冲动画不需要重建路径几何。
+/// 每层透明度按层数归一化（`GLOW_LAYER_ALPHA * 8 / layers`），保持总亮度稳定。
+fn glow_layer_specs(radius: Pixels, layers: u8) -> impl Iterator<Item = (Pixels, f32)> {
     let radius = radius.as_f32().max(0.0);
-    let intensity = intensity.clamp(0.0, 1.0);
-    (0..GLOW_LAYER_COUNT).rev().filter_map(move |index| {
-        let scale = (index + 1) as f32 / GLOW_LAYER_COUNT as f32;
+    let layers = layers.clamp(MIN_GLOW_LAYERS, MAX_GLOW_LAYERS) as usize;
+    let alpha = GLOW_LAYER_ALPHA * GLOW_LAYER_COUNT as f32 / layers as f32;
+    (0..layers).rev().filter_map(move |index| {
+        let scale = (index + 1) as f32 / layers as f32;
         // 描边的一半在轮廓外侧，向外扩散 `radius` 需要两倍线宽。
         let width = radius * 2.0 * scale;
-        (width > 0.5 && intensity > 0.0).then_some((px(width), GLOW_LAYER_ALPHA * intensity))
+        (width > 0.5).then_some((px(width), alpha))
     })
 }
 
@@ -302,6 +360,35 @@ fn build_svg_path(
     builder.build().ok()
 }
 
+/// 预解析的 SVG 路径几何，可在多帧之间共享。
+#[derive(Clone)]
+pub(crate) struct SvgGeometry {
+    /// 解析后的路径命令。
+    commands: Arc<[SvgCommand]>,
+    /// 视口范围。
+    view_box: Bounds<f32>,
+}
+
+impl SvgGeometry {
+    /// 解析 path 数据得到共享几何（每个动画元素只解析一次）。
+    pub(crate) fn parse(path_data: &str, view_box: Bounds<f32>) -> Self {
+        Self {
+            commands: parse_svg_path(path_data).into(),
+            view_box,
+        }
+    }
+
+    /// 解析后的命令序列。
+    fn commands(&self) -> &[SvgCommand] {
+        &self.commands
+    }
+
+    /// 视口范围。
+    fn view_box(&self) -> Bounds<f32> {
+        self.view_box
+    }
+}
+
 /// 填充设置：默认用主题前景色，可替换为任意画刷，或显式关闭。
 #[derive(Clone, Debug)]
 enum SvgFill {
@@ -313,13 +400,115 @@ enum SvgFill {
     None,
 }
 
+/// 一层发光描边的预构建路径：宽度固定，透明度 = `alpha * intensity`。
+struct GlowLayerPath {
+    /// 未乘强度的层透明度。
+    alpha: f32,
+    /// 预构建的描边轮廓。
+    path: Path,
+}
+
+/// 按当前布局与配置预构建好的全部路径（填充 / 描边 / 各发光层）。
+///
+/// 路径几何只依赖命令、视口、布局尺寸与线宽；动画只改变颜色、渐变角度与发光强度，
+/// 因此同一布局下可以跨帧复用，每帧只克隆 `Path`（内部为 `Arc` 曲线共享）。
+#[derive(Default)]
+struct PreparedPaths {
+    /// 填充路径（开放子路径自动闭合）。
+    fill: Option<Path>,
+    /// 描边路径（保留显式闭合语义）。
+    stroke: Option<Path>,
+    /// 发光层（由宽到窄）。
+    glow_layers: Vec<GlowLayerPath>,
+}
+
+impl PreparedPaths {
+    /// 按当前布局 bounds 构建全部路径。
+    fn build(data: &SvgPaintData, bounds: &Bounds<Pixels>) -> Self {
+        let commands = data.geometry.commands();
+        let view_box = data.geometry.view_box();
+
+        let glow_layers = match data.glow {
+            Some(glow) if glow.radius.as_f32() > 0.0 && glow.layers > 0 => {
+                glow_layer_specs(glow.radius, glow.layers)
+                    .filter_map(|(width, alpha)| {
+                        let style = PathStyle::Stroke(StrokeOptions {
+                            line_width: width.as_f32(),
+                            line_cap: LineCap::Round,
+                            line_join: LineJoin::Round,
+                            miter_limit: 4.0,
+                        });
+                        build_svg_path(commands, &view_box, bounds, style, false)
+                            .map(|path| GlowLayerPath { alpha, path })
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
+        let stroke = data.stroke.as_ref().and_then(|_| {
+            let style = PathStyle::Stroke(StrokeOptions {
+                line_width: data.stroke_width,
+                ..Default::default()
+            });
+            build_svg_path(commands, &view_box, bounds, style, false)
+        });
+
+        let fill = data.fill.as_ref().and_then(|_| {
+            let style = PathStyle::Fill(FillOptions::default());
+            build_svg_path(commands, &view_box, bounds, style, true)
+        });
+
+        Self {
+            fill,
+            stroke,
+            glow_layers,
+        }
+    }
+}
+
+/// 路径构建缓存：按布局 `bounds` 复用预构建路径。
+///
+/// 由 `AnimatedSvg` 在渲染时创建并经 `Rc<RefCell<_>>` 跨动画帧共享：
+/// 首次绘制构建 1 份填充 + 1 份描边 + N 层发光轮廓，之后每帧只复用。
+#[derive(Default)]
+pub(crate) struct PathBuildCache {
+    /// 上次构建对应的布局 bounds 位模式。
+    key: Option<[u32; 4]>,
+    /// 已构建的路径集合。
+    paths: Arc<PreparedPaths>,
+    /// 累计重建次数（供测试验证缓存命中，不参与渲染逻辑）。
+    builds: usize,
+}
+
+impl PathBuildCache {
+    /// 获取与 `bounds` 匹配的预构建路径；布局变化时重建。
+    fn paths(&mut self, data: &SvgPaintData, bounds: &Bounds<Pixels>) -> Arc<PreparedPaths> {
+        let key = bounds_key(bounds);
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.paths = Arc::new(PreparedPaths::build(data, bounds));
+            self.builds += 1;
+        }
+        self.paths.clone()
+    }
+}
+
+/// 布局 bounds 的稳定键（f32 位模式，兼容 NaN 比较）。
+fn bounds_key(bounds: &Bounds<Pixels>) -> [u32; 4] {
+    [
+        bounds.origin.x.as_f32().to_bits(),
+        bounds.origin.y.as_f32().to_bits(),
+        bounds.size.width.as_f32().to_bits(),
+        bounds.size.height.as_f32().to_bits(),
+    ]
+}
+
 /// 单帧绘制所需的数据。
 #[derive(Clone)]
 struct SvgPaintData {
-    /// 路径命令。
-    commands: Vec<SvgCommand>,
-    /// 视口范围。
-    view_box: Bounds<f32>,
+    /// 预解析的路径几何。
+    geometry: SvgGeometry,
     /// 填充画刷（`None` 表示只描边）。
     fill: Option<SvgPaint>,
     /// 描边画刷。
@@ -328,6 +517,18 @@ struct SvgPaintData {
     stroke_width: f32,
     /// 轮廓发光。
     glow: Option<SvgGlow>,
+    /// 跨帧共享的路径构建缓存；`None` 时每帧现建（静态元素只需建一次）。
+    cache: Option<Rc<RefCell<PathBuildCache>>>,
+}
+
+impl SvgPaintData {
+    /// 获取与当前 bounds 对应的路径集合（命中缓存时零几何构建）。
+    fn paths(&self, bounds: &Bounds<Pixels>) -> Arc<PreparedPaths> {
+        match &self.cache {
+            Some(cache) => cache.borrow_mut().paths(self, bounds),
+            None => Arc::new(PreparedPaths::build(self, bounds)),
+        }
+    }
 }
 
 /// 矢量 SVG 路径元素：将 path 数据按视口等比缩放，用 `rgpui` 的 GPU 路径图元绘制。
@@ -370,6 +571,10 @@ pub struct SvgPath {
     stroke_width: f32,
     /// 轮廓发光。
     glow: Option<SvgGlow>,
+    /// 预解析几何（仅动画构建器注入，避免每帧重复解析）。
+    geometry: Option<SvgGeometry>,
+    /// 跨帧共享的路径缓存（仅动画构建器注入）。
+    cache: Option<Rc<RefCell<PathBuildCache>>>,
     /// 用户样式。
     style: StyleRefinement,
 }
@@ -384,8 +589,21 @@ impl SvgPath {
             stroke: None,
             stroke_width: 1.0,
             glow: None,
+            geometry: None,
+            cache: None,
             style: StyleRefinement::default(),
         }
+    }
+
+    /// 注入已解析几何与共享路径缓存（crate 内部供 `AnimatedSvg` 跨帧复用）。
+    pub(crate) fn with_shared_geometry(
+        mut self,
+        geometry: SvgGeometry,
+        cache: Rc<RefCell<PathBuildCache>>,
+    ) -> Self {
+        self.geometry = Some(geometry);
+        self.cache = Some(cache);
+        self
     }
 
     /// 设置视口范围（x, y, 宽, 高）。
@@ -458,7 +676,10 @@ impl RenderOnce for SvgPath {
             SvgFill::Paint(paint) => Some(paint),
             SvgFill::None => None,
         };
-        let commands = parse_svg_path(&self.path_data);
+        let geometry = match self.geometry {
+            Some(geometry) => geometry,
+            None => SvgGeometry::parse(&self.path_data, self.view_box),
+        };
 
         // 纯 DOM 模式下 canvas 隐藏，直接复用原始 path 数据生成等价 SVG。
         #[cfg(feature = "dom-backend")]
@@ -472,58 +693,48 @@ impl RenderOnce for SvgPath {
         );
 
         let paint_data = SvgPaintData {
-            commands,
-            view_box: self.view_box,
+            geometry,
             fill: fill_paint,
             stroke: self.stroke,
             stroke_width: self.stroke_width,
             glow: self.glow,
+            cache: self.cache,
         };
 
         let svg = canvas(
             move |_, _, _| paint_data,
             move |bounds, data, window, _cx| {
-                if data.commands.is_empty() {
+                if data.geometry.commands().is_empty() {
                     return;
                 }
 
+                // 只在首次或布局变化时构建路径几何；动画帧直接复用缓存。
+                let paths = data.paths(&bounds);
+
                 // 3. 发光：先画最宽的淡层，再逐层收窄叠加，填充/描边盖在上面。
                 if let Some(glow) = data.glow {
-                    for (width, alpha) in glow_layer_specs(glow.radius, glow.intensity) {
-                        let style = PathStyle::Stroke(StrokeOptions {
-                            line_width: width.as_f32(),
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            miter_limit: 4.0,
-                        });
-                        if let Some(path) =
-                            build_svg_path(&data.commands, &data.view_box, &bounds, style, false)
-                        {
-                            window.paint_path(path, glow.color.opacity(alpha));
+                    let intensity = glow.intensity.clamp(0.0, 1.0);
+                    if intensity > 0.0 {
+                        for layer in &paths.glow_layers {
+                            window.paint_path(
+                                layer.path.clone(),
+                                glow.color.opacity(layer.alpha * intensity),
+                            );
                         }
                     }
                 }
 
                 // 2. 描边：保持开放子路径语义，仅显式 Z 闭合。
                 if let Some(stroke) = &data.stroke {
-                    let style = PathStyle::Stroke(StrokeOptions {
-                        line_width: data.stroke_width,
-                        ..Default::default()
-                    });
-                    if let Some(path) =
-                        build_svg_path(&data.commands, &data.view_box, &bounds, style, false)
-                    {
-                        window.paint_path(path, stroke.to_background());
+                    if let Some(path) = &paths.stroke {
+                        window.paint_path(path.clone(), stroke.to_background());
                     }
                 }
 
                 // 1. 填充：多子路径合并为一条路径，整体按渐变取色。
                 if let Some(fill) = &data.fill {
-                    let style = PathStyle::Fill(FillOptions::default());
-                    if let Some(path) =
-                        build_svg_path(&data.commands, &data.view_box, &bounds, style, true)
-                    {
-                        window.paint_path(path, fill.to_background());
+                    if let Some(path) = &paths.fill {
+                        window.paint_path(path.clone(), fill.to_background());
                     }
                 }
             },
@@ -704,11 +915,16 @@ fn svg_img_node(bounds: Bounds<Pixels>, svg: String) -> Option<rgpui::DomNode> {
 #[cfg(test)]
 mod tests {
     // 避免 `use super::*` 把父模块的 `rgpui` 导入带进 `test` 模块遮蔽内置 `#[test]`。
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
     use super::{
-        GLOW_LAYER_ALPHA, GLOW_LAYER_COUNT, SvgCommand, build_svg_path, glow_layer_specs,
-        parse_svg_path,
+        GLOW_LAYER_ALPHA, GLOW_LAYER_COUNT, GlowQuality, MAX_GLOW_LAYERS, MIN_GLOW_LAYERS,
+        PathBuildCache, SvgCommand, SvgGeometry, SvgGlow, SvgPaint, SvgPaintData, build_svg_path,
+        glow_layer_specs, parse_svg_path,
     };
-    use rgpui::{Bounds, FillOptions, PathStyle, StrokeOptions, point, px, size};
+    use rgpui::{Bounds, FillOptions, PathStyle, StrokeOptions, point, px, rgb, size};
 
     /// 基本命令解析：M/L/H/V/C/Q/Z 都能产出命令。
     #[test]
@@ -742,10 +958,10 @@ mod tests {
         assert!(matches!(commands[6], SvgCommand::Close));
     }
 
-    /// 发光层从宽到窄排列，每层透明度随强度缩放，半径/强度为 0 时不产生绘制。
+    /// 发光层从宽到窄排列，透明度按层数归一化，半径/层数无效时不产生绘制。
     #[test]
-    fn glow_layers_widen_outward_and_scale_with_intensity() {
-        let layers: Vec<_> = glow_layer_specs(px(12.0), 1.0).collect();
+    fn glow_layers_widen_outward_and_normalize_alpha() {
+        let layers: Vec<_> = glow_layer_specs(px(12.0), 8).collect();
         assert_eq!(layers.len(), GLOW_LAYER_COUNT);
         // 第一层最宽（2 * radius），最后一层最窄。
         assert!(close(layers[0].0.as_f32(), 24.0));
@@ -758,10 +974,62 @@ mod tests {
                 .iter()
                 .all(|(_, alpha)| close(*alpha, GLOW_LAYER_ALPHA))
         );
-        assert_eq!(glow_layer_specs(px(0.0), 1.0).count(), 0);
-        assert_eq!(glow_layer_specs(px(12.0), 0.0).count(), 0);
-        let half: Vec<_> = glow_layer_specs(px(12.0), 0.5).collect();
-        assert!(close(half[0].1, GLOW_LAYER_ALPHA * 0.5));
+        assert_eq!(glow_layer_specs(px(0.0), 8).count(), 0);
+
+        // 低档位层数减半、单层透明度翻倍，整体累积亮度保持稳定。
+        let low: Vec<_> = glow_layer_specs(px(12.0), GlowQuality::Low.layers()).collect();
+        assert_eq!(low.len(), 4);
+        assert!(close(low[0].1, GLOW_LAYER_ALPHA * 2.0));
+        let high: Vec<_> = glow_layer_specs(px(12.0), GlowQuality::High.layers()).collect();
+        assert_eq!(high.len(), 12);
+        assert!(close(high[0].1, GLOW_LAYER_ALPHA * 8.0 / 12.0));
+
+        assert_eq!(
+            SvgGlow::new(rgb(0xffffff), px(8.0)).with_layers(0).layers(),
+            MIN_GLOW_LAYERS
+        );
+        assert_eq!(
+            SvgGlow::new(rgb(0xffffff), px(8.0))
+                .with_layers(99)
+                .layers(),
+            MAX_GLOW_LAYERS
+        );
+        assert_eq!(
+            SvgGlow::new(rgb(0xffffff), px(8.0))
+                .with_quality(GlowQuality::High)
+                .layers(),
+            12
+        );
+        assert_eq!(GlowQuality::default(), GlowQuality::Medium);
+    }
+
+    /// 同一布局重复取路径命中缓存，只构建一次；布局变化时重建。
+    #[test]
+    fn path_cache_reuses_built_paths_until_layout_changes() {
+        let view_box = Bounds::new(point(0.0_f32, 0.0_f32), size(100.0_f32, 100.0_f32));
+        let geometry = SvgGeometry::parse("M0 0 L10 0 L10 10 Z", view_box);
+        let cache = Rc::new(RefCell::new(PathBuildCache::default()));
+        let data = SvgPaintData {
+            geometry,
+            fill: Some(SvgPaint::solid(rgb(0xffffff))),
+            stroke: Some(SvgPaint::solid(rgb(0x000000))),
+            stroke_width: 2.0,
+            glow: Some(SvgGlow::new(rgb(0x00ffff), px(8.0))),
+            cache: Some(cache.clone()),
+        };
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(120.0), px(100.0)));
+        let first = data.paths(&bounds);
+        let second = data.paths(&bounds);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.borrow().builds, 1);
+        assert!(first.fill.is_some());
+        assert!(first.stroke.is_some());
+        assert_eq!(first.glow_layers.len(), GLOW_LAYER_COUNT);
+
+        let resized = Bounds::new(point(px(0.0), px(0.0)), size(px(240.0), px(200.0)));
+        let third = data.paths(&resized);
+        assert!(!Arc::ptr_eq(&second, &third));
+        assert_eq!(cache.borrow().builds, 2);
     }
 
     /// 构建路径：填充会自动闭合开放子路径，描边不自动闭合；无 MoveTo 时不产生路径。

@@ -13,8 +13,8 @@
    - 中期：基于自有路径渲染器实现 **Lottie 子集**（形状层 / 渐变 / 描边 / 修剪路径），或待依赖可离线拉取后接入完整 Lottie / Rive。
 5. **性能结论（基于管线结构的成本分析，标注了待实测项）**：
    - 单色静态图标仍应优先用 `Svg`（CPU 只光栅化一次进 atlas，之后是 GPU 四边形）；渐变/多色/矢量特效用 `SvgPath` / `AnimatedSvg`。
-   - 发光当前用 8 层圆角描边叠加近似，是主要 GPU overdraw 与每帧 CPU 路径构建来源；发光半径大、数量多时需降级到 RTT + 模糊后处理。
-   - 当前 `AnimatedSvg` 每帧会重新解析 path 字符串并重建路径（8 层发光即 8 次 `PathBuilder`），已列入 P1 优化（解析结果缓存 + 发光层数可配置）。
+   - 发光当前用多层圆角描边叠加近似，是主要 GPU overdraw 与每帧 CPU 路径构建来源；发光半径大、数量多时需降级到 RTT + 模糊后处理，或用 `GlowQuality` 降档。
+   - 已完成 **P1 优化**：`AnimatedSvg` 渲染时解析一次，并按布局尺寸跨帧缓存预构建的填充/描边/发光层路径（布局变化才重建，动画帧零解析、零描边展开）；`SvgGlow` 新增 `layers`（1..=16）与 `GlowQuality::{Low, Medium, High}`（4/8/12 层），透明度按层数归一化。更长期的激进规划见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
 
 ## 2. 现状与问题拆解
 
@@ -47,7 +47,8 @@
 - `svg/paint.rs`：`LinearGradientSpec`（保留角度与停止点 ≤4，`brand()` 即 `315° #00A5F8 → #4914FF → #9010F5`）、`SvgPaint`（本 crate 自有的纯色/线性渐变画刷模型，便于动画重建与 DOM 序列化）。
 - `svg/renderer.rs`：
   - 自带 SVG path 子集解析（`M/L/H/V/C/Q/Z`）与单路径构建：多子路径合并为一条 `Path`（单次 `paint_path`）；填充自动闭合开放子路径，描边保留显式 `Z`；`H`/`V` 用 `NaN` 占位在构建时取当前坐标；各向同性缩放取 `min(scale_x, scale_y)` 并居中；
-  - `SvgGlow { color, radius, intensity }`：`glow_layer_specs` 生成 **8 层**由宽到窄的圆角描边（最宽 `2 × radius`，每层 alpha = `0.10 × intensity`），由外向内叠加近似高斯衰减；渲染顺序为发光层 → 描边 → 填充；
+  - `SvgGlow { color, radius, intensity, layers }`：`glow_layer_specs` 生成 4/8/12 层（`GlowQuality::Low/Medium/High`，或 `with_layers(1..=16)` 自定义）由宽到窄的圆角描边（最宽 `2 × radius`，每层基础 alpha = `0.10 × 8 / layers`，绘制时再乘强度），由外向内叠加近似高斯衰减；渲染顺序为发光层 → 描边 → 填充；
+  - 路径缓存：`SvgGeometry` 解析一次并跨帧共享；`PathBuildCache` 按布局 `bounds` 位模式缓存 `PreparedPaths`（填充、描边、各层发光轮廓），`with_animation` 每帧只换画刷与透明度；
   - `SvgPath`（`#[derive(IntoElement)]`）：`new(path_data)`、`view_box`、`fill(impl Into<SvgPaint>)`、`no_fill()`、`stroke(...)`、`stroke_width`、`glow`、`glow_style`、`glow_intensity`；DOM 回退输出等价 SVG（`<linearGradient>` + `feGaussianBlur`）。
 - `svg/animated.rs`：`AnimatedSvg` 流式动画构建器：
   - `gradient(spec)` / `fill(color)` / `no_fill()` / `stroke(color)` / `stroke_width(w)` / `glow(color, radius)` / `glow_style(...)`；
@@ -56,6 +57,7 @@
   - `.sheen(highlight)` + `.sheen_angle(deg)`：4 停止点线性渐变形成高光带，相位 0→1 从一端扫到另一端；
   - `.cycle(Duration)`：默认 4s，所有效果共用同一周期；`.id(SharedString)` 作为动画状态键，未指定时按配置哈希生成稳定 `ElementId`；
   - 动画接入：`Animation::new(cycle).repeat_synced()` + `with_animation` 与全局合成时钟锁相；`App::reduce_motion()` 开启时静态呈现，不请求动画帧；周期为 0 或未启用任何动态效果时直接静态输出，不注册动画。
+  - 性能：`SvgFrameConfig` 持有跨帧 `SvgGeometry`（解析一次）与 `PathBuildCache`（按布局缓存填充/描边/各发光层轮廓）；每帧只重算渐变角度、高光停止点与发光强度；`SvgGlow::with_quality`/`with_layers` 可调层数（4/8/12 或 1..=16）。
 - 示例：`cargo run -p rgpui-render --example svg_effects`，四张卡片分别演示品牌渐变 + 柔光、流光 + 发光呼吸、高光扫过、描边光晕呼吸（已实机运行截图确认效果）。
 
 **为什么单独成库**：特效的解析、画刷模型、发光分层、动画编排和 DOM 序列化都留在 `rgpui-render` 内；`rgpui` 核心不需要知道它的存在，应用按需引入依赖即可。其他团队可以照同样边界编写 `rgpui-*` 增强库，不会互相阻塞，也不把实验性 API 固化进核心。编写方法见 `docs/extension-crates-guide.md`。
@@ -99,12 +101,12 @@
 
 | 阶段 | 静态 `Svg`（单色） | `AnimatedSvg`（路径特效） |
 |------|--------------------|---------------------------|
-| 解析 | `usvg` 完整 SVG 解析（首次 / 缓存未命中） | `parse_svg_path` 轻量解析；**当前每帧在 `SvgPath::render` 中执行** |
-| 几何构建 | `resvg` 光栅化（CPU，含抗锯齿、渐变、滤镜） | `build_svg_path`：每层发光 + 描边 + 填充各一次 `PathBuilder`（lyon 展开贝塞尔与描边） |
-| 分桶 | 无 | `PaintedPath::new` → `Path::bin(scale_factor)`，按瓦片裁剪曲线；每帧执行 |
+| 解析 | `usvg` 完整 SVG 解析（首次 / 缓存未命中） | `parse_svg_path` 轻量解析；**仅 `AnimatedSvg` 渲染时一次**，跨帧共享 |
+| 几何构建 | `resvg` 光栅化（CPU，含抗锯齿、渐变、滤镜） | `build_svg_path`：每层发光 + 描边 + 填充各一次 `PathBuilder`；**按布局缓存**，仅首次/布局变化执行 |
+| 分桶 | 无 | `PaintedPath::new` → `Path::bin(scale_factor)`，按瓦片裁剪曲线；仍每帧执行（核心侧，P2） |
 | 上传 | 无（首次写入 atlas） | 每帧把 `PathPaint`/`PathCurve`/`PathTile` 写入场景数组并上传 GPU |
 | GPU 绘制 | 1 个 `MonochromeSprite`（四边形，纹理采样） | 每条路径 1 次覆盖度着色器绘制：逐像素遍历所在瓦片的曲线计算环绕数，并求值渐变 |
-| 每帧 CPU 重算 | 无（仅变换矩阵） | 渐变停止点、角度、发光强度、路径重建与分桶 |
+| 每帧 CPU 重算 | 无（仅变换矩阵） | 渐变停止点、角度、发光强度、分桶（路径解析与描边轮廓已跨帧缓存） |
 | 内存 | atlas 中一块 2× 尺寸 alpha 位图 | 曲线 / 瓦片数组（与路径复杂度成正比），无位图 |
 
 **选型规则**：
@@ -117,12 +119,14 @@
 
 | 优先级 | 开销点 | 说明 | 优化方向 |
 |--------|--------|------|----------|
-| P1 | `AnimatedSvg` 每帧重复解析与构建 | `with_animation` 每帧重建 `SvgPath`：`parse_svg_path` 重复解析同一字符串；8 层发光即 8 次 `PathBuilder` + `build_svg_path` | 在 `SvgFrameConfig` 缓存解析后的命令（甚至归一化后的曲线）；把“同一路径的多层描边”改为一次 path 构建 + 不同线宽的 draw call（若渲染器支持） |
-| P1 | 发光层数固定 8 层 | 每层都是完整描边展开与绘制 | 暴露质量档位 / 自动按半径与元素尺寸调整；半径较大时切换 RTT 模糊 |
-| P1 | 渐变每帧重新构造 `Background` | 流光每帧构造 `multi_stop_linear_gradient`；成本低但可避免 | 可接受；后续可传角度作为 uniform |
-| P2 | `Path::bin` 每帧重做 | 动画里若路径几何未变、仅样式/发光强度变化，分桶可复用 | 缓存与 bounds 相关的分桶结果（需渲染器支持共享 tiles） |
-| P2 | 每帧 `animation_id` 哈希 | 每次 render 都哈希配置以生成 `ElementId` | 仅在创建元素时算一次，或要求显式 `id` |
+| ~~P1~~ 已完 | `AnimatedSvg` 每帧重复解析与构建 | 解析与路径构建已跨帧缓存；`SvgFrameConfig` 持有 `SvgGeometry` + `PathBuildCache` | 已落地；后续可预建 `Background` 渐变、复用画刷对象 |
+| ~~P1~~ 已完 | 发光层数固定 8 层 | 已支持 `GlowQuality`（4/8/12）与 `with_layers(1..=16)`，透明度按层数归一化 | 已落地；可由场景/半径自动选档 |
+| P1 | 渐变每帧重新构造 `Background` | 流光每帧 `gradient.stops.clone()` + `multi_stop_linear_gradient`；成本低但可避免 | 存 `LinearColorStop` 固定数组，避免每帧 Vec 分配 |
+| P2 | `Path::bin` 每帧重做 | 动画里路径几何未变、仅样式/发光强度变化，但核心 `PaintedPath::new` 仍每帧分桶 | 若核心愿意暴露共享分桶结果（`PathTiles` 缓存）可消除；当前不改核心 |
+| P2 | 静态 `SvgPath` 重渲染时重复解析 | 父组件重渲染会重建元素并重新解析/构建（无 `WithAnimation` 持有时） | 全局/线程局部的路径几何 LRU，或为静态元素提供共享上下文 |
 | P2 | Metal 渐变能力不足 | 仅前 2 停止点线性 | 补齐径向 / 锥形 / 多停止点 shader |
+
+> 其中「解析与路径构建缓存」「发光质量档位」已在本分支落地，并有单测验证缓存命中与层数归一化；真机帧时间 / GPU 时间仍待补基准（`criterion` 已在本地依赖缓存中）。更长期、更激进的 2D 运行时与小游戏支持规划见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
 
 > 以上为结构性分析。本次未采集真机帧时间 / GPU 时间（无基准测试基础设施），上述 P1 项应在实现缓存与 RTT 模糊时配套补基准：
 > - 场景 A：单个 `AnimatedSvg`（品牌 R，190×170，8 层发光），静止 vs 动画；
@@ -138,12 +142,13 @@
 
 ## 6. 路线图建议
 
-- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, SvgPaint, LinearGradientSpec, AnimatedSvg}` 实现渐变 / 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
+- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, AnimatedSvg}` 实现渐变 / 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
 - **P1（近期）**：
-  1. `AnimatedSvg` 解析结果缓存、发光质量档位；
+  1. ~~`AnimatedSvg` 解析结果缓存、发光质量档位~~（已完成：解析一次 + 布局级 `PathBuildCache` + `GlowQuality`/`with_layers`）；
   2. Metal 渐变补齐；
   3. APNG 接入 `img()`（复用 `ApngDecoder`，与 GIF / WebP 同一多帧模型）；
   4. 路径特效基准测试（`criterion` 已在依赖中）与 FPS HUD 联动。
+  5. 完整激进路线（GPU 批渲染、RTT、粒子、`rgpui-play` 小游戏运行时、音频、瓦片地图、Lottie 等）见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
 - **P2（中期）**：
   1. RTT + 模糊后的 Glow / Blur 视觉层；
   2. 自定义 Shader 效果槽；

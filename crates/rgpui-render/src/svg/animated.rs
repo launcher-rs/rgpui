@@ -1,6 +1,8 @@
 //! 带内置周期动画的矢量 SVG 元素：流光、发光呼吸与高光扫过。
 
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::time::Duration;
 
 use rgpui::prelude::ActiveTheme as _;
@@ -11,7 +13,7 @@ use rgpui::{
 };
 
 use super::paint::LinearGradientSpec;
-use super::renderer::{SvgGlow, SvgPath};
+use super::renderer::{PathBuildCache, SvgGeometry, SvgGlow, SvgPath};
 
 /// 计算扫光渐变的四个停止点：底色 → 高光带 → 底色。
 ///
@@ -211,31 +213,54 @@ impl AnimatedSvg {
 /// 单帧渲染所需的解析后配置（主题色已解析，可跨帧复用）。
 #[derive(Clone)]
 struct SvgFrameConfig {
+    /// 原始 path 数据（DOM 回退与动画 ID 使用）。
     path_data: SharedString,
+    /// 视口范围。
     view_box: Bounds<f32>,
+    /// 解析一次的路径几何，跨帧共享。
+    geometry: SvgGeometry,
+    /// 跨帧共享的路径构建缓存（按布局尺寸复用几何轮廓）。
+    cache: Rc<RefCell<PathBuildCache>>,
+    /// 渐变填充（优先于纯色填充）。
     gradient: Option<LinearGradientSpec>,
+    /// 纯色填充；未设置时沿用主题前景色。
     fill: Option<Hsla>,
+    /// 是否禁用填充（仅描边）。
     no_fill: bool,
+    /// 描边颜色。
     stroke: Option<Hsla>,
+    /// 描边宽度。
     stroke_width: f32,
+    /// 轮廓发光。
     glow: Option<SvgGlow>,
+    /// 是否旋转渐变角度（流光）。
     flow: bool,
+    /// 是否让发光按周期呼吸。
     pulse: bool,
+    /// 扫光高光颜色。
     sheen: Option<Hsla>,
+    /// 扫光方向角度。
     sheen_angle: f32,
+    /// 动画周期（未启用任何动画时不请求帧）。
     cycle: Duration,
+    /// 主题前景色兜底。
     fallback_color: Hsla,
 }
 
 impl SvgFrameConfig {
     /// 按当前相位构造一帧 [`SvgPath`]。
+    ///
+    /// 路径命令与几何轮廓已解析/预构建并跨帧共享；本函数只计算本帧的填充画刷、
+    /// 渐变角度与发光强度，不重复解析字符串，也不重复展开描边轮廓。
     fn frame(&self, phase: f32) -> SvgPath {
-        let mut svg = SvgPath::new(self.path_data.clone()).view_box(
-            self.view_box.origin.x,
-            self.view_box.origin.y,
-            self.view_box.size.width,
-            self.view_box.size.height,
-        );
+        let mut svg = SvgPath::new(self.path_data.clone())
+            .view_box(
+                self.view_box.origin.x,
+                self.view_box.origin.y,
+                self.view_box.size.width,
+                self.view_box.size.height,
+            )
+            .with_shared_geometry(self.geometry.clone(), self.cache.clone());
 
         if self.no_fill {
             svg = svg.no_fill();
@@ -333,9 +358,12 @@ impl RenderOnce for AnimatedSvg {
             style,
         } = self;
 
+        let geometry = SvgGeometry::parse(&path_data, view_box);
         let config = SvgFrameConfig {
             path_data,
             view_box,
+            geometry,
+            cache: Rc::new(RefCell::new(PathBuildCache::default())),
             gradient,
             fill,
             no_fill,

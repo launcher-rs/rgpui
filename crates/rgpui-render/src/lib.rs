@@ -9,8 +9,10 @@
 //!
 //! 当前已落地的是 **矢量 SVG 特效层** [`svg`]：渐变填充/描边、轮廓发光、流光扫光与呼吸脉冲，
 //! 全部走 rgpui 的 GPU 路径图元，任意分辨率保持锐利，不依赖 CPU 逐帧光栅化。
-//! Shader、粒子、Lottie 等模块见仓库 `docs/rendering-effects-research.md` 的路线规划。
+//! 动画路径只解析一次并按布局缓存几何轮廓，发光层数可按 [`GlowQuality`] 档位调节。
+//! 生态调查、长期 TODO 与后续模块见仓库 `docs/rgpui-render-roadmap.md`；
+//! SVG 之外的技术路线评估见 `docs/rendering-effects-research.md`。
 
 pub mod svg;
 
-pub use svg::{AnimatedSvg, LinearGradientSpec, SvgGlow, SvgPaint, SvgPath};
+pub use svg::{AnimatedSvg, GlowQuality, LinearGradientSpec, SvgGlow, SvgPaint, SvgPath};
