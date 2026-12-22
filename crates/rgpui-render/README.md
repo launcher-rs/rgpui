@@ -21,8 +21,8 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
                       └──────────────────────┬───────────────────────┘
                                              │ 同一套元素 / 绘制管线
                       ┌──────────────────────▼───────────────────────┐
-   rgpui-render       │  SVG · Animation · Effects · Shader          │
-   动态视觉层          │  矢量图形、时间轴动画、发光渐变、粒子（规划）    │
+   rgpui-render       │  SVG · Animation · Effects · Sprite · Particle│
+   动态视觉层          │  矢量图形、时间轴动画、发光渐变、精灵与粒子      │
                       └──────────────────────┬───────────────────────┘
                                              │ 共享 GPU 设备与纹理
                       ┌──────────────────────▼───────────────────────┐
@@ -49,9 +49,9 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | 窗口 GPU 上下文 | 已落地 | `rgpui_render::gpu::GpuContext`：绘制阶段借窗口渲染设备（Windows D3D11 / Linux·Android wgpu）、创建同设备离屏纹理、上传 RGBA8、经 `surface()` 呈现；macOS / Web / TUI 安全降级 |
 | 2D 精灵批渲染 | 已落地 | `rgpui_render::sprite::{Atlas, SpriteSheet, SpriteBatch, SpriteSurface}`：图集与网格帧、正交相机、平移/旋转/缩放、tint/UV 翻转、z 排序与裁剪；CPU 侧批量烘焙四边形并光栅化后单次上传呈现 |
 | Shader 特效支持 | 计划 | 复用 wgpu / Metal / D3D11 管线，自定义后处理与材质着色器 |
-| Particle 粒子系统 | 计划 | 批量实例化粒子与发射器，面向桌宠、庆祝动效与轻量游戏 |
+| Particle 粒子系统 | 已落地 | `rgpui_render::particle`：发射器形状、重力/阻尼/径向/涡旋力场、边界反弹、生命周期颜色与尺寸渐变、确定性固定步长模拟与统一实例数据，经精灵批单次上传呈现；GPU 实例化 shader 与 compute 粒子计划中 |
 | 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
-| 面向小游戏的实时渲染 | 部分落地 | `sprite` 精灵批已可用；输入映射、固定步长循环、碰撞与瓦片地图归属后续 `rgpui-play`，与 `rgpui` 共用窗口与事件 |
+| 面向小游戏的实时渲染 | 部分落地 | `sprite` 精灵批与 `particle` 粒子系统已可用；输入映射、场景层、碰撞与瓦片地图归属后续 `rgpui-play`，与 `rgpui` 共用窗口与事件 |
 
 ## 当前已落地：矢量 SVG 特效层
 
@@ -254,12 +254,22 @@ fn paint_sprites(
 - **边界与降级**：四边形几何/排序/光栅化在 CPU 侧完成，再通过 `GpuContext` 单次上传同设备纹理；D3D11 / wgpu 的 GPU 实例化 shader 绘制尚未落地（roadmap P1 后续项）。`SpriteSurface::from_window` 在 macOS / iOS / Web / TUI 返回 `None`，调用方降级显示静态内容。
 - **示例**：`cargo run -p rgpui-render --example sprite_batch`，程序化生成 2×2 图集与 49 个精灵（旋转、呼吸缩放、帧动画、z 交错、裁剪），Windows 实机截图确认。
 
+### 2D 粒子系统（`particle`）
+
+`rgpui_render::particle` 在 `SpriteBatch` 之上提供确定性粒子模拟，面向桌宠特效、庆祝动效与轻量 2D 场景：
+
+- **发射器与力场**：`EmitterShape`（点/圆盘/圆环/矩形/线段）与 `Force`（重力、线性阻尼、径向吸引/排斥、涡旋切向力），`WorldBounds` 支持世界边界反弹；`ColorRamp` 与 `ParticleConfig::size_curve` 定义生命周期渐变。
+- **确定性模拟**：`ParticleSystem::step(dt)` 以 1/120s 固定步长推进，单帧最多推进 0.25s 防止补帧螺旋；同一配置与种子在任意平台产出一致轨迹。`ParticleSystem::emit` 支持手动爆发，`capacity` 限制同时存活数量。
+- **统一实例数据**：`ParticleSystem::instances` / `fill_batch` 导出与后端无关的 `ParticleInstance`（位置、尺寸、旋转、tint、z），既可转成 `Sprite` 交给 `SpriteBatch`，也为未来 GPU 实例化与 compute 粒子预留格式。
+- **呈现与降级**：`ParticleSurface::render_all` 合并多个发射器到同一图集与单次 GPU 纹理上传；`render_buffer_all` 支持无窗口环境的 CPU 光栅化测试；`from_window` 在 macOS / iOS / Web / TUI 返回 `None` 降级。核心轻量 `particle_emitter` 面向少量无碰撞 UI 装饰，本模块面向确定性模拟与图集批渲染的场景特效。
+- **示例**：`cargo run -p rgpui-render --example particle_system`，喷泉（重力 + 阻尼 + 边界反弹）与旋涡（环发射 + 涡旋 + 径向吸引）共享一次 GPU 上传，Windows 实机截图确认 371→376 粒子动态变化。
+
 ### 独立扩展，不侵入核心
 
 | 层 | 职责 | 依赖方向 |
 |----|------|----------|
 | `rgpui` | 界面、布局、事件、主题、GPU 路径/精灵/动画时钟等**基础图元** | 不依赖任何增强库 |
-| `rgpui-render` | 矢量 SVG 特效与动画（未来：Shader、粒子、Lottie） | 只依赖 `rgpui` 公开 API |
+| `rgpui-render` | 矢量 SVG 特效与动画、精灵批与粒子系统（未来：Shader、Lottie） | 只依赖 `rgpui` 公开 API |
 | 第三方 `rgpui-*` | 各自领域的增强库（图表、粒子、视频、动效等） | 同样只依赖 `rgpui` 公开 API |
 
 - 应用按需引入 `rgpui-render`，不使用的应用不增加任何编译/运行成本；
@@ -291,6 +301,7 @@ cargo run -p rgpui-render --example gpu_checkerboard
 cargo run -p rgpui-render --example anim_timeline
 cargo run -p rgpui-render --example effects_showcase
 cargo run -p rgpui-render --example sprite_batch
+cargo run -p rgpui-render --example particle_system
 ```
 
 技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`；**生态调查、小游戏支持与长期 TODO** 见 [`docs/rgpui-render-roadmap.md`](../../docs/rgpui-render-roadmap.md)。

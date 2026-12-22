@@ -67,11 +67,11 @@ impl SpriteSurface {
         &self.frame
     }
 
-    /// 光栅化精灵批，上传到同设备纹理并按 `bounds` 贴回窗口；返回实际绘制的四边形数。
-    pub fn render(
+    /// 仅执行 CPU 光栅化，把结果写入内部帧缓冲；返回实际绘制的四边形数。
+    ///
+    /// 无窗口环境（如单元测试）可先调用本方法，再通过 [`Self::frame_rgba`] 读取像素。
+    pub fn render_buffer(
         &mut self,
-        window: &mut Window,
-        bounds: Bounds<Pixels>,
         atlas: &Atlas,
         batch: &SpriteBatch,
         camera: Camera2D,
@@ -91,7 +91,15 @@ impl SpriteSurface {
         for pixel in self.frame.chunks_exact_mut(4) {
             pixel.copy_from_slice(&background);
         }
-        let drawn = batch.rasterize(atlas, camera, clip, &mut self.frame)?;
+        batch.rasterize(atlas, camera, clip, &mut self.frame)
+    }
+
+    /// 把当前帧缓冲上传到同设备纹理并按 `bounds` 贴回窗口。
+    pub fn upload_and_paint(
+        &mut self,
+        window: &mut Window,
+        bounds: Bounds<Pixels>,
+    ) -> Result<(), SpriteError> {
         if self
             .texture
             .as_ref()
@@ -108,6 +116,22 @@ impl SpriteSurface {
             .upload_rgba(texture, &self.frame)
             .map_err(|err| SpriteError::Gpu(err.to_string()))?;
         texture.paint(window, bounds);
+        Ok(())
+    }
+
+    /// 光栅化精灵批，上传到同设备纹理并按 `bounds` 贴回窗口；返回实际绘制的四边形数。
+    pub fn render(
+        &mut self,
+        window: &mut Window,
+        bounds: Bounds<Pixels>,
+        atlas: &Atlas,
+        batch: &SpriteBatch,
+        camera: Camera2D,
+        clip: Option<ClipRect>,
+        background: [u8; 4],
+    ) -> Result<usize, SpriteError> {
+        let drawn = self.render_buffer(atlas, batch, camera, clip, background)?;
+        self.upload_and_paint(window, bounds)?;
         Ok(drawn)
     }
 }

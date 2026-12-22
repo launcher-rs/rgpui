@@ -59,6 +59,11 @@ name = "sprite_batch"
 path = "examples/sprite_batch.rs"
 required-features = ["gpu"]
 
+[[example]]
+name = "particle_system"
+path = "examples/particle_system.rs"
+required-features = ["gpu"]
+
 [[bench]]
 name = "svg"
 harness = false

@@ -12,8 +12,9 @@
 //! 一次并按布局缓存几何轮廓，发光层数可按 [`GlowQuality`] 档位调节）、**关键帧时间轴**
 //! [`anim`]（复用核心缓动与 Spring，提供轨道、事件、序列/并行与元素绑定）、**窗口 GPU 上下文**
 //! [`gpu`]（借设备、离屏纹理与 `surface()` 呈现）、**RTT 后处理链** [`effects`]
-//! （模糊、Bloom、色差、调色、噪点与溶解，经离屏纹理呈现）与 **2D 精灵批渲染** [`sprite`]
-//! （图集、精灵表、正交相机、z 排序与裁剪）。
+//! （模糊、Bloom、色差、调色、噪点与溶解，经离屏纹理呈现）、**2D 精灵批渲染** [`sprite`]
+//! （图集、精灵表、正交相机、z 排序与裁剪）与 **2D 粒子系统** [`particle`]
+//! （确定性固定步长模拟、力场/边界碰撞、生命周期渐变与统一实例数据）。
 //! 生态调查、长期 TODO 与后续模块见仓库 `docs/rgpui-render-roadmap.md`；
 //! SVG 之外的技术路线评估见 `docs/rendering-effects-research.md`。
 
@@ -24,6 +25,8 @@ pub mod effects;
 /// 窗口 GPU 上下文：借设备、离屏纹理与 `surface()` 呈现（feature `gpu`，默认开启）。
 #[cfg(feature = "gpu")]
 pub mod gpu;
+/// 2D 粒子系统：确定性固定步长模拟、力场、生命周期渐变与统一实例数据。
+pub mod particle;
 /// 2D 精灵批渲染：图集、精灵表、正交相机、四边形批处理与光栅化。
 pub mod sprite;
 
@@ -34,6 +37,12 @@ pub use effects::EffectSurface;
 pub use effects::{BlurQuality, Effect, EffectChain, EffectError};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuContext, GpuTexture};
+#[cfg(feature = "gpu")]
+pub use particle::ParticleSurface;
+pub use particle::{
+    ColorRamp, EmitterShape, Force, Particle, ParticleConfig, ParticleError, ParticleInstance,
+    ParticleSystem, WorldBounds,
+};
 #[cfg(feature = "gpu")]
 pub use sprite::SpriteSurface;
 pub use sprite::{

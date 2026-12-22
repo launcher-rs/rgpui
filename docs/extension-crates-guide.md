@@ -93,7 +93,7 @@ impl RenderOnce for GlowChip {
 
 需要自绘时，在 `render` 里返回 `canvas(prepaint, paint).size_full()`，在 `paint` 回调中用 `PathBuilder` 构建路径并调用 `window.paint_path(path, background)`。完整可运行实现见 [`crates/rgpui-render/src/svg/renderer.rs`](../crates/rgpui-render/src/svg/renderer.rs) 与 [`animated.rs`](../crates/rgpui-render/src/svg/animated.rs)，效果演示见 [`examples/svg_effects.rs`](../crates/rgpui-render/examples/svg_effects.rs)。
 
-需要自定义 GPU 管线（离屏渲染、后处理、精灵批处理）时，在绘制阶段用 `Window::with_render_device` 借窗口设备（Windows `WindowsRenderDevice` / Linux·Android `WgpuRenderDevice`），在**同一设备**上创建纹理并渲染，再经 `Window::paint_surface(bounds, SurfaceSource::SharedTexture(..) / SurfaceSource::WgpuTexture(..))` 贴回窗口；已被采样或仍可能被 GPU 引用的资源用 `Window::release_surface_after_present` 登记保活。跨后端封装与降级参考 [`crates/rgpui-render/src/gpu/mod.rs`](../crates/rgpui-render/src/gpu/mod.rs) 的 `GpuContext`、`examples/gpu_checkerboard.rs` 与 [`rgpui-windows/src/shared_texture_producer.rs`](../crates/rgpui-windows/src/shared_texture_producer.rs)；在其之上做逐帧后处理可参考 [`crates/rgpui-render/src/effects/mod.rs`](../crates/rgpui-render/src/effects/mod.rs) 的 `EffectChain` / `EffectSurface` 与 `examples/effects_showcase.rs`（缓冲池复用、预乘 Alpha 采样、尺寸变化重建纹理）；做 2D 精灵批渲染可参考 [`crates/rgpui-render/src/sprite/`](../crates/rgpui-render/src/sprite/mod.rs) 的 `SpriteBatch` / `SpriteSurface` 与 `examples/sprite_batch.rs`（图集 UV 限制在区域内防渗色、z 排序、裁剪、单次上传）；macOS/iOS/Web 尚未提供 `with_render_device`，必须返回降级路径而不是假定可用。
+需要自定义 GPU 管线（离屏渲染、后处理、精灵批处理）时，在绘制阶段用 `Window::with_render_device` 借窗口设备（Windows `WindowsRenderDevice` / Linux·Android `WgpuRenderDevice`），在**同一设备**上创建纹理并渲染，再经 `Window::paint_surface(bounds, SurfaceSource::SharedTexture(..) / SurfaceSource::WgpuTexture(..))` 贴回窗口；已被采样或仍可能被 GPU 引用的资源用 `Window::release_surface_after_present` 登记保活。跨后端封装与降级参考 [`crates/rgpui-render/src/gpu/mod.rs`](../crates/rgpui-render/src/gpu/mod.rs) 的 `GpuContext`、`examples/gpu_checkerboard.rs` 与 [`rgpui-windows/src/shared_texture_producer.rs`](../crates/rgpui-windows/src/shared_texture_producer.rs)；在其之上做逐帧后处理可参考 [`crates/rgpui-render/src/effects/mod.rs`](../crates/rgpui-render/src/effects/mod.rs) 的 `EffectChain` / `EffectSurface` 与 `examples/effects_showcase.rs`（缓冲池复用、预乘 Alpha 采样、尺寸变化重建纹理）；做 2D 精灵批渲染可参考 [`crates/rgpui-render/src/sprite/`](../crates/rgpui-render/src/sprite/mod.rs) 的 `SpriteBatch` / `SpriteSurface` 与 `examples/sprite_batch.rs`（图集 UV 限制在区域内防渗色、z 排序、裁剪、单次上传）；在其之上做确定性粒子模拟与多发射器合批可参考 [`crates/rgpui-render/src/particle/`](../crates/rgpui-render/src/particle/mod.rs) 的 `ParticleSystem` / `ParticleSurface` 与 `examples/particle_system.rs`（1/120s 固定步长、力场与边界碰撞、统一 `ParticleInstance` 实例数据、单次上传）；macOS/iOS/Web 尚未提供 `with_render_device`，必须返回降级路径而不是假定可用。
 
 ## 4. 约定与检查清单
 
@@ -108,7 +108,7 @@ impl RenderOnce for GlowChip {
 
 ## 5. 可以做的增强库方向
 
-- `rgpui-render`：矢量特效与关键帧时间轴（已落地）、`GpuContext` 借设备与离屏纹理（已落地）、`EffectChain` RTT 后处理（模糊/Bloom/色差/调色/噪点/溶解，已落地）、`SpriteBatch` 2D 精灵批（图集/相机/z 排序/裁剪，已落地）、自定义 Shader、粒子、Lottie 子集；
+- `rgpui-render`：矢量特效与关键帧时间轴（已落地）、`GpuContext` 借设备与离屏纹理（已落地）、`EffectChain` RTT 后处理（模糊/Bloom/色差/调色/噪点/溶解，已落地）、`SpriteBatch` 2D 精灵批（图集/相机/z 排序/裁剪，已落地）、`particle` 确定性粒子系统（力场/边界反弹/生命周期渐变，已落地）、自定义 Shader、GPU 实例化与 Lottie 子集；
 - `rgpui-play` / `rgpui-audio`（规划）：轻量 2D 小游戏运行时、音频；完整生态调查与长期 TODO 见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)；
 - 专业数据可视化：金融 K 线/热力图、地图叠加（核心 `charts` 之外的专用渲染）；
 - 媒体与内容：数学公式/Markdown 增强、PDF/视频预览画布；

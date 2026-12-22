@@ -176,11 +176,11 @@
   2. Metal 渐变补齐（核心 `shaders.metal`：径向/锥形/4 停止点）；
   3. ~~APNG 接入 `img()`~~（已完成：`decode_apng_frames`，与 GIF / WebP 同一多帧模型）；
   4. ~~路径特效基准测试~~（已完成 `criterion` 基准，基线见 §5.4）；下一步补真机 GPU 帧时间与 FPS HUD 联动。
-  5. 完整激进路线（GPU 批渲染、RTT、粒子、`rgpui-play` 小游戏运行时、音频、瓦片地图、Lottie 等）见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
+  5. ~~`SpriteBatch` 精灵批与 `particle` 粒子系统~~（已完成：图集/相机/z 排序/裁剪 + 确定性固定步长模拟/力场/边界反弹/生命周期渐变，经同设备纹理单次上传呈现；示例 `examples/sprite_batch.rs` 与 `examples/particle_system.rs` 实机截图）；完整激进路线（GPU 实例化批/粒子、`rgpui-play` 小游戏运行时、音频、瓦片地图、Lottie 等）见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
 - **P2（中期）**：
   1. RTT + 模糊后的 Glow / Blur 视觉层；
   2. 自定义 Shader 效果槽；
-  3. 实例化粒子系统（CPU 模拟 + GPU 实例化四边形，共享 `rgpui` 帧时钟）；
+  3. 粒子与精灵的 GPU 实例化四边形 shader / compute 迁移（当前 CPU 模拟与光栅化 + 单次上传已落地）；
   4. Lottie 子集渲染器（形状 / 描边 / 渐变 / 修剪路径 / 关键帧），放在 `rgpui-render` 内复用自身的 `SvgPath` 路径管线。
 - **P3（远期）**：完整 Lottie / Rive / Spine 接入评估；轻量 2D 小游戏精灵批处理与固定步长循环。
 
