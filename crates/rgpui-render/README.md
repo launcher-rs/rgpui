@@ -41,13 +41,13 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 
 | 能力 | 状态 | 说明 |
 |------|------|------|
-| SVG / Vector 图形渲染 | 已落地 | `rgpui_render::svg::SvgPath` 自有路径解析与画刷模型：渐变填充/描边、单路径合并、轮廓发光；绘制走 `rgpui` 公开的 GPU 路径图元 |
+| SVG / Vector 图形渲染 | 已落地 | `rgpui_render::svg::SvgPath` 自有路径解析与画刷模型：纯色 / 线性 / 径向 / 锥形渐变填充与描边、单路径合并、轮廓发光；绘制走 `rgpui` 公开的 GPU 路径图元 |
 | 高级 SVG 动画支持 | 已落地 | `rgpui_render::svg::AnimatedSvg`：流光、呼吸、高光扫过，统一周期与全局时钟锁相 |
 | 图形变换与时间轴动画 | 基础能力已具备 | 复用 `rgpui` 的 `with_animation` / `Animation` 与 `Svg` 的定时变换 |
-| Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` 渐变已可用；GPU 级模糊与泛光计划中 |
+| Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` / `RadialGradientSpec` / `ConicGradientSpec` 渐变已可用；GPU 级模糊与泛光（RTT 后处理）计划中 |
 | Shader 特效支持 | 计划 | 复用 wgpu / Metal / D3D11 管线，自定义后处理与材质着色器 |
 | Particle 粒子系统 | 计划 | 批量实例化粒子与发射器，面向桌宠、庆祝动效与轻量游戏 |
-| Lottie 等动画资源支持 | 计划 | Lottie / 序列帧 / 多帧位图解码与播放 |
+| 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
 | 面向小游戏的实时渲染 | 计划 | 精灵批处理、输入与固定步长循环，与 `rgpui` 共用窗口与事件 |
 
 ## 当前已落地：矢量 SVG 特效层
@@ -63,7 +63,7 @@ use rgpui_render::{LinearGradientSpec, SvgPath};
 
 SvgPath::new(LOGO_R_PATH)
     .view_box(287.0, 330.0, 512.0, 461.0)
-    .fill(LinearGradientSpec::brand())      // 纯色 / 线性渐变（≤4 停止点）
+    .fill(LinearGradientSpec::brand())      // 纯色 / 线性 / 径向 / 锥形渐变
     .glow(hsla(0.62, 1.0, 0.62, 0.8), px(10.0))
     .w(px(180.0))
     .h(px(160.0))
@@ -88,16 +88,23 @@ AnimatedSvg::new(LOGO_R_PATH)
     .h(px(160.0))
 ```
 
-- **静态渐变**：`.fill(LinearGradientSpec::brand())` 或 `.gradient(...)`，最多 4 个停止点；
-- **流光**：`.flow()` 让渐变方向在每个周期内旋转 360°；
+- **纯色 / 渐变**：`.fill(...)` / `.stroke(...)` 接受 `Hsla`、`Rgba`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（或任意 `Into<SvgPaint>`）；
+- **线性渐变**：`.fill(LinearGradientSpec::brand())`，最多保留 16 个停止点；超过 GPU 单次 4 个停止点上限时按段拆分绘制（每段 ≤4 点，边界淡入淡出后段覆盖），位置重复（硬切换）时退化为单次 4 点；径向 / 锥形渐变与核心着色器一致取前 4 个停止点；
+- **流光**：`.flow()` 让线性渐变角度（或锥形起始角）在每个周期内旋转 360°；
 - **发光呼吸**：`.glow(color, radius).pulse()`；
 - **高光扫过**：`.fill(base).sheen(highlight)`，沿 `.sheen_angle()` 方向扫过一道高光带；
 - **描边光晕**：`.no_fill().stroke(color).stroke_width(w).glow(...)`；
 - 尊重系统「减少动态效果」：开启时静态呈现，不请求动画帧；未启用任何动态效果时不注册动画。
 
-### 性能与质量档位
+### 性能与缓存
 
-- **解析一次 + 几何缓存**：`AnimatedSvg` 在渲染时解析 path 一次；首次绘制按布局尺寸预构建填充、描边与各发光层轮廓，之后动画帧只更新渐变角度、画刷与透明度，**不重复解析或展开描边**（布局变化才重建）。缓存按 `AnimatedSvg` 实例隔离，静态 `SvgPath` 无额外共享状态。
+- **动画元素**：`AnimatedSvg` 在渲染时解析 path 一次；首次绘制按布局尺寸预构建填充、描边与各发光层轮廓，之后动画帧只更新渐变角度、画刷与透明度，**不重复解析或展开描边**（布局变化才重建）。跨帧缓存按 `AnimatedSvg` 实例隔离。
+- **静态元素**：`SvgPath` 共享两级全局 LRU 缓存（容量各 64，`Arc` 共享）——解析结果按 `(path, view_box)` 缓存、预构建路径按 `(path, view_box, bounds, stroke_width, 发光半径/层数, 填充/描边/发光位标记)` 缓存。父组件重渲染时不会重复解析或构建几何；`AnimatedSvg` 的首次解析也复用该解析缓存。
+- **基准**：`criterion` 基准位于 `crates/rgpui-render/benches/svg.rs`，通过非稳定 feature `bench-internals` 暴露 `#[doc(hidden)]` 钩子：
+  ```bash
+  cargo bench -p rgpui-render --features bench-internals --bench svg --offline
+  ```
+  覆盖解析、解析缓存命中、路径构建（无发光 / 8 层 / 12 层）、构建缓存命中、静态 `SvgPath` 帧绘制与动画元素帧配置重建；基线数字记录在 [`docs/rendering-effects-research.md`](../../docs/rendering-effects-research.md) §5。
 - **发光质量档位**：`SvgGlow` 支持 `with_quality(GlowQuality::{Low, Medium, High})`（4 / 8 / 12 层）或 `with_layers(1..=16)`；每层透明度按总层数自动归一化，降档后整体亮度基本不变、开销显著降低。
   ```rust
   use rgpui_render::{GlowQuality, SvgGlow};
@@ -105,7 +112,7 @@ AnimatedSvg::new(LOGO_R_PATH)
       .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
   ```
 
-公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`（均可从 crate 根或 `rgpui_render::svg` 导入）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（均可从 crate 根或 `rgpui_render::svg` 导入）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
 
 ### 独立扩展，不侵入核心
 
@@ -117,7 +124,7 @@ AnimatedSvg::new(LOGO_R_PATH)
 
 - 应用按需引入 `rgpui-render`，不使用的应用不增加任何编译/运行成本；
 - 核心 `rgpui` 中的 `SVGRenderer` 保持原有纯色实现，不被本 crate 的特效 API 污染；
-- 可选 `dom-backend` feature：开启后（需同步开启 `rgpui/dom-backend`）输出等价 SVG `<img>` 回退。
+- 可选 `dom-backend` feature：开启后（需同步开启 `rgpui/dom-backend`）输出等价 SVG `<img>` 回退——线性渐变输出 `<linearGradient>`（完整停止点列表）、径向输出 `<radialGradient>`、锥形退化为沿起始角度的线性渐变、发光输出 `<filter><feGaussianBlur>`。
 
 ## 特点
 

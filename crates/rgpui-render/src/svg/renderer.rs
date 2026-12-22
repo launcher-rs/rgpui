@@ -367,14 +367,18 @@ pub(crate) struct SvgGeometry {
     commands: Arc<[SvgCommand]>,
     /// 视口范围。
     view_box: Bounds<f32>,
+    /// 原始 path 数据（用于跨元素缓存键与 DOM 回退）。
+    path_data: SharedString,
 }
 
 impl SvgGeometry {
     /// 解析 path 数据得到共享几何（每个动画元素只解析一次）。
-    pub(crate) fn parse(path_data: &str, view_box: Bounds<f32>) -> Self {
+    pub(crate) fn parse(path_data: impl Into<SharedString>, view_box: Bounds<f32>) -> Self {
+        let path_data = path_data.into();
         Self {
-            commands: parse_svg_path(path_data).into(),
+            commands: parse_svg_path(&path_data).into(),
             view_box,
+            path_data,
         }
     }
 
@@ -386,6 +390,16 @@ impl SvgGeometry {
     /// 视口范围。
     fn view_box(&self) -> Bounds<f32> {
         self.view_box
+    }
+
+    /// 原始 path 数据。
+    pub(crate) fn path_data(&self) -> &SharedString {
+        &self.path_data
+    }
+
+    /// 视口范围引用（缓存键使用）。
+    pub(crate) fn view_box_ref(&self) -> &Bounds<f32> {
+        &self.view_box
     }
 }
 
@@ -413,7 +427,7 @@ struct GlowLayerPath {
 /// 路径几何只依赖命令、视口、布局尺寸与线宽；动画只改变颜色、渐变角度与发光强度，
 /// 因此同一布局下可以跨帧复用，每帧只克隆 `Path`（内部为 `Arc` 曲线共享）。
 #[derive(Default)]
-struct PreparedPaths {
+pub(crate) struct PreparedPaths {
     /// 填充路径（开放子路径自动闭合）。
     fill: Option<Path>,
     /// 描边路径（保留显式闭合语义）。
@@ -424,7 +438,7 @@ struct PreparedPaths {
 
 impl PreparedPaths {
     /// 按当前布局 bounds 构建全部路径。
-    fn build(data: &SvgPaintData, bounds: &Bounds<Pixels>) -> Self {
+    pub(crate) fn build(data: &SvgPaintData, bounds: &Bounds<Pixels>) -> Self {
         let commands = data.geometry.commands();
         let view_box = data.geometry.view_box();
 
@@ -506,27 +520,32 @@ fn bounds_key(bounds: &Bounds<Pixels>) -> [u32; 4] {
 
 /// 单帧绘制所需的数据。
 #[derive(Clone)]
-struct SvgPaintData {
+pub(crate) struct SvgPaintData {
     /// 预解析的路径几何。
-    geometry: SvgGeometry,
+    pub(crate) geometry: SvgGeometry,
     /// 填充画刷（`None` 表示只描边）。
-    fill: Option<SvgPaint>,
+    pub(crate) fill: Option<SvgPaint>,
     /// 描边画刷。
-    stroke: Option<SvgPaint>,
+    pub(crate) stroke: Option<SvgPaint>,
     /// 描边宽度。
-    stroke_width: f32,
+    pub(crate) stroke_width: f32,
     /// 轮廓发光。
-    glow: Option<SvgGlow>,
-    /// 跨帧共享的路径构建缓存；`None` 时每帧现建（静态元素只需建一次）。
+    pub(crate) glow: Option<SvgGlow>,
+    /// 跨帧共享的路径构建缓存；`None` 时走跨元素全局缓存（静态元素复用）。
     cache: Option<Rc<RefCell<PathBuildCache>>>,
 }
 
 impl SvgPaintData {
+    /// 预解析的路径几何。
+    pub(crate) fn geometry(&self) -> &SvgGeometry {
+        &self.geometry
+    }
+
     /// 获取与当前 bounds 对应的路径集合（命中缓存时零几何构建）。
     fn paths(&self, bounds: &Bounds<Pixels>) -> Arc<PreparedPaths> {
         match &self.cache {
             Some(cache) => cache.borrow_mut().paths(self, bounds),
-            None => Arc::new(PreparedPaths::build(self, bounds)),
+            None => super::cache::cached_paths(self, bounds),
         }
     }
 }
@@ -678,7 +697,7 @@ impl RenderOnce for SvgPath {
         };
         let geometry = match self.geometry {
             Some(geometry) => geometry,
-            None => SvgGeometry::parse(&self.path_data, self.view_box),
+            None => super::cache::cached_geometry(self.path_data.clone(), self.view_box),
         };
 
         // 纯 DOM 模式下 canvas 隐藏，直接复用原始 path 数据生成等价 SVG。
@@ -724,17 +743,22 @@ impl RenderOnce for SvgPath {
                     }
                 }
 
-                // 2. 描边：保持开放子路径语义，仅显式 Z 闭合。
+                // 2. 描边：保持开放子路径语义，仅显式 Z 闭合；多段渐变逐段绘制。
                 if let Some(stroke) = &data.stroke {
                     if let Some(path) = &paths.stroke {
-                        window.paint_path(path.clone(), stroke.to_background());
+                        for background in stroke.backgrounds() {
+                            window.paint_path(path.clone(), background);
+                        }
                     }
                 }
 
-                // 1. 填充：多子路径合并为一条路径，整体按渐变取色。
+                // 1. 填充：多子路径合并为一条路径，整体按渐变取色；超过 4 个
+                //    停止点的线性渐变拆成多段依次绘制。
                 if let Some(fill) = &data.fill {
                     if let Some(path) = &paths.fill {
-                        window.paint_path(path.clone(), fill.to_background());
+                        for background in fill.backgrounds() {
+                            window.paint_path(path.clone(), background);
+                        }
                     }
                 }
             },
@@ -831,33 +855,61 @@ fn css_color(color: Hsla) -> String {
     format!("rgba({},{},{},{})", r, g, b, rgba.a)
 }
 
-/// 把画刷序列化为填充/描边属性值；线性渐变会向 `defs` 追加 `<linearGradient>`。
+/// 把画刷序列化为填充/描边属性值；渐变会向 `defs` 追加对应 `<defs>` 定义。
+///
+/// SVG 原生支持任意数量停止点；锥形渐变在 SVG 1.1 中无直接对应，退化为沿
+/// `angle_offset` 方向的线性渐变。
 #[cfg(feature = "dom-backend")]
 fn paint_attr(defs: &mut String, id: &str, paint: &SvgPaint) -> String {
     use std::fmt::Write as _;
 
+    /// 写入渐变停止点序列。
+    fn write_stops(defs: &mut String, stops: &[rgpui::LinearColorStop]) {
+        for stop in stops {
+            let _ = write!(
+                defs,
+                "<stop offset=\"{}\" stop-color=\"{}\" />",
+                stop.percentage,
+                css_color(stop.color)
+            );
+        }
+    }
+
+    /// 线性渐变定义（角度：0° 向上，顺时针增大）。
+    fn write_linear(defs: &mut String, id: &str, angle: f32, stops: &[rgpui::LinearColorStop]) {
+        let radians = (angle - 90.0).to_radians();
+        let direction = (radians.cos(), radians.sin());
+        let x1 = 0.5 - direction.0 * 0.5;
+        let y1 = 0.5 - direction.1 * 0.5;
+        let x2 = 0.5 + direction.0 * 0.5;
+        let y2 = 0.5 + direction.1 * 0.5;
+        let _ = write!(
+            defs,
+            "<linearGradient id=\"{id}\" x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\">"
+        );
+        write_stops(defs, stops);
+        defs.push_str("</linearGradient>");
+    }
+
     match paint {
         SvgPaint::Solid(color) => css_color(*color),
         SvgPaint::Linear(gradient) => {
-            let radians = (gradient.angle - 90.0).to_radians();
-            let direction = (radians.cos(), radians.sin());
-            let x1 = 0.5 - direction.0 * 0.5;
-            let y1 = 0.5 - direction.1 * 0.5;
-            let x2 = 0.5 + direction.0 * 0.5;
-            let y2 = 0.5 + direction.1 * 0.5;
+            write_linear(defs, id, gradient.angle, &gradient.stops);
+            format!("url(#{id})")
+        }
+        SvgPaint::Radial(gradient) => {
             let _ = write!(
                 defs,
-                "<linearGradient id=\"{id}\" x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\">"
+                "<radialGradient id=\"{id}\" cx=\"{}\" cy=\"{}\" r=\"{}\">",
+                gradient.center_x, gradient.center_y, gradient.radius
             );
-            for stop in &gradient.stops {
-                let _ = write!(
-                    defs,
-                    "<stop offset=\"{}\" stop-color=\"{}\" />",
-                    stop.percentage,
-                    css_color(stop.color)
-                );
-            }
-            defs.push_str("</linearGradient>");
+            write_stops(defs, &gradient.stops);
+            defs.push_str("</radialGradient>");
+            format!("url(#{id})")
+        }
+        SvgPaint::Conic(gradient) => {
+            // SVG 1.1 没有锥形渐变：退化为沿起始角度方向的线性渐变。
+            write_linear(defs, id, gradient.angle_offset, &gradient.stops);
             format!("url(#{id})")
         }
     }
@@ -1032,6 +1084,38 @@ mod tests {
         assert_eq!(cache.borrow().builds, 2);
     }
 
+    /// 静态 SvgPath（无实例缓存）跨元素复用解析几何与预构建路径。
+    #[test]
+    fn static_elements_reuse_cached_geometry_and_paths() {
+        let view_box = Bounds::new(point(0.0_f32, 0.0_f32), size(100.0_f32, 100.0_f32));
+        let path = "M1 1 L41 0 L41 33 Z";
+        let first = crate::svg::cache::cached_geometry(path, view_box);
+        let second = crate::svg::cache::cached_geometry(path, view_box);
+        assert!(Arc::ptr_eq(&first.commands, &second.commands));
+
+        let data = SvgPaintData {
+            geometry: first,
+            fill: Some(SvgPaint::solid(rgb(0xffffff))),
+            stroke: Some(SvgPaint::solid(rgb(0x000000))),
+            stroke_width: 2.0,
+            glow: Some(SvgGlow::new(rgb(0x00ffff), px(6.0))),
+            cache: None,
+        };
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(140.0), px(120.0)));
+        let a = data.paths(&bounds);
+        let b = data.paths(&bounds);
+        assert!(Arc::ptr_eq(&a, &b));
+
+        // 改变布局或影响轮廓宽度的参数时必须重新构建，避免复用错误几何。
+        let resized = Bounds::new(point(px(0.0), px(0.0)), size(px(280.0), px(240.0)));
+        assert!(!Arc::ptr_eq(&b, &data.paths(&resized)));
+        let wider = SvgPaintData {
+            stroke_width: 4.0,
+            ..data
+        };
+        assert!(!Arc::ptr_eq(&b, &wider.paths(&bounds)));
+    }
+
     /// 构建路径：填充会自动闭合开放子路径，描边不自动闭合；无 MoveTo 时不产生路径。
     #[test]
     fn build_path_respects_auto_close() {
@@ -1069,5 +1153,95 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+}
+
+/// 基准测试内部钩子（`bench-internals` feature，非稳定 API）。
+///
+/// 只用于 `benches/svg.rs` 隔离测量解析、路径构建与缓存命中，不参与默认构建。
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+    use rgpui::rgb;
+
+    /// 预解析的路径几何句柄：把解析耗时与路径构建耗时分开测量。
+    pub struct BenchGeometry(SvgGeometry);
+
+    impl BenchGeometry {
+        /// 解析一次 path（不计入后续 `build` 测量）。
+        pub fn parse(path: &str, view_box: (f32, f32, f32, f32)) -> Self {
+            let view_box = Bounds::new(point(view_box.0, view_box.1), size(view_box.2, view_box.3));
+            Self(SvgGeometry::parse(path, view_box))
+        }
+
+        /// 直接解析 path 字符串并返回命令数量（测量解析开销）。
+        pub fn parse_commands(path: &str) -> usize {
+            parse_svg_path(path).len()
+        }
+
+        /// 从全局解析缓存查询并返回命令数量（命中时零解析）。
+        pub fn cached_parse(path: &str, view_box: (f32, f32, f32, f32)) -> usize {
+            let view_box = Bounds::new(point(view_box.0, view_box.1), size(view_box.2, view_box.3));
+            crate::svg::cache::cached_geometry(path, view_box)
+                .commands()
+                .len()
+        }
+
+        /// 以给定布局与发光参数构建路径，返回成功构建的路径数量。
+        pub fn build(
+            &self,
+            bounds: (f32, f32, f32, f32),
+            glow_radius: f32,
+            glow_layers: u8,
+        ) -> usize {
+            let data = self.paint_data(bounds, glow_radius, glow_layers);
+            let bounds = pixel_bounds(bounds);
+            let paths = PreparedPaths::build(&data, &bounds);
+            paths.fill.is_some() as usize
+                + paths.stroke.is_some() as usize
+                + paths.glow_layers.len()
+        }
+
+        /// 经全局静态缓存取路径，返回路径数量（命中后不再重建几何）。
+        pub fn cached_build(
+            &self,
+            bounds: (f32, f32, f32, f32),
+            glow_radius: f32,
+            glow_layers: u8,
+        ) -> usize {
+            let data = self.paint_data(bounds, glow_radius, glow_layers);
+            let bounds = pixel_bounds(bounds);
+            let paths = data.paths(&bounds);
+            paths.fill.is_some() as usize
+                + paths.stroke.is_some() as usize
+                + paths.glow_layers.len()
+        }
+
+        /// 构造固定颜色/宽度的绘制配置（不含颜色特效，仅用于几何基准）。
+        fn paint_data(
+            &self,
+            _bounds: (f32, f32, f32, f32),
+            glow_radius: f32,
+            glow_layers: u8,
+        ) -> SvgPaintData {
+            SvgPaintData {
+                geometry: self.0.clone(),
+                fill: Some(SvgPaint::solid(rgb(0xffffff))),
+                stroke: Some(SvgPaint::solid(rgb(0x000000))),
+                stroke_width: 2.0,
+                glow: (glow_radius > 0.0)
+                    .then(|| SvgGlow::new(rgb(0x00ffff), px(glow_radius)).with_layers(glow_layers)),
+                cache: None,
+            }
+        }
+    }
+
+    /// 把元组 bounds 转为像素 bounds。
+    fn pixel_bounds(bounds: (f32, f32, f32, f32)) -> Bounds<Pixels> {
+        Bounds::new(
+            point(px(bounds.0), px(bounds.1)),
+            size(px(bounds.2), px(bounds.3)),
+        )
     }
 }

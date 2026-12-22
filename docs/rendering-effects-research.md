@@ -8,13 +8,13 @@
 2. **特效层做成独立的 `rgpui-render` crate，建在 `rgpui` 公开的 GPU 路径图元上**：`PathBuilder`/`Path`/`Window::paint_path` 把路径瓦片与曲线上传 GPU，着色器逐像素计算覆盖度并按 `Background` 取色，已原生支持最多 4 个停止点的线性 / 径向 / 锥形渐变。`rgpui-render` 在自身内部实现了矢量路径元素 `SvgPath`（渐变填充与描边、单路径合并、轮廓发光）与动画构建器 `AnimatedSvg`（流光、呼吸、高光扫过），**不向核心添加任何组件或 API**；核心 `SVGRenderer` 保持原样，仅修复立方贝塞尔首控制点丢失。
 3. **特效全部是矢量 / GPU 路径，不依赖序列帧**：缩放不失真；动画每帧只重算渐变停止点、角度与发光强度，不做 CPU 位图光栅化。
 4. **SVG 之外的动图方案中，投入产出比最高的顺序是**：
-   - 复用已有能力：`img()` 已经支持 GIF 与动画 WebP（解码为 `RenderImage` 多帧）；APNG 所需解码器（`png` / `image` 的 `ApngDecoder`）已经在依赖树里，只差接线。
+   - 复用已有能力：`img()` 已经支持 GIF 与动画 WebP，本分支也已把 `png` / `image` 的 `ApngDecoder` 接入 `ImageFormat::Png` 分支（APNG 与 GIF / WebP 走同一多帧 `RenderImage` 模型，含坏帧跳过与全坏报错）。
    - 低风险增量：GPU 后处理 Glow / Blur、自定义 Shader 通道、实例化粒子。
    - 中期：基于自有路径渲染器实现 **Lottie 子集**（形状层 / 渐变 / 描边 / 修剪路径），或待依赖可离线拉取后接入完整 Lottie / Rive。
-5. **性能结论（基于管线结构的成本分析，标注了待实测项）**：
+5. **性能结论（含 `criterion` 实测基线，见 §5.4）**：
    - 单色静态图标仍应优先用 `Svg`（CPU 只光栅化一次进 atlas，之后是 GPU 四边形）；渐变/多色/矢量特效用 `SvgPath` / `AnimatedSvg`。
    - 发光当前用多层圆角描边叠加近似，是主要 GPU overdraw 与每帧 CPU 路径构建来源；发光半径大、数量多时需降级到 RTT + 模糊后处理，或用 `GlowQuality` 降档。
-   - 已完成 **P1 优化**：`AnimatedSvg` 渲染时解析一次，并按布局尺寸跨帧缓存预构建的填充/描边/发光层路径（布局变化才重建，动画帧零解析、零描边展开）；`SvgGlow` 新增 `layers`（1..=16）与 `GlowQuality::{Low, Medium, High}`（4/8/12 层），透明度按层数归一化。更长期的激进规划见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
+   - 已完成 **P1 优化**：`AnimatedSvg` 渲染时解析一次，并按布局尺寸跨帧缓存预构建的填充/描边/发光层路径（布局变化才重建，动画帧零解析、零描边展开）；`SvgGlow` 新增 `layers`（1..=16）与 `GlowQuality::{Low, Medium, High}`（4/8/12 层），透明度按层数归一化。**P0 增量**：静态 `SvgPath` 有了跨元素两级 LRU 缓存、画刷模型补齐径向/锥形与 >4 停止点分段线性渐变、`criterion` 基准已落地。更长期的激进规划见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
 
 ## 2. 现状与问题拆解
 
@@ -31,7 +31,7 @@
 
 - Windows（D3D11 / HLSL `shaders.hlsl`）、Linux（wgpu / WGSL `shaders.wgsl`）、TUI（`rgpui-tui/src/background.rs` CPU 采样，实际显示为文本/块）支持完整的 4 停止点线性 / 径向 / 锥形渐变。
 - macOS Metal（`shaders.metal`）目前只取前两个停止点做线性渐变，不支持径向 / 锥形；品牌渐变（3 个停止点）在 macOS 上会表现为首尾两色的线性过渡。macOS 代码当前无真机验证，不在本次承诺范围，但 API 行为一致。
-- DOM 后端回退（`rgpui-render` 的 `dom-backend` feature，需同步开启 `rgpui/dom-backend`）：`SvgPath` 用 `<img src="data:image/svg+xml;base64,...">` 输出等价 SVG，支持纯色 / `<linearGradient>` 与 `feGaussianBlur` 发光；核心 `SVGRenderer` 仍有自己的纯色 DOM 回退。
+- DOM 后端回退（`rgpui-render` 的 `dom-backend` feature，需同步开启 `rgpui/dom-backend`）：`SvgPath` 用 `<img src="data:image/svg+xml;base64,...">` 输出等价 SVG，支持纯色 / `<linearGradient>`（完整停止点列表）/ `<radialGradient>` 与 `feGaussianBlur` 发光，锥形渐变退化为沿 `angle_offset` 的线性渐变；核心 `SVGRenderer` 仍有自己的纯色 DOM 回退。
 
 ## 3. 本分支落地内容
 
@@ -44,12 +44,14 @@
 
 定位为 **rgpui 的高级渲染扩展层**（与 `rgpui` 界面层、`rgpui-3d` 三维层并列），依赖方向只有 `应用 → rgpui-render → rgpui`，只用核心公开的 `canvas` / `PathBuilder` / `Window::paint_path` / `Background` / `with_animation` / 主题接口。模块结构：
 
-- `svg/paint.rs`：`LinearGradientSpec`（保留角度与停止点 ≤4，`brand()` 即 `315° #00A5F8 → #4914FF → #9010F5`）、`SvgPaint`（本 crate 自有的纯色/线性渐变画刷模型，便于动画重建与 DOM 序列化）。
+- `svg/paint.rs`：`LinearGradientSpec`（保留角度与停止点，最多 16 个；`brand()` 即 `315° #00A5F8 → #4914FF → #9010F5`）、`RadialGradientSpec`（中心/半径归一化坐标 + ≤4 停止点）、`ConicGradientSpec`（中心 + 起始角 + ≤4 停止点）、`SvgPaint`（本 crate 自有的 `Solid / Linear / Radial / Conic` 画刷模型，便于动画重建与 DOM 序列化）。线性渐变超过单次着色器上限 4 个停止点且位置严格递增时，`linear_gradient_segments` 将其拆成每段 ≤4 点的多段绘制：中间段起点前透明淡入、终点后透明淡出（`delta = min_gap * 0.1`，钳制 `1e-4..=1e-2`），后一段按顺序覆盖前一段的淡出区；首段在起点前、末段在终点后保持不透明纯色。位置非严格递增（硬切换）时退化为单次 4 点绘制。
 - `svg/renderer.rs`：
   - 自带 SVG path 子集解析（`M/L/H/V/C/Q/Z`）与单路径构建：多子路径合并为一条 `Path`（单次 `paint_path`）；填充自动闭合开放子路径，描边保留显式 `Z`；`H`/`V` 用 `NaN` 占位在构建时取当前坐标；各向同性缩放取 `min(scale_x, scale_y)` 并居中；
   - `SvgGlow { color, radius, intensity, layers }`：`glow_layer_specs` 生成 4/8/12 层（`GlowQuality::Low/Medium/High`，或 `with_layers(1..=16)` 自定义）由宽到窄的圆角描边（最宽 `2 × radius`，每层基础 alpha = `0.10 × 8 / layers`，绘制时再乘强度），由外向内叠加近似高斯衰减；渲染顺序为发光层 → 描边 → 填充；
-  - 路径缓存：`SvgGeometry` 解析一次并跨帧共享；`PathBuildCache` 按布局 `bounds` 位模式缓存 `PreparedPaths`（填充、描边、各层发光轮廓），`with_animation` 每帧只换画刷与透明度；
-  - `SvgPath`（`#[derive(IntoElement)]`）：`new(path_data)`、`view_box`、`fill(impl Into<SvgPaint>)`、`no_fill()`、`stroke(...)`、`stroke_width`、`glow`、`glow_style`、`glow_intensity`；DOM 回退输出等价 SVG（`<linearGradient>` + `feGaussianBlur`）。
+  - 路径缓存：`SvgGeometry` 解析结果共享，填充/描边/描边画刷均按 `backgrounds()` 逐段绘制（描边同样支持多段线性渐变）；
+  - `svg/cache.rs` 两级全局 LRU（容量各 64，命中复用 `Arc`）：解析缓存键 `(path, view_box)` → `SvgGeometry`；构建缓存键 `(path, view_box, bounds, stroke_width, 发光半径/层数, 填充/描边/发光位标记)` → `Arc<PreparedPaths>`。静态 `SvgPath` 未注入实例缓存时走全局缓存，父组件重渲染不重复解析/构建；`AnimatedSvg` 仍用自持 `PathBuildCache` 按实例布局缓存，但首次解析复用全局解析缓存；
+  - `SvgPath`（`#[derive(IntoElement)]`）：`new(path_data)`、`view_box`、`fill(impl Into<SvgPaint>)`、`no_fill()`、`stroke(...)`、`stroke_width`、`glow`、`glow_style`、`glow_intensity`；DOM 回退输出等价 SVG（`<linearGradient>` / `<radialGradient>` + `feGaussianBlur`）。
+- 动图格式接线（核心 `crates/rgpui`）：新增 `src/image_frames.rs`（`decode_apng_frames`：`PngDecoder::is_apng()` 判定，`apng()?.into_frames()` 逐帧 RGBA→BGRA，跳过坏帧；全部帧失败时报错）；`elements/img.rs` 的 `ImageFormat::Png` 分支与 `platform.rs` 的 `Image::to_image_data` 共用该入口，非 APNG 仍走原有单帧解码，多帧 APNG 与 GIF / 动画 WebP 一样得到多帧 `RenderImage`。
 - `svg/animated.rs`：`AnimatedSvg` 流式动画构建器：
   - `gradient(spec)` / `fill(color)` / `no_fill()` / `stroke(color)` / `stroke_width(w)` / `glow(color, radius)` / `glow_style(...)`；
   - `.flow()`：周期内渐变角度旋转 360°（流光）；
@@ -58,7 +60,7 @@
   - `.cycle(Duration)`：默认 4s，所有效果共用同一周期；`.id(SharedString)` 作为动画状态键，未指定时按配置哈希生成稳定 `ElementId`；
   - 动画接入：`Animation::new(cycle).repeat_synced()` + `with_animation` 与全局合成时钟锁相；`App::reduce_motion()` 开启时静态呈现，不请求动画帧；周期为 0 或未启用任何动态效果时直接静态输出，不注册动画。
   - 性能：`SvgFrameConfig` 持有跨帧 `SvgGeometry`（解析一次）与 `PathBuildCache`（按布局缓存填充/描边/各发光层轮廓）；每帧只重算渐变角度、高光停止点与发光强度；`SvgGlow::with_quality`/`with_layers` 可调层数（4/8/12 或 1..=16）。
-- 示例：`cargo run -p rgpui-render --example svg_effects`，四张卡片分别演示品牌渐变 + 柔光、流光 + 发光呼吸、高光扫过、描边光晕呼吸（已实机运行截图确认效果）。
+- 示例：`cargo run -p rgpui-render --example svg_effects`，六张卡片分别演示品牌渐变 + 柔光、流光 + 发光呼吸、高光扫过、描边光晕呼吸、径向渐变 + 柔光与锥形渐变 + 柔光（已实机运行截图确认效果）。
 
 **为什么单独成库**：特效的解析、画刷模型、发光分层、动画编排和 DOM 序列化都留在 `rgpui-render` 内；`rgpui` 核心不需要知道它的存在，应用按需引入依赖即可。其他团队可以照同样边界编写 `rgpui-*` 增强库，不会互相阻塞，也不把实验性 API 固化进核心。编写方法见 `docs/extension-crates-guide.md`。
 
@@ -71,7 +73,7 @@
 | 多层描边近似发光（已落地） | 8 层同路径圆角描边叠加 | 不需要 RTT / 多 pass；跨后端一致；DOM 可回退 `feGaussianBlur` | 每层重新展开描边轮廓 → CPU 与 overdraw 线性增长；衰减是分段近似 | 作为默认轻量方案；提供层数/质量档位 |
 | RTT + 高斯模糊（Glow / Blur） | 把元素（路径或文本）渲染到离屏纹理 → 可分离高斯 / Kawase 模糊 → 加色混合回主目标 | 真正的平滑高斯光晕；一次模糊可复用于多个图层；可做毛玻璃 | 需扩展渲染器离屏 target 管理与合成 pass；显存与带宽成本随半径增长；各后端 shader 都要实现 | P1 优先项；半径 > 24px 或同屏多个发光时启用 |
 | 自定义 Shader 特效 | 暴露后处理/材质 WGSL/HLSL 入口，uniform 驱动 | 最自由：溶解、故障、噪声、热浪、霓虹等 | 平台 shader 需三端维护；API 稳定性与安全边界 | P2，先做片段着色器的“效果槽”而非任意管线 |
-| 渐变扩展 | 核心路径着色器已支持 4 停止点线性/径向/锥形；`rgpui-render` 先暴露纯色/线性渐变 | 零额外 pass；逐像素精度 | Metal 仅 2 停止点；超过 4 停止点需分段或 RTT；径向/锥形待画刷模型扩展 | P1 补齐 Metal 径向/锥形；P2 支持多段渐变与径向/锥形画刷 |
+| 渐变扩展 | 核心路径着色器已支持 4 停止点线性/径向/锥形；`rgpui-render` 已暴露纯色/线性/径向/锥形画刷，线性 >4 停止点分段或退化处理 | 零额外 pass；逐像素精度 | Metal 仅 2 停止点；超过 4 停止点需分段（线性已分段）或 RTT；径向/锥形暂限 4 停止点 | 径向/锥形与多段线性已落地；P1 补齐 Metal 径向/锥形与径向多段（需先改核心 shader） |
 
 ### 4.2 动画与交互内容
 
@@ -80,7 +82,7 @@
 | 声明式 SVG + 路径特效 | 本分支 `rgpui-render::svg::AnimatedSvg` | 极小（纯路径字符串） | 任意 | 无损 | 渐变/描边/流光/发光/呼吸等 UI 动效 | 极低：GPU 路径绘制，无逐帧位图 | **已落地**；适合 Logo、状态指示、标题栏 |
 | 光栅动图 GIF | `img()` 已支持 | 大（256 色、LZW） | 1-bit 抖动 | 差 | 逐帧位图 | 解码全帧到内存；GPU 精灵按帧切换 | 已可用但不推荐做主视觉；适合表情/小贴图 |
 | 动画 WebP | `img()` 已支持 | 小 | 8-bit alpha | 差 | 逐帧位图 + 帧内混合 | 解码为多帧 `RenderImage`，显存 = 帧数 × 帧面积 | **推荐**作为现成位图动图格式 |
-| APNG | 解码器已在依赖树（`png` / `image` 的 `ApngDecoder` 实现 `AnimationDecoder`） | 中 | 8-bit alpha | 差 | 逐帧位图 | 同上；当前 `ImageFormat::Png` 分支未走 `apng()` | **低成本增量**：接线 `frames_for_image` 即可，无需新依赖 |
+| APNG | 解码器已在依赖树（`png` / `image` 的 `ApngDecoder` 实现 `AnimationDecoder`） | 中 | 8-bit alpha | 差 | 逐帧位图 | 同上 | **已接入**：`ImageFormat::Png` 判定 `is_apng()` 后逐帧解码为多帧 `RenderImage`（坏帧跳过、全坏报错），与 GIF / WebP 同一模型；无需新依赖 |
 | AVIF 序列 | `image` 默认未开 avif 特性 | 小 | 支持 | 差 | 逐帧位图 | 解码慢、依赖重（rav1e/dav1d 链） | 暂不默认开启 |
 | 帧序列 / Sprite Sheet | `rgpui-character` + `RenderImage` 多帧 | 取决于编码 | 支持 | 差 | 任意 | 显存 = 总帧面积；可打包 atlas | 适合小游戏与角色动画；工具链需图集打包 |
 | Lottie / dotLottie | 需新依赖（rlottie / velato / 自研子集） | 很小（JSON + 资源） | 支持 | 矢量 | 高：关键帧、形状层、遮罩、表达式 | CPU 解析 + 每帧重建路径/矩阵，需缓存；目前离线缓存无合适 crate | **P2 中期**：先做 shapes/stroke/gradient/trim 子集，复用本路径管线 |
@@ -92,7 +94,7 @@
 **评估结论**：
 
 - 对 UI 动效（Logo、图标、状态、装饰），**矢量路径 + 程序化着色器**在体积、缩放与交互性上全面优于位图动图；Lottie 只是“设计师用 AE 产出矢量动画”的补充，不是替代。
-- 对位图动图，现有 `img()` 的 GIF / WebP 已覆盖主要需求；APNG 只差几行接线；不建议引入 AVIF 序列与视频。
+- 对位图动图，现有 `img()` 的 GIF / WebP 已覆盖主要需求；APNG 本分支已接线（复用 `ApngDecoder`，无需新依赖）；不建议引入 AVIF 序列与视频。
 - Lottie 的长期价值最高，但受离线依赖约束，短期应以“子集渲染器 + 复用现有路径管线”的方式推进。
 
 ## 5. 性能评估
@@ -121,14 +123,14 @@
 |--------|--------|------|----------|
 | ~~P1~~ 已完 | `AnimatedSvg` 每帧重复解析与构建 | 解析与路径构建已跨帧缓存；`SvgFrameConfig` 持有 `SvgGeometry` + `PathBuildCache` | 已落地；后续可预建 `Background` 渐变、复用画刷对象 |
 | ~~P1~~ 已完 | 发光层数固定 8 层 | 已支持 `GlowQuality`（4/8/12）与 `with_layers(1..=16)`，透明度按层数归一化 | 已落地；可由场景/半径自动选档 |
-| P1 | 渐变每帧重新构造 `Background` | 流光每帧 `gradient.stops.clone()` + `multi_stop_linear_gradient`；成本低但可避免 | 存 `LinearColorStop` 固定数组，避免每帧 Vec 分配 |
+| P1 | 渐变每帧重新构造 `Background` | 流光每帧经 `SvgPaint::backgrounds()` 重建 `Vec<Background>`（线性 >4 停止点时每段多一次绘制）；成本低但可避免 | 缓存 `Background` 数组（按角度/相位槽位复用），多段渐变可合并到单次 shader 后消除 |
 | P2 | `Path::bin` 每帧重做 | 动画里路径几何未变、仅样式/发光强度变化，但核心 `PaintedPath::new` 仍每帧分桶 | 若核心愿意暴露共享分桶结果（`PathTiles` 缓存）可消除；当前不改核心 |
-| P2 | 静态 `SvgPath` 重渲染时重复解析 | 父组件重渲染会重建元素并重新解析/构建（无 `WithAnimation` 持有时） | 全局/线程局部的路径几何 LRU，或为静态元素提供共享上下文 |
+| ~~P2~~ 已完 | 静态 `SvgPath` 重渲染时重复解析 | 父组件重渲染会重建元素并重新解析/构建（无 `WithAnimation` 持有时） | 已落地：全局两级 LRU（解析缓存 + 构建缓存，容量各 64，`Arc` 共享），`AnimatedSvg` 首次解析也复用解析缓存 |
 | P2 | Metal 渐变能力不足 | 仅前 2 停止点线性 | 补齐径向 / 锥形 / 多停止点 shader |
 
-> 其中「解析与路径构建缓存」「发光质量档位」已在本分支落地，并有单测验证缓存命中与层数归一化；真机帧时间 / GPU 时间仍待补基准（`criterion` 已在本地依赖缓存中）。更长期、更激进的 2D 运行时与小游戏支持规划见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
+> 其中「解析与路径构建缓存」「发光质量档位」已在本分支落地，并有单测验证缓存命中与层数归一化；第二轮补齐了 `criterion` 基准（§5.4）以及静态元素跨元素缓存、径向/锥形/多段渐变与 APNG 接线。更长期、更激进的 2D 运行时与小游戏支持规划见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
 
-> 以上为结构性分析。本次未采集真机帧时间 / GPU 时间（无基准测试基础设施），上述 P1 项应在实现缓存与 RTT 模糊时配套补基准：
+> 仍需真机 GPU 帧时间（`criterion` 目前只覆盖 CPU 侧解析/构建/缓存与无头窗口帧 CPU 开销），后续补：
 > - 场景 A：单个 `AnimatedSvg`（品牌 R，190×170，8 层发光），静止 vs 动画；
 > - 场景 B：同屏 20 个动画 Logo（压力）；
 > - 场景 C：静态 `Svg` 对照；
@@ -140,14 +142,37 @@
 - 矢量特效：显存只有路径与瓦片数组，远小于多帧位图；CPU 每帧有路径构建与分桶成本，GPU 有覆盖度计算成本。对 100–300px 的 UI 元素，两者都能轻松跑满 60fps；对全屏内容，位图更省 GPU。
 - 流光 / 扫光 / 发光呼吸这类“参数化动效”天然适合矢量；复杂逐帧手绘动画（角色、表情）适合位图或 Lottie。
 
+### 5.4 基准实测基线（criterion）
+
+运行方式：`cargo bench -p rgpui-render --features bench-internals --bench svg --offline`（`bench-internals` 为 `#[doc(hidden)]` 非稳定钩子，仅用于隔离测量内部函数）。环境：Windows x64、release profile、20 samples / 1s 测量，无头 `TestAppContext` 模拟窗口；**不包含真实 GPU 光栅化时间**。测量对象：品牌 R path（`assets/logo.svg` 同源，视口 512×461，元素 190×170）。
+
+| 基准 | 实测 | 说明 |
+|------|------|------|
+| `svg/parse` | 5.17 µs | 原始 path 字符串解析为命令列表 |
+| `svg/cache/parse_hit` | 99.2 ns | 全局解析缓存（LRU 64）命中，约比解析快 52× |
+| `svg/build/fill+stroke` | 16.0 µs | 填充 + 描边路径构建（`PathBuilder`/lyon），无发光 |
+| `svg/build/fill+stroke+glow8` | 151 µs | 8 层发光 + 填充 + 描边，约 9.4× 无发光 |
+| `svg/build/fill+stroke+glow12` | 214 µs | 12 层发光，8→12 层约 +11.5 µs/层，近似线性 |
+| `svg/cache/paths_hit` | 81.7 ns | 全局构建缓存（LRU 64）命中，约比重新构建快 1850× |
+| `svg/frame/static_svgpath` | 268 µs | 无头窗口完整 CPU 帧：布局 + 元素构建 + `paint_path` + `Path::bin` 分桶 + 场景写入（品牌渐变 + 12 层发光） |
+| `svg/frame/static_svgpath_warm` | 268 µs | 同上，纯描边 + 12 层发光热路径 |
+| `svg/frame/animated_config` | 136 ns | 动画帧重建 `SvgFrameConfig`（旋转渐变画刷、脉冲强度、`SvgPath` 配置） |
+
+读数结论：
+
+1. 解析与几何构建在缓存命中后都降到百纳秒级（~80–100 ns），静态元素反复重渲染的解析/构建开销可忽略；带 8–12 层发光的冷构建也只有 ~0.15–0.21 ms。
+2. 无头窗口一帧的 CPU 成本（~268 µs）已**完全落在核心侧 `paint_path` / 路径分桶与场景数组写入**，与是否命中本 crate 几何缓存无关——印证 §5.2 中「`Path::bin` 每帧重做」是下一个最值得改的核心侧开销点。
+3. 发光层数是冷构建与 GPU overdraw 的主要线性因子，7 项里 `GlowQuality` 降档（12→4 层）可直接按比例省构建与填充率，适合小尺寸/批量元素。
+4. 尚未覆盖：真实 GPU 帧时间、20 个同屏动画元素压力、静态 `Svg` 对照与 TUI，待后续补充。
+
 ## 6. 路线图建议
 
-- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, AnimatedSvg}` 实现渐变 / 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
+- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
 - **P1（近期）**：
   1. ~~`AnimatedSvg` 解析结果缓存、发光质量档位~~（已完成：解析一次 + 布局级 `PathBuildCache` + `GlowQuality`/`with_layers`）；
-  2. Metal 渐变补齐；
-  3. APNG 接入 `img()`（复用 `ApngDecoder`，与 GIF / WebP 同一多帧模型）；
-  4. 路径特效基准测试（`criterion` 已在依赖中）与 FPS HUD 联动。
+  2. Metal 渐变补齐（核心 `shaders.metal`：径向/锥形/4 停止点）；
+  3. ~~APNG 接入 `img()`~~（已完成：`decode_apng_frames`，与 GIF / WebP 同一多帧模型）；
+  4. ~~路径特效基准测试~~（已完成 `criterion` 基准，基线见 §5.4）；下一步补真机 GPU 帧时间与 FPS HUD 联动。
   5. 完整激进路线（GPU 批渲染、RTT、粒子、`rgpui-play` 小游戏运行时、音频、瓦片地图、Lottie 等）见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
 - **P2（中期）**：
   1. RTT + 模糊后的 Glow / Blur 视觉层；
@@ -166,10 +191,11 @@
 ## 8. 相关文件
 
 - `crates/rgpui/src/components/svg_renderer.rs`：核心原有的纯色 `SVGRenderer`（仅立方贝塞尔修复）。
-- `crates/rgpui-render/src/svg/{mod.rs, paint.rs, renderer.rs, animated.rs}`：`SvgPath`、`SvgGlow`、`SvgPaint`、`LinearGradientSpec`、`AnimatedSvg` 与扫光 / 呼吸函数。
+- `crates/rgpui-render/src/svg/{mod.rs, paint.rs, renderer.rs, animated.rs, cache.rs}`：`SvgPath`、`SvgGlow`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`AnimatedSvg` 与扫光 / 呼吸函数、两级 LRU 缓存。
+- `crates/rgpui-render/benches/svg.rs`：`criterion` 基准（需 `--features bench-internals`）。
 - `docs/extension-crates-guide.md`：面向第三方的增强库编写指南。
-- `crates/rgpui-render/examples/svg_effects.rs`：四种特效实机演示。
+- `crates/rgpui-render/examples/svg_effects.rs`：六种特效/渐变实机演示。
 - `crates/rgpui/src/window.rs`：`paint_path` 与 `paint_animated_svg`。
 - `crates/rgpui/src/scene.rs`：`PaintedPath` 与 GPU 数组追加。
-- `crates/rgpui/src/elements/img.rs`、`crates/rgpui/src/platform.rs`：GIF / WebP 多帧解码入口。
+- `crates/rgpui/src/elements/img.rs`、`crates/rgpui/src/image_frames.rs`、`crates/rgpui/src/platform.rs`：GIF / WebP / APNG 多帧解码入口。
 - `crates/rgpui/src/elements/svg.rs`：`Svg` 单色精灵与 `TimedTransformation`。

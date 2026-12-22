@@ -3793,7 +3793,11 @@ impl Image {
 
                 frames
             }
-            ImageFormat::Png => frames_for_image(&self.bytes, image::ImageFormat::Png)?,
+            ImageFormat::Png => match crate::image_frames::decode_apng_frames(&self.bytes)? {
+                Some(frames) if !frames.is_empty() => frames,
+                Some(_) => anyhow::bail!("APNG could not be decoded: all frames failed"),
+                None => frames_for_image(&self.bytes, image::ImageFormat::Png)?,
+            },
             ImageFormat::Jpeg => frames_for_image(&self.bytes, image::ImageFormat::Jpeg)?,
             ImageFormat::Webp => frames_for_image(&self.bytes, image::ImageFormat::WebP)?,
             ImageFormat::Bmp => frames_for_image(&self.bytes, image::ImageFormat::Bmp)?,
@@ -3918,6 +3922,24 @@ mod image_tests {
         for pixel in bytes.chunks_exact(4) {
             assert_eq!(pixel, &[0xF8, 0xBD, 0x38, 0xFF]);
         }
+    }
+
+    /// 剪贴板/图像数据转换保留 APNG 全部帧并转换为 BGRA。
+    #[test]
+    fn test_apng_image_to_image_data_keeps_frames() {
+        let bytes = crate::image_frames::tests::encode_test_apng();
+        let image = Image::from_bytes(ImageFormat::Png, bytes);
+        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
+
+        assert_eq!(
+            render_image.as_bytes(0).unwrap(),
+            &[0, 0, 255, 255, 0, 0, 255, 255]
+        );
+        assert_eq!(
+            render_image.as_bytes(1).unwrap(),
+            &[255, 0, 0, 255, 255, 0, 0, 255]
+        );
+        assert!(render_image.as_bytes(2).is_none());
     }
 }
 

@@ -927,6 +927,26 @@ impl Asset for ImageAssetLoader {
                             SmallVec::from_elem(Frame::new(data), 1)
                         }
                     }
+                    ImageFormat::Png => {
+                        if let Some(frames) = crate::image_frames::decode_apng_frames(&bytes)? {
+                            if frames.is_empty() {
+                                return Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                                    "APNG could not be decoded: all frames failed ({source:?})"
+                                ))));
+                            }
+                            frames
+                        } else {
+                            let mut data =
+                                image::load_from_memory_with_format(&bytes, format)?.into_rgba8();
+
+                            // Convert from RGBA to BGRA.
+                            for pixel in data.chunks_exact_mut(4) {
+                                pixel.swap(0, 2);
+                            }
+
+                            SmallVec::from_elem(Frame::new(data), 1)
+                        }
+                    }
                     _ => {
                         let mut data =
                             image::load_from_memory_with_format(&bytes, format)?.into_rgba8();

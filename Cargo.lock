@@ -6853,6 +6853,7 @@ dependencies = [
  "paste",
  "percent-encoding",
  "pin-project",
+ "png",
  "pollster 1.0.3",
  "postage",
  "pretty_assertions",
@@ -7193,6 +7194,7 @@ dependencies = [
 name = "rgpui-render"
 version = "1.9.0"
 dependencies = [
+ "criterion",
  "rgpui",
  "rgpui-platform",
 ]

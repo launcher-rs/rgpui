@@ -15,4 +15,7 @@
 
 pub mod svg;
 
-pub use svg::{AnimatedSvg, GlowQuality, LinearGradientSpec, SvgGlow, SvgPaint, SvgPath};
+pub use svg::{
+    AnimatedSvg, ConicGradientSpec, GlowQuality, LinearGradientSpec, RadialGradientSpec, SvgGlow,
+    SvgPaint, SvgPath,
+};

@@ -128,6 +128,9 @@ pub mod http_client;
 /// 输入事件 - 定义键盘、鼠标、触摸等输入事件类型
 mod input;
 
+/// 多帧图像解码辅助（APNG 等）
+mod image_frames;
+
 /// 检查器 - 开发调试用的 UI 检查工具
 mod inspector;
 

@@ -417,6 +417,7 @@ nix = { workspace = true, features = ["user"] }
 backtrace.workspace = true
 env_logger.workspace = true
 futures-concurrency.workspace = true
+png.workspace = true
 postage.workspace = true
 pretty_assertions.workspace = true
 rand.workspace = true

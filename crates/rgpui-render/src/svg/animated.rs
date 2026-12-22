@@ -12,7 +12,7 @@ use rgpui::{
     div, linear_color_stop, point, size,
 };
 
-use super::paint::LinearGradientSpec;
+use super::paint::{LinearGradientSpec, SvgPaint};
 use super::renderer::{PathBuildCache, SvgGeometry, SvgGlow, SvgPath};
 
 /// 计算扫光渐变的四个停止点：底色 → 高光带 → 底色。
@@ -53,12 +53,67 @@ fn hash_color(color: Hsla, hasher: &mut impl Hasher) {
     color_bits(color).hash(hasher);
 }
 
+/// 把渐变停止点写入哈希器。
+fn hash_stops(stops: &[LinearColorStop], hasher: &mut impl Hasher) {
+    stops.len().hash(hasher);
+    for stop in stops {
+        stop.percentage.to_bits().hash(hasher);
+        hash_color(stop.color, hasher);
+    }
+}
+
+/// 把画刷配置写入哈希器（用于生成稳定的动画状态键）。
+fn hash_paint(paint: &SvgPaint, hasher: &mut impl Hasher) {
+    match paint {
+        SvgPaint::Solid(color) => {
+            0u8.hash(hasher);
+            hash_color(*color, hasher);
+        }
+        SvgPaint::Linear(gradient) => {
+            1u8.hash(hasher);
+            gradient.angle.to_bits().hash(hasher);
+            hash_stops(&gradient.stops, hasher);
+        }
+        SvgPaint::Radial(gradient) => {
+            2u8.hash(hasher);
+            gradient.center_x.to_bits().hash(hasher);
+            gradient.center_y.to_bits().hash(hasher);
+            gradient.radius.to_bits().hash(hasher);
+            hash_stops(&gradient.stops, hasher);
+        }
+        SvgPaint::Conic(gradient) => {
+            3u8.hash(hasher);
+            gradient.center_x.to_bits().hash(hasher);
+            gradient.center_y.to_bits().hash(hasher);
+            gradient.angle_offset.to_bits().hash(hasher);
+            hash_stops(&gradient.stops, hasher);
+        }
+    }
+}
+
+/// 按相位旋转线性/锥形渐变（流光）；其它画刷原样克隆。
+fn rotate_paint(paint: &SvgPaint, phase: f32) -> SvgPaint {
+    match paint {
+        SvgPaint::Linear(gradient) => SvgPaint::Linear(LinearGradientSpec::new(
+            gradient.angle + phase * 360.0,
+            gradient.stops.clone(),
+        )),
+        SvgPaint::Conic(gradient) => {
+            let mut rotated = gradient.clone();
+            rotated.angle_offset += phase * 360.0;
+            SvgPaint::Conic(rotated)
+        }
+        other => other.clone(),
+    }
+}
+
 /// 可附加流光/发光动画的矢量 SVG 元素。
 ///
 /// 用法：
 ///
-/// - **静态渐变**：`AnimatedSvg::new(path).gradient(LinearGradientSpec::brand())`；
-/// - **流光**：再调用 `.flow()`，渐变角度随周期旋转（需要配合 `.gradient(..)`）；
+/// - **静态渐变**：`AnimatedSvg::new(path).gradient(LinearGradientSpec::brand())`
+///   （或 `.fill(...)` 传入纯色 / 径向 / 锥形 / 线性渐变画刷）；
+/// - **流光**：再调用 `.flow()`，线性渐变角度或锥形渐变起始角随周期旋转；
 /// - **发光呼吸**：`.glow(color, radius).pulse()`；
 /// - **高光扫过**：`.fill(color).sheen(highlight)`（若同时指定渐变，则用渐变首个停止点作底色）。
 ///
@@ -73,10 +128,8 @@ pub struct AnimatedSvg {
     path_data: SharedString,
     /// 视口范围。
     view_box: Bounds<f32>,
-    /// 渐变填充（优先于纯色填充）。
-    gradient: Option<LinearGradientSpec>,
-    /// 纯色填充；未设置时沿用主题前景色。
-    fill: Option<Hsla>,
+    /// 填充画刷（纯色或线性 / 径向 / 锥形渐变）；未设置时沿用主题前景色。
+    paint: Option<SvgPaint>,
     /// 是否禁用填充（仅描边）。
     no_fill: bool,
     /// 描边颜色。
@@ -107,8 +160,7 @@ impl AnimatedSvg {
         Self {
             path_data: path_data.into(),
             view_box: Bounds::new(point(0.0_f32, 0.0_f32), size(100.0_f32, 100.0_f32)),
-            gradient: None,
-            fill: None,
+            paint: None,
             no_fill: false,
             stroke: None,
             stroke_width: 1.0,
@@ -129,15 +181,16 @@ impl AnimatedSvg {
         self
     }
 
-    /// 以线性渐变填充路径（优先于 [`Self::fill`]）。
+    /// 以线性渐变填充路径（等价于 `fill(gradient)`）。
     pub fn gradient(mut self, gradient: LinearGradientSpec) -> Self {
-        self.gradient = Some(gradient);
+        self.paint = Some(SvgPaint::Linear(gradient));
         self
     }
 
-    /// 以纯色填充路径；未指定渐变/纯色时使用主题前景色。
-    pub fn fill(mut self, color: impl Into<Hsla>) -> Self {
-        self.fill = Some(color.into());
+    /// 设置填充画刷：纯色（`Hsla` / `Rgba`）或线性 / 径向 / 锥形渐变规格；
+    /// 未指定时使用主题前景色。
+    pub fn fill(mut self, paint: impl Into<SvgPaint>) -> Self {
+        self.paint = Some(paint.into());
         self
     }
 
@@ -171,7 +224,8 @@ impl AnimatedSvg {
         self
     }
 
-    /// 启用流光：渐变角度在一个周期内旋转 360°（需配合 [`Self::gradient`]）。
+    /// 启用流光：线性渐变角度（或锥形渐变起始角）在一个周期内旋转 360°。
+    /// 仅对线性/锥形画刷生效，其它画刷不会因此注册动画。
     pub fn flow(mut self) -> Self {
         self.flow = true;
         self
@@ -185,7 +239,7 @@ impl AnimatedSvg {
 
     /// 启用扫光：一道高光带在一个周期内沿 [`Self::sheen_angle`] 方向扫过路径。
     ///
-    /// 扫光会接管填充：底色取 [`Self::fill`] 或渐变的第一个停止点，否则回退主题前景色。
+    /// 扫光会接管填充：底色取当前画刷的首个停止点（或纯色本身），否则回退主题前景色。
     pub fn sheen(mut self, highlight: impl Into<Hsla>) -> Self {
         self.sheen = Some(highlight.into());
         self
@@ -221,10 +275,8 @@ struct SvgFrameConfig {
     geometry: SvgGeometry,
     /// 跨帧共享的路径构建缓存（按布局尺寸复用几何轮廓）。
     cache: Rc<RefCell<PathBuildCache>>,
-    /// 渐变填充（优先于纯色填充）。
-    gradient: Option<LinearGradientSpec>,
-    /// 纯色填充；未设置时沿用主题前景色。
-    fill: Option<Hsla>,
+    /// 填充画刷（纯色或线性 / 径向 / 锥形渐变）。
+    paint: Option<SvgPaint>,
     /// 是否禁用填充（仅描边）。
     no_fill: bool,
     /// 描边颜色。
@@ -266,24 +318,19 @@ impl SvgFrameConfig {
             svg = svg.no_fill();
         } else if let Some(highlight) = self.sheen {
             let base = self
-                .fill
-                .or_else(|| {
-                    self.gradient
-                        .as_ref()
-                        .and_then(LinearGradientSpec::base_color)
-                })
+                .paint
+                .as_ref()
+                .and_then(SvgPaint::base_color)
                 .unwrap_or(self.fallback_color);
             let stops = sheen_stops(base, highlight, phase);
             svg = svg.fill(LinearGradientSpec::new(self.sheen_angle, stops));
-        } else if let Some(gradient) = &self.gradient {
-            let angle = if self.flow {
-                gradient.angle + phase * 360.0
+        } else if let Some(paint) = &self.paint {
+            let paint = if self.flow {
+                rotate_paint(paint, phase)
             } else {
-                gradient.angle
+                paint.clone()
             };
-            svg = svg.fill(LinearGradientSpec::new(angle, gradient.stops.clone()));
-        } else if let Some(color) = self.fill {
-            svg = svg.fill(color);
+            svg = svg.fill(paint);
         }
 
         if let Some(stroke) = self.stroke {
@@ -310,14 +357,9 @@ impl SvgFrameConfig {
         self.view_box.origin.y.to_bits().hash(&mut hasher);
         self.view_box.size.width.to_bits().hash(&mut hasher);
         self.view_box.size.height.to_bits().hash(&mut hasher);
-        if let Some(gradient) = &self.gradient {
-            gradient.angle.to_bits().hash(&mut hasher);
-            for stop in &gradient.stops {
-                stop.percentage.to_bits().hash(&mut hasher);
-                hash_color(stop.color, &mut hasher);
-            }
+        if let Some(paint) = &self.paint {
+            hash_paint(paint, &mut hasher);
         }
-        self.fill.map(color_bits).hash(&mut hasher);
         self.no_fill.hash(&mut hasher);
         self.stroke.map(color_bits).hash(&mut hasher);
         self.glow.map(|g| color_bits(g.color)).hash(&mut hasher);
@@ -343,8 +385,7 @@ impl RenderOnce for AnimatedSvg {
         let AnimatedSvg {
             path_data,
             view_box,
-            gradient,
-            fill,
+            paint,
             no_fill,
             stroke,
             stroke_width,
@@ -358,19 +399,24 @@ impl RenderOnce for AnimatedSvg {
             style,
         } = self;
 
-        let geometry = SvgGeometry::parse(&path_data, view_box);
+        // 只有线性/锥形渐变会随流光旋转；其它画刷开启 flow 也不注册动画。
+        let flow_active = flow
+            && matches!(
+                paint.as_ref(),
+                Some(SvgPaint::Linear(_)) | Some(SvgPaint::Conic(_))
+            );
+        let geometry = super::cache::cached_geometry(path_data.clone(), view_box);
         let config = SvgFrameConfig {
             path_data,
             view_box,
             geometry,
             cache: Rc::new(RefCell::new(PathBuildCache::default())),
-            gradient,
-            fill,
+            paint,
             no_fill,
             stroke,
             stroke_width,
             glow,
-            flow,
+            flow: flow_active,
             pulse,
             sheen,
             sheen_angle,
@@ -393,6 +439,49 @@ impl RenderOnce for AnimatedSvg {
         };
         wrapper.style().refine(&style);
         wrapper
+    }
+}
+
+/// 基准测试内部钩子（`bench-internals` feature，非稳定 API）。
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+    use rgpui::rgb;
+
+    /// 预构建的动画帧生成器，用于测量每个动画帧的配置重建开销。
+    pub struct BenchAnimated {
+        config: SvgFrameConfig,
+    }
+
+    impl BenchAnimated {
+        /// 构造品牌渐变 + 8 层发光 + 流光 + 呼吸的动画配置。
+        pub fn new(path: &str, view_box: (f32, f32, f32, f32), cycle: Duration) -> Self {
+            let view_box = Bounds::new(point(view_box.0, view_box.1), size(view_box.2, view_box.3));
+            let config = SvgFrameConfig {
+                path_data: path.into(),
+                view_box,
+                geometry: SvgGeometry::parse(path, view_box),
+                cache: Rc::new(RefCell::new(PathBuildCache::default())),
+                paint: Some(SvgPaint::Linear(LinearGradientSpec::brand())),
+                no_fill: false,
+                stroke: None,
+                stroke_width: 1.0,
+                glow: Some(SvgGlow::new(rgb(0x7dd3fc), rgpui::px(16.0))),
+                flow: true,
+                pulse: true,
+                sheen: None,
+                sheen_angle: 30.0,
+                cycle,
+                fallback_color: rgb(0xffffff).into(),
+            };
+            Self { config }
+        }
+
+        /// 按相位构造一帧 `SvgPath`（纯 CPU 配置重建，不含布局与绘制）。
+        pub fn frame(&self, phase: f32) -> SvgPath {
+            self.config.frame(phase)
+        }
     }
 }
 

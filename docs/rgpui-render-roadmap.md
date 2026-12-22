@@ -44,7 +44,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 ### 1.2 仓库内现成模块
 
-- `rgpui-render::svg`：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`（本分支新增解析缓存、路径几何缓存、发光质量档位）。
+- `rgpui-render::svg`：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（本分支新增：解析/路径几何跨帧与跨元素 LRU 缓存、发光质量档位、径向/锥形画刷与多停止点线性渐变分段绘制、`criterion` 基准）。
 - `rgpui-character`：桌宠/角色运行时雏形——`AnimationClip`/`AnimationPlayer`（序列帧）、`Behavior` 状态机、`PhysicsConfig`、`RenderCommand`、`AssetManager`、`CharacterRuntime`。可提炼为通用精灵动画与行为层。
 - `rgpui-3d`：`Scenix3D` 离屏渲染到 `RenderImage`，与 `rgpui` 已有衔接；可与 2D 层组合（3D 背景 + 2D HUD）。
 - 核心 `components/effects`：`aurora`、`confetti`、`particle_emitter`、`ripple`、`shimmer`、`marquee`、`pulse_indicator` 等轻量 CPU/渐变特效，可作为无 GPU 环境的降级方案；重特效应迁往 `rgpui-render` 的 GPU 实现。
@@ -60,7 +60,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 7. **音频**：无任何音频层。
 8. **资源管线**：图集打包、字体子集、压缩纹理、资源 pak、异步加载与热重载；`rgpui` CLI 目前无资产管理子命令。
 9. **动画与骨骼**：关键帧/时间轴/状态机/骨骼（Lottie/Spine）缺失。
-10. **动图格式**：`img()` 已支持 GIF/动画 WebP；APNG 解码器在依赖树中但未接线。
+10. **动图格式**：`img()` 已支持 GIF / 动画 WebP / APNG（已接线 `ApngDecoder`）；Lottie / Rive 仍缺。
 11. **性能遥测**：无 FPS/帧时间/GPU 时间 HUD 与基准套件。
 
 ## 2. 生态调查：值得集成或借鉴的项目
@@ -150,10 +150,10 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 - [x] `rgpui-render::svg` 解析一次 + 路径几何跨帧缓存（`PathBuildCache`，布局变化才重建，动画帧只换画刷/透明度）。
 - [x] `GlowQuality`（Low 4 / Medium 8 / High 12）+ `SvgGlow::with_layers(1..=16)`，透明度按层数归一化，脉冲动画不重建路径。
-- [ ] `criterion` 基准（依赖已缓存）：解析、`PathBuilder` 构建、缓存命中、`Path::bin`、每帧绘制；产出基线数字并写入研究文档。
-- [ ] 静态 `SvgPath` 的跨元素解析/几何缓存（按 path 哈希 LRU），避免父组件重渲染时重复解析/构建。
-- [ ] `SvgPaint` 扩展径向/锥形渐变与 >4 停止点的分段渐变（复用核心着色器）。
-- [ ] APNG 接入 `img()` 多帧解码（`ApngDecoder` 已在依赖树），补测试与示例。
+- [x] `criterion` 基准（依赖已缓存）：解析、`PathBuilder` 构建、缓存命中、逐帧绘制；产出基线数字并写入研究文档。
+- [x] 静态 `SvgPath` 的跨元素解析/几何缓存（按 path 哈希 LRU），避免父组件重渲染时重复解析/构建。
+- [x] `SvgPaint` 扩展径向/锥形渐变与 >4 停止点的分段渐变（复用核心着色器）。
+- [x] APNG 接入 `img()` 多帧解码（`ApngDecoder` 已在依赖树），补测试与示例。
 - [ ] 核心平台补齐：macOS `with_render_device`（`MetalRenderDevice`）或明确降级文档；Windows `WindowsRenderDevice` 共享纹理导出路径验证。
 - [ ] `rgpui-render::gpu::GpuContext` 探测与封装（借设备 + 离屏纹理 + 呈现），先用 `surface()` 跑通一个纯色/棋盘格帧演示；Linux/Android 真机截图验证。
 
