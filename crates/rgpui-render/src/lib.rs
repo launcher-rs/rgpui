@@ -13,8 +13,14 @@
 //! 生态调查、长期 TODO 与后续模块见仓库 `docs/rgpui-render-roadmap.md`；
 //! SVG 之外的技术路线评估见 `docs/rendering-effects-research.md`。
 
+/// 窗口 GPU 上下文：借设备、离屏纹理与 `surface()` 呈现（feature `gpu`，默认开启）。
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
 pub mod svg;
 
+#[cfg(feature = "gpu")]
+pub use gpu::{GpuContext, GpuTexture};
 pub use svg::{
     AnimatedSvg, ConicGradientSpec, GlowQuality, LinearGradientSpec, RadialGradientSpec, SvgGlow,
     SvgPaint, SvgPath,

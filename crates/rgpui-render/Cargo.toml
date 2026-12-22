@@ -8,18 +8,28 @@ edition.workspace = true
 repository = "https://github.com/launcher-rs/rgpui"
 
 [features]
-default = []
+default = ["gpu"]
 # 纯 DOM 后端下把矢量路径回退为等价的 `<img src="data:image/svg+xml...">`，
 # 需要与应用的 `rgpui/dom-backend` 同步开启。
 dom-backend = ["rgpui/dom-backend"]
 # 暴露 `#[doc(hidden)]` 基准钩子给 `benches/svg.rs`（仅性能测量使用，非稳定 API）。
 bench-internals = []
+# 窗口 GPU 上下文（借设备 + 离屏纹理 + surface 呈现）：按目标自动接入平台后端 crate。
+gpu = ["dep:anyhow", "dep:rgpui-windows", "dep:rgpui-wgpu", "dep:windows"]
 
 [lints]
 workspace = true
 
 [dependencies]
 rgpui = { workspace = true }
+anyhow = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rgpui-windows = { workspace = true, optional = true }
+windows = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rgpui-wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
@@ -29,6 +39,11 @@ rgpui-platform = { workspace = true, features = ["desktop", "font-kit"] }
 [[example]]
 name = "svg_effects"
 path = "examples/svg_effects.rs"
+
+[[example]]
+name = "gpu_checkerboard"
+path = "examples/gpu_checkerboard.rs"
+required-features = ["gpu"]
 
 [[bench]]
 name = "svg"

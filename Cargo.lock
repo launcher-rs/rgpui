@@ -7194,9 +7194,13 @@ dependencies = [
 name = "rgpui-render"
 version = "1.9.0"
 dependencies = [
+ "anyhow",
  "criterion",
  "rgpui",
  "rgpui-platform",
+ "rgpui-wgpu",
+ "rgpui-windows",
+ "windows 0.62.2",
 ]
 
 [[package]]

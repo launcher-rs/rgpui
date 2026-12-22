@@ -60,6 +60,7 @@
   - `.cycle(Duration)`：默认 4s，所有效果共用同一周期；`.id(SharedString)` 作为动画状态键，未指定时按配置哈希生成稳定 `ElementId`；
   - 动画接入：`Animation::new(cycle).repeat_synced()` + `with_animation` 与全局合成时钟锁相；`App::reduce_motion()` 开启时静态呈现，不请求动画帧；周期为 0 或未启用任何动态效果时直接静态输出，不注册动画。
   - 性能：`SvgFrameConfig` 持有跨帧 `SvgGeometry`（解析一次）与 `PathBuildCache`（按布局缓存填充/描边/各发光层轮廓）；每帧只重算渐变角度、高光停止点与发光强度；`SvgGlow::with_quality`/`with_layers` 可调层数（4/8/12 或 1..=16）。
+- `gpu/{mod.rs, backend.rs}`（默认 `gpu` feature）：`GpuContext` / `GpuTexture` 统一 GPU 扩展入口。`GpuContext::from_window` 在绘制阶段经 `Window::with_render_device` 借到窗口设备并识别类型：Windows 从 `WindowsRenderDevice` 克隆 D3D11 设备/即时上下文，创建 `DXGI_FORMAT_B8G8R8A8_UNORM` 采样纹理 + CPU 可写 staging（`upload_rgba` 逐行 RGBA→BGRA 后 `CopySubresourceRegion`），帧以 `SharedTextureFrame::new_local_texture` 走同设备 local 快路径；Linux/Android 从 `WgpuRenderDevice` 克隆 `Arc<Device>/Arc<Queue>`，创建 `Rgba8Unorm` 纹理、`queue.write_texture` 写入并包装为 `WgpuTextureFrame`；其它平台 `from_window` 返回 `None`。`GpuTexture::paint` 先登记 `release_surface_after_present` 保活再 `paint_surface(bounds, surface_source())`，防帧在 GPU 采样完成前释放。示例：`cargo run -p rgpui-render --example gpu_checkerboard`（192×144 滚动棋盘格 + 高亮竖条，Windows 实机截图确认；wgpu 路径有无头端到端单测；macOS/iOS/Web/TUI 降级文案）。
 - 示例：`cargo run -p rgpui-render --example svg_effects`，六张卡片分别演示品牌渐变 + 柔光、流光 + 发光呼吸、高光扫过、描边光晕呼吸、径向渐变 + 柔光与锥形渐变 + 柔光（已实机运行截图确认效果）。
 
 **为什么单独成库**：特效的解析、画刷模型、发光分层、动画编排和 DOM 序列化都留在 `rgpui-render` 内；`rgpui` 核心不需要知道它的存在，应用按需引入依赖即可。其他团队可以照同样边界编写 `rgpui-*` 增强库，不会互相阻塞，也不把实验性 API 固化进核心。编写方法见 `docs/extension-crates-guide.md`。
@@ -167,7 +168,7 @@
 
 ## 6. 路线图建议
 
-- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
+- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；`gpu::{GpuContext, GpuTexture}` 借窗口设备 + 离屏纹理 + `surface()` 呈现（Windows D3D11 实机示例、Linux/Android wgpu 实现与单测，Windows 共享纹理 `gpu-tests` 54 项通过）；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
 - **P1（近期）**：
   1. ~~`AnimatedSvg` 解析结果缓存、发光质量档位~~（已完成：解析一次 + 布局级 `PathBuildCache` + `GlowQuality`/`with_layers`）；
   2. Metal 渐变补齐（核心 `shaders.metal`：径向/锥形/4 停止点）；
@@ -193,6 +194,8 @@
 - `crates/rgpui/src/components/svg_renderer.rs`：核心原有的纯色 `SVGRenderer`（仅立方贝塞尔修复）。
 - `crates/rgpui-render/src/svg/{mod.rs, paint.rs, renderer.rs, animated.rs, cache.rs}`：`SvgPath`、`SvgGlow`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`AnimatedSvg` 与扫光 / 呼吸函数、两级 LRU 缓存。
 - `crates/rgpui-render/benches/svg.rs`：`criterion` 基准（需 `--features bench-internals`）。
+- `crates/rgpui-render/src/gpu/{mod.rs, backend.rs}`：`GpuContext` / `GpuTexture` 与 D3D11 / wgpu / 降级后端。
+- `crates/rgpui-render/examples/gpu_checkerboard.rs`：GPU 离屏纹理棋盘格实机演示。
 - `docs/extension-crates-guide.md`：面向第三方的增强库编写指南。
 - `crates/rgpui-render/examples/svg_effects.rs`：六种特效/渐变实机演示。
 - `crates/rgpui/src/window.rs`：`paint_path` 与 `paint_animated_svg`。

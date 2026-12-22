@@ -44,7 +44,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 ### 1.2 仓库内现成模块
 
-- `rgpui-render::svg`：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（本分支新增：解析/路径几何跨帧与跨元素 LRU 缓存、发光质量档位、径向/锥形画刷与多停止点线性渐变分段绘制、`criterion` 基准）。
+- `rgpui-render::svg`：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（本分支新增：解析/路径几何跨帧与跨元素 LRU 缓存、发光质量档位、径向/锥形画刷与多停止点线性渐变分段绘制、`criterion` 基准）。`rgpui-render::gpu`：`GpuContext`、`GpuTexture`（借窗口 GPU 设备 + 同设备离屏纹理 + RGBA8 上传 + `surface()` 呈现；Windows D3D11 与 Linux/Android wgpu，其它平台降级）。
 - `rgpui-character`：桌宠/角色运行时雏形——`AnimationClip`/`AnimationPlayer`（序列帧）、`Behavior` 状态机、`PhysicsConfig`、`RenderCommand`、`AssetManager`、`CharacterRuntime`。可提炼为通用精灵动画与行为层。
 - `rgpui-3d`：`Scenix3D` 离屏渲染到 `RenderImage`，与 `rgpui` 已有衔接；可与 2D 层组合（3D 背景 + 2D HUD）。
 - 核心 `components/effects`：`aurora`、`confetti`、`particle_emitter`、`ripple`、`shimmer`、`marquee`、`pulse_indicator` 等轻量 CPU/渐变特效，可作为无 GPU 环境的降级方案；重特效应迁往 `rgpui-render` 的 GPU 实现。
@@ -115,8 +115,8 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 现状是**异构后端**：Linux/Android 用 `rgpui-wgpu`（wgpu 30/31），Windows 用 D3D11（HLSL），macOS 用 Metal（MSL；且 `with_render_device` 尚未实现），TUI 走 CPU，DOM 走浏览器。
 
-- **近期（P1）**：自定义 GPU 渲染只承诺在 **wgpu 后端**（Linux/Android）原生执行：借 `WgpuRenderDevice` 建纹理/管线，经 `SurfaceSource::WgpuTexture` / `surface()` 贴回窗口。Windows 先走「独立 wgpu 设备 + 共享纹理（DXGI shared handle）→ `paint_surface`」或降级到 CPU 路径，必须在文档写明；macOS 先补核心平台能力（`with_render_device` 返回 `MetalRenderDevice` 或走 CoreVideo 帧）。
-- **中期（P2）**：定义 `rgpui-render` 自己的最小 GPU 抽象（设备借出探测、离屏纹理、渲染通道、呈现），优先支持 wgpu 后端，其它后端按「原生 device handle + 薄封装」补齐；**不改核心既有渲染管线**，只要求平台提供设备借出与表面导入。
+- **已落地（本分支）**：`rgpui-render::gpu::{GpuContext, GpuTexture}`（默认 `gpu` feature）统一封装「借设备 → 离屏纹理 → 上传 RGBA8 → `surface()` 呈现」：Windows 借 `WindowsRenderDevice` 的 D3D11 设备创建同设备 `B8G8R8A8_UNORM` 纹理，走 `SharedTextureFrame::new_local_texture` 同设备 local 快路径（`examples/gpu_checkerboard` 实机截图验证）；Linux/Android 借 `WgpuRenderDevice` 创建 `Rgba8Unorm` 纹理走 `SurfaceSource::WgpuTexture`（端到端无头单测已写且 `aarch64-linux-android --tests` 交叉编译通过，未在本机运行，真机截图待补）；macOS / iOS / Web / TUI 明确返回 `None` 降级（macOS 仍缺核心 `with_render_device`）。
+- **中期（P2）**：在 `GpuContext` 之上继续扩展（离屏渲染通道、RTT 后处理、实例化精灵批处理与粒子），**不改核心既有渲染管线**，只要求平台提供设备借出与表面导入。
 - **长期战略项**：若要让自定义 Shader 在 D3D11/Metal/wgpu 三端一致，可选两条路：
   1. 着色器以 WGSL 为唯一源码，构建期用 `naga` 交叉编译为 HLSL（SM5）与 MSL，再由各后端管线加载；
   2. 推动核心桌面后端统一到 wgpu（大工程，收益是公开 wgpu 设备/管线、减少三套着色器维护，需专门立项评估）。
@@ -154,8 +154,10 @@ rgpui（界面/布局/事件/主题/基础图元）
 - [x] 静态 `SvgPath` 的跨元素解析/几何缓存（按 path 哈希 LRU），避免父组件重渲染时重复解析/构建。
 - [x] `SvgPaint` 扩展径向/锥形渐变与 >4 停止点的分段渐变（复用核心着色器）。
 - [x] APNG 接入 `img()` 多帧解码（`ApngDecoder` 已在依赖树），补测试与示例。
-- [ ] 核心平台补齐：macOS `with_render_device`（`MetalRenderDevice`）或明确降级文档；Windows `WindowsRenderDevice` 共享纹理导出路径验证。
-- [ ] `rgpui-render::gpu::GpuContext` 探测与封装（借设备 + 离屏纹理 + 呈现），先用 `surface()` 跑通一个纯色/棋盘格帧演示；Linux/Android 真机截图验证。
+- [x] Windows `WindowsRenderDevice` 共享纹理导出路径验证：`cargo test -p rgpui-windows --features gpu-tests --offline` 54 项通过（含同设备 local 快路径、共享纹理导入与跨设备读回）。
+- [ ] 核心平台补齐：macOS `with_render_device`（`MetalRenderDevice`）尚未实现；当前 `GpuContext::from_window` 在 macOS/iOS/Web/TUI 明确返回 `None` 降级文案（已写入 `rgpui-render` README 平台表与模块文档）。
+- [x] `rgpui-render::gpu::GpuContext` 探测与封装（借设备 + 离屏纹理 + 呈现）：`examples/gpu_checkerboard` 在 Windows D3D11 实机运行截图确认滚动棋盘格；wgpu 后端有端到端无头单测。
+- [ ] Linux/Android `GpuContext` 真机运行与截图验证（当前仅有 Windows 设备；`aarch64-linux-android --lib/--tests` 交叉编译检查已通过，无头端到端单测待真机或 Linux 环境运行，并补截图）。
 
 ### P1 — 视觉特效与 2D 渲染核心（3–6 周）
 

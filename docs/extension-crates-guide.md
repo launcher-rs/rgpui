@@ -93,6 +93,8 @@ impl RenderOnce for GlowChip {
 
 需要自绘时，在 `render` 里返回 `canvas(prepaint, paint).size_full()`，在 `paint` 回调中用 `PathBuilder` 构建路径并调用 `window.paint_path(path, background)`。完整可运行实现见 [`crates/rgpui-render/src/svg/renderer.rs`](../crates/rgpui-render/src/svg/renderer.rs) 与 [`animated.rs`](../crates/rgpui-render/src/svg/animated.rs)，效果演示见 [`examples/svg_effects.rs`](../crates/rgpui-render/examples/svg_effects.rs)。
 
+需要自定义 GPU 管线（离屏渲染、后处理、精灵批处理）时，在绘制阶段用 `Window::with_render_device` 借窗口设备（Windows `WindowsRenderDevice` / Linux·Android `WgpuRenderDevice`），在**同一设备**上创建纹理并渲染，再经 `Window::paint_surface(bounds, SurfaceSource::SharedTexture(..) / SurfaceSource::WgpuTexture(..))` 贴回窗口；已被采样或仍可能被 GPU 引用的资源用 `Window::release_surface_after_present` 登记保活。跨后端封装与降级参考 [`crates/rgpui-render/src/gpu/mod.rs`](../crates/rgpui-render/src/gpu/mod.rs) 的 `GpuContext`、`examples/gpu_checkerboard.rs` 与 [`rgpui-windows/src/shared_texture_producer.rs`](../crates/rgpui-windows/src/shared_texture_producer.rs)；macOS/iOS/Web 尚未提供 `with_render_device`，必须返回降级路径而不是假定可用。
+
 ## 4. 约定与检查清单
 
 - **命名与版本**：crate 名 `rgpui-<domain>`（`rgpui-render`、`rgpui-3d` 等）；依赖 `rgpui = { path = "../rgpui", version = "1.9" }`，与大版本线同步；仓库内增强库加入根 workspace `members`。

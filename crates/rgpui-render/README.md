@@ -45,6 +45,7 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | 高级 SVG 动画支持 | 已落地 | `rgpui_render::svg::AnimatedSvg`：流光、呼吸、高光扫过，统一周期与全局时钟锁相 |
 | 图形变换与时间轴动画 | 基础能力已具备 | 复用 `rgpui` 的 `with_animation` / `Animation` 与 `Svg` 的定时变换 |
 | Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` / `RadialGradientSpec` / `ConicGradientSpec` 渐变已可用；GPU 级模糊与泛光（RTT 后处理）计划中 |
+| 窗口 GPU 上下文 | 已落地 | `rgpui_render::gpu::GpuContext`：绘制阶段借窗口渲染设备（Windows D3D11 / Linux·Android wgpu）、创建同设备离屏纹理、上传 RGBA8、经 `surface()` 呈现；macOS / Web / TUI 安全降级 |
 | Shader 特效支持 | 计划 | 复用 wgpu / Metal / D3D11 管线，自定义后处理与材质着色器 |
 | Particle 粒子系统 | 计划 | 批量实例化粒子与发射器，面向桌宠、庆祝动效与轻量游戏 |
 | 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
@@ -112,7 +113,37 @@ AnimatedSvg::new(LOGO_R_PATH)
       .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
   ```
 
-公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（均可从 crate 根或 `rgpui_render::svg` 导入）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`（均可从 crate 根或 `rgpui_render::svg` 导入）、`gpu::{GpuContext, GpuTexture}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+
+### GPU 上下文（借设备 · 离屏纹理 · `surface()` 呈现）
+
+`gpu` 模块（默认开启的 `gpu` feature；需要纯 SVG 依赖图时可用 `default-features = false` 关闭）为后续 RTT 后处理、精灵批渲染、GPU 粒子提供统一的最小 GPU 抽象：
+
+```rust
+use rgpui::prelude::*;
+use rgpui_render::gpu::GpuContext;
+
+// 只能在元素的绘制阶段（Element::paint）调用
+fn paint_offscreen(window: &mut Window, bounds: Bounds<Pixels>, pixels_rgba: &[u8]) {
+    let Some(gpu) = GpuContext::from_window(window) else {
+        return; // macOS / Web / TUI 或设备忙：降级显示占位图，不 panic
+    };
+    let texture = gpu.create_texture(320, 240).expect("创建离屏纹理");
+    gpu.upload_rgba(&texture, pixels_rgba).expect("上传紧凑 RGBA8 像素");
+    texture.paint(window, bounds); // 经 surface() 贴回窗口，自动保活纹理到呈现完成
+}
+```
+
+| 平台 | 后端 | 设备与纹理 | 验证状态 |
+|------|------|------------|----------|
+| Windows | D3D11 | 借 `WindowsRenderDevice`，在窗口设备上建 `B8G8R8A8` 本地纹理（local 快路径，跳过共享句柄导入） | 单测 + 示例实机运行截图确认（滚动棋盘格） |
+| Linux / Android | wgpu | 借 `WgpuRenderDevice`，建 `Rgba8Unorm` 纹理走 `SurfaceSource::WgpuTexture` | 已写无头渲染端到端单测（`aarch64-linux-android --tests` 交叉编译通过，未在本机运行）；真机运行与截图待补 |
+| macOS / iOS / Web / TUI | 无 | `GpuContext::from_window` 返回 `None` | 明确降级，不 panic |
+
+- **像素格式**：`upload_rgba` 统一接受紧凑 RGBA8（`width × height × 4`）；Windows 后端内部转换为 BGRA8 上传。
+- **生命周期**：纹理必须存活到本帧 GPU 采样完成；`GpuTexture::paint` 通过 `Window::release_surface_after_present` 自动把 `Arc` 保活登记到呈现后队列。手工使用 `surface_source()` 时需自行保活。
+- **线程与时序**：`with_render_device` / `paint_surface` 只允许在绘制阶段调用；借出的设备句柄只在窗口 UI 线程使用，`GpuContext` / `GpuTexture` 不应跨线程发送。
+- **示例**：`cargo run -p rgpui-render --example gpu_checkerboard`，在窗口设备上创建 192×144 离屏纹理，持续上传滚动棋盘格与高亮竖条并贴回窗口。
 
 ### 独立扩展，不侵入核心
 
@@ -147,6 +178,7 @@ AnimatedSvg::new(LOGO_R_PATH)
 
 ```bash
 cargo run -p rgpui-render --example svg_effects
+cargo run -p rgpui-render --example gpu_checkerboard
 ```
 
 技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`；**生态调查、小游戏支持与长期 TODO** 见 [`docs/rgpui-render-roadmap.md`](../../docs/rgpui-render-roadmap.md)。
