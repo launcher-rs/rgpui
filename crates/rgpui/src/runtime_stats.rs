@@ -278,7 +278,7 @@ pub struct ProcessStats {
     pid: u32,
     #[cfg(target_os = "windows")]
     prev_ticks_100ns: u64,
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     prev_ticks: u64,
     prev_wall: Instant,
     initialized: bool,
@@ -292,7 +292,7 @@ impl ProcessStats {
             pid,
             #[cfg(target_os = "windows")]
             prev_ticks_100ns: 0,
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(unix)]
             prev_ticks: 0,
             prev_wall: Instant::now(),
             initialized: false,
@@ -322,7 +322,7 @@ impl ProcessStats {
             {
                 self.prev_ticks_100ns = ticks;
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(unix)]
             {
                 self.prev_ticks = ticks;
             }
@@ -333,16 +333,18 @@ impl ProcessStats {
         }
         #[cfg(target_os = "windows")]
         let delta = ticks.saturating_sub(self.prev_ticks_100ns) as f64 / 1e7;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(unix)]
         let delta = {
             let hz = clock_ticks_per_second() as f64;
             ticks.saturating_sub(self.prev_ticks) as f64 / hz.max(1.0)
         };
+        #[cfg(not(any(target_os = "windows", unix)))]
+        let delta = 0.0;
         #[cfg(target_os = "windows")]
         {
             self.prev_ticks_100ns = ticks;
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(unix)]
         {
             self.prev_ticks = ticks;
         }
@@ -394,7 +396,7 @@ impl ProcessStats {
     }
 
     /// 读取目标进程的 CPU 累计时间与常驻内存（MiB）。
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     fn read_target(&self) -> Option<(u64, f64)> {
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
         let statm = std::fs::read_to_string(format!("/proc/{}/statm", self.pid)).ok()?;
@@ -402,6 +404,12 @@ impl ProcessStats {
         let pages = parse_proc_statm_rss_pages(&statm)?;
         let page_size = page_size_bytes() as f64;
         Some((ticks, pages as f64 * page_size / (1024.0 * 1024.0)))
+    }
+
+    /// 其他平台（含 WASM）没有 `/proc`：返回 `None`。
+    #[cfg(not(any(target_os = "windows", unix)))]
+    fn read_target(&self) -> Option<(u64, f64)> {
+        None
     }
 }
 
@@ -423,14 +431,14 @@ pub fn parse_proc_statm_rss_pages(statm: &str) -> Option<u64> {
     statm.split_whitespace().nth(1)?.parse::<u64>().ok()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 fn clock_ticks_per_second() -> i64 {
     // SAFETY: sysconf(_SC_CLK_TCK) 只读系统配置，无指针参数；失败返回 -1 时回退 100。
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if hz > 0 { hz } else { 100 }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 fn page_size_bytes() -> i64 {
     // SAFETY: sysconf(_SC_PAGESIZE) 只读系统配置，无指针参数；失败返回 -1 时回退 4096。
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
