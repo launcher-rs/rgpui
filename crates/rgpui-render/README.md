@@ -44,7 +44,8 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | SVG / Vector 图形渲染 | 已落地 | `rgpui_render::svg::SvgPath` 自有路径解析与画刷模型：纯色 / 线性 / 径向 / 锥形渐变填充与描边、单路径合并、轮廓发光；绘制走 `rgpui` 公开的 GPU 路径图元 |
 | 高级 SVG 动画支持 | 已落地 | `rgpui_render::svg::AnimatedSvg`：流光、呼吸、高光扫过，统一周期与全局时钟锁相 |
 | 图形变换与时间轴动画 | 已落地 | `rgpui_render::anim` 关键帧时间轴（轨道 / 缓动 / 事件 / 序列与并行 / 元素绑定）+ `SvgPath::transform`；底层复用核心 `Animation`、缓动与 `Spring` |
-| Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` / `RadialGradientSpec` / `ConicGradientSpec` 渐变已可用；GPU 级模糊与泛光（RTT 后处理）计划中 |
+| Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` / `RadialGradientSpec` / `ConicGradientSpec` 渐变已可用；`SvgPath` 大半径发光自动切换 RTT 计划中 |
+| RTT 后处理链 | 已落地 | `rgpui_render::effects::EffectChain` / `EffectSurface`：离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、确定性噪点与溶解、暗角；经 `GpuContext` 上传呈现，无 GPU 设备时安全降级 |
 | 窗口 GPU 上下文 | 已落地 | `rgpui_render::gpu::GpuContext`：绘制阶段借窗口渲染设备（Windows D3D11 / Linux·Android wgpu）、创建同设备离屏纹理、上传 RGBA8、经 `surface()` 呈现；macOS / Web / TUI 安全降级 |
 | Shader 特效支持 | 计划 | 复用 wgpu / Metal / D3D11 管线，自定义后处理与材质着色器 |
 | Particle 粒子系统 | 计划 | 批量实例化粒子与发射器，面向桌宠、庆祝动效与轻量游戏 |
@@ -113,7 +114,7 @@ AnimatedSvg::new(LOGO_R_PATH)
       .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
   ```
 
-公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`gpu::{GpuContext, GpuTexture}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
 
 ### 关键帧时间轴（轨道 · 事件 · 序列/并行）
 
@@ -185,6 +186,37 @@ fn paint_offscreen(window: &mut Window, bounds: Bounds<Pixels>, pixels_rgba: &[u
 - **线程与时序**：`with_render_device` / `paint_surface` 只允许在绘制阶段调用；借出的设备句柄只在窗口 UI 线程使用，`GpuContext` / `GpuTexture` 不应跨线程发送。
 - **示例**：`cargo run -p rgpui-render --example gpu_checkerboard`，在窗口设备上创建 192×144 离屏纹理，持续上传滚动棋盘格与高亮竖条并贴回窗口。
 
+### RTT 后处理链（离屏缓冲池 · 模糊 / Bloom / 色差 / 溶解）
+
+`effects` 模块建立在 `gpu` 之上，对调用方提供的紧凑 RGBA8 帧依次应用多个效果并复用内部缓冲池；可在 `default-features = false` 下独立使用 `EffectChain`（无 GPU 依赖），开启 `gpu` feature 时用 `EffectSurface` 直接呈现：
+
+```rust
+use rgpui::prelude::*;
+use rgpui_render::effects::{Effect, EffectSurface};
+
+// 保存在视图状态中跨帧复用；在 Element::paint 中调用
+fn paint_post(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    surface: &mut EffectSurface,
+    source_rgba: &[u8],
+    elapsed: std::time::Duration,
+) {
+    let bloom = 0.8 + 0.4 * (elapsed.as_secs_f32() * 2.0).sin();
+    let _ = surface.render(window, bounds, source_rgba, &[
+        Effect::Bloom { threshold: 0.4, intensity: bloom, radius: 6.0 },
+        Effect::ChromaticAberration { offset: 1.5 },
+        Effect::Vignette { strength: 0.35 },
+    ]);
+}
+```
+
+- **效果集**：`Blur { radius, quality }`（`BlurQuality::{Fast, Balanced, High}` 对应 1/2/3 次可分离滑动窗口盒式模糊，复杂度与半径无关，预乘 Alpha 空间避免黑边）、`Bloom`（阈值提取 + 模糊 + 叠加）、`ChromaticAberration`（红/蓝通道反向水平偏移）、`ColorGrade`（曝光/对比度/饱和度）、`Noise`（确定性种子噪点）、`Dissolve`（确定性阈值溶解与边缘发光带）、`Vignette`（径向暗角）。
+- **缓冲池**：`EffectChain` 在尺寸不变时复用上一帧输出与暂存缓冲（池上限 8）；`EffectSurface::render` 检测到尺寸变化会重建同设备纹理；`EffectError` 明确报告长度不符、尺寸非法或无 GPU 设备。
+- **与 `anim` 组合**：`Timeline::sample_at` 可直接驱动 `Bloom.intensity` / `Dissolve.progress` / `ChromaticAberration.offset` 等数值参数。
+- **边界与降级**：当前处理调用方提供的 RGBA8 图像；`SvgPath` 大半径发光自动重定向到 RTT 需核心离屏渲染目标 API，暂未实现。不支持借设备的平台（macOS / iOS / Web / TUI）`EffectSurface::from_window` 返回 `None`，调用方降级显示静态内容。
+- **示例**：`cargo run -p rgpui-render --example effects_showcase`，两张并排画布由时间轴驱动 Bloom/色差/暗角与溶解/噪点/调色，Windows 实机截图确认。
+
 ### 独立扩展，不侵入核心
 
 | 层 | 职责 | 依赖方向 |
@@ -220,6 +252,7 @@ fn paint_offscreen(window: &mut Window, bounds: Bounds<Pixels>, pixels_rgba: &[u
 cargo run -p rgpui-render --example svg_effects
 cargo run -p rgpui-render --example gpu_checkerboard
 cargo run -p rgpui-render --example anim_timeline
+cargo run -p rgpui-render --example effects_showcase
 ```
 
 技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`；**生态调查、小游戏支持与长期 TODO** 见 [`docs/rgpui-render-roadmap.md`](../../docs/rgpui-render-roadmap.md)。

@@ -45,7 +45,7 @@
 //! }
 //! ```
 
-mod backend;
+pub(crate) mod backend;
 
 use std::any::Any;
 use std::sync::Arc;

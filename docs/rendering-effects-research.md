@@ -73,7 +73,7 @@
 | 技术 | 做法 | 优点 | 代价 / 风险 | 建议 |
 |------|------|------|-------------|------|
 | 多层描边近似发光（已落地） | 8 层同路径圆角描边叠加 | 不需要 RTT / 多 pass；跨后端一致；DOM 可回退 `feGaussianBlur` | 每层重新展开描边轮廓 → CPU 与 overdraw 线性增长；衰减是分段近似 | 作为默认轻量方案；提供层数/质量档位 |
-| RTT + 高斯模糊（Glow / Blur） | 把元素（路径或文本）渲染到离屏纹理 → 可分离高斯 / Kawase 模糊 → 加色混合回主目标 | 真正的平滑高斯光晕；一次模糊可复用于多个图层；可做毛玻璃 | 需扩展渲染器离屏 target 管理与合成 pass；显存与带宽成本随半径增长；各后端 shader 都要实现 | P1 优先项；半径 > 24px 或同屏多个发光时启用 |
+| RTT + 高斯模糊（Glow / Blur） | 把元素（路径或文本）渲染到离屏纹理 → 可分离高斯 / Kawase 模糊 → 加色混合回主目标 | 真正的平滑高斯光晕；一次模糊可复用于多个图层；可做毛玻璃 | 需扩展渲染器离屏 target 管理与合成 pass；显存与带宽成本随半径增长；各后端 shader 都要实现 | **部分落地**：`effects::EffectChain` 已提供 RGBA8 缓冲池、盒式近似高斯模糊与 Bloom 并经 `GpuContext` 呈现；`SvgPath` 自动重定向 RTT 需核心离屏 target，待补 |
 | 自定义 Shader 特效 | 暴露后处理/材质 WGSL/HLSL 入口，uniform 驱动 | 最自由：溶解、故障、噪声、热浪、霓虹等 | 平台 shader 需三端维护；API 稳定性与安全边界 | P2，先做片段着色器的“效果槽”而非任意管线 |
 | 渐变扩展 | 核心路径着色器已支持 4 停止点线性/径向/锥形；`rgpui-render` 已暴露纯色/线性/径向/锥形画刷，线性 >4 停止点分段或退化处理 | 零额外 pass；逐像素精度 | Metal 仅 2 停止点；超过 4 停止点需分段（线性已分段）或 RTT；径向/锥形暂限 4 停止点 | 径向/锥形与多段线性已落地；P1 补齐 Metal 径向/锥形与径向多段（需先改核心 shader） |
 
@@ -169,7 +169,7 @@
 
 ## 6. 路线图建议
 
-- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg, SvgTransform}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光 / 仿射变换；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；`gpu::{GpuContext, GpuTexture}` 借窗口设备 + 离屏纹理 + `surface()` 呈现（Windows D3D11 实机示例、Linux/Android wgpu 实现与单测，Windows 共享纹理 `gpu-tests` 54 项通过）；`anim::{Timeline, Track, Tween, Easing, TimelinePlayer, TimelineBind}` 关键帧时间轴（含事件与序列/并行）；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
+- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg, SvgTransform}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光 / 仿射变换；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；`gpu::{GpuContext, GpuTexture}` 借窗口设备 + 离屏纹理 + `surface()` 呈现（Windows D3D11 实机示例、Linux/Android wgpu 实现与单测，Windows 共享纹理 `gpu-tests` 54 项通过）；`anim::{Timeline, Track, Tween, Easing, TimelinePlayer, TimelineBind}` 关键帧时间轴（含事件与序列/并行）；`effects::{EffectChain, EffectSurface, Effect, BlurQuality, EffectError}` 离屏 RTT 后处理链（缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、噪点/溶解、暗角，示例 `examples/effects_showcase.rs` 实机截图确认）；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
 - **P1（近期）**：
   1. ~~`AnimatedSvg` 解析结果缓存、发光质量档位~~（已完成：解析一次 + 布局级 `PathBuildCache` + `GlowQuality`/`with_layers`）；
      - ~~`anim` 时间轴模块~~（已完成：关键帧轨道、核心缓动/Spring、事件、序列/并行与元素绑定，示例 `examples/anim_timeline.rs` 实机截图）；
@@ -198,6 +198,7 @@
 - `crates/rgpui-render/benches/svg.rs`：`criterion` 基准（需 `--features bench-internals`）。
 - `crates/rgpui-render/src/gpu/{mod.rs, backend.rs}`：`GpuContext` / `GpuTexture` 与 D3D11 / wgpu / 降级后端。
 - `crates/rgpui-render/src/anim/{timeline.rs, player.rs}`：`Timeline` / `Track` / `Tween` / `Easing` / `TimelinePlayer` / `TimelineBind`。
+- `crates/rgpui-render/src/effects/mod.rs`：`EffectChain` / `EffectSurface` / `Effect` / `BlurQuality` / `EffectError`——RGBA8 缓冲池、预乘 Alpha 空间可分离盒式模糊（1/2/3 次逼近高斯）、Bloom、色差、调色、确定性噪点/溶解与暗角；`EffectSurface` 经 `GpuContext` 上传到同设备纹理并 `paint_surface` 呈现。示例：`cargo run -p rgpui-render --example effects_showcase`（时间轴驱动两张画布，Windows 实机截图确认；33 项单测含 WARP 上传验证）。
 - `crates/rgpui-render/examples/gpu_checkerboard.rs`：GPU 离屏纹理棋盘格实机演示。
 - `crates/rgpui-render/examples/anim_timeline.rs`：关键帧时间轴 / 事件 / 元素绑定实机演示。
 - `docs/extension-crates-guide.md`：面向第三方的增强库编写指南。

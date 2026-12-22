@@ -49,6 +49,11 @@ name = "gpu_checkerboard"
 path = "examples/gpu_checkerboard.rs"
 required-features = ["gpu"]
 
+[[example]]
+name = "effects_showcase"
+path = "examples/effects_showcase.rs"
+required-features = ["gpu"]
+
 [[bench]]
 name = "svg"
 harness = false

@@ -10,19 +10,25 @@
 //! 当前已落地：**矢量 SVG 特效层** [`svg`]（渐变填充/描边、轮廓发光、流光扫光与呼吸脉冲，
 //! 全部走 rgpui 的 GPU 路径图元，任意分辨率保持锐利，不依赖 CPU 逐帧光栅化；动画路径只解析
 //! 一次并按布局缓存几何轮廓，发光层数可按 [`GlowQuality`] 档位调节）、**关键帧时间轴**
-//! [`anim`]（复用核心缓动与 Spring，提供轨道、事件、序列/并行与元素绑定）与 **窗口 GPU 上下文**
-//! [`gpu`]（借设备、离屏纹理与 `surface()` 呈现）。
+//! [`anim`]（复用核心缓动与 Spring，提供轨道、事件、序列/并行与元素绑定）、**窗口 GPU 上下文**
+//! [`gpu`]（借设备、离屏纹理与 `surface()` 呈现）与 **RTT 后处理链** [`effects`]
+//! （模糊、Bloom、色差、调色、噪点与溶解，经离屏纹理呈现）。
 //! 生态调查、长期 TODO 与后续模块见仓库 `docs/rgpui-render-roadmap.md`；
 //! SVG 之外的技术路线评估见 `docs/rendering-effects-research.md`。
 
 /// 关键帧动画时间轴：可组合轨道、事件与元素绑定。
 pub mod anim;
+/// 离屏 RTT 后处理链：模糊、Bloom、色差、调色、噪点与溶解。
+pub mod effects;
 /// 窗口 GPU 上下文：借设备、离屏纹理与 `surface()` 呈现（feature `gpu`，默认开启）。
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
 pub mod svg;
 
+#[cfg(feature = "gpu")]
+pub use effects::EffectSurface;
+pub use effects::{BlurQuality, Effect, EffectChain, EffectError};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuContext, GpuTexture};
 pub use svg::{

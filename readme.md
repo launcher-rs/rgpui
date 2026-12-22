@@ -81,7 +81,7 @@ rgpui 是一个 GPU 加速跨平台 UI 框架，支持 Windows、Linux（X11/Way
 - **主题热重载**：ThemeWatcher / ThemeManager / `Theme::apply_named`
 - **性能监控**：FPS HUD（帧率/CPU/内存实时监控）
 - **Markdown 渲染**：rgpui-markdown（Callout/脚注/代码块 renderer hook）
-- **高级渲染扩展**：rgpui-render（独立扩展库、不改核心；矢量 SVG 渐变/发光/流光/扫光特效，GPU 路径绘制；借窗口设备 + 离屏纹理呈现的 `GpuContext`、关键帧时间轴 `anim`；规划 Shader、粒子与 Lottie）
+- **高级渲染扩展**：rgpui-render（独立扩展库、不改核心；矢量 SVG 渐变/发光/流光/扫光特效，GPU 路径绘制；借窗口设备 + 离屏纹理呈现的 `GpuContext`、关键帧时间轴 `anim`、RTT 后处理链 `effects`；规划 Shader、粒子与 Lottie）
 
 ### 平台特有
 - **Windows**：Mica/Acrylic 毛玻璃、鼠标穿透（NCHITTEST）、自动启动、窗口扩展样式
