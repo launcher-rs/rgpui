@@ -7,6 +7,7 @@
 - `crates/rgpui`：核心框架——元素、输入、编辑器、动画、手势、滚动物理、可访问性等；charts、effects、qr-code、tokio、webview 等按 feature 门控。`Platform` / `PlatformWindow` trait 在 `crates/rgpui/src/platform.rs`。
 - 平台后端：`rgpui-windows` / `rgpui-macos` / `rgpui-linux` / `rgpui-web`；`rgpui-platform` 按目标选择后端，示例经 `rgpui_platform::application()` 启动。
 - 独立库：`rgpui-markdown`、`rgpui-term`、`rgpui-3d`、`rgpui-render`、`rgpui-dom`、`rgpui-character`；工具链：`rgpui-cli`（bin `rgpui`）、`rgpui-macros`、`rgpui-wgpu`。
+- 增强库边界：`rgpui-render` 等增强 crate 只依赖 `rgpui` 公开 API，核心不依赖增强库、不为特效等增强能力新增核心组件/API；新增强优先做成独立 crate（写法见 `docs/extension-crates-guide.md`）。
 - `examples/`：同根 workspace，showcase 一个功能一个 bin。`assets/`：字体与图标。
 - 版本线：1.9.0 在 `feat/1.9.0` 上开发，移动端已并入，先不合 main。CI 用 `--offline`，新增依赖前确认本地缓存与 CI 都能拉到。
 

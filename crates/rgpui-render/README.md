@@ -1,6 +1,8 @@
 # rgpui-render
 
-rgpui-render 是 rgpui 生态中的**高级渲染扩展库**，提供基于 GPU 加速的 2D / 视觉渲染能力。它扩展了 rgpui 默认的 UI 渲染能力，支持矢量图形、动画、视觉特效以及未来的实时渲染能力。
+rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基于 GPU 加速的 2D / 视觉渲染能力。它扩展了 rgpui 默认的 UI 渲染能力，支持矢量图形、动画、视觉特效以及未来的实时渲染能力。
+
+依赖方向只有 `应用 → rgpui-render → rgpui`：本库只使用 `rgpui` 公开的图元与扩展点（`canvas`、`PathBuilder`、`Window::paint_path`、`Background`、`with_animation` 等），**不向核心添加任何组件或 API**。核心保持精简，其他团队也可以按同样的边界平行编写更多增强库（指南见仓库 `docs/extension-crates-guide.md`）。
 
 > rgpui-render is an advanced GPU-accelerated rendering extension for rgpui, providing vector graphics, SVG animation, visual effects, shaders, and real-time rendering capabilities for modern desktop applications and lightweight interactive experiences.
 
@@ -39,10 +41,10 @@ rgpui-render 是 rgpui 生态中的**高级渲染扩展库**，提供基于 GPU 
 
 | 能力 | 状态 | 说明 |
 |------|------|------|
-| SVG / Vector 图形渲染 | 已落地 | `rgpui::components::SVGRenderer` 路径解析与 GPU 路径图元绘制：渐变填充/描边、轮廓发光 |
+| SVG / Vector 图形渲染 | 已落地 | `rgpui_render::svg::SvgPath` 自有路径解析与画刷模型：渐变填充/描边、单路径合并、轮廓发光；绘制走 `rgpui` 公开的 GPU 路径图元 |
 | 高级 SVG 动画支持 | 已落地 | `rgpui_render::svg::AnimatedSvg`：流光、呼吸、高光扫过，统一周期与全局时钟锁相 |
 | 图形变换与时间轴动画 | 基础能力已具备 | 复用 `rgpui` 的 `with_animation` / `Animation` 与 `Svg` 的定时变换 |
-| Glow / Blur / Gradient 视觉效果 | 部分落地 | 渐变填充/描边与多层描边发光已可用；GPU 级模糊与泛光计划中 |
+| Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` 渐变已可用；GPU 级模糊与泛光计划中 |
 | Shader 特效支持 | 计划 | 复用 wgpu / Metal / D3D11 管线，自定义后处理与材质着色器 |
 | Particle 粒子系统 | 计划 | 批量实例化粒子与发射器，面向桌宠、庆祝动效与轻量游戏 |
 | Lottie 等动画资源支持 | 计划 | Lottie / 序列帧 / 多帧位图解码与播放 |
@@ -50,7 +52,24 @@ rgpui-render 是 rgpui 生态中的**高级渲染扩展库**，提供基于 GPU 
 
 ## 当前已落地：矢量 SVG 特效层
 
-所有特效都走 rgpui 的 GPU 路径图元，不是位图序列帧：任意缩放保持锐利，动画每帧只重算路径参数与渐变停止点，不触发 CPU 光栅化。
+特效实现全部留在 `rgpui-render` 内：路径解析、单路径构建、发光分层、画刷模型与 DOM 回退都由本 crate 负责，只调用 `rgpui` 公开的路径图元。不是位图序列帧：任意缩放保持锐利，动画每帧只重算路径参数与渐变停止点，不触发 CPU 光栅化。
+
+**静态特效**（`SvgPath`）：
+
+```rust
+use rgpui::prelude::*;
+use rgpui::{hsla, px};
+use rgpui_render::{LinearGradientSpec, SvgPath};
+
+SvgPath::new(LOGO_R_PATH)
+    .view_box(287.0, 330.0, 512.0, 461.0)
+    .fill(LinearGradientSpec::brand())      // 纯色 / 线性渐变（≤4 停止点）
+    .glow(hsla(0.62, 1.0, 0.62, 0.8), px(10.0))
+    .w(px(180.0))
+    .h(px(160.0))
+```
+
+**内置动画**（`AnimatedSvg`）：
 
 ```rust
 use std::time::Duration;
@@ -69,14 +88,26 @@ AnimatedSvg::new(LOGO_R_PATH)
     .h(px(160.0))
 ```
 
-- **静态渐变**：`.gradient(LinearGradientSpec::brand())`，最多 4 个停止点；
+- **静态渐变**：`.fill(LinearGradientSpec::brand())` 或 `.gradient(...)`，最多 4 个停止点；
 - **流光**：`.flow()` 让渐变方向在每个周期内旋转 360°；
 - **发光呼吸**：`.glow(color, radius).pulse()`；
 - **高光扫过**：`.fill(base).sheen(highlight)`，沿 `.sheen_angle()` 方向扫过一道高光带；
 - **描边光晕**：`.no_fill().stroke(color).stroke_width(w).glow(...)`；
-- 尊重系统「减少动态效果」：开启时静态呈现，不请求动画帧。
+- 尊重系统「减少动态效果」：开启时静态呈现，不请求动画帧；未启用任何动态效果时不注册动画。
 
-底层组件见 `rgpui::components::{SVGRenderer, SvgGlow}`。各平台渲染管线的能力差异（例如 Metal 后端目前只取前两个渐变停止点）在 `SVGRenderer` 文档中有说明。
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`SvgPaint`、`LinearGradientSpec`（均可从 crate 根或 `rgpui_render::svg` 导入）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+
+### 独立扩展，不侵入核心
+
+| 层 | 职责 | 依赖方向 |
+|----|------|----------|
+| `rgpui` | 界面、布局、事件、主题、GPU 路径/精灵/动画时钟等**基础图元** | 不依赖任何增强库 |
+| `rgpui-render` | 矢量 SVG 特效与动画（未来：Shader、粒子、Lottie） | 只依赖 `rgpui` 公开 API |
+| 第三方 `rgpui-*` | 各自领域的增强库（图表、粒子、视频、动效等） | 同样只依赖 `rgpui` 公开 API |
+
+- 应用按需引入 `rgpui-render`，不使用的应用不增加任何编译/运行成本；
+- 核心 `rgpui` 中的 `SVGRenderer` 保持原有纯色实现，不被本 crate 的特效 API 污染；
+- 可选 `dom-backend` feature：开启后（需同步开启 `rgpui/dom-backend`）输出等价 SVG `<img>` 回退。
 
 ## 特点
 
@@ -101,7 +132,7 @@ AnimatedSvg::new(LOGO_R_PATH)
 cargo run -p rgpui-render --example svg_effects
 ```
 
-技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`。
+技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`。
 
 ## License
 

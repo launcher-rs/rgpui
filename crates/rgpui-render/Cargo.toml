@@ -7,6 +7,12 @@ version.workspace = true
 edition.workspace = true
 repository = "https://github.com/launcher-rs/rgpui"
 
+[features]
+default = []
+# 纯 DOM 后端下把矢量路径回退为等价的 `<img src="data:image/svg+xml...">`，
+# 需要与应用的 `rgpui/dom-backend` 同步开启。
+dom-backend = ["rgpui/dom-backend"]
+
 [lints]
 workspace = true
 

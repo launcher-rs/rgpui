@@ -1,7 +1,11 @@
 //! # rgpui-render
 //!
-//! rgpui 生态的高级渲染扩展库：在 `rgpui` 的界面、布局与事件之上，提供基于 GPU 路径/着色器
-//! 的高级视觉表现能力（矢量图形、SVG 特效、动画、视觉效果与未来的实时渲染）。
+//! rgpui 生态的**独立高级渲染扩展库**：在 `rgpui` 的界面、布局与事件之上，提供基于 GPU
+//! 路径/着色器的高级视觉表现能力（矢量图形、SVG 特效、动画、视觉效果与未来的实时渲染）。
+//!
+//! 依赖方向只有 `应用 → rgpui-render → rgpui`：本 crate 只使用 `rgpui` 公开的图元与扩展点，
+//! 不向核心添加任何组件或 API，因此不会增加 `rgpui` 的复杂度；其他团队也可以按同样的
+//! 方式平行编写更多增强库（见仓库 `docs/extension-crates-guide.md`）。
 //!
 //! 当前已落地的是 **矢量 SVG 特效层** [`svg`]：渐变填充/描边、轮廓发光、流光扫光与呼吸脉冲，
 //! 全部走 rgpui 的 GPU 路径图元，任意分辨率保持锐利，不依赖 CPU 逐帧光栅化。
@@ -9,4 +13,4 @@
 
 pub mod svg;
 
-pub use svg::{AnimatedSvg, LinearGradientSpec};
+pub use svg::{AnimatedSvg, LinearGradientSpec, SvgGlow, SvgPaint, SvgPath};

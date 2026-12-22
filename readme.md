@@ -81,7 +81,7 @@ rgpui 是一个 GPU 加速跨平台 UI 框架，支持 Windows、Linux（X11/Way
 - **主题热重载**：ThemeWatcher / ThemeManager / `Theme::apply_named`
 - **性能监控**：FPS HUD（帧率/CPU/内存实时监控）
 - **Markdown 渲染**：rgpui-markdown（Callout/脚注/代码块 renderer hook）
-- **高级渲染扩展**：rgpui-render（矢量 SVG 渐变/发光/流光/扫光特效，GPU 路径绘制；规划 Shader、粒子与 Lottie）
+- **高级渲染扩展**：rgpui-render（独立扩展库、不改核心；矢量 SVG 渐变/发光/流光/扫光特效，GPU 路径绘制；规划 Shader、粒子与 Lottie）
 
 ### 平台特有
 - **Windows**：Mica/Acrylic 毛玻璃、鼠标穿透（NCHITTEST）、自动启动、窗口扩展样式
@@ -155,6 +155,7 @@ cargo run -p showcase --bin <名称>   # 运行核心示例（见 examples/READM
 - [Android 接入指南](docs/mobile/android-guide.md)：宿主工程、NDK 工具链、Gradle、签名、真机能力与边界
 - [文档内联编辑 EditorInput](docs/rgpui-book/18-editor-input.md)：与 `Input` 的区别、`EditorMetrics` 度量字段、点击进入编辑与对齐要点（另见[编辑器输入指南](docs/editor-input-guide.md)）
 - [渲染特效研究](docs/rendering-effects-research.md)：SVG 渐变/发光/流光实现、Glow/Blur/Shader/粒子/Lottie 路线与性能评估
+- [增强扩展库指南](docs/extension-crates-guide.md)：如何在不改核心的前提下编写第三方 `rgpui-*` 增强库
 - [保留模式](docs/retained-mode.md)：行为变化、实测收益与应用层契约
 - [框架级热更新](docs/hot-reload.md)：用法、实测数据、硬边界与已知问题
 - [UTF-8 切片安全](docs/utf8-slice-safety.md)：中文输入导致的 panic 与规范

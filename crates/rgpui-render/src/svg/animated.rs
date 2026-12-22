@@ -1,93 +1,17 @@
-//! 矢量 SVG 路径特效：渐变、发光、流光扫光与呼吸脉冲。
-//!
-//! 所有特效都通过 [`rgpui::components::SVGRenderer`] 的 GPU 路径图元绘制，
-//! 不是位图序列帧：缩放不失真，动画每帧只重算路径参数与渐变停止点。
-//!
-//! # 示例
-//!
-//! 示例：
-//!
-//! ```text
-//! use std::time::Duration;
-//! use rgpui::{App, Bounds, Context, Render, Window, WindowBounds, WindowOptions, div, prelude::*, px, size};
-//! use rgpui_render::{AnimatedSvg, LinearGradientSpec};
-//!
-//! const LOGO_R: &str = "M362 343H598C670 343 725 390 729 455 732 527 672 591 598 591H543L642 689C661 708 684 718 706 716 722 715 729 706 725 693 722 682 713 673 708 664 701 653 703 641 711 632 721 621 737 618 751 626 776 640 791 666 788 696 784 747 739 778 674 778 618 778 577 761 540 722L450 631C439 620 431 615 422 615L399 727C393 759 376 775 344 775H295L327 614C337 557 383 514 444 514H575C605 514 626 498 626 475C626 452 607 436 579 436H444C404 436 369 443 339 457L357 351C358 346 359 343 362 343Z";
-//!
-//! struct Logo;
-//!
-//! impl Render for Logo {
-//!     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-//!         AnimatedSvg::new(LOGO_R)
-//!             .view_box(287.0, 330.0, 512.0, 461.0)
-//!             .gradient(LinearGradientSpec::brand())
-//!             .glow(rgpui::hsla(0.6, 1.0, 0.6, 0.8), px(18.0))
-//!             .flow()
-//!             .pulse()
-//!             .cycle(Duration::from_secs(4))
-//!             .w(px(180.0))
-//!             .h(px(160.0))
-//!     }
-//! }
-//! ```
+//! 带内置周期动画的矢量 SVG 元素：流光、发光呼吸与高光扫过。
 
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
-use rgpui::components::{SVGRenderer, SvgGlow};
 use rgpui::prelude::ActiveTheme as _;
 use rgpui::{
-    Animation, AnimationExt as _, App, Background, Bounds, ElementId, Hsla, IntoElement,
-    LinearColorStop, ParentElement, Pixels, Refineable, RenderOnce, SharedString, StyleRefinement,
-    Styled, Window, div, linear_color_stop, multi_stop_linear_gradient, point, rgb, size,
+    Animation, AnimationExt as _, App, Bounds, ElementId, Hsla, IntoElement, LinearColorStop,
+    ParentElement, Pixels, Refineable, RenderOnce, SharedString, StyleRefinement, Styled, Window,
+    div, linear_color_stop, point, size,
 };
 
-/// 线性渐变规格（最多 4 个停止点，与 `rgpui` 渐变图元的能力一致）。
-///
-/// 与直接使用 [`rgpui::Background`] 不同，这里保留原始角度与停止点，便于动画每帧
-/// 以新的角度重新构造渐变。
-#[derive(Clone, Debug, PartialEq)]
-pub struct LinearGradientSpec {
-    /// 渐变角度（度）：0° 向上，顺时针增大。
-    pub angle: f32,
-    /// 颜色停止点，按位置升序排列；超过 4 个时保留前 4 个。
-    pub stops: Vec<LinearColorStop>,
-}
-
-impl LinearGradientSpec {
-    /// 单个渐变最多支持的停止点数。
-    pub const MAX_STOPS: usize = 4;
-
-    /// 创建线性渐变规格。
-    pub fn new(angle: f32, stops: impl IntoIterator<Item = LinearColorStop>) -> Self {
-        Self {
-            angle,
-            stops: stops.into_iter().take(Self::MAX_STOPS).collect(),
-        }
-    }
-
-    /// rgpui 品牌渐变：315° 从 `#00A5F8` 经 `#4914FF` 到 `#9010F5`。
-    pub fn brand() -> Self {
-        Self::new(
-            315.0,
-            [
-                linear_color_stop(rgb(0x00a5f8), 0.0),
-                linear_color_stop(rgb(0x4914ff), 0.5),
-                linear_color_stop(rgb(0x9010f5), 1.0),
-            ],
-        )
-    }
-
-    /// 以指定角度重建 `rgpui` 渐变背景。
-    fn background(&self, angle: f32) -> Background {
-        multi_stop_linear_gradient(angle, &self.stops)
-    }
-
-    /// 首个停止点的颜色（扫光/发光组合时的兜底底色）。
-    fn base_color(&self) -> Option<Hsla> {
-        self.stops.first().map(|stop| stop.color)
-    }
-}
+use super::paint::LinearGradientSpec;
+use super::renderer::{SvgGlow, SvgPath};
 
 /// 计算扫光渐变的四个停止点：底色 → 高光带 → 底色。
 ///
@@ -111,6 +35,22 @@ fn breathe(phase: f32) -> f32 {
     0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
 }
 
+/// 颜色的稳定位模式（用于动画状态键哈希）。
+fn color_bits(color: Hsla) -> (u32, u32, u32, u32) {
+    let rgba = color.to_rgb();
+    (
+        rgba.r.to_bits(),
+        rgba.g.to_bits(),
+        rgba.b.to_bits(),
+        rgba.a.to_bits(),
+    )
+}
+
+/// 把颜色写入哈希器。
+fn hash_color(color: Hsla, hasher: &mut impl Hasher) {
+    color_bits(color).hash(hasher);
+}
+
 /// 可附加流光/发光动画的矢量 SVG 元素。
 ///
 /// 用法：
@@ -121,7 +61,10 @@ fn breathe(phase: f32) -> f32 {
 /// - **高光扫过**：`.fill(color).sheen(highlight)`（若同时指定渐变，则用渐变首个停止点作底色）。
 ///
 /// 所有动画共用同一个 `.cycle(duration)` 周期，通过 `Animation::repeat_synced` 与全局时钟锁相；
-/// 系统开启「减少动态效果」时自动静态呈现，不请求动画帧。
+/// 系统开启「减少动态效果」时自动静态呈现，不请求动画帧。未启用任何动画时不会注册动画。
+///
+/// 这是 [`SvgPath`] 的动画构建器：每帧只重算画刷与发光参数，路径构建与绘制仍走
+/// `rgpui` 的 GPU 路径图元，不做 CPU 光栅化。
 #[derive(IntoElement)]
 pub struct AnimatedSvg {
     /// SVG path 数据。
@@ -285,16 +228,14 @@ struct SvgFrameConfig {
 }
 
 impl SvgFrameConfig {
-    /// 按当前相位构造一帧 [`SVGRenderer`]。
-    fn frame(&self, phase: f32) -> SVGRenderer {
-        let mut svg = SVGRenderer::new()
-            .path_data(self.path_data.clone())
-            .view_box(
-                self.view_box.origin.x,
-                self.view_box.origin.y,
-                self.view_box.size.width,
-                self.view_box.size.height,
-            );
+    /// 按当前相位构造一帧 [`SvgPath`]。
+    fn frame(&self, phase: f32) -> SvgPath {
+        let mut svg = SvgPath::new(self.path_data.clone()).view_box(
+            self.view_box.origin.x,
+            self.view_box.origin.y,
+            self.view_box.size.width,
+            self.view_box.size.height,
+        );
 
         if self.no_fill {
             svg = svg.no_fill();
@@ -308,14 +249,14 @@ impl SvgFrameConfig {
                 })
                 .unwrap_or(self.fallback_color);
             let stops = sheen_stops(base, highlight, phase);
-            svg = svg.fill(multi_stop_linear_gradient(self.sheen_angle, &stops));
+            svg = svg.fill(LinearGradientSpec::new(self.sheen_angle, stops));
         } else if let Some(gradient) = &self.gradient {
             let angle = if self.flow {
                 gradient.angle + phase * 360.0
             } else {
                 gradient.angle
             };
-            svg = svg.fill(gradient.background(angle));
+            svg = svg.fill(LinearGradientSpec::new(angle, gradient.stops.clone()));
         } else if let Some(color) = self.fill {
             svg = svg.fill(color);
         }
@@ -364,22 +305,6 @@ impl SvgFrameConfig {
             hasher.finish()
         )))
     }
-}
-
-/// 颜色的稳定位模式（用于动画状态键哈希）。
-fn color_bits(color: Hsla) -> (u32, u32, u32, u32) {
-    let rgba = color.to_rgb();
-    (
-        rgba.r.to_bits(),
-        rgba.g.to_bits(),
-        rgba.b.to_bits(),
-        rgba.a.to_bits(),
-    )
-}
-
-/// 把颜色写入哈希器。
-fn hash_color(color: Hsla, hasher: &mut impl Hasher) {
-    color_bits(color).hash(hasher);
 }
 
 impl Styled for AnimatedSvg {
@@ -445,9 +370,9 @@ impl RenderOnce for AnimatedSvg {
 
 #[cfg(test)]
 mod tests {
-    // 避免 `use super::*` 把父模块的 `rgpui::*` 里的 `test` 模块带进来遮蔽 `#[test]`。
-    use super::{LinearGradientSpec, breathe, sheen_stops};
-    use rgpui::{linear_color_stop, rgb};
+    // 避免 `use super::*` 把父模块的 `rgpui` 导入带进 `test` 模块遮蔽内置 `#[test]`。
+    use super::{breathe, sheen_stops};
+    use rgpui::rgb;
 
     /// 扫光停止点始终按位置升序，且高光位置随相位从左侧扫到右侧。
     #[test]
@@ -483,20 +408,5 @@ mod tests {
             let value = breathe(step as f32 / 100.0);
             assert!((0.0..=1.0).contains(&value));
         }
-    }
-
-    /// 品牌渐变保留三个停止点与 315° 角度；超过 4 个停止点时截断。
-    #[test]
-    fn gradient_spec_brand_and_max_stops() {
-        let brand = LinearGradientSpec::brand();
-        assert_eq!(brand.angle, 315.0);
-        assert_eq!(brand.stops.len(), 3);
-        let first: rgpui::Hsla = rgb(0x00a5f8).into();
-        assert_eq!(brand.stops[0].color, first);
-        let many = LinearGradientSpec::new(
-            0.0,
-            (0..8).map(|index| linear_color_stop(rgb(0x000000), index as f32 / 8.0)),
-        );
-        assert_eq!(many.stops.len(), LinearGradientSpec::MAX_STOPS);
     }
 }
