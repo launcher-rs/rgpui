@@ -51,9 +51,12 @@ use crate::dev::thin;
 use crate::dev::watch;
 #[cfg(not(target_os = "linux"))]
 use crate::dev::watch::Watcher;
-use crate::output::{LogLevel, Output, Stage, TargetKind};
+use crate::output::{LogLevel, Output};
+#[cfg(not(target_os = "linux"))]
+use crate::output::{Stage, TargetKind};
 
 /// 日志来源前缀（行式输出显示为 `[serve] ...`）。
+#[cfg(not(target_os = "linux"))]
 const SOURCE: &str = "serve";
 
 pub struct Options {

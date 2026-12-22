@@ -41,12 +41,9 @@ use crate::output::{LogLevel, Output, Stage, TargetKind};
 /// 日志来源前缀（行式输出显示为 `[linux-dev] ...`）。
 const SOURCE: &str = "linux-dev";
 
-/// 行式入口（Linux 桌面 `rgpui dev serve`）：事件直接打印，不响应交互指令。
-pub fn run(opts: Options) -> Result<()> {
-    run_with(opts, &crate::output::plain(), || None)
-}
-
 /// 内核入口：事件写 `out`，等待与监视循环轮询 `control`（`r`/`R`/`q` 语义同 Windows）。
+///
+/// Linux 桌面 `serve::run_with` 会转到本函数；行式入口由 `serve::run` 统一提供。
 pub fn run_with(
     opts: Options,
     out: &Arc<dyn Output>,
