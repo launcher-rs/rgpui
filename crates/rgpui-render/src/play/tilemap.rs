@@ -9,8 +9,10 @@
 //! - [`TileMap::add_object_colliders`] / [`TileMap::add_tile_colliders`] 把对象层与
 //!   带 `collision` 属性的瓦片导出到 [`CollisionWorld`]。
 //!
-//! 当前不支持：等距/六边形地图、无限地图 chunks、WANG/地形集、图像层与组层、
-//! 压缩的 base64 瓦片数据与图像集合 tileset；遇到这些结构返回明确错误或跳过，不会 panic。
+//! 支持无限地图分块（Tiled `chunks` / `<chunk>`，含负坐标），[`TileLayerData::tile_at`] /
+//! [`TileLayerData::set_tile_at`] 按分块定位，视口剔除与碰撞导出只遍历可见分块。
+//! 当前不支持：等距/六边形地图、WANG/地形集、图像层与组层、压缩的 base64 瓦片数据
+//! 与图像集合 tileset；遇到这些结构返回明确错误或跳过，不会 panic。
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -297,14 +299,29 @@ pub struct MapObject {
     pub properties: HashMap<String, TileProperty>,
 }
 
-/// 瓦片层数据（行优先 GID 数组）。
+/// 无限地图分块：`x` / `y` 为分块左上角在图层网格中的坐标（可为负）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileChunk {
+    /// 分块左上角列坐标（可为负）。
+    pub x: i32,
+    /// 分块左上角行坐标（可为负）。
+    pub y: i32,
+    /// 分块列数。
+    pub width: u32,
+    /// 分块行数。
+    pub height: u32,
+    /// 行优先原始 GID（含翻转标志，0 表示空）。
+    pub gids: Vec<u32>,
+}
+
+/// 瓦片层数据：有限地图用 `width` / `height` + `gids`，无限地图用 `chunks`。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TileLayerData {
     /// 图层名称。
     pub name: String,
-    /// 列数。
+    /// 列数（无限地图可能为 0）。
     pub width: u32,
-    /// 行数。
+    /// 行数（无限地图可能为 0）。
     pub height: u32,
     /// 图层偏移（像素）。
     pub offset: [f32; 2],
@@ -314,29 +331,151 @@ pub struct TileLayerData {
     pub visible: bool,
     /// 绘制层级（越小越先绘制）。
     pub z: f32,
-    /// 行优先原始 GID（含翻转标志，0 表示空）。
+    /// 行优先原始 GID（含翻转标志，0 表示空；无限地图为空）。
     pub gids: Vec<u32>,
+    /// 无限地图分块（有限地图为空）。
+    pub chunks: Vec<TileChunk>,
     /// 自定义属性。
     pub properties: HashMap<String, TileProperty>,
 }
 
 impl TileLayerData {
-    /// 查询指定格子的原始 GID。
+    /// 查询指定格子的原始 GID（非负坐标，等价于 `tile_at(col as i32, row as i32)`）。
     pub fn tile(&self, col: u32, row: u32) -> Option<u32> {
-        if col >= self.width || row >= self.height {
-            return None;
-        }
-        self.gids.get((row * self.width + col) as usize).copied()
+        self.tile_at(col as i32, row as i32)
     }
 
-    /// 修改指定格子的原始 GID，返回旧值。
+    /// 修改指定格子的原始 GID，返回旧值（无限地图请用 [`Self::set_tile_at`]）。
     pub fn set_tile(&mut self, col: u32, row: u32, gid: u32) -> Option<u32> {
+        if !self.chunks.is_empty() {
+            return None;
+        }
         if col >= self.width || row >= self.height {
             return None;
         }
         self.gids
             .get_mut((row * self.width + col) as usize)
             .map(|slot| std::mem::replace(slot, gid))
+    }
+
+    /// 查询任意格子的原始 GID（支持无限地图负坐标与分块）。
+    pub fn tile_at(&self, col: i32, row: i32) -> Option<u32> {
+        if !self.chunks.is_empty() {
+            for chunk in &self.chunks {
+                let lx = col - chunk.x;
+                let ly = row - chunk.y;
+                if lx >= 0 && ly >= 0 && (lx as u32) < chunk.width && (ly as u32) < chunk.height {
+                    return chunk
+                        .gids
+                        .get((ly as u32 * chunk.width + lx as u32) as usize)
+                        .copied();
+                }
+            }
+            return None;
+        }
+        if col < 0 || row < 0 {
+            return None;
+        }
+        let (col, row) = (col as u32, row as u32);
+        if col >= self.width || row >= self.height {
+            return None;
+        }
+        self.gids.get((row * self.width + col) as usize).copied()
+    }
+
+    /// 修改任意格子的原始 GID（支持无限地图分块），返回旧值。
+    pub fn set_tile_at(&mut self, col: i32, row: i32, gid: u32) -> Option<u32> {
+        if !self.chunks.is_empty() {
+            for chunk in &mut self.chunks {
+                let lx = col - chunk.x;
+                let ly = row - chunk.y;
+                if lx >= 0 && ly >= 0 && (lx as u32) < chunk.width && (ly as u32) < chunk.height {
+                    return chunk
+                        .gids
+                        .get_mut((ly as u32 * chunk.width + lx as u32) as usize)
+                        .map(|slot| std::mem::replace(slot, gid));
+                }
+            }
+            return None;
+        }
+        if col < 0 || row < 0 {
+            return None;
+        }
+        self.set_tile(col as u32, row as u32, gid)
+    }
+
+    /// 图层网格范围 `[min_col, min_row, max_col, max_row)`；空图层返回 `None`。
+    pub fn grid_bounds(&self) -> Option<[i32; 4]> {
+        if !self.chunks.is_empty() {
+            let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+            for chunk in &self.chunks {
+                bounds[0] = bounds[0].min(chunk.x);
+                bounds[1] = bounds[1].min(chunk.y);
+                bounds[2] = bounds[2].max(chunk.x + chunk.width as i32);
+                bounds[3] = bounds[3].max(chunk.y + chunk.height as i32);
+            }
+            return Some(bounds);
+        }
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        Some([0, 0, self.width as i32, self.height as i32])
+    }
+
+    /// 遍历与网格范围相交的全部格子（含 GID 0），供剔除与碰撞导出复用。
+    fn for_each_tile_in_rect(
+        &self,
+        min_col: i32,
+        min_row: i32,
+        max_col: i32,
+        max_row: i32,
+        mut visit: impl FnMut(i32, i32, u32),
+    ) {
+        if !self.chunks.is_empty() {
+            for chunk in &self.chunks {
+                let col_start = chunk.x.max(min_col);
+                let row_start = chunk.y.max(min_row);
+                let col_end = (chunk.x + chunk.width as i32).min(max_col);
+                let row_end = (chunk.y + chunk.height as i32).min(max_row);
+                if col_start >= col_end || row_start >= row_end {
+                    continue;
+                }
+                for row in row_start..row_end {
+                    for col in col_start..col_end {
+                        let lx = (col - chunk.x) as u32;
+                        let ly = (row - chunk.y) as u32;
+                        if let Some(gid) = chunk.gids.get((ly * chunk.width + lx) as usize) {
+                            visit(col, row, *gid);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let col_start = min_col.max(0);
+        let row_start = min_row.max(0);
+        let col_end = max_col.min(self.width as i32);
+        let row_end = max_row.min(self.height as i32);
+        if col_start >= col_end || row_start >= row_end {
+            return;
+        }
+        for row in row_start..row_end {
+            for col in col_start..col_end {
+                if let Some(gid) = self
+                    .gids
+                    .get((row as u32 * self.width + col as u32) as usize)
+                {
+                    visit(col, row, *gid);
+                }
+            }
+        }
+    }
+
+    /// 遍历图层全部格子。
+    fn for_each_tile(&self, visit: impl FnMut(i32, i32, u32)) {
+        if let Some([min_col, min_row, max_col, max_row]) = self.grid_bounds() {
+            self.for_each_tile_in_rect(min_col, min_row, max_col, max_row, visit);
+        }
     }
 }
 
@@ -462,6 +601,29 @@ fn field_u32(value: &Value, key: &str, default: u32) -> Result<u32, TileMapError
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| TileMapError::InvalidField(key.to_owned())),
     }
+}
+
+fn field_i32(value: &Value, key: &str, default: i32) -> Result<i32, TileMapError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(raw) => raw
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| TileMapError::InvalidField(key.to_owned())),
+    }
+}
+
+fn parse_gids(raw: &[Value], field: &str) -> Result<Vec<u32>, TileMapError> {
+    let mut gids = Vec::with_capacity(raw.len());
+    for entry in raw {
+        gids.push(
+            entry
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| TileMapError::InvalidField(field.to_owned()))?,
+        );
+    }
+    Ok(gids)
 }
 
 fn field_f32(value: &Value, key: &str, default: f32) -> Result<f32, TileMapError> {
@@ -593,13 +755,51 @@ fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
     let properties = parse_properties(value.get("properties"));
     match field_str(value, "type", "") {
         "tilelayer" => {
-            if value.get("chunks").is_some() {
-                return Err(TileMapError::UnsupportedFeature(
-                    "无限地图 chunks".to_owned(),
-                ));
-            }
             let width = field_u32(value, "width", 0)?;
             let height = field_u32(value, "height", 0)?;
+            if let Some(Value::Array(raw_chunks)) = value.get("chunks") {
+                let mut chunks = Vec::with_capacity(raw_chunks.len());
+                for raw_chunk in raw_chunks {
+                    let x = field_i32(raw_chunk, "x", 0)?;
+                    let y = field_i32(raw_chunk, "y", 0)?;
+                    let chunk_width = field_u32(raw_chunk, "width", 0)?;
+                    let chunk_height = field_u32(raw_chunk, "height", 0)?;
+                    if chunk_width == 0 || chunk_height == 0 {
+                        return Err(TileMapError::InvalidSize);
+                    }
+                    let Some(Value::Array(raw)) = raw_chunk.get("data") else {
+                        return Err(TileMapError::InvalidField(
+                            "tilelayer.chunks.data".to_owned(),
+                        ));
+                    };
+                    let expected = (chunk_width as usize).saturating_mul(chunk_height as usize);
+                    if raw.len() != expected {
+                        return Err(TileMapError::InvalidField(format!(
+                            "tilelayer.chunks.data 长度：期望 {expected}，实际 {}",
+                            raw.len()
+                        )));
+                    }
+                    chunks.push(TileChunk {
+                        x,
+                        y,
+                        width: chunk_width,
+                        height: chunk_height,
+                        gids: parse_gids(raw, "tilelayer.chunks.data GID")?,
+                    });
+                }
+                return Ok(Layer::Tiles(TileLayerData {
+                    name,
+                    width,
+                    height,
+                    offset,
+                    opacity,
+                    visible,
+                    z,
+                    gids: Vec::new(),
+                    chunks,
+                    properties,
+                }));
+            }
             if width == 0 || height == 0 {
                 return Err(TileMapError::InvalidSize);
             }
@@ -613,17 +813,6 @@ fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
                     raw.len()
                 )));
             }
-            let mut gids = Vec::with_capacity(expected);
-            for entry in raw {
-                gids.push(
-                    entry
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| {
-                            TileMapError::InvalidField("tilelayer.data GID".to_owned())
-                        })?,
-                );
-            }
             Ok(Layer::Tiles(TileLayerData {
                 name,
                 width,
@@ -632,7 +821,8 @@ fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
                 opacity,
                 visible,
                 z,
-                gids,
+                gids: parse_gids(raw, "tilelayer.data GID")?,
+                chunks: Vec::new(),
                 properties,
             }))
         }
@@ -996,11 +1186,6 @@ fn decode_base64(raw: &str) -> Result<Vec<u8>, TileMapError> {
 
 /// 把 `<data>` 节点转成 GID 数组（支持 CSV、XML `<tile gid>` 与无压缩 base64）。
 fn tile_data_to_value(data: &XmlNode) -> Result<Value, TileMapError> {
-    if data.child("chunk").is_some() {
-        return Err(TileMapError::UnsupportedFeature(
-            "无限地图 chunks".to_owned(),
-        ));
-    }
     match data.attr("encoding").unwrap_or("xml") {
         "csv" => {
             let mut gids = Vec::new();
@@ -1114,6 +1299,33 @@ fn object_to_value(node: &XmlNode) -> Result<Value, TileMapError> {
     Ok(Value::Object(object))
 }
 
+/// 把 `<data>` 中的 `<chunk>` 节点转成 TMJ 的 `chunks` 数组（无限地图）。
+fn chunks_to_value(data: &XmlNode) -> Result<Value, TileMapError> {
+    let mut chunks = Vec::new();
+    for chunk in data.children_named("chunk") {
+        let mut entry = Map::new();
+        for key in ["x", "y", "width", "height"] {
+            if let Some(raw) = chunk.attr(key) {
+                entry.insert(key.to_owned(), xml_number(raw, key)?);
+            }
+        }
+        let mut gids = Vec::new();
+        for tile in chunk.children_named("tile") {
+            let gid = match tile.attr("gid") {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| TileMapError::InvalidField("chunk.tile.gid".to_owned()))?,
+                None => 0,
+            };
+            gids.push(Value::from(gid));
+        }
+        entry.insert("data".to_owned(), Value::Array(gids));
+        chunks.push(Value::Object(entry));
+    }
+    Ok(Value::Array(chunks))
+}
+
 /// 把 `<layer>` / `<objectgroup>` / `<imagelayer>` / `<group>` 节点转成 TMJ 图层条目。
 fn layer_to_value(node: &XmlNode, kind: &str) -> Result<Value, TileMapError> {
     let mut object = Map::new();
@@ -1135,7 +1347,11 @@ fn layer_to_value(node: &XmlNode, kind: &str) -> Result<Value, TileMapError> {
     match kind {
         "tilelayer" => {
             if let Some(data) = node.child("data") {
-                object.insert("data".to_owned(), tile_data_to_value(data)?);
+                if data.child("chunk").is_some() {
+                    object.insert("chunks".to_owned(), chunks_to_value(data)?);
+                } else {
+                    object.insert("data".to_owned(), tile_data_to_value(data)?);
+                }
             }
         }
         "objectgroup" => {
@@ -1277,15 +1493,15 @@ impl TileMap {
         let height = field_u32(&root, "height", 0)?;
         let tile_width = field_u32(&root, "tilewidth", 0)?;
         let tile_height = field_u32(&root, "tileheight", 0)?;
-        if width == 0 || height == 0 || tile_width == 0 || tile_height == 0 {
+        if tile_width == 0 || tile_height == 0 {
             return Err(TileMapError::InvalidSize);
         }
-        if root
+        let infinite = root
             .get("infinite")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Err(TileMapError::UnsupportedFeature("无限地图".to_owned()));
+            .unwrap_or(false);
+        if (width == 0 || height == 0) && !infinite {
+            return Err(TileMapError::InvalidSize);
         }
         let mut tilesets = Vec::new();
         if let Some(Value::Array(entries)) = root.get("tilesets") {
@@ -1327,12 +1543,44 @@ impl TileMap {
 
     /// 地图在世界空间中的包围盒 `[min_x, min_y, max_x, max_y]`。
     pub fn world_bounds(&self) -> [f32; 4] {
-        [
-            0.0,
-            0.0,
-            self.width as f32 * self.tile_width as f32,
-            self.height as f32 * self.tile_height as f32,
-        ]
+        let has_chunks = self.layers.iter().any(
+            |layer| matches!(layer, Layer::Tiles(tile_layer) if !tile_layer.chunks.is_empty()),
+        );
+        if self.width > 0 && self.height > 0 && !has_chunks {
+            return [
+                0.0,
+                0.0,
+                self.width as f32 * self.tile_width as f32,
+                self.height as f32 * self.tile_height as f32,
+            ];
+        }
+        // 无限地图：合并各瓦片层的分块网格范围（可能含负坐标），空地图返回零矩形。
+        let mut bounds = [0.0f32; 4];
+        let mut first = true;
+        for layer in &self.layers {
+            let Layer::Tiles(tile_layer) = layer else {
+                continue;
+            };
+            let Some([min_col, min_row, max_col, max_row]) = tile_layer.grid_bounds() else {
+                continue;
+            };
+            let rect = [
+                tile_layer.offset[0] + min_col as f32 * self.tile_width as f32,
+                tile_layer.offset[1] + min_row as f32 * self.tile_height as f32,
+                tile_layer.offset[0] + max_col as f32 * self.tile_width as f32,
+                tile_layer.offset[1] + max_row as f32 * self.tile_height as f32,
+            ];
+            if first {
+                bounds = rect;
+                first = false;
+            } else {
+                bounds[0] = bounds[0].min(rect[0]);
+                bounds[1] = bounds[1].min(rect[1]);
+                bounds[2] = bounds[2].max(rect[2]);
+                bounds[3] = bounds[3].max(rect[3]);
+            }
+        }
+        bounds
     }
 
     /// 按名称查找图层下标。
@@ -1475,10 +1723,15 @@ impl TileMap {
             if !layer.visible || layer.opacity <= 0.0 || !include_layer(layer) {
                 continue;
             }
-            let layer_max_x = layer.offset[0] + (self.width * self.tile_width) as f32;
-            let layer_max_y = layer.offset[1] + (self.height * self.tile_height) as f32;
-            if layer.offset[0] > max_x
-                || layer.offset[1] > max_y
+            let Some([min_col, min_row, max_col, max_row]) = layer.grid_bounds() else {
+                continue;
+            };
+            let layer_max_x = layer.offset[0] + max_col as f32 * self.tile_width as f32;
+            let layer_max_y = layer.offset[1] + max_row as f32 * self.tile_height as f32;
+            let layer_min_x = layer.offset[0] + min_col as f32 * self.tile_width as f32;
+            let layer_min_y = layer.offset[1] + min_row as f32 * self.tile_height as f32;
+            if layer_min_x > max_x
+                || layer_min_y > max_y
                 || layer_max_x < min_x
                 || layer_max_y < min_y
             {
@@ -1488,40 +1741,31 @@ impl TileMap {
             let local_min_y = min_y - layer.offset[1];
             let local_max_x = max_x - layer.offset[0];
             let local_max_y = max_y - layer.offset[1];
-            let col_start = (local_min_x / self.tile_width as f32).floor().max(0.0) as u32;
-            let row_start = (local_min_y / self.tile_height as f32).floor().max(0.0) as u32;
-            let col_end = ((local_max_x / self.tile_width as f32).ceil() as u32)
-                .min(layer.width)
-                .max(col_start.min(layer.width));
-            let row_end = ((local_max_y / self.tile_height as f32).ceil() as u32)
-                .min(layer.height)
-                .max(row_start.min(layer.height));
-            for row in row_start..row_end {
-                for col in col_start..col_end {
-                    let Some(raw) = layer.tile(col, row) else {
-                        continue;
-                    };
-                    if raw & !GID_FLAGS == 0 {
-                        continue;
-                    }
-                    let animated = self.animated_gid(raw, elapsed_ms);
-                    let Some(region) = region_for_gid(animated) else {
-                        continue;
-                    };
-                    let alpha = (layer.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
-                    sprites.push(
-                        Sprite::new(region)
-                            .position(
-                                (col as f32 + 0.5) * self.tile_width as f32 + layer.offset[0],
-                                (row as f32 + 0.5) * self.tile_height as f32 + layer.offset[1],
-                            )
-                            .size(self.tile_width as f32, self.tile_height as f32)
-                            .tint([255, 255, 255, alpha])
-                            .z(layer.z)
-                            .flip(raw & GID_FLIP_H != 0, raw & GID_FLIP_V != 0),
-                    );
+            let col_start = (local_min_x / self.tile_width as f32).floor() as i32;
+            let row_start = (local_min_y / self.tile_height as f32).floor() as i32;
+            let col_end = (local_max_x / self.tile_width as f32).ceil() as i32;
+            let row_end = (local_max_y / self.tile_height as f32).ceil() as i32;
+            let alpha = (layer.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+            layer.for_each_tile_in_rect(col_start, row_start, col_end, row_end, |col, row, raw| {
+                if raw & !GID_FLAGS == 0 {
+                    return;
                 }
-            }
+                let animated = self.animated_gid(raw, elapsed_ms);
+                let Some(region) = region_for_gid(animated) else {
+                    return;
+                };
+                sprites.push(
+                    Sprite::new(region)
+                        .position(
+                            (col as f32 + 0.5) * self.tile_width as f32 + layer.offset[0],
+                            (row as f32 + 0.5) * self.tile_height as f32 + layer.offset[1],
+                        )
+                        .size(self.tile_width as f32, self.tile_height as f32)
+                        .tint([255, 255, 255, alpha])
+                        .z(layer.z)
+                        .flip(raw & GID_FLIP_H != 0, raw & GID_FLIP_V != 0),
+                );
+            });
         }
         sprites
     }
@@ -1636,38 +1880,33 @@ impl TileMap {
             if !tile_layer.visible || layer_name.is_some_and(|name| name != tile_layer.name) {
                 continue;
             }
-            for row in 0..tile_layer.height {
-                for col in 0..tile_layer.width {
-                    let Some(raw) = tile_layer.tile(col, row) else {
-                        continue;
-                    };
-                    let Some(info) = self.gid_info(raw) else {
-                        continue;
-                    };
-                    let tileset = &self.tilesets[info.tileset_index];
-                    let solid = tileset
-                        .tile(info.tile_id)
-                        .and_then(|def| def.properties.get("collision"))
-                        .is_some_and(TileProperty::as_bool);
-                    if !solid {
-                        continue;
-                    }
-                    let center = [
-                        tile_layer.offset[0] + (col as f32 + 0.5) * self.tile_width as f32,
-                        tile_layer.offset[1] + (row as f32 + 0.5) * self.tile_height as f32,
-                    ];
-                    let half = [self.tile_width as f32 * 0.5, self.tile_height as f32 * 0.5];
-                    let mut collider = Collider::new(Shape::aabb(center, half), layer, mask);
-                    if tileset
-                        .tile(info.tile_id)
-                        .and_then(|def| def.properties.get("sensor"))
-                        .is_some_and(TileProperty::as_bool)
-                    {
-                        collider = collider.sensor(true);
-                    }
-                    ids.push(world.insert(collider));
+            tile_layer.for_each_tile(|col, row, raw| {
+                let Some(info) = self.gid_info(raw) else {
+                    return;
+                };
+                let tileset = &self.tilesets[info.tileset_index];
+                let solid = tileset
+                    .tile(info.tile_id)
+                    .and_then(|def| def.properties.get("collision"))
+                    .is_some_and(TileProperty::as_bool);
+                if !solid {
+                    return;
                 }
-            }
+                let center = [
+                    tile_layer.offset[0] + (col as f32 + 0.5) * self.tile_width as f32,
+                    tile_layer.offset[1] + (row as f32 + 0.5) * self.tile_height as f32,
+                ];
+                let half = [self.tile_width as f32 * 0.5, self.tile_height as f32 * 0.5];
+                let mut collider = Collider::new(Shape::aabb(center, half), layer, mask);
+                if tileset
+                    .tile(info.tile_id)
+                    .and_then(|def| def.properties.get("sensor"))
+                    .is_some_and(TileProperty::as_bool)
+                {
+                    collider = collider.sensor(true);
+                }
+                ids.push(world.insert(collider));
+            });
         }
         ids
     }
@@ -1853,6 +2092,95 @@ mod tests {
     }
 
     #[test]
+    fn parses_infinite_map_chunks_and_queries_negative_coords() {
+        let json = r#"{
+          "orientation":"orthogonal","infinite":true,"width":0,"height":0,
+          "tilewidth":16,"tileheight":16,
+          "tilesets":[{
+            "firstgid":1,"name":"terrain","tilewidth":16,"tileheight":16,
+            "columns":4,"tilecount":8,"image":"terrain.png","imagewidth":64,"imageheight":32,
+            "tiles":[
+              {"id":0,"properties":[{"name":"collision","type":"bool","value":true}]},
+              {"id":2,"properties":[{"name":"collision","type":"bool","value":true}]}
+            ]
+          }],
+          "layers":[
+            {"type":"tilelayer","name":"ground","width":0,"height":0,"chunks":[
+              {"x":-2,"y":-1,"width":2,"height":2,"data":[1,0,0,3]},
+              {"x":1,"y":0,"width":1,"height":2,"data":[2,0]}
+            ]}
+          ]
+        }"#;
+        let map = TileMap::from_json(json).unwrap();
+        let layer = map.tile_layer("ground").unwrap();
+        assert!(layer.gids.is_empty());
+        assert_eq!(layer.chunks.len(), 2);
+        assert_eq!(layer.chunks[0].x, -2);
+        assert_eq!(layer.chunks[0].y, -1);
+        assert_eq!(layer.grid_bounds(), Some([-2, -1, 2, 2]));
+        assert_eq!(map.world_bounds(), [-32.0, -16.0, 32.0, 32.0]);
+        assert_eq!(layer.tile_at(-2, -1), Some(1));
+        assert_eq!(layer.tile_at(-1, -1), Some(0));
+        assert_eq!(layer.tile_at(-2, 0), Some(0));
+        assert_eq!(layer.tile_at(-1, 0), Some(3));
+        assert_eq!(layer.tile_at(1, 0), Some(2));
+        assert_eq!(layer.tile_at(1, 1), Some(0));
+        // 分块之间的空洞与分块外的格子均无数据。
+        assert_eq!(layer.tile_at(0, 0), None);
+        assert_eq!(layer.tile_at(-3, -1), None);
+        assert_eq!(layer.tile_at(2, 0), None);
+        assert_eq!(layer.tile(0, 0), None);
+
+        let mut edited = layer.clone();
+        assert_eq!(edited.set_tile_at(-1, -1, 5), Some(0));
+        assert_eq!(edited.tile_at(-1, -1), Some(5));
+        assert_eq!(edited.set_tile_at(0, 0, 5), None);
+        // 有限接口不会写入分块图层。
+        assert_eq!(edited.set_tile(0, 0, 5), None);
+
+        // 右侧相机只能看到正坐标分块的 (1,0)；左侧相机只看到负坐标分块。
+        let region = |_: u32| {
+            Some(AtlasRegion {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            })
+        };
+        let right = map.visible_sprites(
+            Camera2D::new([40.0, 24.0], 1.0, 0.0),
+            [32.0, 32.0],
+            0,
+            region,
+        );
+        assert_eq!(right.len(), 1);
+        assert_eq!(right[0].position, [24.0, 8.0]);
+        let left = map.visible_sprites(
+            Camera2D::new([-16.0, -8.0], 1.0, 0.0),
+            [32.0, 32.0],
+            0,
+            region,
+        );
+        let mut positions: Vec<[f32; 2]> = left.iter().map(|sprite| sprite.position).collect();
+        positions.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(positions, vec![[-24.0, -8.0], [-8.0, 8.0]]);
+
+        // 分块内带 collision 的瓦片（GID 1 与 GID 3）按世界坐标导出 AABB。
+        let mut world = CollisionWorld::new(16.0);
+        let ids = map.add_tile_colliders(&mut world, 1, 2, Some("ground"));
+        assert_eq!(ids.len(), 2);
+        let mut centers: Vec<[f32; 2]> = ids
+            .iter()
+            .map(|id| match world.get(*id).unwrap().shape {
+                Shape::Aabb { center, .. } => center,
+                _ => panic!("瓦片碰撞体应为 AABB"),
+            })
+            .collect();
+        centers.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(centers, vec![[-24.0, -8.0], [-8.0, 8.0]]);
+    }
+
+    #[test]
     fn loads_external_tsj() {
         let map_json = r#"{
             "orientation":"orthogonal","width":1,"height":1,"tilewidth":8,"tileheight":8,
@@ -1886,10 +2214,24 @@ mod tests {
             TileMap::from_json(iso).unwrap_err(),
             TileMapError::UnsupportedOrientation("isometric".to_owned())
         );
-        let infinite = r#"{"orientation":"orthogonal","infinite":true,"width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[]}"#;
+        // 无限地图（尚无分块）现在允许解析，空地图包围盒为零矩形。
+        let infinite = r#"{"orientation":"orthogonal","infinite":true,"width":0,"height":0,"tilewidth":8,"tileheight":8,"layers":[]}"#;
+        let map = TileMap::from_json(infinite).unwrap();
+        assert_eq!(map.world_bounds(), [0.0, 0.0, 0.0, 0.0]);
+        let zero_size = r#"{"orientation":"orthogonal","width":0,"height":0,"tilewidth":8,"tileheight":8,"layers":[]}"#;
         assert_eq!(
-            TileMap::from_json(infinite).unwrap_err(),
-            TileMapError::UnsupportedFeature("无限地图".to_owned())
+            TileMap::from_json(zero_size).unwrap_err(),
+            TileMapError::InvalidSize
+        );
+        let bad_chunk_data = r#"{"orientation":"orthogonal","infinite":true,"width":0,"height":0,"tilewidth":8,"tileheight":8,"layers":[{"type":"tilelayer","name":"l","width":0,"height":0,"chunks":[{"x":0,"y":0,"width":1,"height":1,"data":[1,2]}]}]}"#;
+        assert!(matches!(
+            TileMap::from_json(bad_chunk_data),
+            Err(TileMapError::InvalidField(_))
+        ));
+        let zero_chunk = r#"{"orientation":"orthogonal","infinite":true,"width":0,"height":0,"tilewidth":8,"tileheight":8,"layers":[{"type":"tilelayer","name":"l","width":0,"height":0,"chunks":[{"x":0,"y":0,"width":0,"height":1,"data":[]}]}]}"#;
+        assert_eq!(
+            TileMap::from_json(zero_chunk).unwrap_err(),
+            TileMapError::InvalidSize
         );
     }
 
@@ -2062,21 +2404,21 @@ mod tests {
             TileMap::from_tmx("<tileset name=\"x\"/>"),
             Err(TileMapError::InvalidXml(_))
         ));
-        let infinite = r#"<map orientation="orthogonal" infinite="1" width="1" height="1"
-            tilewidth="8" tileheight="8"><layer name="l" width="1" height="1">
-            <data><tile gid="1"/></data></layer></map>"#;
-        assert_eq!(
-            TileMap::from_tmx(infinite).unwrap_err(),
-            TileMapError::UnsupportedFeature("无限地图".to_owned())
-        );
-        let chunks = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
-            <layer name="l" width="1" height="1">
-            <data><chunk x="0" y="0" width="1" height="1"><tile gid="1"/></chunk></data>
-            </layer></map>"#;
-        assert_eq!(
-            TileMap::from_tmx(chunks).unwrap_err(),
-            TileMapError::UnsupportedFeature("无限地图 chunks".to_owned())
-        );
+        // 无限地图与 chunks 现在受支持；仅有 chunks 时同样按分块解析。
+        let infinite = r#"<map orientation="orthogonal" infinite="1" width="0" height="0"
+            tilewidth="8" tileheight="8"><layer name="l" width="0" height="0">
+            <data><chunk x="-2" y="-1" width="2" height="2">
+                <tile gid="0"/><tile gid="1"/><tile gid="0"/><tile gid="0"/>
+            </chunk></data></layer></map>"#;
+        let map = TileMap::from_tmx(infinite).unwrap();
+        let layer = map.tile_layer("l").unwrap();
+        assert_eq!(layer.chunks.len(), 1);
+        assert_eq!(layer.chunks[0].x, -2);
+        assert_eq!(layer.chunks[0].y, -1);
+        assert_eq!(layer.tile_at(-1, -1), Some(1));
+        assert_eq!(layer.tile_at(-2, -1), Some(0));
+        assert_eq!(layer.tile_at(0, 0), None);
+        assert_eq!(layer.tile_at(-3, -1), None);
         let compressed = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
             <layer name="l" width="1" height="1">
                 <data encoding="base64" compression="zlib">eJxjYAAAAAIAAQ==</data>
