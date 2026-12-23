@@ -578,6 +578,41 @@ pub struct ObjectLayer {
     pub properties: HashMap<String, TileProperty>,
 }
 
+/// 图像层：整张图片按左上角偏移贴到地图上（如远景背景）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageLayer {
+    /// 图层名称。
+    pub name: String,
+    /// 图片相对路径。
+    pub image: String,
+    /// 图片宽度（像素，TMX `<image width>` 提供）。
+    pub image_width: u32,
+    /// 图片高度（像素，TMX `<image height>` 提供）。
+    pub image_height: u32,
+    /// 图层偏移。
+    pub offset: [f32; 2],
+    /// 图层不透明度。
+    pub opacity: f32,
+    /// 是否可见。
+    pub visible: bool,
+    /// 绘制层级。
+    pub z: f32,
+    /// 自定义属性。
+    pub properties: HashMap<String, TileProperty>,
+}
+
+impl ImageLayer {
+    /// 图像层在世界空间中的包围盒 `[min_x, min_y, max_x, max_y]`。
+    pub fn world_bounds(&self) -> [f32; 4] {
+        [
+            self.offset[0],
+            self.offset[1],
+            self.offset[0] + self.image_width as f32,
+            self.offset[1] + self.image_height as f32,
+        ]
+    }
+}
+
 /// 地图图层。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Layer {
@@ -585,6 +620,8 @@ pub enum Layer {
     Tiles(TileLayerData),
     /// 对象层。
     Objects(ObjectLayer),
+    /// 图像层。
+    Image(ImageLayer),
 }
 
 impl Layer {
@@ -593,6 +630,7 @@ impl Layer {
         match self {
             Self::Tiles(layer) => &layer.name,
             Self::Objects(layer) => &layer.name,
+            Self::Image(layer) => &layer.name,
         }
     }
 
@@ -601,6 +639,7 @@ impl Layer {
         match self {
             Self::Tiles(layer) => layer.visible,
             Self::Objects(layer) => layer.visible,
+            Self::Image(layer) => layer.visible,
         }
     }
 
@@ -609,6 +648,7 @@ impl Layer {
         match self {
             Self::Tiles(layer) => layer.opacity,
             Self::Objects(layer) => layer.opacity,
+            Self::Image(layer) => layer.opacity,
         }
     }
 
@@ -617,6 +657,7 @@ impl Layer {
         match self {
             Self::Tiles(layer) => layer.z,
             Self::Objects(layer) => layer.z,
+            Self::Image(layer) => layer.z,
         }
     }
 
@@ -625,6 +666,7 @@ impl Layer {
         match self {
             Self::Tiles(layer) => layer.offset,
             Self::Objects(layer) => layer.offset,
+            Self::Image(layer) => layer.offset,
         }
     }
 
@@ -633,6 +675,7 @@ impl Layer {
         match self {
             Self::Tiles(layer) => &layer.properties,
             Self::Objects(layer) => &layer.properties,
+            Self::Image(layer) => &layer.properties,
         }
     }
 }
@@ -1172,7 +1215,26 @@ fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
                 properties,
             }))
         }
-        "imagelayer" | "group" => Err(TileMapError::UnsupportedFeature(format!(
+        "imagelayer" => {
+            let image = field_str(value, "image", "").to_owned();
+            if image.is_empty() {
+                return Err(TileMapError::UnsupportedFeature(format!(
+                    "图像层缺少 image 资源 ({name})"
+                )));
+            }
+            Ok(Layer::Image(ImageLayer {
+                name,
+                image,
+                image_width: field_u32(value, "imagewidth", 0)?,
+                image_height: field_u32(value, "imageheight", 0)?,
+                offset,
+                opacity,
+                visible,
+                z,
+                properties,
+            }))
+        }
+        "group" => Err(TileMapError::UnsupportedFeature(format!(
             "图层类型 {} ({name})",
             field_str(value, "type", "")
         ))),
@@ -1791,7 +1853,9 @@ fn layer_to_value(node: &XmlNode, kind: &str) -> Result<Value, TileMapError> {
     if let Some(name) = node.attr("name") {
         object.insert("name".to_owned(), Value::String(name.to_owned()));
     }
-    for key in ["id", "width", "height", "offsetx", "offsety", "opacity"] {
+    for key in [
+        "id", "width", "height", "offsetx", "offsety", "opacity", "z",
+    ] {
         if let Some(raw) = node.attr(key) {
             object.insert(key.to_owned(), xml_number(raw, key)?);
         }
@@ -1818,6 +1882,19 @@ fn layer_to_value(node: &XmlNode, kind: &str) -> Result<Value, TileMapError> {
                 objects.push(object_to_value(entry)?);
             }
             object.insert("objects".to_owned(), Value::Array(objects));
+        }
+        "imagelayer" => {
+            if let Some(image) = node.child("image") {
+                if let Some(source) = image.attr("source") {
+                    object.insert("image".to_owned(), Value::String(source.to_owned()));
+                }
+                if let Some(raw) = image.attr("width") {
+                    object.insert("imagewidth".to_owned(), xml_number(raw, "image.width")?);
+                }
+                if let Some(raw) = image.attr("height") {
+                    object.insert("imageheight".to_owned(), xml_number(raw, "image.height")?);
+                }
+            }
         }
         _ => {}
     }
@@ -2326,22 +2403,16 @@ impl TileMap {
         )
     }
 
-    fn visible_sprites_filtered(
-        &self,
-        camera: Camera2D,
-        viewport: [f32; 2],
-        elapsed_ms: u32,
-        mut include_layer: impl FnMut(&TileLayerData) -> bool,
-        mut region_for_gid: impl FnMut(u32) -> Option<AtlasRegion>,
-    ) -> Vec<Sprite> {
+    /// 相机视口对应的世界空间可见 AABB（已外扩一块瓦片以覆盖旋转与边界）。
+    fn visible_world_aabb(&self, camera: Camera2D, viewport: [f32; 2]) -> Option<[f32; 4]> {
         if viewport[0] <= 0.0 || viewport[1] <= 0.0 {
-            return Vec::new();
+            return None;
         }
         // 用相机逆变换的四个视口角求世界空间可见 AABB，再外扩一块瓦片覆盖旋转与边界。
         let transform = camera.transform(viewport);
         let det = transform.a * transform.d - transform.b * transform.c;
         if det.abs() < 1e-6 {
-            return Vec::new();
+            return None;
         }
         let inv_a = transform.d / det;
         let inv_b = -transform.b / det;
@@ -2369,10 +2440,73 @@ impl TileMap {
         }
         let pad_x = self.tile_width as f32;
         let pad_y = self.tile_height as f32;
-        min_x -= pad_x;
-        min_y -= pad_y;
-        max_x += pad_x;
-        max_y += pad_y;
+        Some([min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y])
+    }
+
+    /// 视口内可见的图像层精灵列表（按图层顺序，供远景背景等使用）。
+    ///
+    /// `region_for_image` 收到图片相对路径，返回图集中对应区域；返回 `None` 则跳过该层。
+    /// 显示尺寸优先取 `ImageLayer::{image_width, image_height}`，未提供时退化为区域尺寸。
+    pub fn visible_image_sprites(
+        &self,
+        camera: Camera2D,
+        viewport: [f32; 2],
+        mut region_for_image: impl FnMut(&str) -> Option<AtlasRegion>,
+    ) -> Vec<Sprite> {
+        let Some([min_x, min_y, max_x, max_y]) = self.visible_world_aabb(camera, viewport) else {
+            return Vec::new();
+        };
+        let mut sprites = Vec::new();
+        for layer in &self.layers {
+            let Layer::Image(layer) = layer else {
+                continue;
+            };
+            if !layer.visible || layer.opacity <= 0.0 {
+                continue;
+            }
+            let bounds = layer.world_bounds();
+            if bounds[0] > max_x || bounds[1] > max_y || bounds[2] < min_x || bounds[3] < min_y {
+                continue;
+            }
+            let Some(region) = region_for_image(&layer.image) else {
+                continue;
+            };
+            let width = if layer.image_width > 0 {
+                layer.image_width as f32
+            } else {
+                region.width as f32
+            };
+            let height = if layer.image_height > 0 {
+                layer.image_height as f32
+            } else {
+                region.height as f32
+            };
+            let alpha = (layer.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+            sprites.push(
+                Sprite::new(region)
+                    .position(
+                        layer.offset[0] + width * 0.5,
+                        layer.offset[1] + height * 0.5,
+                    )
+                    .size(width, height)
+                    .tint([255, 255, 255, alpha])
+                    .z(layer.z),
+            );
+        }
+        sprites
+    }
+
+    fn visible_sprites_filtered(
+        &self,
+        camera: Camera2D,
+        viewport: [f32; 2],
+        elapsed_ms: u32,
+        mut include_layer: impl FnMut(&TileLayerData) -> bool,
+        mut region_for_gid: impl FnMut(u32) -> Option<AtlasRegion>,
+    ) -> Vec<Sprite> {
+        let Some([min_x, min_y, max_x, max_y]) = self.visible_world_aabb(camera, viewport) else {
+            return Vec::new();
+        };
 
         let mut sprites = Vec::new();
         for layer in &self.layers {
@@ -3643,6 +3777,60 @@ mod tests {
         assert_eq!(
             TileMap::from_json(&bad_index).unwrap_err(),
             TileMapError::InvalidField("staggerindex:middle".to_owned())
+        );
+    }
+
+    #[test]
+    fn parses_image_layers_and_emits_visible_sprites() {
+        let json = r#"{
+          "orientation":"orthogonal","width":8,"height":4,"tilewidth":8,"tileheight":8,
+          "layers":[
+            {"type":"imagelayer","name":"bg","image":"bg.png","imagewidth":128,"imageheight":64,
+             "opacity":0.5,"z":-10,"offsetx":0,"offsety":0},
+            {"type":"imagelayer","name":"far","image":"far.png","imagewidth":64,"imageheight":64,
+             "offsetx":-200,"offsety":0}
+          ]
+        }"#;
+        let map = TileMap::from_json(json).unwrap();
+        let tmx = r#"<map orientation="orthogonal" width="8" height="4" tilewidth="8" tileheight="8">
+          <imagelayer name="bg" opacity="0.5" z="-10" offsetx="0" offsety="0">
+            <image source="bg.png" width="128" height="64"/>
+          </imagelayer>
+          <imagelayer name="far" offsetx="-200" offsety="0">
+            <image source="far.png" width="64" height="64"/>
+          </imagelayer>
+        </map>"#;
+        let from_tmx = TileMap::from_tmx(tmx).unwrap();
+        assert_eq!(from_tmx.layers, map.layers);
+        let Layer::Image(bg) = &map.layers[0] else {
+            panic!("首层应为图像层");
+        };
+        assert_eq!(bg.world_bounds(), [0.0, 0.0, 128.0, 64.0]);
+        assert_eq!(bg.name, "bg");
+        assert_eq!(bg.opacity, 0.5);
+        assert_eq!(bg.z, -10.0);
+        assert_eq!(map.layers[1].offset(), [-200.0, 0.0]);
+
+        let region = |path: &str| {
+            Some(AtlasRegion {
+                x: 0,
+                y: 0,
+                width: if path == "bg.png" { 128 } else { 64 },
+                height: 64,
+            })
+        };
+        let sprites =
+            map.visible_image_sprites(Camera2D::new([64.0, 32.0], 1.0, 0.0), [64.0, 64.0], region);
+        assert_eq!(sprites.len(), 1, "视口外的 far 层应被剔除");
+        assert_eq!(sprites[0].position, [64.0, 32.0]);
+        assert_eq!(sprites[0].size, [128.0, 64.0]);
+        assert_eq!(sprites[0].z, -10.0);
+        assert_eq!(sprites[0].tint, [255, 255, 255, 128]);
+        assert!(
+            map.visible_image_sprites(Camera2D::new([64.0, 32.0], 1.0, 0.0), [64.0, 64.0], |_| {
+                None
+            },)
+                .is_empty()
         );
     }
 }
