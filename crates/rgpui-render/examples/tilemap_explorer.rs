@@ -1,0 +1,1080 @@
+//! 瓦片地图探索演示：把 `TileMap`（TMJ/TSJ、动画瓦片、视口剔除、碰撞导出）、
+//! `CameraController`（死区跟随、视差、震屏）、`SaveManager`（版本化存档）、
+//! `Telemetry`（帧遥测）与核心 GPU 实例化精灵批串成可玩闭环。
+//!
+//! 操作：←/→ 或 A/D 移动；空格跳跃；P 暂停；R 重开；S 手动存档；L 读档。
+//! 收集水晶得分，触碰红色尖刺扣分会回到出生点；相机自动跟随并支持震屏。
+//!
+//! 运行：
+//!
+//! ```text
+//! cargo run -p rgpui-render --example tilemap_explorer
+//! ```
+
+#![cfg_attr(target_family = "wasm", no_main)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use rgpui::prelude::*;
+use rgpui::{
+    App, Bounds, Context, Element, ElementId, FocusHandle, GlobalElementId, InspectorElementId,
+    KeyDownEvent, KeyUpEvent, Keystroke, LayoutId, MouseButton, MouseDownEvent, Pixels, Render,
+    SharedString, Style, StyleRefinement, Styled, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, px, rgb, rgba, size,
+};
+use rgpui_render::{
+    ActionId, ActionMap, Atlas, AtlasRegion, Camera2D, CameraController, ClipRect, Collider,
+    ColliderId, CollisionWorld, FrameStats, GameLoop, GameLoopConfig, InputKey, LoopTick,
+    MemoryBackend, SaveManager, Shape, Sprite, SpriteBatch, Telemetry, TelemetryConfig, TileMap,
+    paint_batch,
+};
+
+/// 画布逻辑宽。
+const CANVAS_W: u32 = 480;
+/// 画布逻辑高。
+const CANVAS_H: u32 = 320;
+/// 地图列数（32×32 瓦片）。
+const MAP_W: u32 = 24;
+/// 地图行数。
+const MAP_H: u32 = 14;
+/// 单块瓦片边长。
+const TILE: u32 = 32;
+/// 玩家半宽。
+const PLAYER_HW: f32 = 7.0;
+/// 玩家半高。
+const PLAYER_HH: f32 = 11.0;
+/// 水平移动速度（像素/秒）。
+const MOVE_SPEED: f32 = 140.0;
+/// 起跳速度（像素/秒；约可跃升 149px，足以抵达第一层石台）。
+const JUMP_SPEED: f32 = 540.0;
+/// 重力加速度（像素/秒²）。
+const GRAVITY: f32 = 980.0;
+/// 存档结构版本。
+const SAVE_VERSION: u32 = 2;
+/// 存档槽名。
+const SAVE_SLOT: &str = "explorer";
+
+/// 静态层碰撞位。
+const LAYER_SOLID: u32 = 1;
+/// 玩家碰撞位。
+const LAYER_PLAYER: u32 = 2;
+
+/// 瓦片图集区域：石砖（GID 1）。
+const TILE_STONE: AtlasRegion = AtlasRegion {
+    x: 0,
+    y: 0,
+    width: 32,
+    height: 32,
+};
+/// 水面动画帧 A（GID 2 局部 1）。
+const TILE_WATER_A: AtlasRegion = AtlasRegion {
+    x: 32,
+    y: 0,
+    width: 32,
+    height: 32,
+};
+/// 水面动画帧 B（GID 3 局部 2）。
+const TILE_WATER_B: AtlasRegion = AtlasRegion {
+    x: 64,
+    y: 0,
+    width: 32,
+    height: 32,
+};
+/// 星点/水晶（GID 4 局部 3）。
+const TILE_STAR: AtlasRegion = AtlasRegion {
+    x: 96,
+    y: 0,
+    width: 32,
+    height: 32,
+};
+/// 玩家角色区域。
+const HERO: AtlasRegion = AtlasRegion {
+    x: 144,
+    y: 0,
+    width: 16,
+    height: 24,
+};
+/// 柔光圆区域。
+const GLOW: AtlasRegion = AtlasRegion {
+    x: 168,
+    y: 0,
+    width: 16,
+    height: 16,
+};
+
+/// 左移动作。
+const LEFT: ActionId = ActionId(1);
+/// 右移动作。
+const RIGHT: ActionId = ActionId(2);
+/// 跳跃动作。
+const JUMP: ActionId = ActionId(3);
+/// 暂停动作。
+const PAUSE: ActionId = ActionId(4);
+/// 重开动作。
+const RESET: ActionId = ActionId(5);
+/// 存档动作。
+const SAVE: ActionId = ActionId(6);
+/// 读档动作。
+const LOAD: ActionId = ActionId(7);
+
+/// 存档数据结构。
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SaveData {
+    best_score: u32,
+    score: u32,
+    x: f32,
+    y: f32,
+    collected: u32,
+}
+
+impl Default for SaveData {
+    fn default() -> Self {
+        Self {
+            best_score: 0,
+            score: 0,
+            x: 112.0,
+            y: 352.0,
+            collected: 0,
+        }
+    }
+}
+
+/// 解析核心按键名。
+fn key(name: &str) -> Keystroke {
+    Keystroke::parse(name).unwrap()
+}
+
+/// 生成示例 TMJ 地图（内嵌 tileset、三层瓦片 + 对象层）。
+fn sample_map_json() -> String {
+    let mut stars = vec![0u32; (MAP_W * MAP_H) as usize];
+    let mut ground = vec![0u32; (MAP_W * MAP_H) as usize];
+    let set = |grid: &mut Vec<u32>, col: u32, row: u32, gid: u32| {
+        if col < MAP_W && row < MAP_H {
+            grid[(row * MAP_W + col) as usize] = gid;
+        }
+    };
+    // 远景星点（视差层）。
+    for i in 0..24u32 {
+        let col = (i * 5 + 1) % MAP_W;
+        let row = (i * 3 + 1) % 7;
+        set(&mut stars, col, row, 4);
+    }
+    // 地面与石砖平台。
+    for col in 0..MAP_W {
+        set(&mut ground, col, 12, 1);
+        set(&mut ground, col, 13, 1);
+    }
+    for col in 1..6 {
+        set(&mut ground, col, 8, 1);
+    }
+    for col in 10..15 {
+        set(&mut ground, col, 6, 1);
+    }
+    for col in 18..23 {
+        set(&mut ground, col, 9, 1);
+    }
+    // 水面动画（GID 2）。
+    for col in 7..10 {
+        set(&mut ground, col, 11, 2);
+    }
+    for col in 15..18 {
+        set(&mut ground, col, 11, 2);
+    }
+    // 水晶（GID 4，收集后清空）。
+    for (col, row) in [
+        (3, 7),
+        (4, 7),
+        (11, 5),
+        (12, 5),
+        (13, 5),
+        (19, 8),
+        (21, 8),
+        (8, 10),
+        (16, 10),
+    ] {
+        set(&mut ground, col, row, 4);
+    }
+    let tiles_json = serde_json::json!({
+        "type": "tilelayer", "name": "stars", "width": MAP_W, "height": MAP_H,
+        "opacity": 0.55, "z": -10, "data": stars
+    });
+    let ground_json = serde_json::json!({
+        "type": "tilelayer", "name": "ground", "width": MAP_W, "height": MAP_H,
+        "opacity": 1.0, "z": 0, "data": ground
+    });
+    let objects_json = serde_json::json!({
+        "type": "objectgroup", "name": "entities", "z": 5,
+        "objects": [
+            {"id": 1, "name": "spawn", "type": "spawn", "x": 96, "y": 320, "width": 32, "height": 32},
+            {"id": 2, "name": "spike1", "type": "hazard", "x": 400, "y": 368, "width": 32, "height": 16,
+             "properties": [{"name": "sensor", "type": "bool", "value": true}]},
+            {"id": 3, "name": "spike2", "type": "hazard", "x": 560, "y": 368, "width": 32, "height": 16,
+             "properties": [{"name": "sensor", "type": "bool", "value": true}]}
+        ]
+    });
+    let root = serde_json::json!({
+        "orientation": "orthogonal",
+        "width": MAP_W, "height": MAP_H, "tilewidth": TILE, "tileheight": TILE,
+        "backgroundcolor": "#0b1226",
+        "tilesets": [{
+            "firstgid": 1, "name": "terrain", "tilewidth": TILE, "tileheight": TILE,
+            "columns": 4, "tilecount": 4, "image": "tiles.png",
+            "imagewidth": 128, "imageheight": 32,
+            "tiles": [
+                {"id": 0, "properties": [{"name": "collision", "type": "bool", "value": true}]},
+                {"id": 1, "animation": [
+                    {"tileid": 1, "duration": 250}, {"tileid": 2, "duration": 250}
+                ]},
+                {"id": 2, "properties": [{"name": "collision", "type": "bool", "value": true}]}
+            ]
+        }],
+        "layers": [tiles_json, ground_json, objects_json]
+    });
+    root.to_string()
+}
+
+/// 构造共享图集（纯 RGBA8 像素，无需外部图片资源）。
+fn build_atlas() -> Atlas {
+    let mut pixels = vec![0u8; (256 * 64 * 4) as usize];
+    let mut put = |x: u32, y: u32, rgba: [u8; 4]| {
+        if x < 256 && y < 64 {
+            let idx = ((y * 256 + x) as usize) * 4;
+            pixels[idx..idx + 4].copy_from_slice(&rgba);
+        }
+    };
+    // tile_0：石砖（带缝隙与高光）。
+    for y in 0..32 {
+        for x in 0..32 {
+            let seam = y == 0 || y == 16 || x % 16 == 0;
+            let color = if seam {
+                [34, 48, 82, 255]
+            } else if y % 16 == 1 {
+                [82, 112, 168, 255]
+            } else {
+                [52, 72, 118, 255]
+            };
+            put(x, y, color);
+        }
+    }
+    // tile_1 / tile_2：水面两帧（波纹错位）。
+    for (offset_x, base) in [(32u32, [30u8, 128, 186, 255]), (64u32, [42, 164, 212, 255])] {
+        for y in 0..32 {
+            for x in 0..32 {
+                let wave = ((x as i32 + y as i32 / 3 + offset_x as i32) % 12) < 3;
+                let color = if wave { [148, 226, 255, 255] } else { base };
+                put(offset_x + x, y, color);
+            }
+        }
+    }
+    // tile_3：星点/水晶。
+    for y in 0..32 {
+        for x in 0..32 {
+            let dx = x as i32 - 16;
+            let dy = y as i32 - 16;
+            let dist = (dx * dx + dy * dy) as f32;
+            let color = if dist < 28.0 {
+                [255, 246, 200, 255]
+            } else if dist < 90.0 {
+                [255, 196, 108, 170]
+            } else {
+                [0, 0, 0, 0]
+            };
+            put(96 + x, y, color);
+        }
+    }
+    // 角色（16×24，青色头盔 + 紫色躯干）。
+    for y in 0..24 {
+        for x in 0..16 {
+            let color = if (5..13).contains(&y) && (3..13).contains(&x) {
+                [80, 224, 240, 255]
+            } else if (13..21).contains(&y) && (4..12).contains(&x) {
+                [150, 104, 250, 255]
+            } else {
+                [0, 0, 0, 0]
+            };
+            put(144 + x, y, color);
+        }
+    }
+    // 柔光圆。
+    for y in 0..16 {
+        for x in 0..16 {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let a = (1.0 - (dx * dx + dy * dy) / 64.0).clamp(0.0, 1.0);
+            put(168 + x, y, [255, 255, 255, (a * 255.0) as u8]);
+        }
+    }
+    Atlas::from_rgba(256, 64, pixels).unwrap()
+}
+
+/// GID 到图集区域的映射（含动画帧与翻转标志）。
+fn region_for_gid(map: &TileMap, gid: u32) -> Option<AtlasRegion> {
+    let info = map.gid_info(gid)?;
+    Some(match info.tile_id {
+        0 => TILE_STONE,
+        1 => TILE_WATER_A,
+        2 => TILE_WATER_B,
+        3 => TILE_STAR,
+        _ => return None,
+    })
+}
+
+/// 瓦片探索世界：固定步长模拟 + 相机 + 存档 + 遥测。
+struct ExplorerWorld {
+    game: GameLoop,
+    actions: ActionMap,
+    map: TileMap,
+    collision: CollisionWorld,
+    player: ColliderId,
+    hazards: Vec<Shape>,
+    camera: CameraController,
+    saves: SaveManager<MemoryBackend>,
+    telemetry: Telemetry,
+    spawn: [f32; 2],
+    x: f32,
+    y: f32,
+    vy: f32,
+    on_ground: bool,
+    score: u32,
+    best_score: u32,
+    collected: u32,
+    deaths: u32,
+    elapsed_ms: u32,
+    drawn: usize,
+    message: String,
+}
+
+impl ExplorerWorld {
+    /// 创建世界并尝试恢复存档。
+    fn new() -> Self {
+        let map = TileMap::from_json(&sample_map_json()).unwrap();
+        let spawn = map
+            .object_layer("entities")
+            .and_then(|layer| layer.objects.iter().find(|o| o.kind == "spawn"))
+            .map_or([112.0, 352.0], |o| [o.x + 16.0, o.y + 32.0 - PLAYER_HH]);
+        let mut collision = CollisionWorld::new(TILE as f32);
+        map.add_tile_colliders(&mut collision, LAYER_SOLID, LAYER_PLAYER, Some("ground"));
+        map.add_object_colliders(&mut collision, LAYER_SOLID, LAYER_PLAYER, |object| {
+            object.kind == "hazard"
+        });
+        // 对象层尖刺形状按碰撞体读取（保存形状副本供伤害判定）。
+        let hazard_shapes: Vec<Shape> = (0..collision.len() as u32)
+            .filter_map(|id| {
+                let collider = collision.get(ColliderId(id))?;
+                (collider.layer == LAYER_SOLID && collider.sensor).then_some(collider.shape)
+            })
+            .collect();
+        let player = collision.insert(Collider::new(
+            Shape::aabb(spawn, [PLAYER_HW, PLAYER_HH]),
+            LAYER_PLAYER,
+            LAYER_SOLID,
+        ));
+        let mut actions = ActionMap::new();
+        actions.bind(LEFT, [InputKey::key(key("left")), InputKey::key(key("a"))]);
+        actions.bind(
+            RIGHT,
+            [InputKey::key(key("right")), InputKey::key(key("d"))],
+        );
+        actions.bind(JUMP, [InputKey::key(key("space"))]);
+        actions.bind(PAUSE, [InputKey::key(key("p"))]);
+        actions.bind(RESET, [InputKey::key(key("r"))]);
+        actions.bind(SAVE, [InputKey::key(key("s"))]);
+        actions.bind(LOAD, [InputKey::key(key("l"))]);
+
+        let bounds = map.world_bounds();
+        let camera = CameraController::new(Camera2D::default())
+            .with_target(spawn)
+            .with_deadzone(48.0, 28.0)
+            .with_smoothing(8.0)
+            .with_bounds(bounds)
+            .with_viewport(CANVAS_W as f32, CANVAS_H as f32);
+        let mut world = Self {
+            game: GameLoop::new(GameLoopConfig::default().fixed_step(1.0 / 120.0)).unwrap(),
+            actions,
+            map,
+            collision,
+            player,
+            hazards: hazard_shapes,
+            camera,
+            saves: SaveManager::new(MemoryBackend::new(), SAVE_VERSION),
+            telemetry: Telemetry::new(TelemetryConfig::default().window(60)),
+            spawn,
+            x: spawn[0],
+            y: spawn[1],
+            vy: 0.0,
+            on_ground: false,
+            score: 0,
+            best_score: 0,
+            collected: 0,
+            deaths: 0,
+            elapsed_ms: 0,
+            drawn: 0,
+            message: "探索地图，收集水晶".to_owned(),
+        };
+        if let Ok(Some(data)) = world.saves.load::<SaveData>(SAVE_SLOT) {
+            world.apply_save(data);
+            world.message = "已恢复上次存档".to_owned();
+        }
+        world
+    }
+
+    /// 应用存档快照。
+    fn apply_save(&mut self, data: SaveData) {
+        self.x = data.x;
+        self.y = data.y;
+        self.score = data.score;
+        self.best_score = data.best_score.max(data.score);
+        self.collected = data.collected;
+        self.camera = self.camera.clone().with_target([self.x, self.y]);
+    }
+
+    /// 当前存档快照。
+    fn snapshot(&self) -> SaveData {
+        SaveData {
+            best_score: self.best_score.max(self.score),
+            score: self.score,
+            x: self.x,
+            y: self.y,
+            collected: self.collected,
+        }
+    }
+
+    /// 手动保存。
+    fn save(&mut self) {
+        match self.saves.save(SAVE_SLOT, &self.snapshot()) {
+            Ok(()) => self.message = "已保存进度".to_owned(),
+            Err(err) => self.message = format!("保存失败：{err}"),
+        }
+    }
+
+    /// 手动读档。
+    fn load(&mut self) {
+        match self.saves.load::<SaveData>(SAVE_SLOT) {
+            Ok(Some(data)) => {
+                self.apply_save(data);
+                self.message = "已读取存档".to_owned();
+            }
+            Ok(None) => self.message = "暂无存档".to_owned(),
+            Err(err) => self.message = format!("读档失败：{err}"),
+        }
+    }
+
+    /// 重开地图（清空已收集水晶并恢复出生点）。
+    fn reset(&mut self) {
+        self.game.reset();
+        self.actions.clear();
+        self.map = TileMap::from_json(&sample_map_json()).unwrap();
+        self.collision = CollisionWorld::new(TILE as f32);
+        self.map.add_tile_colliders(
+            &mut self.collision,
+            LAYER_SOLID,
+            LAYER_PLAYER,
+            Some("ground"),
+        );
+        self.map
+            .add_object_colliders(&mut self.collision, LAYER_SOLID, LAYER_PLAYER, |object| {
+                object.kind == "hazard"
+            });
+        self.player = self.collision.insert(Collider::new(
+            Shape::aabb(self.spawn, [PLAYER_HW, PLAYER_HH]),
+            LAYER_PLAYER,
+            LAYER_SOLID,
+        ));
+        self.x = self.spawn[0];
+        self.y = self.spawn[1];
+        self.vy = 0.0;
+        self.score = 0;
+        self.collected = 0;
+        self.deaths = 0;
+        self.elapsed_ms = 0;
+        self.camera = CameraController::new(Camera2D::default())
+            .with_target(self.spawn)
+            .with_deadzone(48.0, 28.0)
+            .with_smoothing(8.0)
+            .with_bounds(self.map.world_bounds())
+            .with_viewport(CANVAS_W as f32, CANVAS_H as f32);
+        self.message = "已重开地图".to_owned();
+    }
+
+    /// 推入一帧：帧级控制键、模拟推进与遥测记录。
+    fn step(&mut self, frame_dt: f32) {
+        let sim_start = Instant::now();
+        if self.actions.just_pressed(PAUSE) {
+            if self.game.is_paused() {
+                self.game.resume();
+            } else {
+                self.game.pause();
+                self.actions.clear();
+            }
+        }
+        if self.actions.just_pressed(RESET) {
+            self.reset();
+            self.actions.step();
+            self.telemetry.record(frame_dt, 0.0, 0, 0, 0.0);
+            return;
+        }
+        self.game.push_frame(frame_dt);
+        let mut dropped = 0.0;
+        loop {
+            match self.game.step() {
+                LoopTick::FixedUpdate { .. } => self.fixed_update(),
+                LoopTick::Render { dropped: d, .. } => {
+                    dropped = d;
+                    break;
+                }
+                LoopTick::Paused { .. } => break,
+            }
+        }
+        // 输入边沿按帧消费一次：同一帧内所有固定步都观察到同一次 JustPressed/Held。
+        self.actions.step();
+        let sim_ms = sim_start.elapsed().as_secs_f32() * 1000.0;
+        self.telemetry
+            .record(frame_dt, sim_ms, 2, self.drawn as u32, dropped);
+    }
+
+    /// 单个固定步：输入 → 碰撞 → 收集 → 相机 → 计时。
+    fn fixed_update(&mut self) {
+        let dt = self.game.config().fixed_step;
+        let axis = self.actions.axis(LEFT, RIGHT);
+        self.x += axis * MOVE_SPEED * dt;
+        self.resolve_collisions();
+        self.vy = (self.vy + GRAVITY * dt).min(520.0);
+        self.y += self.vy * dt;
+        self.on_ground = false;
+        self.resolve_collisions();
+        if self.on_ground && self.actions.just_pressed(JUMP) {
+            self.vy = -JUMP_SPEED;
+            self.on_ground = false;
+        }
+        self.collision.update(
+            self.player,
+            Collider::new(
+                Shape::aabb([self.x, self.y], [PLAYER_HW, PLAYER_HH]),
+                LAYER_PLAYER,
+                LAYER_SOLID,
+            ),
+        );
+        self.collect_crystals();
+        self.check_hazards();
+
+        self.camera = self.camera.clone().with_target([self.x, self.y]);
+        self.camera.update(dt, self.game.rng());
+        self.elapsed_ms = self.elapsed_ms.saturating_add((dt * 1000.0).round() as u32);
+        // 帧级触发的保存/读档在第一个固定步消费，避免暂停时无响应。
+        if self.actions.just_pressed(SAVE) {
+            self.save();
+        }
+        if self.actions.just_pressed(LOAD) {
+            self.load();
+        }
+    }
+
+    /// 按接触流形分离玩家与静态碰撞体。
+    fn resolve_collisions(&mut self) {
+        let contacts = self.collision.contacts();
+        let mut separation = [0.0f32; 2];
+        let mut grounded = false;
+        let mut ceiling = false;
+        for (a, b, manifold) in contacts {
+            if !((a == self.player) ^ (b == self.player)) {
+                continue;
+            }
+            let Some(collider) = self.collision.get(if a == self.player { b } else { a }) else {
+                continue;
+            };
+            if collider.sensor {
+                continue;
+            }
+            let sign = if a == self.player { -1.0 } else { 1.0 };
+            let dx = manifold.normal[0] * manifold.depth * sign;
+            let dy = manifold.normal[1] * manifold.depth * sign;
+            // 同时接触多块共面瓦片时取最大分离量，避免重复叠加把角色弹出地面。
+            if dx.abs() > separation[0].abs() {
+                separation[0] = dx;
+            }
+            if dy.abs() > separation[1].abs() {
+                separation[1] = dy;
+            }
+            let ny = manifold.normal[1] * sign;
+            if ny < -0.5 {
+                grounded = true;
+            } else if ny > 0.5 {
+                ceiling = true;
+            }
+        }
+        self.x += separation[0];
+        self.y += separation[1];
+        // 恰好贴地时 AABB 重叠为 0，用向下短射线补一次贴地探测，避免 on_ground 抖动。
+        if !grounded {
+            if let Some(ray) =
+                rgpui_render::Ray::new([self.x, self.y + PLAYER_HH - 0.5], [0.0, 1.0], 1.5)
+            {
+                grounded = self
+                    .collision
+                    .raycast_all(ray, LAYER_SOLID)
+                    .iter()
+                    .any(|(id, _)| self.collision.get(*id).is_some_and(|c| !c.sensor));
+            }
+        }
+        if grounded {
+            self.on_ground = true;
+            self.vy = self.vy.min(0.0);
+        } else if ceiling {
+            self.vy = self.vy.max(0.0);
+        }
+        let bounds = self.map.world_bounds();
+        self.x = self.x.clamp(PLAYER_HW, bounds[2] - PLAYER_HW);
+        self.y = self.y.clamp(PLAYER_HH, bounds[3] - PLAYER_HH);
+        self.collision.update(
+            self.player,
+            Collider::new(
+                Shape::aabb([self.x, self.y], [PLAYER_HW, PLAYER_HH]),
+                LAYER_PLAYER,
+                LAYER_SOLID,
+            ),
+        );
+    }
+
+    /// 拾取水晶并自动存档。
+    fn collect_crystals(&mut self) {
+        let Some(layer_index) = self.map.layer_index("ground") else {
+            return;
+        };
+        let rgpui_render::Layer::Tiles(layer) = &self.map.layers[layer_index] else {
+            return;
+        };
+        let mut picked = Vec::new();
+        for row in 0..layer.height {
+            for col in 0..layer.width {
+                if layer.tile(col, row) != Some(4) {
+                    continue;
+                }
+                let cx = (col as f32 + 0.5) * TILE as f32;
+                let cy = (row as f32 + 0.5) * TILE as f32;
+                if (cx - self.x).hypot(cy - self.y) < 22.0 {
+                    picked.push((col, row));
+                }
+            }
+        }
+        if picked.is_empty() {
+            return;
+        }
+        if let rgpui_render::Layer::Tiles(layer) = &mut self.map.layers[layer_index] {
+            for (col, row) in picked {
+                layer.set_tile(col, row, 0);
+                self.score += 10;
+                self.collected += 1;
+            }
+        }
+        self.best_score = self.best_score.max(self.score);
+        self.camera.shake(2.5, 0.12);
+        self.message = format!("水晶 +10 · 得分 {}", self.score);
+        self.save();
+    }
+
+    /// 触碰尖刺时扣分并回到出生点。
+    fn check_hazards(&mut self) {
+        let player_shape = Shape::aabb([self.x, self.y], [PLAYER_HW, PLAYER_HH]);
+        if self
+            .hazards
+            .iter()
+            .any(|shape| rgpui_render::intersect(player_shape, *shape).is_some())
+        {
+            self.deaths += 1;
+            self.score = self.score.saturating_sub(5);
+            self.x = self.spawn[0];
+            self.y = self.spawn[1];
+            self.vy = 0.0;
+            self.camera.shake(7.0, 0.28);
+            self.message = format!("碰到尖刺！扣分并回到出生点（{} 次）", self.deaths);
+        }
+    }
+
+    /// 构建视差远景与主场景精灵批。
+    fn build_batches(&self) -> (SpriteBatch, SpriteBatch) {
+        let viewport = [CANVAS_W as f32, CANVAS_H as f32];
+        let parallax = self.camera.parallax_camera(0.35);
+        let mut bg = SpriteBatch::new(CANVAS_W, CANVAS_H);
+        bg.extend(self.map.visible_sprites_in_layer(
+            "stars",
+            parallax,
+            viewport,
+            self.elapsed_ms,
+            |gid| region_for_gid(&self.map, gid),
+        ));
+        let main = self.camera.camera();
+        let mut batch = SpriteBatch::new(CANVAS_W, CANVAS_H);
+        batch.extend(self.map.visible_sprites_in_layer(
+            "ground",
+            main,
+            viewport,
+            self.elapsed_ms,
+            |gid| region_for_gid(&self.map, gid),
+        ));
+        // 角色脚底光晕与角色本体。
+        batch.push(
+            Sprite::new(GLOW)
+                .position(self.x, self.y + PLAYER_HH)
+                .size(22.0, 6.0)
+                .tint([8, 14, 32, 150])
+                .z(4.0),
+        );
+        batch.push(
+            Sprite::new(HERO)
+                .position(self.x, self.y)
+                .size(16.0, 24.0)
+                .z(5.0),
+        );
+        (bg, batch)
+    }
+
+    /// 当前遥测快照。
+    fn stats(&self) -> FrameStats {
+        self.telemetry.stats()
+    }
+}
+
+/// 共享状态。
+#[derive(Default)]
+struct DemoState {
+    atlas: Option<Atlas>,
+    world: Option<ExplorerWorld>,
+    last: Option<Instant>,
+}
+
+/// 承载核心 GPU 实例化绘制的自定义元素。
+struct MapCanvas {
+    state: Rc<RefCell<DemoState>>,
+    style: StyleRefinement,
+}
+
+impl MapCanvas {
+    fn paint_frame(&mut self, window: &mut Window, bounds: Bounds<Pixels>) {
+        let now = Instant::now();
+        let mut state = self.state.borrow_mut();
+        if state.atlas.is_none() {
+            state.atlas = Some(build_atlas());
+            state.world = Some(ExplorerWorld::new());
+        }
+        let dt = state
+            .last
+            .map(|last| (now - last).as_secs_f32())
+            .unwrap_or(0.0);
+        state.last = Some(now);
+        let DemoState { atlas, world, .. } = &mut *state;
+        let (Some(atlas), Some(world)) = (atlas.as_ref(), world.as_mut()) else {
+            return;
+        };
+        world.step(dt);
+        let (bg, batch) = world.build_batches();
+        let clip = ClipRect {
+            x: 0,
+            y: 0,
+            width: CANVAS_W,
+            height: CANVAS_H,
+        };
+        let background = Some(rgpui::Hsla::from(rgba(0x0b1226ff)));
+        let result = paint_batch(
+            window,
+            bounds,
+            atlas,
+            &bg,
+            world.camera.parallax_camera(0.35),
+            Some(clip),
+            background,
+        )
+        .and_then(|_| {
+            paint_batch(
+                window,
+                bounds,
+                atlas,
+                &batch,
+                world.camera.camera(),
+                Some(clip),
+                None,
+            )
+        });
+        match result {
+            Ok(count) => world.drawn = count,
+            Err(err) => eprintln!("瓦片地图绘制失败：{err}"),
+        }
+    }
+}
+
+impl IntoElement for MapCanvas {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Styled for MapCanvas {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl Element for MapCanvas {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.refine(&self.style);
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        window.request_animation_frame();
+        self.paint_frame(window, bounds);
+    }
+}
+
+/// 示例视图：键盘事件、状态与遥测 HUD。
+struct TilemapDemo {
+    state: Rc<RefCell<DemoState>>,
+    focus: FocusHandle,
+}
+
+impl TilemapDemo {
+    fn on_key(&mut self, key: InputKey, pressed: bool) {
+        if let Some(world) = self.state.borrow_mut().world.as_mut() {
+            if pressed {
+                world.actions.press(key);
+            } else {
+                world.actions.release(key);
+            }
+        }
+    }
+}
+
+impl Render for TilemapDemo {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.request_animation_frame();
+        let (score, best, collected, deaths, drawn, message, stats) = {
+            let state = self.state.borrow();
+            match state.world.as_ref() {
+                Some(world) => (
+                    world.score,
+                    world.best_score,
+                    world.collected,
+                    world.deaths,
+                    world.drawn,
+                    world.message.clone(),
+                    world.stats(),
+                ),
+                None => (0, 0, 0, 0, 0, String::new(), FrameStats::default()),
+            }
+        };
+        let title: SharedString =
+            format!("瓦片地图探索 · 得分 {score} · 最佳 {best} · {drawn} quads").into();
+        div()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_4()
+            .bg(rgb(0x070a16))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                this.on_key(InputKey::key(event.keystroke.clone()), true);
+                cx.stop_propagation();
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _window, cx| {
+                this.on_key(InputKey::key(event.keystroke.clone()), false);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                }),
+            )
+            .child(div().text_lg().text_color(rgb(0xf4f6ff)).child(title))
+            .child(
+                MapCanvas {
+                    state: Rc::clone(&self.state),
+                    style: StyleRefinement::default(),
+                }
+                .w(px(CANVAS_W as f32))
+                .h(px(CANVAS_H as f32))
+                .rounded(px(12.0))
+                .overflow_hidden(),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0x9aa4bf))
+                    .child(format!("{message} · 水晶 {collected} · 受伤 {deaths}")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x6fe0c8))
+                    .child(stats.summary_line()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x6f7b9e))
+                    .child("←/→ 或 A/D：移动 · 空格：跳跃 · P：暂停 · R：重开 · S：存档 · L：读档"),
+            )
+    }
+}
+
+fn main() {
+    rgpui_platform::application().run(|cx: &mut App| {
+        rgpui::theme::init(cx);
+        let bounds = Bounds::centered(None, size(px(600.0), px(540.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("rgpui-render · 瓦片地图与相机".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |window, cx| {
+                cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    TilemapDemo {
+                        state: Rc::new(RefCell::new(DemoState::default())),
+                        focus,
+                    }
+                })
+            },
+        )
+        .unwrap();
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_map_parses_and_exports_colliders() {
+        let map = TileMap::from_json(&sample_map_json()).unwrap();
+        assert_eq!(map.world_bounds(), [0.0, 0.0, 768.0, 448.0]);
+        assert_eq!(map.layer_index("stars"), Some(0));
+        assert_eq!(map.layer_index("ground"), Some(1));
+        assert_eq!(map.animated_gid(2, 0), 2);
+        assert_eq!(
+            map.animated_gid(2, 300),
+            3,
+            "水面第二帧为局部 ID 2，对应 GID 3"
+        );
+        let mut world = CollisionWorld::new(32.0);
+        let tiles = map.add_tile_colliders(&mut world, LAYER_SOLID, LAYER_PLAYER, Some("ground"));
+        assert_eq!(tiles.len(), MAP_W as usize * 2 + 5 + 5 + 5);
+        let hazards = map.add_object_colliders(&mut world, LAYER_SOLID, LAYER_PLAYER, |o| {
+            o.kind == "hazard"
+        });
+        assert_eq!(hazards.len(), 2);
+    }
+
+    #[test]
+    fn crystals_are_reachable_by_jumping() {
+        // 扫描起跳时机，确认至少一条常规跳跃路径能拾取水晶（避免不可达关卡）。
+        let mut best = 0;
+        for jump_frame in 0..120 {
+            let mut world = ExplorerWorld::new();
+            world.actions.press(InputKey::key(key("right")));
+            for frame in 0..140 {
+                if frame == jump_frame {
+                    world.actions.press(InputKey::key(key("space")));
+                } else if frame == jump_frame + 3 {
+                    world.actions.release(InputKey::key(key("space")));
+                }
+                world.step(1.0 / 60.0);
+            }
+            best = best.max(world.collected);
+        }
+        assert!(best > 0, "应存在可通过跳跃拾取的水晶路径");
+    }
+
+    #[test]
+    fn deterministic_input_replay_and_save_roundtrip() {
+        fn run() -> (f32, f32, u32, u32, usize) {
+            let mut world = ExplorerWorld::new();
+            for frame in 0..180 {
+                if frame > 10 && frame < 90 {
+                    world.actions.press(InputKey::key(key("right")));
+                } else if frame == 90 {
+                    world.actions.release(InputKey::key(key("right")));
+                }
+                if frame == 40 {
+                    world.actions.press(InputKey::key(key("space")));
+                } else if frame == 45 {
+                    world.actions.release(InputKey::key(key("space")));
+                }
+                world.step(1.0 / 60.0);
+            }
+            let (bg, batch) = world.build_batches();
+            (
+                world.x,
+                world.y,
+                world.score,
+                world.collected,
+                bg.len() + batch.len(),
+            )
+        }
+        assert_eq!(run(), run());
+        let (x, _y, score, collected, count) = run();
+        assert!(
+            x > 270.0 && x < 340.0,
+            "按右 80 帧（1.33s）应按 140px/s 推进到约 298，实际 {x}"
+        );
+        assert!(count > 0);
+        assert!(score >= collected * 10);
+
+        let mut world = ExplorerWorld::new();
+        world.save();
+        let snapshot = world.snapshot();
+        world.reset();
+        assert_eq!(world.score, 0);
+        world.load();
+        assert_eq!(world.snapshot(), snapshot);
+        assert_eq!([world.x, world.y], [snapshot.x, snapshot.y]);
+    }
+}

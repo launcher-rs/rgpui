@@ -10,20 +10,39 @@
 
 /// 输入动作映射：键鼠/手柄统一动作、重绑定与确定性回放。
 pub mod action;
+/// 相机控制：死区跟随、平滑、边界钳制、确定性震屏与视差层。
+pub mod camera;
 /// 2D 碰撞：AABB / 圆 / OBB-SAT、射线与空间网格宽相。
 pub mod collision;
 /// 固定步长主循环与时间插值。
 pub mod game_loop;
+/// 版本化存档：校验和、顺序迁移、原子写入与内存/文件后端。
+pub mod save;
 /// 轻量 2D 场景层：层级变换、可见性继承、z 序与场景栈。
 pub mod scene;
+/// 帧遥测：FPS、帧时间分布、模拟耗时与绘制计数。
+pub mod telemetry;
+/// Tiled JSON 瓦片地图：图层、动画瓦片、视口剔除与碰撞导出。
+pub mod tilemap;
 
 pub use action::{
     ActionError, ActionId, ActionMap, ActionPhase, InputEvent, InputKey, InputKind, InputRecorder,
     InputReplay,
 };
+pub use camera::CameraController;
 pub use collision::{
     Collider, ColliderId, CollisionWorld, Manifold, Ray, RayHit, Shape, SpatialGrid, intersect,
     raycast,
 };
 pub use game_loop::{GameLoop, GameLoopConfig, GameLoopError, LoopTick, Time};
+pub use save::{
+    FileBackend, MemoryBackend, Migration, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend, SaveError,
+    SaveManager, checksum, validate_slot,
+};
 pub use scene::{Node, NodeId, Scene, SceneError, SceneStack, Transform2D};
+pub use telemetry::{FrameStats, Telemetry, TelemetryConfig};
+pub use tilemap::{
+    GID_FLAGS, GID_FLIP_D, GID_FLIP_H, GID_FLIP_V, GidInfo, Layer, MapObject, ObjectLayer,
+    ObjectShape, TileAnimationFrame, TileDef, TileLayerData, TileMap, TileMapError, TileProperty,
+    Tileset,
+};

@@ -56,9 +56,9 @@ rgpui（界面/布局/事件/主题/基础图元）
 3. **RTT 后处理**：Blur/Glow/Bloom、色调映射、混合模式、Shader 效果槽。
 4. **游戏循环**：固定步长 + 插值 + 失焦暂停/后台降频 + 确定性随机。
 5. **输入映射**：动作映射、手柄（`gilrs`）、虚拟摇杆/触屏按钮、重绑定、回放。
-6. **2D 碰撞/物理、瓦片地图、相机**：小游戏关卡与手感的基础。
-7. **音频**：无任何音频层。
-8. **资源管线**：图集打包（`rgpui assets pack` 已落地）、字体子集、压缩纹理、资源 pak、异步加载与热重载仍在待办。
+6. ~~**2D 碰撞/物理、瓦片地图、相机**~~（已补齐）：`play::collision` 提供 AABB/圆/OBB-SAT、射线与空间网格宽相；`play::tilemap` 解析 Tiled 正交 TMJ/TSJ（动画瓦片、视口剔除、对象层与瓦片碰撞导出）；`play::CameraController` 提供死区跟随、平滑、边界钳制、确定性震屏与视差。冲量解算与 `rapier2d` 可选后端仍待补。
+7. **音频**：无任何音频层（用户已决定 `rgpui-audio` 暂时靠后，优先推进其他能力）。
+8. **资源管线**：图集打包（`rgpui assets pack` 已落地）、版本化存档（`play::save` 已落地）、字体子集、压缩纹理、资源 pak、异步加载与热重载仍在待办。
 9. **动画与骨骼**：关键帧/时间轴/状态机/骨骼（Lottie/Spine）缺失。
 10. **动图格式**：`img()` 已支持 GIF / 动画 WebP / APNG（已接线 `ApngDecoder`）；Lottie / Rive 仍缺。
 11. **性能遥测**：无 FPS/帧时间/GPU 时间 HUD 与基准套件。
@@ -129,7 +129,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 ### 3.3 资源与工具链
 
-`rgpui` CLI 的 `assets pack` 已落地（PNG 图集打包 + JSON 清单往返自检，与 `atlas-pack` 共用 `rgpui_render::sprite::pack_png_files`，CLI 只加 `atlas-cli` 工具链依赖、不带 GPU）；后续扩展 `pack` 的字体子集/音频转码/资源 pak、`preview`（本地预览 Lottie/图集/地图）与 `new --template game2d`。运行时 `AssetServer` 走 `BackgroundExecutor` 异步加载（前台线程不阻塞），支持内存/文件/zip 三种 `ResourceReader`，开发模式可文件监听热重载。资源格式坚持开放：PNG/WebP、SVG、Lottie JSON、Tiled TMX/JSON、JSON 配置。
+`rgpui` CLI 的 `assets pack` 已落地（PNG 图集打包 + JSON 清单往返自检，与 `atlas-pack` 共用 `rgpui_render::sprite::pack_png_files`，CLI 只加 `atlas-cli` 工具链依赖、不带 GPU）；`play::save` 已提供带版本迁移与校验的本地存档。后续扩展 `pack` 的字体子集/音频转码/资源 pak、`preview`（本地预览 Lottie/图集/地图）与 `new --template game2d`。运行时 `AssetServer` 走 `BackgroundExecutor` 异步加载（前台线程不阻塞），支持内存/文件/zip 三种 `ResourceReader`，开发模式可文件监听热重载。资源格式坚持开放：PNG/WebP、SVG、Lottie JSON、Tiled TMX/JSON、JSON 配置。
 
 ### 3.4 渲染分层
 
@@ -174,13 +174,15 @@ rgpui（界面/布局/事件/主题/基础图元）
 ### P2 — 小游戏运行时 `rgpui-play`（6–12 周）
 
 - [x] `GameLoop`：`play::{GameLoop, GameLoopConfig, Time, LoopTick}` 固定步长 + 渲染插值、失焦/暂停、步数预算丢弃提示，配合 `rng::DeterministicRng`（粒子与游戏逻辑共用）；`examples/particle_system.rs` 已接入；**窗口焦点事件接线与后台降频仍待补**。
-- [x] 轻量场景层：`play::{Scene, Node, NodeId, Transform2D, SceneStack}` 已落地（稳定 ID 节点树、层级仿射合成与逆变换、局部/世界坐标与包围盒、可见性/透明度继承、z 序遍历、场景栈）；与 `sprite::Camera2D` 配合。**相机 follow/deadzone/shake/parallax、场景转场与 ECS/组件数组桥仍待补**。
+- [x] 轻量场景层：`play::{Scene, Node, NodeId, Transform2D, SceneStack}` 已落地（稳定 ID 节点树、层级仿射合成与逆变换、局部/世界坐标与包围盒、可见性/透明度继承、z 序遍历、场景栈）；与 `sprite::Camera2D` 配合。**场景转场与 ECS/组件数组桥仍待补**。
+- [x] 相机控制：`play::CameraController` 已落地（死区跟随、指数位置/缩放平滑、视口边界钳制、确定性震屏与 `parallax_camera` 视差层）；`examples/tilemap_explorer` 实机串联。
 - [x] 输入：`play::{ActionMap, ActionId, InputKey, ActionPhase, InputRecorder, InputReplay}` 已落地（对齐核心 `Keystroke`/`MouseButton`、手柄/虚拟按钮槽位、按动作边沿/轴、重绑定、确定性录制回放）；**`gilrs` 可选 feature、虚拟摇杆/触屏按钮 UI 组件仍待补**。
 - [x] 碰撞：`play::{Shape, Manifold, Collider, CollisionWorld, SpatialGrid, Ray, RayHit, intersect, raycast}` 已落地（AABB/圆/OBB-SAT、射线、分层掩码、均匀网格宽相）；**`rapier2d` 可选 feature 与冲量解算仍待补**。
-- [ ] 瓦片地图：TMX/TSJ 加载（`tiled` 或 `quick-xml` 子集）、瓦片图集、动画瓦片、对象层/碰撞层、分块裁剪与大图渲染。
+- [x] 瓦片地图：`play::tilemap` 零新依赖落地，支持 Tiled 正交 TMJ 与内嵌/外部 TSJ（瓦片层、对象层、自定义属性、GID 翻转标志、动画瓦片、图集切帧网格）、视口剔除与分块裁剪（按图层只烘焙可见行列）、对象层与 `collision` 属性瓦片导出到 `CollisionWorld`；示例 `examples/tilemap_explorer` 实机确认。**TMX/TSX XML 子集、无限地图 chunks 与等距地图仍待补**。
 - [x] 精灵与动画：`sprite::{AnimationMachine, AnimationController, AnimationFrame, AnimationState, AnimationEvent, Transition, ControllerEffect, NineSlice}` 已落地（固定步长确定性的帧序列播放、事件与自动转移、`Once`/`Repeat`/`PingPong`、倍速/暂停/恢复、`SpriteSheet` 与命名区域两种精灵生成、3×3 九宫格拉伸）；`examples/sprite_animation.rs` 已串成可交互闭环。**与 `rgpui-character` 的整合、骨骼动画与九宫格边缘抗锯齿仍待补**。
-- [ ] **音频 `rgpui-audio`**：`AudioBackend` trait + `kira` 实现（或 rodio）；BGM 流式、SFX 池、总线/静音、2D 声像；解码 `symphonia`（MPL-2.0）注意许可证清单；无音频设备降级静默。
-- [ ] 存档：`serde` + `ron`/`postcard`、版本迁移、校验与原子写入；`rgpui` CLI `assets pack` 与 `ResourceReader`。
+- [ ] **音频 `rgpui-audio`**（用户决定暂时靠后）：`AudioBackend` trait + `kira` 实现（或 rodio）；BGM 流式、SFX 池、总线/静音、2D 声像；解码 `symphonia`（MPL-2.0）注意许可证清单；无音频设备降级静默。
+- [x] 存档：`play::save::{SaveManager, SaveBackend, MemoryBackend, FileBackend, Migration}` 零新依赖落地（JSON 信封 + 魔数 + FNV-1a 校验和、逐级版本迁移、临时文件 + `sync_all` + `rename` 原子写入、槽名路径逃逸防护）；`ron`/`postcard` 二进制编码与 `ResourceReader` 集成仍待补。
+- [x] 帧遥测：`play::telemetry::{Telemetry, FrameStats}` 落地（FPS、平滑帧时间、P95、模拟耗时、draw call/精灵计数；确定性输入、无系统时钟）。
 - [x] 示例：`examples/breakout`（弹球）已落地：把 `GameLoop` + `Scene` + `ActionMap` + `CollisionWorld` + `paint_batch` 串成完整可玩闭环，Windows 实机截图确认挡板/45 块砖/球与光晕渲染及碰撞击碎（分数 120、剩余 33 块砖、39 quads），附 3 项确定性/暂停/重开单测；`rgpui new --template game2d` 脚手架仍待补。
 
 ### P3 — 长期与平台级能力（3–6 个月）

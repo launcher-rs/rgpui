@@ -89,6 +89,11 @@ path = "examples/sprite_animation.rs"
 required-features = ["gpu"]
 
 [[example]]
+name = "tilemap_explorer"
+path = "examples/tilemap_explorer.rs"
+required-features = ["gpu"]
+
+[[example]]
 name = "shader_cross_compile"
 path = "examples/shader_cross_compile.rs"
 required-features = ["shader-lab"]
