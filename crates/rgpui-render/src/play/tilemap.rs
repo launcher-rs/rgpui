@@ -46,7 +46,7 @@ pub enum TileMapError {
     InvalidXml(String),
     /// 必填字段缺失或格式非法。
     InvalidField(String),
-    /// 仅支持正交或等距地图。
+    /// 仅支持正交、等距、交错或六边形地图。
     UnsupportedOrientation(String),
     /// 使用了当前不支持的地图/图层结构。
     UnsupportedFeature(String),
@@ -65,7 +65,10 @@ impl fmt::Display for TileMapError {
             Self::InvalidXml(message) => write!(f, "瓦片地图 XML 非法：{message}"),
             Self::InvalidField(field) => write!(f, "瓦片地图字段非法或缺失：{field}"),
             Self::UnsupportedOrientation(orientation) => {
-                write!(f, "仅支持正交或等距地图，实际为 {orientation}")
+                write!(
+                    f,
+                    "仅支持正交、等距、交错或六边形地图，实际为 {orientation}"
+                )
             }
             Self::UnsupportedFeature(feature) => write!(f, "暂不支持的瓦片地图结构：{feature}"),
             Self::MissingTileset(source) => write!(f, "缺少外部 tileset 内容：{source}"),
@@ -656,9 +659,33 @@ pub enum TileOrientation {
     Orthogonal,
     /// 等距网格：菱形瓦片，列向右下、行向左下铺开。
     Isometric,
+    /// 交错网格：等距菱形瓦片以行列错开方式排布（Tiled `staggered`）。
+    Staggered,
+    /// 六边形网格：尖顶或平顶六边形瓦片错开排布（Tiled `hexagonal`）。
+    Hexagonal,
 }
 
-/// Tiled 瓦片地图（正交或等距）。
+/// 交错 / 六边形地图的错开轴。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StaggerAxis {
+    /// 按列错开（纵向偏移，平顶六边形）。
+    X,
+    /// 按行错开（横向偏移，尖顶六边形；Tiled 默认）。
+    #[default]
+    Y,
+}
+
+/// 交错 / 六边形地图中被偏移的索引奇偶性。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StaggerIndex {
+    /// 偏移奇数行/列（Tiled 默认）。
+    #[default]
+    Odd,
+    /// 偏移偶数行/列。
+    Even,
+}
+
+/// Tiled 瓦片地图（正交、等距、交错或六边形）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TileMap {
     /// 网格朝向。
@@ -671,6 +698,12 @@ pub struct TileMap {
     pub tile_width: u32,
     /// 单块瓦片高度（像素）。
     pub tile_height: u32,
+    /// 交错 / 六边形地图的错开轴（默认 `Y`）。
+    pub stagger_axis: StaggerAxis,
+    /// 交错 / 六边形地图中被偏移的索引奇偶（默认 `Odd`）。
+    pub stagger_index: StaggerIndex,
+    /// 六边形边长（仅 `Hexagonal` 生效；`0` 时按 Tiled 默认几何退化）。
+    pub hex_side_length: u32,
     /// 背景色（RGBA8，若 Tiled 指定）。
     pub background_color: Option<[u8; 4]>,
     /// 地图图层（按文件顺序）。
@@ -679,6 +712,122 @@ pub struct TileMap {
     pub tilesets: Vec<Tileset>,
     /// 地图自定义属性。
     pub properties: HashMap<String, TileProperty>,
+}
+
+/// 交错 / 六边形网格几何参数（与 Tiled `HexagonalRenderer::RenderParams` 一致）。
+#[derive(Clone, Copy, Debug)]
+struct HexParams {
+    tile_width: f32,
+    tile_height: f32,
+    side_length_x: f32,
+    side_length_y: f32,
+    column_width: f32,
+    row_height: f32,
+    stagger_x: bool,
+    stagger_even: bool,
+}
+
+impl HexParams {
+    /// 由地图朝向、尺寸与错开参数构造几何参数。
+    fn new(map: &TileMap) -> Self {
+        let stagger_x = matches!(map.stagger_axis, StaggerAxis::X);
+        let stagger_even = matches!(map.stagger_index, StaggerIndex::Even);
+        let side_length_x = if map.orientation == TileOrientation::Hexagonal && stagger_x {
+            map.hex_side_length as f32
+        } else {
+            0.0
+        };
+        let side_length_y = if map.orientation == TileOrientation::Hexagonal && !stagger_x {
+            map.hex_side_length as f32
+        } else {
+            0.0
+        };
+        let side_offset_x = (map.tile_width as f32 - side_length_x) * 0.5;
+        let side_offset_y = (map.tile_height as f32 - side_length_y) * 0.5;
+        let column_width = side_offset_x + side_length_x;
+        let row_height = side_offset_y + side_length_y;
+        Self {
+            tile_width: map.tile_width as f32,
+            tile_height: map.tile_height as f32,
+            side_length_x,
+            side_length_y,
+            column_width,
+            row_height,
+            stagger_x,
+            stagger_even,
+        }
+    }
+
+    /// 列是否需要纵向错开。
+    fn do_stagger_x(&self, col: i32) -> bool {
+        self.stagger_x && ((col & 1) ^ i32::from(self.stagger_even)) != 0
+    }
+
+    /// 行是否需要横向错开。
+    fn do_stagger_y(&self, row: i32) -> bool {
+        !self.stagger_x && ((row & 1) ^ i32::from(self.stagger_even)) != 0
+    }
+
+    /// 瓦片外接矩形左上角（对齐 Tiled `tileToScreenCoords`）。
+    fn top_left(&self, col: i32, row: i32) -> [f32; 2] {
+        if self.stagger_x {
+            let mut py = row as f32 * (self.tile_height + self.side_length_y);
+            if self.do_stagger_x(col) {
+                py += self.row_height;
+            }
+            [col as f32 * self.column_width, py]
+        } else {
+            let mut px = col as f32 * (self.tile_width + self.side_length_x);
+            if self.do_stagger_y(row) {
+                px += self.column_width;
+            }
+            [px, row as f32 * self.row_height]
+        }
+    }
+
+    /// 瓦片外接矩形中心。
+    fn center(&self, col: i32, row: i32) -> [f32; 2] {
+        let [x, y] = self.top_left(col, row);
+        [x + self.tile_width * 0.5, y + self.tile_height * 0.5]
+    }
+
+    /// 世界坐标所属的瓦片格：在近似格周围 5×5 邻域取中心最近者（确定性）。
+    fn nearest_tile(&self, x: f32, y: f32) -> (i32, i32) {
+        let (approx_col, approx_row) = if self.stagger_x {
+            let col = (x / self.column_width.max(1e-6)).floor() as i32;
+            let row = ((y - if self.do_stagger_x(col) {
+                self.row_height
+            } else {
+                0.0
+            }) / (self.tile_height + self.side_length_y).max(1e-6))
+            .floor() as i32;
+            (col, row)
+        } else {
+            let row = (y / self.row_height.max(1e-6)).floor() as i32;
+            let col = ((x - if self.do_stagger_y(row) {
+                self.column_width
+            } else {
+                0.0
+            }) / (self.tile_width + self.side_length_x).max(1e-6))
+            .floor() as i32;
+            (col, row)
+        };
+        let mut best = (approx_col, approx_row);
+        let mut best_dist = f32::INFINITY;
+        for dc in -2..=2 {
+            for dr in -2..=2 {
+                let col = approx_col + dc;
+                let row = approx_row + dr;
+                let [cx, cy] = self.center(col, row);
+                let dist = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if dist < best_dist {
+                    best_dist = dist;
+                    best = (col, row);
+                }
+            }
+        }
+        best
+    }
 }
 
 fn field_u32(value: &Value, key: &str, default: u32) -> Result<u32, TileMapError> {
@@ -1685,12 +1834,23 @@ fn xml_to_value(xml: &str) -> Result<Value, TileMapError> {
         )));
     }
     let mut object = Map::new();
-    for key in ["orientation", "backgroundcolor"] {
+    for key in [
+        "orientation",
+        "backgroundcolor",
+        "staggeraxis",
+        "staggerindex",
+    ] {
         if let Some(raw) = root.attr(key) {
             object.insert(key.to_owned(), Value::String(raw.to_owned()));
         }
     }
-    for key in ["width", "height", "tilewidth", "tileheight"] {
+    for key in [
+        "width",
+        "height",
+        "tilewidth",
+        "tileheight",
+        "hexsidelength",
+    ] {
         if let Some(raw) = root.attr(key) {
             object.insert(key.to_owned(), xml_number(raw, key)?);
         }
@@ -1797,10 +1957,23 @@ impl TileMap {
         let orientation = match field_str(&root, "orientation", "orthogonal") {
             "orthogonal" => TileOrientation::Orthogonal,
             "isometric" => TileOrientation::Isometric,
+            "staggered" => TileOrientation::Staggered,
+            "hexagonal" => TileOrientation::Hexagonal,
             other => {
                 return Err(TileMapError::UnsupportedOrientation(other.to_owned()));
             }
         };
+        let stagger_axis = match field_str(&root, "staggeraxis", "y") {
+            "x" => StaggerAxis::X,
+            "y" => StaggerAxis::Y,
+            other => return Err(TileMapError::InvalidField(format!("staggeraxis:{other}"))),
+        };
+        let stagger_index = match field_str(&root, "staggerindex", "odd") {
+            "odd" => StaggerIndex::Odd,
+            "even" => StaggerIndex::Even,
+            other => return Err(TileMapError::InvalidField(format!("staggerindex:{other}"))),
+        };
+        let hex_side_length = field_u32(&root, "hexsidelength", 0)?;
         let width = field_u32(&root, "width", 0)?;
         let height = field_u32(&root, "height", 0)?;
         let tile_width = field_u32(&root, "tilewidth", 0)?;
@@ -1847,6 +2020,9 @@ impl TileMap {
             height,
             tile_width,
             tile_height,
+            stagger_axis,
+            stagger_index,
+            hex_side_length,
             background_color: parse_background_color(root.get("backgroundcolor")),
             layers,
             tilesets,
@@ -1875,7 +2051,8 @@ impl TileMap {
     ///
     /// 正交地图为 `((col + 0.5) * tile_width, (row + 0.5) * tile_height)`；
     /// 等距地图为 `((col - row) * half_w + height * half_w, (col + row) * half_h + half_h)`，
-    /// 有限地图因此整体落在 `[0, (width + height) * half_w] × [0, (width + height) * half_h]`。
+    /// 有限地图因此整体落在 `[0, (width + height) * half_w] × [0, (width + height) * half_h]`；
+    /// 交错 / 六边形地图按 Tiled `tileToScreenCoords` 求瓦片外接矩形左上角后加半宽半高。
     pub fn tile_to_world(&self, col: i32, row: i32) -> [f32; 2] {
         match self.orientation {
             TileOrientation::Orthogonal => [
@@ -1889,13 +2066,16 @@ impl TileMap {
                     (col + row) as f32 * half_h + self.iso_shift_y(),
                 ]
             }
+            TileOrientation::Staggered | TileOrientation::Hexagonal => {
+                HexParams::new(self).center(col, row)
+            }
         }
     }
 
     /// 世界坐标（未叠加图层偏移）所在的瓦片格，不做地图边界检查。
     ///
     /// 等距地图中菱形瓦片对应瓦片坐标空间里以 `(col, row)` 为中心的单位正方形，
-    /// 因此取最近的瓦片坐标。
+    /// 因此取最近的瓦片坐标；交错 / 六边形地图取外接矩形中心最近的瓦片格。
     pub fn world_to_tile(&self, x: f32, y: f32) -> (i32, i32) {
         match self.orientation {
             TileOrientation::Orthogonal => (
@@ -1911,7 +2091,72 @@ impl TileMap {
                     ((dv - du) * 0.5 + 0.5).floor() as i32,
                 )
             }
+            TileOrientation::Staggered | TileOrientation::Hexagonal => {
+                HexParams::new(self).nearest_tile(x, y)
+            }
         }
+    }
+
+    /// 交错 / 六边形网格矩形 `[min_col, min_row, max_col, max_row)` 的世界包围盒（含图层偏移）。
+    fn hex_rect_world_bounds(
+        &self,
+        offset: [f32; 2],
+        min_col: i32,
+        min_row: i32,
+        max_col: i32,
+        max_row: i32,
+    ) -> [f32; 4] {
+        let p = HexParams::new(self);
+        if min_col >= max_col || min_row >= max_row {
+            return [offset[0], offset[1], offset[0], offset[1]];
+        }
+        let (min_x, max_x, min_y, max_y) = if p.stagger_x {
+            let step_y = p.tile_height + p.side_length_y;
+            let min_x = min_col as f32 * p.column_width;
+            let max_x = (max_col - 1) as f32 * p.column_width + p.tile_width;
+            let span = max_col - min_col;
+            let extra = if p.do_stagger_x(min_col) {
+                p.row_height
+            } else {
+                0.0
+            };
+            let (min_extra, max_extra) = if span >= 2 {
+                (0.0, p.row_height)
+            } else if span == 1 {
+                (0.0, extra)
+            } else {
+                (extra, extra)
+            };
+            let min_y = min_row as f32 * step_y + min_extra;
+            let max_y = (max_row - 1) as f32 * step_y + max_extra + p.tile_height;
+            (min_x, max_x, min_y, max_y)
+        } else {
+            let step_x = p.tile_width + p.side_length_x;
+            let min_y = min_row as f32 * p.row_height;
+            let max_y = (max_row - 1) as f32 * p.row_height + p.tile_height;
+            let span = max_row - min_row;
+            let extra = if p.do_stagger_y(min_row) {
+                p.column_width
+            } else {
+                0.0
+            };
+            let (min_extra, max_extra) = if span >= 2 {
+                (0.0, p.column_width)
+            } else if span == 1 {
+                (0.0, extra)
+            } else {
+                (extra, extra)
+            };
+            let min_x = min_col as f32 * step_x + min_extra;
+            let max_x = (max_col - 1) as f32 * step_x + max_extra + p.tile_width;
+            (min_x, max_x, min_y, max_y)
+        };
+        [
+            offset[0] + min_x,
+            offset[1] + min_y,
+            offset[0] + max_x,
+            offset[1] + max_y,
+        ]
     }
 
     /// 网格矩形 `[min_col, min_row, max_col, max_row)` 的世界包围盒（含图层偏移）。
@@ -1941,6 +2186,9 @@ impl TileMap {
                     offset[1] + (max_col + max_row) as f32 * half_h + shift_y - half_h,
                 ]
             }
+            TileOrientation::Staggered | TileOrientation::Hexagonal => {
+                self.hex_rect_world_bounds(offset, min_col, min_row, max_col, max_row)
+            }
         }
     }
 
@@ -1965,6 +2213,8 @@ impl TileMap {
                     let extent = (self.width + self.height) as f32;
                     [0.0, 0.0, extent * half_w, extent * half_h]
                 }
+                TileOrientation::Staggered | TileOrientation::Hexagonal => self
+                    .hex_rect_world_bounds([0.0, 0.0], 0, 0, self.width as i32, self.height as i32),
             };
         }
         // 无限地图：合并各瓦片层的分块网格范围（可能含负坐标），空地图返回零矩形。
@@ -2214,6 +2464,44 @@ impl TileMap {
                         |col, row, raw| {
                             let [cx, cy] = self.tile_to_world(col, row);
                             // 菱形瓦片的外接 AABB 与（已外扩一块瓦片的）可见矩形相交才输出。
+                            if cx + half_w < local_min_x
+                                || cx - half_w > local_max_x
+                                || cy + half_h < local_min_y
+                                || cy - half_h > local_max_y
+                            {
+                                return;
+                            }
+                            emit(col, row, raw);
+                        },
+                    );
+                }
+                TileOrientation::Staggered | TileOrientation::Hexagonal => {
+                    let p = HexParams::new(self);
+                    // 由可见矩形反推候选行列范围，再逐块用外接 AABB 精确剔除。
+                    let (col_start, col_end, row_start, row_end) = if p.stagger_x {
+                        let col_start = (local_min_x / p.column_width.max(1e-6)).floor() as i32;
+                        let col_end = (local_max_x / p.column_width.max(1e-6)).ceil() as i32 + 1;
+                        let step_y = p.tile_height + p.side_length_y;
+                        let row_start = (local_min_y / step_y.max(1e-6)).floor() as i32 - 1;
+                        let row_end = (local_max_y / step_y.max(1e-6)).ceil() as i32 + 1;
+                        (col_start, col_end, row_start, row_end)
+                    } else {
+                        let row_start = (local_min_y / p.row_height.max(1e-6)).floor() as i32;
+                        let row_end = (local_max_y / p.row_height.max(1e-6)).ceil() as i32 + 1;
+                        let step_x = p.tile_width + p.side_length_x;
+                        let col_start = (local_min_x / step_x.max(1e-6)).floor() as i32 - 1;
+                        let col_end = (local_max_x / step_x.max(1e-6)).ceil() as i32 + 1;
+                        (col_start, col_end, row_start, row_end)
+                    };
+                    let half_w = tile_w * 0.5;
+                    let half_h = tile_h * 0.5;
+                    layer.for_each_tile_in_rect(
+                        col_start,
+                        row_start,
+                        col_end,
+                        row_end,
+                        |col, row, raw| {
+                            let [cx, cy] = self.tile_to_world(col, row);
                             if cx + half_w < local_min_x
                                 || cx - half_w > local_max_x
                                 || cy + half_h < local_min_y
@@ -2862,10 +3150,15 @@ mod tests {
         let iso = r#"{"orientation":"isometric","width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[]}"#;
         let iso_map = TileMap::from_json(iso).unwrap();
         assert_eq!(iso_map.orientation, TileOrientation::Isometric);
-        let hex = r#"{"orientation":"hexagonal","width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[]}"#;
+        let staggered = r#"{"orientation":"staggered","width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[]}"#;
         assert_eq!(
-            TileMap::from_json(hex).unwrap_err(),
-            TileMapError::UnsupportedOrientation("hexagonal".to_owned())
+            TileMap::from_json(staggered).unwrap().orientation,
+            TileOrientation::Staggered
+        );
+        let oblique = r#"{"orientation":"oblique","width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[]}"#;
+        assert_eq!(
+            TileMap::from_json(oblique).unwrap_err(),
+            TileMapError::UnsupportedOrientation("oblique".to_owned())
         );
         // 无限地图（尚无分块）现在允许解析，空地图包围盒为零矩形。
         let infinite = r#"{"orientation":"orthogonal","infinite":true,"width":0,"height":0,"tilewidth":8,"tileheight":8,"layers":[]}"#;
@@ -3121,11 +3414,17 @@ mod tests {
             TileMap::from_tmx(iso).unwrap().orientation,
             TileOrientation::Isometric
         );
-        let hex =
-            r#"<map orientation="hexagonal" width="1" height="1" tilewidth="8" tileheight="8"/>"#;
+        let staggered =
+            r#"<map orientation="staggered" width="1" height="1" tilewidth="8" tileheight="8"/>"#;
         assert_eq!(
-            TileMap::from_tmx(hex).unwrap_err(),
-            TileMapError::UnsupportedOrientation("hexagonal".to_owned())
+            TileMap::from_tmx(staggered).unwrap().orientation,
+            TileOrientation::Staggered
+        );
+        let oblique =
+            r#"<map orientation="oblique" width="1" height="1" tilewidth="8" tileheight="8"/>"#;
+        assert_eq!(
+            TileMap::from_tmx(oblique).unwrap_err(),
+            TileMapError::UnsupportedOrientation("oblique".to_owned())
         );
     }
 
@@ -3209,6 +3508,141 @@ mod tests {
         assert_eq!(
             TileMap::from_tmx(&bad_tmx_len).unwrap_err(),
             TileMapError::InvalidField("wangtile.wangid".to_owned())
+        );
+    }
+
+    #[test]
+    fn staggered_and_hexagonal_maps_position_cull_and_export_colliders() {
+        // 交错（等距菱形错开）：staggeraxis=y, staggerindex=odd, 16×16 瓦片。
+        let staggered_json = r#"{
+          "orientation":"staggered","width":2,"height":2,"tilewidth":16,"tileheight":16,
+          "staggeraxis":"y","staggerindex":"odd",
+          "tilesets":[{"firstgid":1,"name":"t","tilewidth":16,"tileheight":16,
+            "columns":1,"tilecount":1,"image":"t.png","imagewidth":16,"imageheight":16,
+            "tiles":[{"id":0,"properties":[{"name":"collision","type":"bool","value":true}]}]}],
+          "layers":[{"type":"tilelayer","name":"ground","width":2,"height":2,"data":[1,1,1,1]}]
+        }"#;
+        let staggered = TileMap::from_json(staggered_json).unwrap();
+        assert_eq!(staggered.orientation, TileOrientation::Staggered);
+        assert_eq!(staggered.stagger_axis, StaggerAxis::Y);
+        assert_eq!(staggered.stagger_index, StaggerIndex::Odd);
+        assert_eq!(staggered.tile_to_world(0, 0), [8.0, 8.0]);
+        assert_eq!(staggered.tile_to_world(0, 1), [16.0, 16.0]);
+        assert_eq!(staggered.tile_to_world(1, 0), [24.0, 8.0]);
+        assert_eq!(staggered.tile_to_world(1, 1), [32.0, 16.0]);
+        assert_eq!(staggered.world_bounds(), [0.0, 0.0, 40.0, 24.0]);
+        for (col, row) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let [cx, cy] = staggered.tile_to_world(col, row);
+            assert_eq!(staggered.world_to_tile(cx, cy), (col, row));
+            assert_eq!(staggered.world_to_tile(cx + 1.0, cy + 1.0), (col, row));
+        }
+        let mut world = CollisionWorld::new(16.0);
+        let ids = staggered.add_tile_colliders(&mut world, 1, 2, Some("ground"));
+        assert_eq!(ids.len(), 4);
+        assert_eq!(
+            world.get(ids[2]).unwrap().shape,
+            Shape::aabb([16.0, 16.0], [8.0, 8.0])
+        );
+
+        // staggerindex=even：偏移偶数行，(0,0) 向内缩 8px。
+        let even: TileMap =
+            TileMap::from_json(&staggered_json.replace("\"odd\"", "\"even\"")).unwrap();
+        assert_eq!(even.stagger_index, StaggerIndex::Even);
+        assert_eq!(even.tile_to_world(0, 0), [16.0, 8.0]);
+        assert_eq!(even.tile_to_world(0, 1), [8.0, 16.0]);
+        assert_eq!(even.world_to_tile(16.0, 8.0), (0, 0));
+
+        // 六边形 staggeraxis=y：边长 8，行高 20，列步 32。
+        let hex_json = r##"{
+          "orientation":"hexagonal","width":2,"height":2,"tilewidth":32,"tileheight":32,
+          "staggeraxis":"y","staggerindex":"odd","hexsidelength":8,
+          "tilesets":[{"firstgid":1,"name":"t","tilewidth":32,"tileheight":32,
+            "columns":1,"tilecount":1,"image":"t.png","imagewidth":32,"imageheight":32}],
+          "layers":[{"type":"tilelayer","name":"ground","width":2,"height":2,"data":[1,1,1,1]}]
+        }"##;
+        let hex = TileMap::from_json(hex_json).unwrap();
+        assert_eq!(hex.orientation, TileOrientation::Hexagonal);
+        assert_eq!(hex.hex_side_length, 8);
+        assert_eq!(hex.tile_to_world(0, 0), [16.0, 16.0]);
+        assert_eq!(hex.tile_to_world(0, 1), [32.0, 36.0]);
+        assert_eq!(hex.tile_to_world(1, 0), [48.0, 16.0]);
+        assert_eq!(hex.tile_to_world(1, 1), [64.0, 36.0]);
+        assert_eq!(hex.world_bounds(), [0.0, 0.0, 80.0, 52.0]);
+        for (col, row) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let [cx, cy] = hex.tile_to_world(col, row);
+            assert_eq!(hex.world_to_tile(cx, cy), (col, row));
+            assert_eq!(hex.world_to_tile(cx + 2.0, cy + 1.0), (col, row));
+        }
+
+        // 六边形 staggeraxis=x：边长 8，列宽 20，行步 32。
+        let hex_x = TileMap::from_json(&hex_json.replace("\"y\"", "\"x\"")).unwrap();
+        assert_eq!(hex_x.stagger_axis, StaggerAxis::X);
+        assert_eq!(hex_x.tile_to_world(0, 0), [16.0, 16.0]);
+        assert_eq!(hex_x.tile_to_world(1, 0), [36.0, 32.0]);
+        assert_eq!(hex_x.tile_to_world(0, 1), [16.0, 48.0]);
+        assert_eq!(hex_x.tile_to_world(1, 1), [36.0, 64.0]);
+        assert_eq!(hex_x.world_bounds(), [0.0, 0.0, 52.0, 80.0]);
+        for (col, row) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let [cx, cy] = hex_x.tile_to_world(col, row);
+            assert_eq!(hex_x.world_to_tile(cx, cy), (col, row));
+        }
+
+        // TMX 属性与 JSON 统一解析。
+        let tmx = r##"<map orientation="hexagonal" width="2" height="2" tilewidth="32" tileheight="32"
+            staggeraxis="y" staggerindex="odd" hexsidelength="8">
+          <tileset firstgid="1" name="t" tilewidth="32" tileheight="32" columns="1" tilecount="1">
+            <image source="t.png" width="32" height="32"/>
+          </tileset>
+          <layer name="ground" width="2" height="2"><data encoding="csv">1,1,1,1</data></layer>
+        </map>"##;
+        let hex_tmx = TileMap::from_tmx(tmx).unwrap();
+        assert_eq!(hex_tmx.stagger_axis, StaggerAxis::Y);
+        assert_eq!(hex_tmx.stagger_index, StaggerIndex::Odd);
+        assert_eq!(hex_tmx.hex_side_length, 8);
+        assert_eq!(hex_tmx.tile_to_world(0, 1), hex.tile_to_world(0, 1));
+
+        // 6×4 六边形地图的视口剔除：只保留视口附近的瓦片。
+        let big_json = r##"{
+          "orientation":"hexagonal","width":6,"height":4,"tilewidth":32,"tileheight":32,
+          "staggeraxis":"y","staggerindex":"odd","hexsidelength":8,
+          "tilesets":[{"firstgid":1,"name":"t","tilewidth":32,"tileheight":32,
+            "columns":1,"tilecount":1,"image":"t.png","imagewidth":32,"imageheight":32}],
+          "layers":[{"type":"tilelayer","name":"ground","width":6,"height":4,
+            "data":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}]
+        }"##;
+        let big = TileMap::from_json(big_json).unwrap();
+        let region = |_: u32| {
+            Some(AtlasRegion {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32,
+            })
+        };
+        let sprites = big.visible_sprites(
+            Camera2D::new([60.0, 30.0], 1.0, 0.0),
+            [64.0, 64.0],
+            0,
+            region,
+        );
+        assert!(sprites.len() < 24 && !sprites.is_empty());
+        assert!(sprites.iter().all(|sprite| {
+            sprite.position[0] > -16.0
+                && sprite.position[0] < 156.0
+                && sprite.position[1] > -32.0
+                && sprite.position[1] < 124.0
+        }));
+
+        // 非法的错开轴 / 奇偶索引报错。
+        let bad_axis = hex_json.replace("\"staggeraxis\":\"y\"", "\"staggeraxis\":\"z\"");
+        assert_eq!(
+            TileMap::from_json(&bad_axis).unwrap_err(),
+            TileMapError::InvalidField("staggeraxis:z".to_owned())
+        );
+        let bad_index = hex_json.replace("\"staggerindex\":\"odd\"", "\"staggerindex\":\"middle\"");
+        assert_eq!(
+            TileMap::from_json(&bad_index).unwrap_err(),
+            TileMapError::InvalidField("staggerindex:middle".to_owned())
         );
     }
 }
