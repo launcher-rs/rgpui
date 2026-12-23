@@ -7200,6 +7200,8 @@ dependencies = [
  "rgpui-platform",
  "rgpui-wgpu",
  "rgpui-windows",
+ "serde",
+ "serde_json",
  "windows 0.62.2",
 ]
 
