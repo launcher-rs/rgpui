@@ -57,10 +57,11 @@ pub use play::{
     CollisionWorld, FileBackend, FrameStats, GID_FLAGS, GID_FLIP_D, GID_FLIP_H, GID_FLIP_V,
     GameLoop, GameLoopConfig, GameLoopError, GidInfo, InputEvent, InputKey, InputKind,
     InputRecorder, InputReplay, Layer, LoopTick, Manifold, MapObject, MemoryBackend, Migration,
-    Node, NodeId, ObjectLayer, ObjectShape, Ray, RayHit, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend,
-    SaveError, SaveManager, Scene, SceneError, SceneStack, Shape, SpatialGrid, Telemetry,
-    TelemetryConfig, TileAnimationFrame, TileDef, TileLayerData, TileMap, TileMapError,
-    TileProperty, Tileset, Time, Transform2D, checksum, intersect, raycast, validate_slot,
+    Node, NodeId, ObjectLayer, ObjectShape, PlatformBody, PlatformInput, PlatformOutcome,
+    PlatformPhysics, Ray, RayHit, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend, SaveError, SaveManager,
+    Scene, SceneError, SceneStack, Shape, SpatialGrid, Telemetry, TelemetryConfig,
+    TileAnimationFrame, TileDef, TileLayerData, TileMap, TileMapError, TileProperty, Tileset, Time,
+    Transform2D, checksum, intersect, raycast, validate_slot,
 };
 pub use rng::DeterministicRng;
 #[cfg(feature = "gpu")]

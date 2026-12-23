@@ -25,10 +25,10 @@ use rgpui::{
     WindowOptions, div, px, rgb, rgba, size,
 };
 use rgpui_render::{
-    ActionId, ActionMap, Atlas, AtlasRegion, Camera2D, CameraController, ClipRect, Collider,
-    ColliderId, CollisionWorld, FrameStats, GameLoop, GameLoopConfig, InputKey, LoopTick,
-    MemoryBackend, SaveManager, Shape, Sprite, SpriteBatch, Telemetry, TelemetryConfig, TileMap,
-    paint_batch,
+    ActionId, ActionMap, Atlas, AtlasRegion, Camera2D, CameraController, ClipRect, ColliderId,
+    CollisionWorld, FrameStats, GameLoop, GameLoopConfig, InputKey, LoopTick, MemoryBackend,
+    PlatformBody, PlatformInput, PlatformPhysics, SaveManager, Shape, Sprite, SpriteBatch,
+    Telemetry, TelemetryConfig, TileMap, paint_batch,
 };
 
 /// 画布逻辑宽。
@@ -47,10 +47,6 @@ const PLAYER_HW: f32 = 7.0;
 const PLAYER_HH: f32 = 11.0;
 /// 水平移动速度（像素/秒）。
 const MOVE_SPEED: f32 = 140.0;
-/// 起跳速度（像素/秒；约可跃升 149px，足以抵达第一层石台）。
-const JUMP_SPEED: f32 = 540.0;
-/// 重力加速度（像素/秒²）。
-const GRAVITY: f32 = 980.0;
 /// 存档结构版本。
 const SAVE_VERSION: u32 = 2;
 /// 存档槽名。
@@ -333,10 +329,8 @@ struct ExplorerWorld {
     saves: SaveManager<MemoryBackend>,
     telemetry: Telemetry,
     spawn: [f32; 2],
-    x: f32,
-    y: f32,
-    vy: f32,
-    on_ground: bool,
+    body: PlatformBody,
+    physics: PlatformPhysics,
     score: u32,
     best_score: u32,
     collected: u32,
@@ -366,11 +360,8 @@ impl ExplorerWorld {
                 (collider.layer == LAYER_SOLID && collider.sensor).then_some(collider.shape)
             })
             .collect();
-        let player = collision.insert(Collider::new(
-            Shape::aabb(spawn, [PLAYER_HW, PLAYER_HH]),
-            LAYER_PLAYER,
-            LAYER_SOLID,
-        ));
+        let body = PlatformBody::new(spawn, [PLAYER_HW, PLAYER_HH]);
+        let player = collision.insert(body.collider(LAYER_PLAYER, LAYER_SOLID));
         let mut actions = ActionMap::new();
         actions.bind(LEFT, [InputKey::key(key("left")), InputKey::key(key("a"))]);
         actions.bind(
@@ -384,6 +375,9 @@ impl ExplorerWorld {
         actions.bind(LOAD, [InputKey::key(key("l"))]);
 
         let bounds = map.world_bounds();
+        let physics = PlatformPhysics::default()
+            .with_layers(LAYER_SOLID, LAYER_PLAYER, LAYER_SOLID)
+            .with_bounds(bounds);
         let camera = CameraController::new(Camera2D::default())
             .with_target(spawn)
             .with_deadzone(48.0, 28.0)
@@ -401,10 +395,8 @@ impl ExplorerWorld {
             saves: SaveManager::new(MemoryBackend::new(), SAVE_VERSION),
             telemetry: Telemetry::new(TelemetryConfig::default().window(60)),
             spawn,
-            x: spawn[0],
-            y: spawn[1],
-            vy: 0.0,
-            on_ground: false,
+            body,
+            physics,
             score: 0,
             best_score: 0,
             collected: 0,
@@ -422,12 +414,17 @@ impl ExplorerWorld {
 
     /// 应用存档快照。
     fn apply_save(&mut self, data: SaveData) {
-        self.x = data.x;
-        self.y = data.y;
+        self.body.position = [data.x, data.y];
+        self.body.velocity = [0.0, 0.0];
+        self.collision.update(
+            self.player,
+            self.body
+                .collider(self.physics.body_layer, self.physics.body_mask),
+        );
         self.score = data.score;
         self.best_score = data.best_score.max(data.score);
         self.collected = data.collected;
-        self.camera = self.camera.clone().with_target([self.x, self.y]);
+        self.camera = self.camera.clone().with_target(self.body.position);
     }
 
     /// 当前存档快照。
@@ -435,8 +432,8 @@ impl ExplorerWorld {
         SaveData {
             best_score: self.best_score.max(self.score),
             score: self.score,
-            x: self.x,
-            y: self.y,
+            x: self.body.position[0],
+            y: self.body.position[1],
             collected: self.collected,
         }
     }
@@ -477,14 +474,10 @@ impl ExplorerWorld {
             .add_object_colliders(&mut self.collision, LAYER_SOLID, LAYER_PLAYER, |object| {
                 object.kind == "hazard"
             });
-        self.player = self.collision.insert(Collider::new(
-            Shape::aabb(self.spawn, [PLAYER_HW, PLAYER_HH]),
-            LAYER_PLAYER,
-            LAYER_SOLID,
-        ));
-        self.x = self.spawn[0];
-        self.y = self.spawn[1];
-        self.vy = 0.0;
+        self.body = PlatformBody::new(self.spawn, [PLAYER_HW, PLAYER_HH]);
+        self.player = self
+            .collision
+            .insert(self.body.collider(LAYER_PLAYER, LAYER_SOLID));
         self.score = 0;
         self.collected = 0;
         self.deaths = 0;
@@ -534,34 +527,29 @@ impl ExplorerWorld {
             .record(frame_dt, sim_ms, 2, self.drawn as u32, dropped);
     }
 
-    /// 单个固定步：输入 → 碰撞 → 收集 → 相机 → 计时。
+    /// 单个固定步：输入 → 平台物理 → 收集 → 相机 → 计时。
     fn fixed_update(&mut self) {
         let dt = self.game.config().fixed_step;
         let axis = self.actions.axis(LEFT, RIGHT);
-        self.x += axis * MOVE_SPEED * dt;
-        self.resolve_collisions();
-        self.vy = (self.vy + GRAVITY * dt).min(520.0);
-        self.y += self.vy * dt;
-        self.on_ground = false;
-        self.resolve_collisions();
-        if self.on_ground && self.actions.just_pressed(JUMP) {
-            self.vy = -JUMP_SPEED;
-            self.on_ground = false;
-        }
-        self.collision.update(
+        let outcome = self.physics.step(
+            dt,
+            &mut self.body,
+            PlatformInput {
+                move_x: axis * MOVE_SPEED,
+                jump: self.actions.just_pressed(JUMP),
+            },
+            &mut self.collision,
             self.player,
-            Collider::new(
-                Shape::aabb([self.x, self.y], [PLAYER_HW, PLAYER_HH]),
-                LAYER_PLAYER,
-                LAYER_SOLID,
-            ),
         );
         self.collect_crystals();
         self.check_hazards();
 
-        self.camera = self.camera.clone().with_target([self.x, self.y]);
+        self.camera = self.camera.clone().with_target(self.body.position);
         self.camera.update(dt, self.game.rng());
         self.elapsed_ms = self.elapsed_ms.saturating_add((dt * 1000.0).round() as u32);
+        if outcome.jumped {
+            self.message = "跳跃！".to_owned();
+        }
         // 帧级触发的保存/读档在第一个固定步消费，避免暂停时无响应。
         if self.actions.just_pressed(SAVE) {
             self.save();
@@ -569,72 +557,6 @@ impl ExplorerWorld {
         if self.actions.just_pressed(LOAD) {
             self.load();
         }
-    }
-
-    /// 按接触流形分离玩家与静态碰撞体。
-    fn resolve_collisions(&mut self) {
-        let contacts = self.collision.contacts();
-        let mut separation = [0.0f32; 2];
-        let mut grounded = false;
-        let mut ceiling = false;
-        for (a, b, manifold) in contacts {
-            if !((a == self.player) ^ (b == self.player)) {
-                continue;
-            }
-            let Some(collider) = self.collision.get(if a == self.player { b } else { a }) else {
-                continue;
-            };
-            if collider.sensor {
-                continue;
-            }
-            let sign = if a == self.player { -1.0 } else { 1.0 };
-            let dx = manifold.normal[0] * manifold.depth * sign;
-            let dy = manifold.normal[1] * manifold.depth * sign;
-            // 同时接触多块共面瓦片时取最大分离量，避免重复叠加把角色弹出地面。
-            if dx.abs() > separation[0].abs() {
-                separation[0] = dx;
-            }
-            if dy.abs() > separation[1].abs() {
-                separation[1] = dy;
-            }
-            let ny = manifold.normal[1] * sign;
-            if ny < -0.5 {
-                grounded = true;
-            } else if ny > 0.5 {
-                ceiling = true;
-            }
-        }
-        self.x += separation[0];
-        self.y += separation[1];
-        // 恰好贴地时 AABB 重叠为 0，用向下短射线补一次贴地探测，避免 on_ground 抖动。
-        if !grounded {
-            if let Some(ray) =
-                rgpui_render::Ray::new([self.x, self.y + PLAYER_HH - 0.5], [0.0, 1.0], 1.5)
-            {
-                grounded = self
-                    .collision
-                    .raycast_all(ray, LAYER_SOLID)
-                    .iter()
-                    .any(|(id, _)| self.collision.get(*id).is_some_and(|c| !c.sensor));
-            }
-        }
-        if grounded {
-            self.on_ground = true;
-            self.vy = self.vy.min(0.0);
-        } else if ceiling {
-            self.vy = self.vy.max(0.0);
-        }
-        let bounds = self.map.world_bounds();
-        self.x = self.x.clamp(PLAYER_HW, bounds[2] - PLAYER_HW);
-        self.y = self.y.clamp(PLAYER_HH, bounds[3] - PLAYER_HH);
-        self.collision.update(
-            self.player,
-            Collider::new(
-                Shape::aabb([self.x, self.y], [PLAYER_HW, PLAYER_HH]),
-                LAYER_PLAYER,
-                LAYER_SOLID,
-            ),
-        );
     }
 
     /// 拾取水晶并自动存档。
@@ -653,7 +575,7 @@ impl ExplorerWorld {
                 }
                 let cx = (col as f32 + 0.5) * TILE as f32;
                 let cy = (row as f32 + 0.5) * TILE as f32;
-                if (cx - self.x).hypot(cy - self.y) < 22.0 {
+                if (cx - self.body.position[0]).hypot(cy - self.body.position[1]) < 22.0 {
                     picked.push((col, row));
                 }
             }
@@ -676,7 +598,7 @@ impl ExplorerWorld {
 
     /// 触碰尖刺时扣分并回到出生点。
     fn check_hazards(&mut self) {
-        let player_shape = Shape::aabb([self.x, self.y], [PLAYER_HW, PLAYER_HH]);
+        let player_shape = self.body.shape();
         if self
             .hazards
             .iter()
@@ -684,9 +606,9 @@ impl ExplorerWorld {
         {
             self.deaths += 1;
             self.score = self.score.saturating_sub(5);
-            self.x = self.spawn[0];
-            self.y = self.spawn[1];
-            self.vy = 0.0;
+            self.body = PlatformBody::new(self.spawn, [PLAYER_HW, PLAYER_HH]);
+            self.collision
+                .update(self.player, self.body.collider(LAYER_PLAYER, LAYER_SOLID));
             self.camera.shake(7.0, 0.28);
             self.message = format!("碰到尖刺！扣分并回到出生点（{} 次）", self.deaths);
         }
@@ -716,14 +638,14 @@ impl ExplorerWorld {
         // 角色脚底光晕与角色本体。
         batch.push(
             Sprite::new(GLOW)
-                .position(self.x, self.y + PLAYER_HH)
+                .position(self.body.position[0], self.body.position[1] + PLAYER_HH)
                 .size(22.0, 6.0)
                 .tint([8, 14, 32, 150])
                 .z(4.0),
         );
         batch.push(
             Sprite::new(HERO)
-                .position(self.x, self.y)
+                .position(self.body.position[0], self.body.position[1])
                 .size(16.0, 24.0)
                 .z(5.0),
         );
@@ -1052,8 +974,8 @@ mod tests {
             }
             let (bg, batch) = world.build_batches();
             (
-                world.x,
-                world.y,
+                world.body.position[0],
+                world.body.position[1],
                 world.score,
                 world.collected,
                 bg.len() + batch.len(),
@@ -1075,6 +997,6 @@ mod tests {
         assert_eq!(world.score, 0);
         world.load();
         assert_eq!(world.snapshot(), snapshot);
-        assert_eq!([world.x, world.y], [snapshot.x, snapshot.y]);
+        assert_eq!(world.body.position, [snapshot.x, snapshot.y]);
     }
 }

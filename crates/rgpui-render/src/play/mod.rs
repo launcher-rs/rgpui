@@ -16,6 +16,8 @@ pub mod camera;
 pub mod collision;
 /// 固定步长主循环与时间插值。
 pub mod game_loop;
+/// 平台角色物理：按轴最大分离、贴地探测与确定性跳跃。
+pub mod physics;
 /// 版本化存档：校验和、顺序迁移、原子写入与内存/文件后端。
 pub mod save;
 /// 轻量 2D 场景层：层级变换、可见性继承、z 序与场景栈。
@@ -35,6 +37,7 @@ pub use collision::{
     raycast,
 };
 pub use game_loop::{GameLoop, GameLoopConfig, GameLoopError, LoopTick, Time};
+pub use physics::{PlatformBody, PlatformInput, PlatformOutcome, PlatformPhysics};
 pub use save::{
     FileBackend, MemoryBackend, Migration, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend, SaveError,
     SaveManager, checksum, validate_slot,
