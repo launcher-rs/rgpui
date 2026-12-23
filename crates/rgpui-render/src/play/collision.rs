@@ -140,6 +140,27 @@ pub struct Manifold {
     pub depth: f32,
 }
 
+/// 单个接触点：世界坐标与沿分离法线的穿透深度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactPoint {
+    /// 世界空间接触点（取两表面之间）。
+    pub point: [f32; 2],
+    /// 沿分离法线的穿透深度（非负）。
+    pub depth: f32,
+}
+
+/// 多点接触流形：法线由 `a` 指向 `b`，包含 1~2 个接触点。
+///
+/// 矩形面-面接触经参考面/入射面裁剪生成两个接触点，可提供抗倾覆力矩；
+/// 圆与角-面接触退化为单点。`points` 按沿切线方向升序排列，保证确定性。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContactManifold {
+    /// 单位分离法线（从 a 指向 b）。
+    pub normal: [f32; 2],
+    /// 接触点列表（1~2 个，按切线升序）。
+    pub points: Vec<ContactPoint>,
+}
+
 /// 射线（起点 + 单位方向 + 最大距离）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ray {
@@ -411,6 +432,217 @@ fn obb_obb(a: Shape, b: Shape) -> Option<Manifold> {
                 normal: orient_normal(axis, ca, cb),
                 depth: overlap,
             });
+        }
+    }
+    best
+}
+
+/// 方向符号：`>0` 取 1，`<0` 取 -1，`0` 取 0（用于矩形支撑点）。
+fn sign(v: f32) -> f32 {
+    if v > 0.0 {
+        1.0
+    } else if v < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+/// 形状沿单位方向 `dir` 的支撑点（投影最远点）。
+fn support_point(shape: Shape, dir: [f32; 2]) -> [f32; 2] {
+    match shape {
+        Shape::Aabb {
+            center,
+            half_extents,
+        } => [
+            center[0] + sign(dir[0]) * half_extents[0],
+            center[1] + sign(dir[1]) * half_extents[1],
+        ],
+        Shape::Circle { center, radius } => {
+            [center[0] + dir[0] * radius, center[1] + dir[1] * radius]
+        }
+        Shape::Obb {
+            center,
+            half_extents,
+            rotation,
+        } => {
+            let (sin, cos) = rotation.sin_cos();
+            let lx = cos * dir[0] + sin * dir[1];
+            let ly = -sin * dir[0] + cos * dir[1];
+            let sx = sign(lx) * half_extents[0];
+            let sy = sign(ly) * half_extents[1];
+            [
+                center[0] + cos * sx - sin * sy,
+                center[1] + sin * sx + cos * sy,
+            ]
+        }
+    }
+}
+
+/// 检测两形状并返回多点接触流形（矩形面接触 2 点，圆/角接触 1 点）。
+///
+/// 与 [`intersect`] 共享同一法线与 SAT 深度约定：法线由 `a` 指向 `b`，
+/// 沿法线推动 `b` 可分离；多个接触点按沿切线方向升序排列，保证确定性。
+pub fn contact_manifold(a: Shape, b: Shape) -> Option<ContactManifold> {
+    if matches!(as_obb(a), Some(_)) && matches!(as_obb(b), Some(_)) {
+        return obb_contact_manifold(a, b);
+    }
+    let m = intersect(a, b)?;
+    Some(single_point_manifold(a, b, m.normal, m.depth))
+}
+
+/// 构造单点接触流形（接触点取两形状沿法线支撑点的中点）。
+fn single_point_manifold(a: Shape, b: Shape, normal: [f32; 2], depth: f32) -> ContactManifold {
+    let sa = support_point(a, normal);
+    let sb = support_point(b, [-normal[0], -normal[1]]);
+    ContactManifold {
+        normal,
+        points: vec![ContactPoint {
+            point: [(sa[0] + sb[0]) * 0.5, (sa[1] + sb[1]) * 0.5],
+            depth,
+        }],
+    }
+}
+
+/// 矩形（AABB/OBB）的四个世界顶点，顺序沿周向。
+fn obb_vertices(shape: Shape) -> [[f32; 2]; 4] {
+    let (center, he, rotation) = as_obb(shape).unwrap_or(([0.0, 0.0], [0.0, 0.0], 0.0));
+    let (sin, cos) = rotation.sin_cos();
+    let signs = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let mut out = [[0.0; 2]; 4];
+    for (i, s) in signs.iter().enumerate() {
+        out[i] = [
+            center[0] + cos * he[0] * s[0] - sin * he[1] * s[1],
+            center[1] + sin * he[0] * s[0] + cos * he[1] * s[1],
+        ];
+    }
+    out
+}
+
+/// 把线段 `p0→p1` 沿切线 `tangent` 裁剪到区间 `[min, max]`。
+fn clip_segment_to_interval(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    tangent: [f32; 2],
+    min: f32,
+    max: f32,
+) -> Vec<[f32; 2]> {
+    let s0 = p0[0] * tangent[0] + p0[1] * tangent[1];
+    let s1 = p1[0] * tangent[0] + p1[1] * tangent[1];
+    let ds = s1 - s0;
+    let (mut u0, mut u1) = (0.0f32, 1.0f32);
+    if ds.abs() < 1e-8 {
+        if s0 < min || s0 > max {
+            return Vec::new();
+        }
+    } else {
+        let a = (min - s0) / ds;
+        let b = (max - s0) / ds;
+        u0 = u0.max(a.min(b));
+        u1 = u1.min(a.max(b));
+        if u0 > u1 {
+            return Vec::new();
+        }
+    }
+    let lerp = |u: f32| [p0[0] + (p1[0] - p0[0]) * u, p0[1] + (p1[1] - p0[1]) * u];
+    let mut out = vec![lerp(u0)];
+    if (u1 - u0).abs() > 1e-6 {
+        out.push(lerp(u1));
+    }
+    out
+}
+
+/// 两矩形多点接触：SAT 求最小穿透轴，再沿参考面裁剪入射面边。
+fn obb_contact_manifold(a: Shape, b: Shape) -> Option<ContactManifold> {
+    let (ca, ha, ra) = as_obb(a)?;
+    let (cb, hb, rb) = as_obb(b)?;
+    let (sa, coa) = ra.sin_cos();
+    let (sb, cob) = rb.sin_cos();
+    let axes = [[coa, sa], [-sa, coa], [cob, sb], [-sb, cob]];
+    let delta = [cb[0] - ca[0], cb[1] - ca[1]];
+    let mut best: Option<(usize, f32)> = None;
+    for (i, axis) in axes.iter().enumerate() {
+        let ra_proj = ha[0] * (axis[0] * coa + axis[1] * sa).abs()
+            + ha[1] * (-axis[0] * sa + axis[1] * coa).abs();
+        let rb_proj = hb[0] * (axis[0] * cob + axis[1] * sb).abs()
+            + hb[1] * (-axis[0] * sb + axis[1] * cob).abs();
+        let dist = (delta[0] * axis[0] + delta[1] * axis[1]).abs();
+        let overlap = ra_proj + rb_proj - dist;
+        if overlap <= 0.0 {
+            return None;
+        }
+        if best.is_none_or(|(_, d)| overlap < d) {
+            best = Some((i, overlap));
+        }
+    }
+    let (axis_idx, sat_depth) = best?;
+    let normal = orient_normal(axes[axis_idx], ca, cb);
+    // 最小穿透轴所属形状作为参考体，其外法线指向入射体。
+    let (ref_shape, inc_shape, ref_n) = if axis_idx < 2 {
+        (a, b, normal)
+    } else {
+        (b, a, [-normal[0], -normal[1]])
+    };
+    let tangent = [-ref_n[1], ref_n[0]];
+    let proj_n = |p: [f32; 2]| p[0] * ref_n[0] + p[1] * ref_n[1];
+    let proj_t = |p: [f32; 2]| p[0] * tangent[0] + p[1] * tangent[1];
+    let mut ref_sorted = obb_vertices(ref_shape);
+    ref_sorted.sort_by(|p, q| proj_n(*p).total_cmp(&proj_n(*q)));
+    let mut inc_sorted = obb_vertices(inc_shape);
+    inc_sorted.sort_by(|p, q| proj_n(*p).total_cmp(&proj_n(*q)));
+    // 参考面为沿 ref_n 投影最大的两个顶点构成的边；入射面取投影最小的两个顶点。
+    let r0 = ref_sorted[2];
+    let r1 = ref_sorted[3];
+    let i0 = inc_sorted[0];
+    let i1 = inc_sorted[1];
+    let clipped = clip_segment_to_interval(i0, i1, tangent, proj_t(r0), proj_t(r1));
+    if clipped.is_empty() {
+        return Some(single_point_manifold(a, b, normal, sat_depth));
+    }
+    let face_proj = proj_n(r0);
+    // 容差 1px 内视为接触：微小倾斜的另一角也能及时获得第二接触点，提供抗倾覆力矩。
+    let mut points: Vec<ContactPoint> = clipped
+        .iter()
+        .copied()
+        .filter_map(|p| {
+            let raw_depth = face_proj - proj_n(p);
+            (raw_depth >= -1.0).then(|| {
+                let depth = raw_depth.max(0.0);
+                ContactPoint {
+                    point: [p[0] + ref_n[0] * depth * 0.5, p[1] + ref_n[1] * depth * 0.5],
+                    depth,
+                }
+            })
+        })
+        .collect();
+    if points.is_empty() {
+        // 入射边仅在切向投影重叠但法向仍远离：回退到最深点的单点流形。
+        let p = clipped_deepest_point(&clipped, proj_n);
+        let depth = sat_depth.max(0.0);
+        return Some(ContactManifold {
+            normal,
+            points: vec![ContactPoint {
+                point: [p[0] + ref_n[0] * depth * 0.5, p[1] + ref_n[1] * depth * 0.5],
+                depth,
+            }],
+        });
+    }
+    points.sort_by(|p, q| proj_t(p.point).total_cmp(&proj_t(q.point)));
+    points.dedup_by(|p, q| {
+        (p.point[0] - q.point[0]).abs() < 1e-4 && (p.point[1] - q.point[1]).abs() < 1e-4
+    });
+    Some(ContactManifold { normal, points })
+}
+
+/// 在裁剪后的候选点中取沿参考法线投影最小的点（保留供极端倾斜退化使用）。
+fn clipped_deepest_point<F: Fn([f32; 2]) -> f32>(points: &[[f32; 2]], proj_n: F) -> [f32; 2] {
+    let mut best = points[0];
+    let mut best_proj = proj_n(best);
+    for &p in &points[1..] {
+        let v = proj_n(p);
+        if v < best_proj {
+            best = p;
+            best_proj = v;
         }
     }
     best
@@ -774,6 +1006,23 @@ impl CollisionWorld {
         out
     }
 
+    /// 查询所有分层掩码匹配且实际相交的多点接触流形（矩形面接触含 2 个接触点）。
+    pub fn contact_manifolds(&self) -> Vec<(ColliderId, ColliderId, ContactManifold)> {
+        let mut out = Vec::new();
+        for (a, b) in self.grid.pairs() {
+            let (Some(ca), Some(cb)) = (self.get(a), self.get(b)) else {
+                continue;
+            };
+            if !ca.can_collide(cb) {
+                continue;
+            }
+            if let Some(manifold) = contact_manifold(ca.shape, cb.shape) {
+                out.push((a, b, manifold));
+            }
+        }
+        out
+    }
+
     /// 查询所有命中射线的碰撞体（按距离升序）。
     pub fn raycast_all(&self, ray: Ray, layer_mask: u32) -> Vec<(ColliderId, RayHit)> {
         let mut hits = Vec::new();
@@ -909,5 +1158,56 @@ mod tests {
         let hits = world.raycast_all(Ray::new([-10.0, 0.0], [1.0, 0.0], 100.0).unwrap(), 0b001);
         assert_eq!(hits.len(), 2);
         assert!(hits[0].1.distance < hits[1].1.distance);
+    }
+
+    #[test]
+    fn contact_manifold_generates_two_points_for_face_contact() {
+        let ground = Shape::aabb([0.0, 100.0], [200.0, 10.0]);
+        let box_shape = Shape::aabb([3.0, 80.5], [20.0, 10.0]);
+        let m = contact_manifold(ground, box_shape).unwrap();
+        assert_eq!(m.normal, [0.0, -1.0]);
+        assert_eq!(m.points.len(), 2, "面接触应生成两个接触点");
+        assert!(approx(m.points[0].depth, 0.5));
+        assert!(approx(m.points[1].depth, 0.5));
+        assert!(
+            m.points[0].point[0] < m.points[1].point[0],
+            "接触点应按切线升序"
+        );
+        assert!(approx(m.points[0].point[0], -17.0));
+        assert!(approx(m.points[1].point[0], 23.0));
+
+        // 交换顺序时法线翻转、切线反向，接触点位置与深度集合保持一致。
+        let flipped = contact_manifold(box_shape, ground).unwrap();
+        assert_eq!(flipped.normal, [0.0, 1.0]);
+        assert_eq!(flipped.points.len(), 2);
+        assert_eq!(flipped.points[0], m.points[1]);
+        assert_eq!(flipped.points[1], m.points[0]);
+    }
+
+    #[test]
+    fn contact_manifold_handles_rotated_obb_and_corner_contact() {
+        let ground = Shape::aabb([0.0, 100.0], [200.0, 10.0]);
+        let tilted = Shape::obb([0.0, 78.5], [20.0, 10.0], 0.14);
+        let m = contact_manifold(ground, tilted).unwrap();
+        assert_eq!(m.normal, [0.0, -1.0]);
+        assert!(m.points.len() <= 2);
+        assert!(m.points.iter().all(|p| p.depth >= 0.0));
+
+        // 平行旋转矩形之间的完整面接触仍为双点。
+        let a = Shape::obb([0.0, 0.0], [20.0, 6.0], 0.3);
+        let b = Shape::obb([1.0, 11.0], [30.0, 6.0], 0.3);
+        let m = contact_manifold(a, b).unwrap();
+        assert_eq!(m.points.len(), 2, "平行 OBB 面接触应生成双点流形");
+    }
+
+    #[test]
+    fn contact_manifold_falls_back_to_single_point_for_circles() {
+        let a = Shape::circle([0.0, 0.0], 10.0);
+        let b = Shape::aabb([15.0, 0.0], [10.0, 10.0]);
+        let m = contact_manifold(a, b).unwrap();
+        assert_eq!(m.normal, [1.0, 0.0]);
+        assert_eq!(m.points.len(), 1);
+        assert!(approx(m.points[0].depth, 5.0));
+        assert!(approx(m.points[0].point[0], 7.5));
     }
 }

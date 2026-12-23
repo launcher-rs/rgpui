@@ -16,6 +16,8 @@ pub mod camera;
 pub mod collision;
 /// 轻量组件表：按节点挂载组件、双组件查询与实体清理。
 pub mod components;
+/// 调试工具：性能 HUD 与确定性输入回放调试器。
+pub mod debug;
 /// 2D 刚体动力学：确定性顺序冲量解算（弹性 + 摩擦 + 角冲量 + 位置修正）。
 pub mod dynamics;
 /// 固定步长主循环与时间插值。
@@ -41,10 +43,11 @@ pub use action::{
 };
 pub use camera::CameraController;
 pub use collision::{
-    Collider, ColliderId, CollisionWorld, Manifold, Ray, RayHit, Shape, SpatialGrid, intersect,
-    raycast,
+    Collider, ColliderId, CollisionWorld, ContactManifold, ContactPoint, Manifold, Ray, RayHit,
+    Shape, SpatialGrid, contact_manifold, intersect, raycast,
 };
 pub use components::{ComponentTable, ComponentWorld};
+pub use debug::{DebugHud, HudConfig, HudMetric, ReplayDebugger, ReplayState, ReplayStep};
 pub use dynamics::{DynamicsOutcome, DynamicsWorld, RigidBody, RigidBodyId};
 pub use game_loop::{
     BackgroundPolicy, GameLoop, GameLoopConfig, GameLoopError, LoopTick, PauseReason, Time,

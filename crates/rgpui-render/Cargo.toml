@@ -20,6 +20,8 @@ gpu = ["dep:anyhow", "dep:rgpui-windows", "dep:rgpui-wgpu", "dep:windows"]
 atlas-cli = ["dep:image", "dep:png"]
 # WGSL 效果槽交叉编译可行性验证（naga：WGSL → HLSL / MSL / SPIR-V）。
 shader-lab = ["dep:naga"]
+# Lottie 图层矢量遮罩的 CPU 光栅合成（tiny-skia + image 均已在 lock 中）。
+lottie-raster = ["dep:image", "dep:tiny-skia"]
 
 [lints]
 workspace = true
@@ -37,6 +39,9 @@ zstd = { workspace = true }
 image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 naga = { version = "31.0.1", optional = true, features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
+tiny-skia = { version = "0.12.0", optional = true }
+# 游戏内 SDF/MSDF 字形图集：字体轮廓解析（已在 lock 中，零新版本）。
+ttf-parser = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rgpui-windows = { workspace = true, optional = true }
@@ -97,6 +102,28 @@ required-features = ["gpu"]
 name = "tilemap_explorer"
 path = "examples/tilemap_explorer.rs"
 required-features = ["gpu"]
+
+[[example]]
+name = "dynamics_demo"
+path = "examples/dynamics_demo.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "lottie_player"
+path = "examples/lottie_player.rs"
+
+[[example]]
+name = "lottie_raster"
+path = "examples/lottie_raster.rs"
+required-features = ["lottie-raster"]
+
+[[example]]
+name = "sdf_text"
+path = "examples/sdf_text.rs"
+
+[[example]]
+name = "asset_preview"
+path = "examples/asset_preview.rs"
 
 [[example]]
 name = "shader_cross_compile"

@@ -50,11 +50,14 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | 2D 精灵批渲染 | 已落地 | `rgpui_render::sprite::{Atlas, SpriteSheet, SpriteBatch, SpriteSurface, paint_batch, pack_atlas}`：图集打包与 JSON 清单、网格帧、正交相机、平移/旋转/缩放、tint/UV 翻转、z 排序与裁剪；`paint_batch` 经核心 `Window::paint_atlas_sprites` 逐精灵 GPU 实例化绘制，另保留 CPU 光栅化 + 单次上传路径 |
 | Shader 特效支持 | 可行性已验证 | `shader-lab` feature 用 `naga` 将一份 WGSL 交叉编译到 HLSL / MSL / SPIR-V（两份效果槽样例、59 项测试通过）；三端原生编译与管线接入待落地，见 [`docs/shader-effects-research.md`](../../docs/shader-effects-research.md) |
 | Particle 粒子系统 | 已落地 | `rgpui_render::particle`：发射器形状、重力/阻尼/径向/涡旋力场、边界反弹、生命周期颜色与尺寸渐变、确定性固定步长模拟与统一实例数据，经 `paint_instanced_all` 核心 GPU 实例化绘制；compute 粒子迁移计划中 |
-| 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
+| 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`） |
+| Lottie 子集管线（Phase 1/2/3） | 已落地 | `rgpui_render::lottie`：自研 JSON 解析、关键帧三次贝塞尔缓动 / hold / 空间切线、预合成/图片/文本/形状/纯色/空层与父子变换、贝塞尔路径/椭圆/矩形/星形、纯色与线性/径向渐变填充描边、按弧长虚线与修剪路径、重复器、圆角、图层遮罩、16 种混合模式与模糊/投影/填充效果；输出核心 `paint_path` / `paint_image` / 排版文本与 `SvgPath` 画刷，附确定性播放器与示例；默认零新依赖，`lottie-raster` feature 启用 `tiny-skia` 整帧分层光栅合成与内嵌图片解码 |
+| 游戏内 SDF / MSDF 文本 | 已落地 | `rgpui_render::text`：`ttf-parser` 解析 TTF/CFF 字形轮廓、超采样扫描线覆盖与亚像素精确距离场，生成 Y/C/M 伪 MSDF 字形图集；按目标字号与颜色重建预乘 RGBA8 字形并缓存到精灵图集，经 `paint_spans` 一次合批走核心 GPU 实例化管线；支持多行换行、字距、对齐与确定性 CPU 光栅化，默认零新依赖 |
+| 资源加载与热重载 | 已落地 | `rgpui_render::asset`：内存/文件/覆盖读取器（路径逃逸防护与前缀限定）、后台 `BackgroundExecutor` 异步加载、版本化缓存与事件、显式 `AssetWatcher` 变更检测、Lottie/图集清单/Tiled 地图/SDF 字体统一解析与预览摘要；前台只做非阻塞 `poll()`，无系统时钟，默认零新依赖 |
 | 固定步长主循环与确定性随机 | 已落地 | `rgpui_render::play::{GameLoop, Time, PauseReason}` 与 `DeterministicRng`：固定步长、渲染插值、失焦暂停（`set_focused` 区分 `PauseReason::{Manual, Unfocused}`，失焦自动暂停且不覆盖手动暂停；`BackgroundPolicy::{Pause, Throttle(fps)}` 支持失焦暂停或按目标帧率合并降频并返回 `LoopTick::Throttled` 跳过渲染，示例经 `observe_window_activation` 接线）、步数预算丢弃提示与可复现随机源 |
-| 瓦片地图 · 相机 · 存档 · 遥测 | 已落地 | `play::{TileMap, Tileset, CameraController, SaveManager, Telemetry}`：Tiled TMJ/TSJ 与 TMX/TSX 子集（正交/等距/交错/六边形网格、CSV / XML / base64（含 zlib、gzip、zstd 压缩）瓦片数据、无限地图 chunks 与负坐标、动画瓦片、Wang sets 地形集、图像层与图层组、图像集合 tileset、视口剔除、对象层/瓦片碰撞导出）、死区跟随/边界钳制/确定性震屏/视差、版本化迁移（JSON / RON / postcard 编码自动识别）与原子写入、FPS/P95 帧遥测；示例 `tilemap_explorer` 串成可玩闭环 |
+| 瓦片地图 · 相机 · 存档 · 遥测 · 回放调试 | 已落地 | `play::{TileMap, Tileset, CameraController, SaveManager, Telemetry, DebugHud, ReplayDebugger}`：Tiled TMJ/TSJ 与 TMX/TSX 子集（正交/等距/交错/六边形网格、CSV / XML / base64（含 zlib、gzip、zstd 压缩）瓦片数据、无限地图 chunks 与负坐标、动画瓦片、Wang sets 地形集、图像层与图层组、图像集合 tileset、视口剔除、对象层/瓦片碰撞导出）、死区跟随/边界钳制/确定性震屏/视差、版本化迁移（JSON / RON / postcard 编码自动识别）与原子写入、FPS/P95 帧遥测与迷你曲线 HUD、确定性输入录制/回放/逐帧步进/跳转与状态校验和；示例 `tilemap_explorer` / `dynamics_demo` 串成可玩闭环 |
 | 平台角色物理 | 已落地 | `play::{PlatformPhysics, PlatformBody, PlatformInput, PlatformOutcome, Locomotion, SlopeDirection, MovingPlatform}`：水平/垂直分轴 AABB 解算、共面瓦片按轴最大分离、向下短射线贴地探测、确定性跳跃与世界边界钳制、单向平台（`Collider::one_way`）、单向斜坡（`Collider::slope`，上下坡贴面行走）、梯子（`Collider::ladder`，`Locomotion::Climbing` 显式攀爬状态）与往返移动平台（载人）；`tilemap_explorer` 已改用该模块 |
-| 刚体动力学（冲量解算） | 已落地 | `play::{DynamicsWorld, RigidBody, RigidBodyId, DynamicsOutcome}`：半隐式欧拉积分、空间网格宽相 + `collision` 窄相、顺序冲量迭代（法向弹性 + 库仑摩擦 + 角冲量）、穿透位置修正与世界边界钳制；自动推导圆盘/矩形转动惯量、分层掩码与传感器、线性/角阻尼与重力缩放；零新依赖、确定性可复现，与碰撞检测和平台角色物理互补 |
+| 刚体动力学（冲量解算） | 已落地 | `play::{DynamicsWorld, RigidBody, RigidBodyId, DynamicsOutcome}`：半隐式欧拉积分、空间网格宽相 + `collision` 多点窄相、顺序冲量迭代（法向弹性 + 库仑摩擦 + 角冲量）、穿透位置修正与世界边界钳制；矩形面接触生成双点接触流形（抗倾覆、稳定堆叠），自动推导圆盘/矩形转动惯量、分层掩码与传感器、线性/角阻尼与重力缩放；零新依赖、确定性可复现，与碰撞检测和平台角色物理互补 |
 | 面向小游戏的实时渲染 | 部分落地 | `play` 主循环、层级场景树、输入动作映射、虚拟触屏控件、AABB/圆/OBB 碰撞、平台角色物理、瓦片地图、相机、存档、`sprite` 精灵批与 `particle` 粒子系统已串成可玩闭环；音频（`rgpui-audio` 暂缓）与手柄归属后续模块，与 `rgpui` 共用窗口与事件 |
 
 ## 当前已落地：矢量 SVG 特效层
@@ -119,7 +122,7 @@ AnimatedSvg::new(LOGO_R_PATH)
       .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
   ```
 
-公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`、`sprite::{Atlas, AtlasManifest, AtlasRegion, Camera2D, ClipRect, OrthoTransform, PackOptions, PackedAtlas, PackerInput, Sprite, SpriteBatch, SpriteError, SpriteQuad, SpriteSheet, SpriteSurface, pack_atlas, paint_batch}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`asset::{AssetChange, AssetChecksum, AssetEntry, AssetError, AssetEvent, AssetKey, AssetKind, AssetServer, AssetState, AssetSummary, AssetTicket, AssetValue, AssetVersion, AssetWatcher, FileReader, MemoryReader, OverlayReader, ResourceMeta, ResourceReader, parse_asset, preview_entry}`、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`、`sprite::{Atlas, AtlasManifest, AtlasRegion, Camera2D, ClipRect, OrthoTransform, PackOptions, PackedAtlas, PackerInput, Sprite, SpriteBatch, SpriteError, SpriteQuad, SpriteSheet, SpriteSurface, pack_atlas, paint_batch}`、`text::{FontMetrics, GlyphOutline, OutlineCmd, PlacedGlyph, SdfAtlas, SdfFont, SdfGlyph, SdfText, TextAlign, TextError, TextLayout, TextSpan, layout_text, tint_to_hsla}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
 
 ### 关键帧时间轴（轨道 · 事件 · 序列/并行）
 
@@ -303,25 +306,91 @@ if matches!(end, LoopTick::Render { dropped, .. }) && dropped > 0.0 {
 - **场景转场**：`SceneTransition` 显式状态机 `Idle → Outgoing → Incoming → Idle`，支持 `TransitionKind::Fade`（遮罩 `overlay_alpha` 0→1→0）与 `TransitionKind::Slide(SlideDirection::{Left,Right,Up,Down})`（`outgoing_offset` / `incoming_offset` 视口归一化偏移）；`step(dt)` 返回 `TransitionFrame`，`switched` 标记跨入 Incoming 的那一步（此时调用方切换 `SceneStack` 内容），`completed` 标记转场结束，单步大步长可直接完成。
 - **输入映射**：`ActionMap` 把核心 `Keystroke` / `MouseButton` 与手柄/虚拟按钮槽位映射为 `ActionId`，提供 `JustPressed` / `Held` / `JustReleased` 边沿、二维轴、重绑定与失焦清键；`InputRecorder` / `InputReplay` 按固定步序号录制与回放输入。
 - **虚拟触屏控件**：`play::touch` 提供 `VirtualStick`（中心/半径/死区，`axis_for` 死区外线性重映射并钳制到满量程、`knob_for` 旋钮偏移钳制）、`VirtualButton`（圆形命中区，对应 `InputKey::Gamepad(slot)` 槽位）与 `TouchControls`（`handle_touch(TouchId, TouchPhase, [x, y])` 多指捕获：按下即捕获、滑出按钮不误释放、抬起/取消才释放；`sync_actions` 把按下/释放边沿同步进 `ActionMap`，`clear` 在失焦/暂停时防粘键）。示例 `tilemap_explorer` 用 `paint_quad` 绘制左下摇杆与右下跳跃按钮 overlay（按下高亮），鼠标按下/拖动/抬起换算到画布坐标后复用同一套触控状态机。
-- **碰撞**：`Shape::{Aabb, Circle, Obb}`、`intersect` 返回由 a 指向 b 的分离法线与穿透深度，`raycast` 支持三类形状；`CollisionWorld` 用 `SpatialGrid<Id = ColliderId>` 均匀网格做宽相，按 `layer` / `mask` 双向过滤后报告接触对，只负责窄相检测，不强制冲量解算。
-- **刚体动力学**：`play::{DynamicsWorld, RigidBody, RigidBodyId, DynamicsOutcome}` 在 `collision` 窄相之上解算带质量与转动惯量的刚体响应：`RigidBody::new(shape, mass)` 自动推导圆盘 `0.5·m·r²` / 矩形 `m·(w²+h²)/12` 惯量，带 `position` / `angle` / `velocity` / `angular_velocity` 与恢复系数、摩擦、阻尼、重力缩放、层掩码和传感器标记；`world_shape()` 在非零角度下以 `Shape::Obb` 参与碰撞，接触点取两形状沿法线支撑点中点。`DynamicsWorld::step(dt)` 按「半隐式欧拉积分 → 宽相/窄相收集接触 → 顺序冲量迭代（法向弹性 + 库仑摩擦，含角冲量）→ 穿透位置修正 → 世界边界钳制」推进一个固定步，`DynamicsOutcome` 回报本步接触数与边界命中数供音效/粒子触发。`SpatialGrid` 泛化为 `SpatialGrid<Id>`，动力学以 `RigidBodyId` 复用同一宽相；零新依赖、无系统时钟，相同输入序列逐 bit 可复现（见 `play::dynamics` 单测）。
+- **碰撞**：`Shape::{Aabb, Circle, Obb}`、`intersect` 返回由 a 指向 b 的分离法线与穿透深度；`contact_manifold` / `ContactManifold` / `ContactPoint` 在矩形面接触时经 SAT + 参考面/入射面裁剪生成 1~2 个接触点（按切线升序，圆与角接触退化为单点），`CollisionWorld::contact_manifolds` 批量查询多点流形；`raycast` 支持三类形状；`CollisionWorld` 用 `SpatialGrid<Id = ColliderId>` 均匀网格做宽相，按 `layer` / `mask` 双向过滤后报告接触对，只负责窄相检测，不强制冲量解算。
+- **刚体动力学**：`play::{DynamicsWorld, RigidBody, RigidBodyId, DynamicsOutcome}` 在 `collision` 多点窄相之上解算带质量与转动惯量的刚体响应：`RigidBody::new(shape, mass)` 自动推导圆盘 `0.5·m·r²` / 矩形 `m·(w²+h²)/12` 惯量，带 `position` / `angle` / `velocity` / `angular_velocity` 与恢复系数、摩擦、阻尼、重力缩放、层掩码和传感器标记；`world_shape()` 在非零角度下以 `Shape::Obb` 参与碰撞。`DynamicsWorld::step(dt)` 按「半隐式欧拉积分 → 宽相/窄相收集接触点 → 顺序冲量迭代（法向弹性 + 库仑摩擦，含角冲量；双点接触各自解算提供抗倾覆力矩）→ 穿透位置修正（同流形均分权重防过冲）→ 世界边界钳制」推进一个固定步，`DynamicsOutcome` 回报本步 `contacts`（接触点数）、`manifolds`（接触对数）与边界命中数供音效/粒子触发。`SpatialGrid` 泛化为 `SpatialGrid<Id>`，动力学以 `RigidBodyId` 复用同一宽相；零新依赖、无系统时钟，相同输入序列逐 bit 可复现（见 `play::dynamics` 单测）。
 - **平台角色物理**：`PlatformPhysics::step` 把运动学角色与静态碰撞体的解算收敛成一个固定步接口：水平/垂直分轴移动并按轴取最大分离量（同时压在相邻瓦片上不会被重复弹出）、重力积分与最大下落速度、向下短射线贴地探测稳定 `on_ground`、仅落地时起跳，`PlatformOutcome` 回报 `jumped` / `landed` / `hit_ceiling` / `hit_wall` 供音效或粒子触发；`PlatformBody::collider` 同步角色碰撞体到 `CollisionWorld`，`PlatformBody::ground` 记录本步站立的碰撞体。`Collider::one_way(true)` 标记单向平台（仅 AABB，只从上方阻挡下落角色，可从下方跳穿或侧面穿过）；`Collider::slope(SlopeDirection::{RisingRight, RisingLeft})` 把 AABB 顶面解释为单向线性斜坡，角色从上方落下或沿坡行走时底边对齐到水平跨度内最高坡面（上下坡按水平位移与坡度比连续吸附，从下方/侧面穿过），`PlatformBody::ground` 记录斜坡碰撞体；`Collider::ladder(true)` 标记梯子区域（不参与实心分离，`CollisionWorld::query_bounds` 宽相粗筛 + 窄相相交检测），角色在梯子上有垂直输入时进入 `Locomotion::Climbing` 显式状态（不受重力、`PlatformInput::move_y` 驱动并钳制到 `climb_speed`，松开悬停、移出梯子或下爬落地自动退出、跳跃直接起跳），`PlatformBody::{mode, on_ladder}` 透出状态；瓦片集 `slope` / `ladder` 属性由 `add_tile_colliders` 自动导出；`MovingPlatform::spawn` 在两端点间匀速往返（越界镜像反射、确定性可复现），`step` 推进并同步碰撞体、`carry` 携带站立角色。不含动力学刚体。
-- **示例**：`cargo run -p rgpui-render --example breakout`，用固定步长主循环、场景树、动作映射、分层碰撞与 `paint_batch` 实现完整弹球玩法（←/→ 或 A/D 移动挡板，空格/左键发球，P 暂停，R 重开），并附确定性回放单测。
+- **示例**：`cargo run -p rgpui-render --example breakout`，用固定步长主循环、场景树、动作映射、分层碰撞与 `paint_batch` 实现完整弹球玩法（←/→ 或 A/D 移动挡板，空格/左键发球，P 暂停，R 重开），并附确定性回放单测；`cargo run -p rgpui-render --example dynamics_demo` 演示双点接触流形、箱子堆叠、倾斜箱子落平与圆盘滚动（左键投放刚体、空格投放一摞箱子、←/→ 或 A/D 水平推力、P 暂停、R 重开），HUD 实时显示 FPS/P95/帧时间迷你曲线与接触点数 / 流形数，T 结束录制并切入回放（逗号暂停、句点单步、[/] 跳转 10 帧），附确定性、暂停/重开与录制回放逐 bit 复现单测。
 
 ### 瓦片地图、相机、存档与遥测（`play`）
 
 - **瓦片地图**：`TileMap::from_json` / `from_json_with_tilesets` 解析 Tiled 正交、等距、交错与六边形 TMJ 与内嵌/外部 TSJ，`TileMap::from_tmx` / `from_tmx_with_tilesets` 解析 Tiled XML（TMX / TSX），两条路径统一到同一 `TileMap`（瓦片层、对象层、自定义属性、GID 翻转标志、动画瓦片与瓦片集切帧网格）；XML 瓦片数据支持 CSV、`<tile gid>` 元素与 base64（无压缩、zlib、gzip、zstd），缺失的 `columns` / `tilecount` 按图集尺寸推导；无限地图 chunks（TMJ `chunks` / TMX `<chunk>`，含负坐标）由 `TileChunk` 与 `TileLayerData::{tile_at, set_tile_at, grid_bounds}` 读写，视口剔除只遍历可见分块、`world_bounds` 合并各分块范围。等距地图（`TileOrientation::Isometric`）由 `tile_to_world` / `world_to_tile` 做菱形坐标换算与拾取，视口剔除按菱形外接 AABB 精确裁剪，`world_bounds` 给出菱形网格外接矩形。`visible_sprites` / `visible_sprites_in_layer` 按相机逆变换做视口剔除并产出 `Sprite` 列表，`visible_image_sprites` 产出视口内可见的图像层精灵（`ImageLayer::{world_bounds, image, image_width, image_height}`），`add_object_colliders` / `add_tile_colliders` 把对象层与 `collision` 属性瓦片导出到 `CollisionWorld`（等距瓦片按菱形外接 AABB 导出）。交错与六边形地图（`TileOrientation::{Staggered, Hexagonal}`、`StaggerAxis::{X, Y}`、`StaggerIndex::{Odd, Even}`、`hex_side_length`）按 Tiled `tileToScreenCoords` 几何计算瓦片位置，提供 `world_to_tile` 最近中心拾取、`world_bounds` 精确外接矩形、视口剔除与外接 AABB 碰撞导出；地形集（Wang sets）：`WangId`（8 方向颜色索引）、`WangColor`、`WangTile`、`WangSet`（`wang_id` / `tile_for` / `color` 自动拼接查询）与 `Tileset::wang_set`，TMJ `wangsets` 与 TMX/TSX `<wangsets>` 统一解析。图层组（`Layer::Group` / `GroupLayer`、TMJ `group` 与 TMX `<group>` 统一递归解析，最大嵌套 32 层）：渲染、视口剔除与碰撞导出沿组层递归合成偏移（累加）、不透明度（相乘）、可见性（相与）、着色 `tintcolor`（逐通道相乘）与 z 基址（累加），`tile_layer` / `object_layer` 按名称递归查找子图层；图像集合 tileset（`TileImage` / `TileDef::image` / `Tileset::{is_image_collection, tile_image}` / `TileMap::gid_image`，TMJ `tiles[].image` 与 TMX `<tile><image>` 统一解析，瓦片对象按独立图片尺寸导出碰撞体）。其他未知压缩算法 / 图层类型明确报错或跳过，不 panic。
 - **相机控制**：`CameraController` 提供死区跟随、指数平滑、缩放插值、视口边界钳制、基于 `DeterministicRng` 的确定性震屏与 `parallax_camera(factor)` 视差层（0 = 远景固定，1 = 主相机）。
 - **版本化存档**：`SaveManager` + `SaveBackend`（`MemoryBackend` / `FileBackend`）写入带魔数与 FNV-1a 校验和的信封，`load_with_migrations` 按 `Migration` 逐级升级旧版数据；`SaveFormat::{Json, Ron, Postcard}` 支持 JSON（默认）、RON 文本与 postcard 紧凑二进制编码（`with_format` 设置写入格式，读取按字节前缀自动识别，校验和基于规范化 JSON 字节与格式无关）；`FileBackend` 使用「临时文件 + `sync_all` + `rename`」原子替换，槽名校验防止路径逃逸。
-- **帧遥测**：`Telemetry` / `FrameStats` 用固定容量环形缓冲统计 FPS、平滑帧时间、P95、模拟耗时与 draw call / 精灵计数，不依赖系统时钟，可直接用于回放对比。
-- **示例**：`cargo run -p rgpui-render --example tilemap_explorer`，把 anim 水面瓦片、远景视差、水晶收集、尖刺震屏、自动存档与 HUD 遥测串成可玩闭环（←/→ 或 A/D 移动、空格跳跃、P 暂停、R 重开、S 存档、L 读档；左下虚拟摇杆 + 右下跳跃按钮支持触屏，也可用鼠标拖动模拟）。
+- **帧遥测与性能 HUD**：`Telemetry` / `FrameStats` 用固定容量环形缓冲统计 FPS、平滑帧时间、P95、模拟耗时与 draw call / 精灵计数，不依赖系统时钟，可直接用于回放对比；`DebugHud` 在遥测之上维护帧时间/模拟耗时历史，提供按帧预算归一化的 Unicode 迷你曲线（`HudMetric::{FrameTime, SimTime}`）与多行 HUD 文本。
+- **确定性回放调试器**：`ReplayDebugger` 用显式状态机 `Recording → Playing → Paused / Finished` 管理输入录制与回放：按固定步序号采集 `InputEvent`，支持倍速（1..=8）、循环、逐帧步进（`step`）、按帧节奏注入（`apply_tick`）、从零重建 `ActionMap` 的精确跳帧（`seek`）与状态校验和对比（`push_snapshot` / `matches`）；`examples/dynamics_demo` 已接入，回放录制的按键序列可逐 bit 复现刚体世界。
+- **示例**：`cargo run -p rgpui-render --example tilemap_explorer
+cargo run -p rgpui-render --example dynamics_demo`，把 anim 水面瓦片、远景视差、水晶收集、尖刺震屏、自动存档与 HUD 遥测串成可玩闭环（←/→ 或 A/D 移动、空格跳跃、P 暂停、R 重开、S 存档、L 读档；左下虚拟摇杆 + 右下跳跃按钮支持触屏，也可用鼠标拖动模拟）。
+
+### Lottie 子集管线（Phase 1/2/3，`lottie`）
+
+默认零新依赖（复用 `serde_json` 与核心 `PathBuilder` / `Window::paint_path` / 文本系统）；可选 `lottie-raster` feature 用仓库已在 lock 中的 `tiny-skia` + `image` 合成图层矢量遮罩、效果与混合模式并解码内嵌图片：
+
+- **解析与求值**：`LottieComposition::from_json` 解析合成元信息、资源表（`assets` 预合成与图片）、字体表、预合成层（`ty=0`，按 `sr` 映射时间并限制递归深度）、图片层（`ty=2`）、文本层（`ty=5`，源文本关键帧离散切换）、形状层（`ty=4`）/ 纯色层（`ty=1`）/ 空层（`ty=3`）、形状组、图层遮罩（`masksProperties`）、混合模式（`bm`）与图层效果（`ef`：高斯模糊 / 投影 / 填充）、描边虚线数组（`d`）与父子链；`LottieProperty::sample(frame)` 按三次贝塞尔缓动（`o`/`i` 控制点，牛顿 + 二分反解）、保持关键帧（`h`）、空间切线（`to`/`ti`）与路径顶点/切线插值求值；顶点数不一致的路径按缓动进度在中点确定性切帧回退；未知形状/效果项静默跳过，不因导出工具附带额外字段中断。
+- **几何与画刷**：`LottieBezierPath` 统一表示 Lottie 路径、椭圆、圆角矩形与星形/多边形；`trim` 与 `dash` 先按自适应采样求弧长，再用 de Casteljau 精确切分三次曲线（支持起止百分比、偏移角、连续模式与虚线实线/间隔/动态相位，不把曲线退化为折线）；`round_corners` 对折线拐角做三次贝塞尔圆角；`rp` 重复器按仿射幂复制路径并逐份衰减不透明度。
+- **绘制、效果与遮罩**：`LottieFrame` 按图层组织 `LottieLayerFrame`（形状 / 文本 / 图片 / 遮罩 / 混合模式 / 效果），`paint` / `paint_with_app` / `paint_with_images` 把形状等比映射到元素 bounds 并提交核心 `paint_path`（超过 4 个渐变停止点自动分段、虚线拆为独立开放子路径）、用核心文本系统排版文本、经 `LottieImageResolver` 贴回图片；`to_svg_paths` 输出 `SvgPath` 元素列表以复用既有发光能力。纯 CPU 模块 [`fx`](src/lottie/fx.rs) 提供 W3C 16 种混合模式、三次盒式近似高斯模糊、投影与填充（预乘 RGBA8，可直接单测）。开启 `lottie-raster` 后，`tiny-skia` 按图层离屏绘制并应用 Add / Subtract / Intersect / Inverted 遮罩、效果与混合模式合成整帧后贴回窗口，`decode_lottie_image` / `decode_embedded_base64` 负责内嵌 PNG 解码。
+- **播放与集成**：`LottiePlayer` 提供无系统时钟的确定性播放状态（`advance(dt)` / `seek` / `seek_progress` / `play` / `pause` / `set_looping` / `set_speed`）；`LottieView` 借核心动画帧调度驱动共享播放器，可与外部控件共享同一个 `Rc<RefCell<LottiePlayer>>`，并用 `with_images` 绑定图片资源解析器。示例 `cargo run -p rgpui-render --example lottie_player` 内置渐变旋转星、修剪路径圆环、空间切线轨道圆点、预合成、重复器、圆角、文本与遮罩；`cargo run -p rgpui-render --features lottie-raster --example lottie_raster` 演示内嵌 PNG 图片层、动态虚线、滤色混合、模糊/投影与矢量遮罩合成。
+- **边界**：暂不支持表达式与顶点数变化路径的逐点形变（切帧回退）；光栅图层中的渐变退化为首停止点纯色，文本层在合成图后单独排版绘制、不参与遮罩/效果/混合。后续可评估 `velato` 解析器 + 自有 `RenderSink`。
+
+### 游戏内 SDF / 伪 MSDF 文本（`text`）
+
+面向游戏内大字号标题、伤害数字、计分板等需要频繁缩放/旋转/染色的文本；普通 UI 正文与 IME 仍走核心 `TextSystem`。零新依赖（仅用已在 lock 中的 `ttf-parser`）：
+
+```rust
+use std::rc::Rc;
+use rgpui_render::{SdfAtlas, SdfFont, SdfText, TextAlign, TextSpan};
+
+let font = Rc::new(SdfFont::from_bytes(font_bytes, 0)?);
+let atlas = SdfAtlas::new(font, 64, 6, "GAME OVER · COMBO x12")?;
+let mut text = SdfText::new(atlas);
+
+// 在 Element::paint 中按目标字号与颜色一次合批提交多段文本
+let spans = [
+    TextSpan::new("GAME OVER", 0.0, 80.0, 72.0, [255, 210, 80, 255])
+        .align(TextAlign::Center, Some(560.0)),
+    TextSpan::new("COMBO x12", 0.0, 210.0, 22.0, [110, 232, 255, 255])
+        .align(TextAlign::Center, Some(560.0)),
+];
+let _ = text.paint_spans(window, bounds, &spans, camera, clip);
+```
+
+- **轮廓与距离场**：`SdfFont` 统一解析 TrueType `glyf` 与 CFF 轮廓并缓存逐字符 em 命令流（附 `glyph_svg_path` 输出核心矢量路径）；`flatten_outline` 自适应细分二次/三次曲线，4× 超采样扫描线按非零环绕求覆盖率，再用亚像素精确点到线段距离生成单通道 SDF 与按法向 Y/C/M 染色的三通道伪 MSDF（RGB 中值重建保留锐角，Alpha 保留精确 SDF）。
+- **任意缩放与缓存**：`SdfAtlas` 按基准字号 Shelf 装箱所有字形并支持 `extend` 增量追加；`SdfText` 按 0.25px 字号步长与颜色量化缓存重建的预乘 RGBA8 字形纹理，共享同一重建精灵图集，避免为每个字号重复光栅化字体。`paint` / `paint_spans` 经 `paint_atlas_sprites` GPU 实例化一次提交，`render_rgba` / `render_rgba_spans` 提供无窗口确定性 CPU 光栅化。
+- **排版**：`layout_text` 支持换行符、按单词边界自动换行、左/中/右对齐、字距与行高；`TextSpan` 可分别指定字号、直通 sRGB 颜色、对齐与最大行宽。
+- **边界**：纯文本按单字形顺序排布，不含复杂脚本整形（HarfBuzz）、双向文字与 emoji 彩色字形；不参与核心 IME 与无障碍文本树。示例 `cargo run -p rgpui-render --example sdf_text` 演示呼吸缩放、循环变色、多行换行与缓存命中统计。
+
+### 资源加载与热重载（`asset`）
+
+```rust
+use rgpui_render::{AssetKey, AssetServer, AssetWatcher, FileReader, MemoryReader, OverlayReader, preview_entry};
+use std::sync::Arc;
+
+let bundled = MemoryReader::new();
+bundled.insert("demo/badge.lottie.json", r#"{"v":"5.7.4","fr":30,"ip":0,"op":90,"w":320,"h":180,"layers":[]}"#);
+let reader = OverlayReader::new(
+    Box::new(FileReader::new("assets").scoped("demo/")),
+    Box::new(bundled),
+);
+let mut watcher = AssetWatcher::new(Arc::new(reader));
+let mut server = AssetServer::new(Arc::clone(watcher.reader()));
+let changes = watcher.check();
+server.apply_changes(&changes, executor); // 传入 Some(&cx.background_executor()) 在后台读取
+for event in server.poll() { /* AssetEvent::{Loaded, Reloaded, Failed, Removed} */ }
+if let Some(entry) = server.get(&AssetKey::new("demo/badge.lottie.json")) {
+    let (value, summary) = preview_entry(&AssetKey::new("demo/badge.lottie.json"), entry).unwrap();
+}
+```
+
+- **读取器**：`ResourceReader` 统一 `read` / `metadata` / `keys`；`MemoryReader` 克隆共享同一资源池并显式递增 revision（供确定性测试），`FileReader` 拒绝绝对路径、`..`、盘符与反斜杠逃逸并支持 `scoped("demo/")` 前缀限定，`OverlayReader` 让磁盘覆盖打包资源并在撤回覆盖时自动回落。
+- **异步与缓存**：`AssetServer::load` / `reload` 接受 `Option<&BackgroundExecutor>`，后台读取经共享完成槽回传（同一键合并请求），前台只调用非阻塞 `poll()` 收取 `AssetEvent` 并分配全局单调 `AssetVersion`；失败时保留上一次成功版本，`AssetState::{Loading, Ready, Failed { message, previous }}` 明确表达状态。
+- **热重载**：`AssetWatcher::check` 显式比较元数据快照产出 `AssetChange::{Added, Modified, Removed}`，`AssetServer::apply_changes` 自动失效并重载；无后台轮询、无系统时钟。
+- **预览**：`AssetKind::detect` 按扩展名与内容特征识别 Lottie / 图集清单 / Tiled TMJ·TMX / SDF 字体，`parse_asset` 产出的 `AssetValue` 与 `AssetSummary`（尺寸、帧率、图层/区域/瓦片/UPM 摘要与 FNV-1a 校验和）可直接用于开发者 HUD。示例 `cargo run -p rgpui-render --example asset_preview` 内置四类资源并支持 ←/→ 切换、R 扫描磁盘热重载、空格暂停。
 
 ### 与核心协同：通用能力下沉、视觉层独立演进
 
 | 层 | 职责 | 依赖方向 |
 |----|------|----------|
 | `rgpui` | 界面、布局、事件、主题、GPU 路径/精灵/动画时钟等**基础图元**；按需提供通用 GPU 能力（如 `Window::paint_atlas_sprites`、`AtlasSprite`、`PolychromeSprite.tint`） | 不依赖任何增强库 |
-| `rgpui-render` | 矢量 SVG 特效与动画、精灵批与粒子系统（未来：Shader、Lottie） | 依赖 `rgpui` 公开 API（与核心同仓迭代，不为独立性重复造轮子） |
+| `rgpui-render` | 矢量 SVG 特效与动画、Lottie 子集管线、精灵批与粒子系统（未来：三端 Shader 效果槽） | 依赖 `rgpui` 公开 API（与核心同仓迭代，不为独立性重复造轮子） |
 | 第三方 `rgpui-*` | 各自领域的增强库（图表、粒子、视频、动效等） | 同样只依赖 `rgpui` 公开 API |
 
 - 应用按需引入 `rgpui-render`，不使用的应用不增加任何编译/运行成本；
@@ -355,6 +424,10 @@ cargo run -p rgpui-render --example effects_showcase
 cargo run -p rgpui-render --example sprite_batch
 cargo run -p rgpui-render --example atlas_packer
 cargo run -p rgpui-render --example particle_system
+cargo run -p rgpui-render --example lottie_player
+cargo run -p rgpui-render --features lottie-raster --example lottie_raster
+cargo run -p rgpui-render --example sdf_text
+cargo run -p rgpui-render --example asset_preview
 cargo run -p rgpui-render --features atlas-cli --bin atlas-pack -- --help
 cargo run -p rgpui-render --features shader-lab --example shader_cross_compile
 ```

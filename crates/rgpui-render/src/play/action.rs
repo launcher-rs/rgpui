@@ -194,6 +194,15 @@ impl ActionMap {
         }
     }
 
+    /// 清空按下集合与动作边沿状态，保留全部绑定关系。
+    ///
+    /// 供回放调试器从零重建动作状态使用；与 [`Self::clear`] 不同，本方法不产生
+    /// 释放边沿，重建后状态完全由重放的事件序列决定。
+    pub fn clear_state(&mut self) {
+        self.pressed_keys.clear();
+        self.states.clear();
+    }
+
     /// 失焦或暂停时清空所有按下状态，避免粘键；已产生的释放边沿保留到下一步消费。
     pub fn clear(&mut self) {
         let pressed = std::mem::take(&mut self.pressed_keys);

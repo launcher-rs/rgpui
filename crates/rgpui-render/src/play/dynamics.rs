@@ -5,10 +5,10 @@
 //! 道具等需要动量交换的小游戏场景。零新依赖、无系统时钟，任意相同输入序列逐 bit 可复现。
 //!
 //! 约定与 [`super::collision`] 一致：y 轴向下、角度为顺时针弧度；接触法线由刚体 `a`
-//! 指向 `b`，沿法线推动 `b` 可分离。接触点取两形状沿法线支撑点的中点（单点流形近似），
-//! 足以驱动旋转与摩擦且无需在 `Manifold` 中携带额外数据。
+//! 指向 `b`，沿法线推动 `b` 可分离。矩形面接触经 [`super::collision::contact_manifold`]
+//! 生成双点接触流形，两个接触点各自解算法向/切向冲量并提供抗倾覆力矩；圆与角接触为单点。
 
-use super::collision::{Shape, SpatialGrid, intersect};
+use super::collision::{Shape, SpatialGrid, contact_manifold};
 
 /// 刚体稳定标识符。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -207,74 +207,29 @@ fn moment_of_inertia(shape: Shape, mass: f32) -> f32 {
     }
 }
 
-/// 方向符号：`>0` 取 1，`<0` 取 -1，`0` 取 0（用于面接触取边中点）。
-fn sign(v: f32) -> f32 {
-    if v > 0.0 {
-        1.0
-    } else if v < 0.0 {
-        -1.0
-    } else {
-        0.0
-    }
-}
-
-/// 形状沿单位方向 `dir` 的支撑点（最远点）。
-fn support(shape: Shape, dir: [f32; 2]) -> [f32; 2] {
-    match shape {
-        Shape::Aabb {
-            center,
-            half_extents,
-        } => [
-            center[0] + sign(dir[0]) * half_extents[0],
-            center[1] + sign(dir[1]) * half_extents[1],
-        ],
-        Shape::Circle { center, radius } => {
-            [center[0] + dir[0] * radius, center[1] + dir[1] * radius]
-        }
-        Shape::Obb {
-            center,
-            half_extents,
-            rotation,
-        } => {
-            let (sin, cos) = rotation.sin_cos();
-            let lx = cos * dir[0] + sin * dir[1];
-            let ly = -sin * dir[0] + cos * dir[1];
-            let sx = sign(lx) * half_extents[0];
-            let sy = sign(ly) * half_extents[1];
-            [
-                center[0] + cos * sx - sin * sy,
-                center[1] + sin * sx + cos * sy,
-            ]
-        }
-    }
-}
-
 /// 2D 标量叉乘 `a × b = a.x·b.y - a.y·b.x`。
 fn cross(a: [f32; 2], b: [f32; 2]) -> f32 {
     a[0] * b[1] - a[1] * b[0]
 }
 
-/// 接触点：两形状沿法线支撑点的中点。
-fn contact_point(a: Shape, b: Shape, normal: [f32; 2]) -> [f32; 2] {
-    let sa = support(a, normal);
-    let sb = support(b, [-normal[0], -normal[1]]);
-    [(sa[0] + sb[0]) * 0.5, (sa[1] + sb[1]) * 0.5]
-}
-
-/// 单个接触的预计算几何，供迭代解算复用。
+/// 单个接触点的预计算几何，供迭代解算复用。
 struct Contact {
     a: RigidBodyId,
     b: RigidBodyId,
     normal: [f32; 2],
     depth: f32,
     point: [f32; 2],
+    /// 位置修正权重（同一流形内均分，避免双点重复修正过冲）。
+    correction_scale: f32,
 }
 
 /// 一个固定步的动力学结果，供上层触发音效/粒子。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DynamicsOutcome {
-    /// 本步参与冲量解算的接触数（不含传感器）。
+    /// 本步参与冲量解算的接触点数（不含传感器；矩形面接触可产生 2 个点）。
     pub contacts: usize,
+    /// 本步参与冲量解算的形状接触对数（不含传感器）。
+    pub manifolds: usize,
     /// 本步触碰世界边界的次数。
     pub boundary_hits: usize,
 }
@@ -383,8 +338,8 @@ impl DynamicsWorld {
         self.len() == 0
     }
 
-    /// 重建宽相网格并收集所有参与冲量解算的接触几何（按 ID 升序，确定性）。
-    fn collect_contacts(&mut self) -> Vec<Contact> {
+    /// 重建宽相网格并收集所有参与冲量解算的接触点（按 ID 升序、切线升序，确定性）。
+    fn collect_contacts(&mut self, manifolds: &mut usize) -> Vec<Contact> {
         self.grid = SpatialGrid::new(self.cell_size);
         for (i, slot) in self.bodies.iter().enumerate() {
             if let Some(body) = slot {
@@ -402,14 +357,17 @@ impl DynamicsWorld {
             }
             let sa = ba.world_shape();
             let sb = bb.world_shape();
-            if let Some(manifold) = intersect(sa, sb) {
-                contacts.push(Contact {
+            if let Some(manifold) = contact_manifold(sa, sb) {
+                *manifolds += 1;
+                let correction_scale = 1.0 / manifold.points.len().max(1) as f32;
+                contacts.extend(manifold.points.into_iter().map(|point| Contact {
                     a,
                     b,
                     normal: manifold.normal,
-                    depth: manifold.depth,
-                    point: contact_point(sa, sb, manifold.normal),
-                });
+                    depth: point.depth,
+                    point: point.point,
+                    correction_scale,
+                }));
             }
         }
         contacts
@@ -439,8 +397,8 @@ impl DynamicsWorld {
             slot.angle += slot.angular_velocity * dt;
         }
 
-        // 2. 宽相 + 窄相，收集接触几何。
-        let contacts = self.collect_contacts();
+        // 2. 宽相 + 窄相，收集多点接触几何。
+        let contacts = self.collect_contacts(&mut outcome.manifolds);
         outcome.contacts = contacts.len();
         if contacts.is_empty() {
             self.clamp_bounds(&mut outcome);
@@ -469,7 +427,8 @@ impl DynamicsWorld {
             if im_sum == 0.0 {
                 continue;
             }
-            let penetration = (contact.depth - slop).max(0.0) * percent / im_sum;
+            let penetration =
+                (contact.depth - slop).max(0.0) * percent * contact.correction_scale / im_sum;
             let dx = contact.normal[0] * penetration;
             let dy = contact.normal[1] * penetration;
             if let Some(ba) = self.get_mut(contact.a) {
@@ -830,6 +789,105 @@ mod tests {
                 .collect()
         }
         assert_eq!(run(), run(), "相同输入序列必须逐 bit 一致");
+    }
+
+    /// 构造带静态地面与平放箱子的世界，供双点接触回归测试复用。
+    fn ground_and_box(angle: f32, y: f32) -> (DynamicsWorld, RigidBodyId) {
+        let mut world = DynamicsWorld::new();
+        world.gravity = [0.0, 980.0];
+        world.insert(
+            RigidBody::new(Shape::aabb([0.0, 0.0], [200.0, 10.0]), 0.0)
+                .with_position([0.0, 100.0])
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+        let box_id = world.insert(
+            RigidBody::new(Shape::aabb([0.0, 0.0], [20.0, 10.0]), 1.0)
+                .with_position([0.0, y])
+                .with_angle(angle)
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+        (world, box_id)
+    }
+
+    #[test]
+    fn box_ground_contact_generates_two_points() {
+        let (mut world, _) = ground_and_box(0.0, 80.5);
+        let outcome = world.step(1.0 / 120.0);
+        assert_eq!(outcome.manifolds, 1, "箱-地面为一个形状接触对");
+        assert_eq!(
+            outcome.contacts, 2,
+            "平放矩形与地面应形成双点接触流形，避免单点支撑导致虚假翻转"
+        );
+    }
+
+    #[test]
+    fn tilted_box_settles_flat_without_rocking() {
+        let (mut world, box_id) = ground_and_box(0.14, 76.0);
+        for _ in 0..240 {
+            world.step(1.0 / 120.0);
+        }
+        let body = world.get(box_id).unwrap();
+        assert!(
+            body.angle.abs() < 0.06,
+            "倾斜箱子应通过双点接触的恢复力矩放平，实际角度 {}",
+            body.angle
+        );
+        assert!(
+            body.angular_velocity.abs() < 0.4,
+            "静止后角速度应收敛，实际 {}",
+            body.angular_velocity
+        );
+    }
+
+    #[test]
+    fn stacked_boxes_remain_stable_with_two_point_contacts() {
+        let mut world = DynamicsWorld::new();
+        world.gravity = [0.0, 980.0];
+        world.insert(
+            RigidBody::new(Shape::aabb([0.0, 0.0], [200.0, 10.0]), 0.0)
+                .with_position([0.0, 100.0])
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+        let bottom = world.insert(
+            RigidBody::new(Shape::aabb([0.0, 0.0], [20.0, 10.0]), 2.0)
+                .with_position([0.0, 80.5])
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+        let top = world.insert(
+            RigidBody::new(Shape::aabb([0.0, 0.0], [18.0, 10.0]), 1.0)
+                .with_position([0.0, 60.5])
+                .with_angle(0.03)
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+        for _ in 0..360 {
+            world.step(1.0 / 120.0);
+        }
+        let lower = world.get(bottom).unwrap();
+        let upper = world.get(top).unwrap();
+        assert!(
+            lower.angle.abs() < 0.03,
+            "底层箱子不应倾倒: {}",
+            lower.angle
+        );
+        assert!(
+            upper.angle.abs() < 0.05,
+            "顶层箱子不应倾倒: {}",
+            upper.angle
+        );
+        assert!(
+            (upper.position[1] - 60.5).abs() < 2.0,
+            "堆叠高度应稳定，实际 y={}",
+            upper.position[1]
+        );
+        assert!(
+            lower.velocity[1].abs() < 1.0 && upper.velocity[1].abs() < 1.0,
+            "静止堆叠的垂直速度应收敛"
+        );
     }
 
     #[test]

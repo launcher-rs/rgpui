@@ -7243,6 +7243,8 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
+ "tiny-skia",
+ "ttf-parser",
  "windows 0.62.2",
  "zstd",
 ]

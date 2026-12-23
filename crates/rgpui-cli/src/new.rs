@@ -508,6 +508,7 @@ fn validate_project(
 /// `standalone` 为 true 时生成独立工程（自带 `[workspace]`），false 时作为
 /// workspace 成员（不声明 `[workspace]`，由外层 Cargo.toml 接管）——嵌套 workspace
 /// 在未声明 `workspace.exclude` 时会报「package is a member of wrong workspace」。
+#[cfg(test)]
 fn cargo_toml(name: &str, cfg: &Config, standalone: bool) -> String {
     cargo_toml_with_template(name, cfg, standalone, TemplateKind::Default)
 }
