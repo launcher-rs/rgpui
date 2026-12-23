@@ -253,7 +253,13 @@ fn paint_sprites(
 - **光栅化**：预乘 Alpha 双线性采样并限制在图集区域内部（避免相邻帧渗色），支持 src-over 混合、tint、UV 翻转与裁剪；关闭 `gpu` feature 时仍可直接调用 `SpriteBatch::render_rgba`。
 - **边界与降级**：四边形几何/排序/光栅化在 CPU 侧完成，再通过 `GpuContext` 单次上传同设备纹理；D3D11 / wgpu 的 GPU 实例化 shader 绘制尚未落地（roadmap P1 后续项）。`SpriteSurface::from_window` 在 macOS / iOS / Web / TUI 返回 `None`，调用方降级显示静态内容。
 - **示例**：`cargo run -p rgpui-render --example sprite_batch`，程序化生成 2×2 图集与 49 个精灵（旋转、呼吸缩放、帧动画、z 交错、裁剪），Windows 实机截图确认。
-- **图集打包与清单**：`pack_atlas(&[PackerInput], PackOptions)` 按高度降序 Shelf 装箱，四周留 `padding`、相邻留 `2 × padding` 防渗色，可选对齐 2 的幂；`PackedAtlas::to_json()` 输出稳定 JSON 清单（版本、尺寸、留白、命名区域），`AtlasManifest::from_json` + `Atlas::from_manifest` 校验并还原图集。示例 `cargo run -p rgpui-render --example atlas_packer` 演示「打包 → JSON 往返 → 还原 → 24 精灵批渲染」（Windows 实机截图确认 `d3d11 · 24 quads · 64×64 · 4 regions`）。CLI 侧的资源打包子命令仍待接。
+- **图集打包与清单**：`pack_atlas(&[PackerInput], PackOptions)` 按高度降序 Shelf 装箱，四周留 `padding`、相邻留 `2 × padding` 防渗色，可选对齐 2 的幂；`PackedAtlas::to_json()` 输出稳定 JSON 清单（版本、尺寸、留白、命名区域），`AtlasManifest::from_json` + `Atlas::from_manifest` 校验并还原图集。示例 `cargo run -p rgpui-render --example atlas_packer` 演示「打包 → JSON 往返 → 还原 → 24 精灵批渲染」（Windows 实机截图确认 `d3d11 · 24 quads · 64×64 · 4 regions`）。
+- **命令行工具 `atlas-pack`**（可选 `atlas-cli` feature，仅工具链引入 `image` / `png`，默认依赖图不含解码器）：把 PNG 文件/目录打包为单张图集 PNG + JSON 清单，支持 `name=path.png` 命名、`--padding`、`--max-width/height`、`--power-of-two`、`--trim`（裁剪透明边）、`--recursive`（递归收集目录并以相对路径命名），写出后自动校验清单往返一致：
+  ```bash
+  cargo run -p rgpui-render --features atlas-cli --bin atlas-pack -- \
+    --out assets --name sprites --padding 3 --power-of-two --trim assets/raw
+  ```
+  核心 `rgpui` CLI 的统一 `assets pack` 子命令仍待接。
 
 ### 2D 粒子系统（`particle`）
 

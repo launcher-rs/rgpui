@@ -7196,6 +7196,8 @@ version = "1.9.0"
 dependencies = [
  "anyhow",
  "criterion",
+ "image",
+ "png",
  "rgpui",
  "rgpui-platform",
  "rgpui-wgpu",

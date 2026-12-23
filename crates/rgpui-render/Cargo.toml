@@ -16,6 +16,8 @@ dom-backend = ["rgpui/dom-backend"]
 bench-internals = []
 # 窗口 GPU 上下文（借设备 + 离屏纹理 + surface 呈现）：按目标自动接入平台后端 crate。
 gpu = ["dep:anyhow", "dep:rgpui-windows", "dep:rgpui-wgpu", "dep:windows"]
+# 图集打包命令行工具 `atlas-pack`：仅工具链需要图像编解码器，默认不引入。
+atlas-cli = ["dep:image", "dep:png"]
 
 [lints]
 workspace = true
@@ -25,6 +27,8 @@ rgpui = { workspace = true }
 anyhow = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+image = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rgpui-windows = { workspace = true, optional = true }
@@ -70,6 +74,11 @@ required-features = ["gpu"]
 name = "atlas_packer"
 path = "examples/atlas_packer.rs"
 required-features = ["gpu"]
+
+[[bin]]
+name = "atlas-pack"
+path = "src/bin/atlas-pack.rs"
+required-features = ["atlas-cli"]
 
 [[bench]]
 name = "svg"
