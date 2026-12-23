@@ -587,14 +587,16 @@ impl Collider {
 }
 
 /// 均匀空间网格宽相：按形状 AABB 索引到格子，快速筛出可能相交的碰撞体对。
+///
+/// 泛型 `Id` 默认 [`ColliderId`]，动力学世界可用 [`super::dynamics::RigidBodyId`] 实例化同一宽相。
 #[derive(Clone, Debug)]
-pub struct SpatialGrid {
+pub struct SpatialGrid<Id = ColliderId> {
     cell_size: f32,
-    cells: BTreeMap<(i32, i32), BTreeSet<ColliderId>>,
-    item_cells: BTreeMap<ColliderId, Vec<(i32, i32)>>,
+    cells: BTreeMap<(i32, i32), BTreeSet<Id>>,
+    item_cells: BTreeMap<Id, Vec<(i32, i32)>>,
 }
 
-impl SpatialGrid {
+impl<Id: Copy + Ord> SpatialGrid<Id> {
     /// 创建网格；`cell_size` 钳制到至少 1.0。
     pub fn new(cell_size: f32) -> Self {
         Self {
@@ -609,7 +611,7 @@ impl SpatialGrid {
     }
 
     /// 插入或更新碰撞体的格子索引。
-    pub fn insert(&mut self, id: ColliderId, bounds: [f32; 4]) {
+    pub fn insert(&mut self, id: Id, bounds: [f32; 4]) {
         self.remove(id);
         let cs = self.cell_size;
         let x0 = (bounds[0] / cs).floor() as i32;
@@ -628,7 +630,7 @@ impl SpatialGrid {
     }
 
     /// 移除碰撞体索引。
-    pub fn remove(&mut self, id: ColliderId) {
+    pub fn remove(&mut self, id: Id) {
         if let Some(keys) = self.item_cells.remove(&id) {
             for key in keys {
                 if let Some(bucket) = self.cells.get_mut(&key) {
@@ -642,7 +644,7 @@ impl SpatialGrid {
     }
 
     /// 查询与给定 AABB 共享格子的候选碰撞体（已去重）。
-    pub fn candidates(&self, bounds: [f32; 4]) -> Vec<ColliderId> {
+    pub fn candidates(&self, bounds: [f32; 4]) -> Vec<Id> {
         let cs = self.cell_size;
         let x0 = (bounds[0] / cs).floor() as i32;
         let y0 = (bounds[1] / cs).floor() as i32;
@@ -660,7 +662,7 @@ impl SpatialGrid {
     }
 
     /// 枚举网格中所有可能相交的碰撞体对（去重，按 ID 升序）。
-    pub fn pairs(&self) -> Vec<(ColliderId, ColliderId)> {
+    pub fn pairs(&self) -> Vec<(Id, Id)> {
         let mut pairs = BTreeSet::new();
         for bucket in self.cells.values() {
             for &a in bucket {

@@ -16,6 +16,8 @@ pub mod camera;
 pub mod collision;
 /// 轻量组件表：按节点挂载组件、双组件查询与实体清理。
 pub mod components;
+/// 2D 刚体动力学：确定性顺序冲量解算（弹性 + 摩擦 + 角冲量 + 位置修正）。
+pub mod dynamics;
 /// 固定步长主循环与时间插值。
 pub mod game_loop;
 /// 平台角色物理：按轴最大分离、贴地探测与确定性跳跃。
@@ -43,6 +45,7 @@ pub use collision::{
     raycast,
 };
 pub use components::{ComponentTable, ComponentWorld};
+pub use dynamics::{DynamicsOutcome, DynamicsWorld, RigidBody, RigidBodyId};
 pub use game_loop::{
     BackgroundPolicy, GameLoop, GameLoopConfig, GameLoopError, LoopTick, PauseReason, Time,
 };

@@ -54,18 +54,19 @@ pub use particle::{
 };
 pub use play::{
     ActionError, ActionId, ActionMap, ActionPhase, BackgroundPolicy, CameraController, Collider,
-    ColliderId, CollisionWorld, ComponentTable, ComponentWorld, FileBackend, FrameStats, GID_FLAGS,
-    GID_FLIP_D, GID_FLIP_H, GID_FLIP_V, GameLoop, GameLoopConfig, GameLoopError, GidInfo,
-    GroupLayer, ImageLayer, InputEvent, InputKey, InputKind, InputRecorder, InputReplay, Layer,
-    Locomotion, LoopTick, Manifold, MapObject, MemoryBackend, Migration, MovingPlatform, Node,
-    NodeId, ObjectLayer, ObjectShape, PauseReason, PlatformBody, PlatformInput, PlatformOutcome,
-    PlatformPhysics, Ray, RayHit, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend, SaveError, SaveFormat,
-    SaveManager, Scene, SceneError, SceneStack, SceneTransition, Shape, SlideDirection,
-    SlopeDirection, SpatialGrid, StaggerAxis, StaggerIndex, Telemetry, TelemetryConfig,
-    TileAnimationFrame, TileChunk, TileDef, TileImage, TileLayerData, TileMap, TileMapError,
-    TileOrientation, TileProperty, Tileset, Time, TouchControls, TouchOutcome, Transform2D,
-    TransitionFrame, TransitionKind, TransitionPhase, VirtualButton, VirtualStick, WangColor,
-    WangId, WangSet, WangTile, checksum, intersect, raycast, validate_slot,
+    ColliderId, CollisionWorld, ComponentTable, ComponentWorld, DynamicsOutcome, DynamicsWorld,
+    FileBackend, FrameStats, GID_FLAGS, GID_FLIP_D, GID_FLIP_H, GID_FLIP_V, GameLoop,
+    GameLoopConfig, GameLoopError, GidInfo, GroupLayer, ImageLayer, InputEvent, InputKey,
+    InputKind, InputRecorder, InputReplay, Layer, Locomotion, LoopTick, Manifold, MapObject,
+    MemoryBackend, Migration, MovingPlatform, Node, NodeId, ObjectLayer, ObjectShape, PauseReason,
+    PlatformBody, PlatformInput, PlatformOutcome, PlatformPhysics, Ray, RayHit, RigidBody,
+    RigidBodyId, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend, SaveError, SaveFormat, SaveManager,
+    Scene, SceneError, SceneStack, SceneTransition, Shape, SlideDirection, SlopeDirection,
+    SpatialGrid, StaggerAxis, StaggerIndex, Telemetry, TelemetryConfig, TileAnimationFrame,
+    TileChunk, TileDef, TileImage, TileLayerData, TileMap, TileMapError, TileOrientation,
+    TileProperty, Tileset, Time, TouchControls, TouchOutcome, Transform2D, TransitionFrame,
+    TransitionKind, TransitionPhase, VirtualButton, VirtualStick, WangColor, WangId, WangSet,
+    WangTile, checksum, intersect, raycast, validate_slot,
 };
 pub use rng::DeterministicRng;
 #[cfg(feature = "gpu")]
