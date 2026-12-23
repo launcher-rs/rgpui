@@ -182,6 +182,73 @@ pub struct TileDef {
     pub properties: HashMap<String, TileProperty>,
 }
 
+/// 地形王片 8 方向颜色索引，顺序为「上、右上、右、右下、下、左下、左、左上」。
+///
+/// `0` 表示该方向无地形，非零值指向 [`WangSet::colors`] 中下标 `值 - 1` 的 [`WangColor`]。
+pub type WangId = [u8; 8];
+
+/// 地形集中单个地形颜色的定义。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WangColor {
+    /// 地形名称。
+    pub name: String,
+    /// 地形颜色（Tiled 十六进制色值）。
+    pub color: String,
+    /// 代表该地形的小图标瓦片 ID（局部 ID）。
+    pub tile: Option<u32>,
+    /// 生成概率（`0..=1`，默认 1.0）。
+    pub probability: f32,
+}
+
+/// 地形王片条目：某瓦片在 8 个方向上的地形颜色组合。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WangTile {
+    /// tileset 内局部瓦片 ID。
+    pub tile_id: u32,
+    /// 8 方向地形颜色索引。
+    pub wang_id: WangId,
+}
+
+/// 地形集（Tiled Wang set）：角/边地形颜色定义与各瓦片的地形组合，可用于自动拼接。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WangSet {
+    /// 地形集名称。
+    pub name: String,
+    /// 地形类型（`corner` / `edge` / `mixed` / 自定义）。
+    pub kind: String,
+    /// 图标瓦片 ID（局部 ID）。
+    pub tile: Option<u32>,
+    /// 地形颜色表（从颜色索引 1 起，下标 `index - 1`）。
+    pub colors: Vec<WangColor>,
+    /// 王片条目（按定义顺序，供确定性查找）。
+    pub tiles: Vec<WangTile>,
+}
+
+impl WangSet {
+    /// 查询局部瓦片 ID 对应的 8 方向地形索引。
+    pub fn wang_id(&self, tile_id: u32) -> Option<&WangId> {
+        self.tiles
+            .iter()
+            .find(|entry| entry.tile_id == tile_id)
+            .map(|entry| &entry.wang_id)
+    }
+
+    /// 按 8 方向地形索引查找匹配的瓦片（按定义顺序取第一个）。
+    pub fn tile_for(&self, wang_id: &WangId) -> Option<u32> {
+        self.tiles
+            .iter()
+            .find(|entry| &entry.wang_id == wang_id)
+            .map(|entry| entry.tile_id)
+    }
+
+    /// 按地形颜色索引（1 起）查询地形颜色定义；`0` 表示无地形，返回 `None`。
+    pub fn color(&self, index: u8) -> Option<&WangColor> {
+        usize::from(index)
+            .checked_sub(1)
+            .and_then(|i| self.colors.get(i))
+    }
+}
+
 /// 瓦片集：描述一张瓦片图集的切帧网格与动画。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tileset {
@@ -209,6 +276,8 @@ pub struct Tileset {
     pub tile_count: u32,
     /// 带动画或属性的瓦片定义。
     pub tiles: Vec<TileDef>,
+    /// 地形集（Wang sets）。
+    pub wangsets: Vec<WangSet>,
 }
 
 impl Tileset {
@@ -237,6 +306,11 @@ impl Tileset {
     /// 查询局部瓦片定义。
     pub fn tile(&self, tile_id: u32) -> Option<&TileDef> {
         self.tiles.iter().find(|tile| tile.id == tile_id)
+    }
+
+    /// 按名称查询地形集。
+    pub fn wang_set(&self, name: &str) -> Option<&WangSet> {
+        self.wangsets.iter().find(|set| set.name == name)
     }
 
     /// 对给定局部瓦片 ID 求 `elapsed_ms` 时刻应播放的动画帧（模总时长，确定性）。
@@ -654,6 +728,67 @@ fn field_str<'a>(value: &'a Value, key: &str, default: &'a str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or(default)
 }
 
+/// Tiled 中 `-1` 表示「未设置」的瓦片引用，其余非负整数视作局部瓦片 ID。
+fn field_opt_tile(value: &Value, key: &str) -> Option<u32> {
+    value
+        .get(key)
+        .and_then(Value::as_i64)
+        .and_then(|raw| u32::try_from(raw).ok())
+}
+
+/// 解析 8 方向地形索引数组（每项 0..=255）。
+fn parse_wang_id(raw: Option<&Value>, field: &str) -> Result<WangId, TileMapError> {
+    let entries = raw
+        .and_then(Value::as_array)
+        .ok_or_else(|| TileMapError::InvalidField(field.to_owned()))?;
+    if entries.len() != 8 {
+        return Err(TileMapError::InvalidField(field.to_owned()));
+    }
+    let mut wang_id = [0u8; 8];
+    for (slot, entry) in wang_id.iter_mut().zip(entries) {
+        let value = entry
+            .as_u64()
+            .ok_or_else(|| TileMapError::InvalidField(field.to_owned()))?;
+        *slot = u8::try_from(value).map_err(|_| TileMapError::InvalidField(field.to_owned()))?;
+    }
+    Ok(wang_id)
+}
+
+/// 解析 tileset 的 `wangsets` 数组。
+fn parse_wangsets(entries: &[Value]) -> Result<Vec<WangSet>, TileMapError> {
+    let mut sets = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let mut colors = Vec::new();
+        if let Some(Value::Array(list)) = entry.get("colors") {
+            for color in list {
+                colors.push(WangColor {
+                    name: field_str(color, "name", "").to_owned(),
+                    color: field_str(color, "color", "").to_owned(),
+                    tile: field_opt_tile(color, "tile"),
+                    probability: field_f32(color, "probability", 1.0)?,
+                });
+            }
+        }
+        let mut tiles = Vec::new();
+        if let Some(Value::Array(list)) = entry.get("wangtiles") {
+            for tile in list {
+                tiles.push(WangTile {
+                    tile_id: field_u32(tile, "tileid", 0)?,
+                    wang_id: parse_wang_id(tile.get("wangid"), "wangsets.wangtiles.wangid")?,
+                });
+            }
+        }
+        sets.push(WangSet {
+            name: field_str(entry, "name", "").to_owned(),
+            kind: field_str(entry, "type", field_str(entry, "kind", "")).to_owned(),
+            tile: field_opt_tile(entry, "tile"),
+            colors,
+            tiles,
+        });
+    }
+    Ok(sets)
+}
+
 fn parse_tileset(value: &Value, first_gid: u32) -> Result<Tileset, TileMapError> {
     let tile_width = field_u32(value, "tilewidth", 0)?;
     let tile_height = field_u32(value, "tileheight", 0)?;
@@ -693,6 +828,11 @@ fn parse_tileset(value: &Value, first_gid: u32) -> Result<Tileset, TileMapError>
             });
         }
     }
+    let wangsets = match value.get("wangsets") {
+        Some(Value::Array(entries)) => parse_wangsets(entries)?,
+        Some(_) => return Err(TileMapError::InvalidField("tileset.wangsets".to_owned())),
+        None => Vec::new(),
+    };
     Ok(Tileset {
         name: field_str(value, "name", "").to_owned(),
         first_gid,
@@ -706,6 +846,7 @@ fn parse_tileset(value: &Value, first_gid: u32) -> Result<Tileset, TileMapError>
         image_height,
         tile_count,
         tiles,
+        wangsets,
     })
 }
 
@@ -1189,6 +1330,75 @@ fn tileset_to_value(node: &XmlNode) -> Result<Value, TileMapError> {
     }
     if !tiles.is_empty() {
         object.insert("tiles".to_owned(), Value::Array(tiles));
+    }
+    // TMX/TSX 的 `<wangsets>` 转成与 TMJ 一致的 JSON 结构，再走统一解析。
+    let mut wangsets = Vec::new();
+    for group in node.children_named("wangsets") {
+        for set_node in group.children_named("wangset") {
+            let mut set = Map::new();
+            for key in ["name", "type", "kind"] {
+                if let Some(raw) = set_node.attr(key) {
+                    set.insert(key.to_owned(), Value::String(raw.to_owned()));
+                }
+            }
+            if let Some(raw) = set_node.attr("tile") {
+                set.insert("tile".to_owned(), xml_number(raw, "wangset.tile")?);
+            }
+            let mut colors = Vec::new();
+            for color_node in set_node.children_named("wangcolor") {
+                let mut color = Map::new();
+                for key in ["name", "color"] {
+                    if let Some(raw) = color_node.attr(key) {
+                        color.insert(key.to_owned(), Value::String(raw.to_owned()));
+                    }
+                }
+                if let Some(raw) = color_node.attr("tile") {
+                    color.insert("tile".to_owned(), xml_number(raw, "wangcolor.tile")?);
+                }
+                if let Some(raw) = color_node.attr("probability") {
+                    color.insert(
+                        "probability".to_owned(),
+                        xml_number(raw, "wangcolor.probability")?,
+                    );
+                }
+                colors.push(Value::Object(color));
+            }
+            if !colors.is_empty() {
+                set.insert("colors".to_owned(), Value::Array(colors));
+            }
+            let mut wangtiles = Vec::new();
+            for tile_node in set_node.children_named("wangtile") {
+                let mut tile = Map::new();
+                if let Some(raw) = tile_node.attr("tileid") {
+                    tile.insert("tileid".to_owned(), xml_number(raw, "wangtile.tileid")?);
+                }
+                let raw_id = tile_node.attr("wangid").unwrap_or("");
+                let ids: Vec<u8> = raw_id
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| {
+                        part.parse::<u8>()
+                            .map_err(|_| TileMapError::InvalidField("wangtile.wangid".to_owned()))
+                    })
+                    .collect::<Result<_, _>>()?;
+                if ids.len() != 8 {
+                    return Err(TileMapError::InvalidField("wangtile.wangid".to_owned()));
+                }
+                tile.insert(
+                    "wangid".to_owned(),
+                    Value::Array(ids.into_iter().map(Value::from).collect()),
+                );
+                wangtiles.push(Value::Object(tile));
+            }
+            if !wangtiles.is_empty() {
+                set.insert("wangtiles".to_owned(), Value::Array(wangtiles));
+            }
+            wangsets.push(Value::Object(set));
+        }
+    }
+    if !wangsets.is_empty() {
+        object.insert("wangsets".to_owned(), Value::Array(wangsets));
     }
     Ok(Value::Object(object))
 }
@@ -2933,5 +3143,72 @@ mod tests {
         assert_eq!(layer.set_tile(3, 0, 7), Some(0));
         assert_eq!(layer.tile(3, 0), Some(7));
         assert_eq!(layer.set_tile(99, 0, 1), None);
+    }
+
+    #[test]
+    fn parses_tmj_and_tmx_wangsets_and_autotile_lookup() {
+        let json = r##"{
+          "orientation":"orthogonal","width":1,"height":1,"tilewidth":16,"tileheight":16,
+          "tilesets":[{"firstgid":1,"name":"terrain","tilewidth":16,"tileheight":16,
+            "columns":4,"tilecount":4,"image":"t.png","imagewidth":64,"imageheight":16,
+            "wangsets":[{
+              "name":"grass","type":"corner","tile":-1,
+              "colors":[{"name":"grass","color":"#55aa33","tile":0,"probability":0.75}],
+              "wangtiles":[
+                {"tileid":0,"wangid":[0,0,0,1,1,1,0,0]},
+                {"tileid":1,"wangid":[1,0,0,0,0,0,1,1]}
+              ]
+            }]}],
+          "layers":[{"type":"tilelayer","name":"ground","width":1,"height":1,"data":[1]}]
+        }"##;
+        let map = TileMap::from_json(json).unwrap();
+        let set = map.tilesets[0].wang_set("grass").unwrap();
+        assert_eq!(set.kind, "corner");
+        assert_eq!(set.tile, None);
+        assert_eq!(set.colors.len(), 1);
+        assert_eq!(set.colors[0].name, "grass");
+        assert_eq!(set.colors[0].tile, Some(0));
+        assert_eq!(set.colors[0].probability, 0.75);
+        assert_eq!(set.color(0), None);
+        assert_eq!(set.color(1).unwrap().color, "#55aa33");
+        assert_eq!(set.color(2), None);
+        assert_eq!(set.wang_id(0), Some(&[0, 0, 0, 1, 1, 1, 0, 0]));
+        assert_eq!(set.wang_id(9), None);
+        assert_eq!(set.tile_for(&[1, 0, 0, 0, 0, 0, 1, 1]), Some(1));
+        assert_eq!(set.tile_for(&[0, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(map.tilesets[0].wang_set("missing"), None);
+
+        let tmx = r##"<map orientation="orthogonal" width="1" height="1" tilewidth="16" tileheight="16">
+          <tileset firstgid="1" name="terrain" tilewidth="16" tileheight="16" columns="4" tilecount="4">
+            <image source="t.png" width="64" height="16"/>
+            <wangsets>
+              <wangset name="grass" type="corner" tile="-1">
+                <wangcolor name="grass" color="#55aa33" tile="0" probability="0.75"/>
+                <wangtile tileid="0" wangid="0,0,0,1,1,1,0,0"/>
+                <wangtile tileid="1" wangid="1,0,0,0,0,0,1,1"/>
+              </wangset>
+            </wangsets>
+          </tileset>
+          <layer name="ground" width="1" height="1"><data encoding="csv">1</data></layer>
+        </map>"##;
+        let from_tmx = TileMap::from_tmx(tmx).unwrap();
+        assert_eq!(from_tmx.tilesets[0].wangsets, map.tilesets[0].wangsets);
+
+        // 王片方向数不为 8、色值越界或格式错误均报错。
+        let bad_json = json.replace("[0,0,0,1,1,1,0,0]", "[0,0,0,1,1,1,0]");
+        assert_eq!(
+            TileMap::from_json(&bad_json).unwrap_err(),
+            TileMapError::InvalidField("wangsets.wangtiles.wangid".to_owned())
+        );
+        let bad_tmx = tmx.replace("0,0,0,1,1,1,0,0", "0,0,0,1,1,1,0,256");
+        assert_eq!(
+            TileMap::from_tmx(&bad_tmx).unwrap_err(),
+            TileMapError::InvalidField("wangtile.wangid".to_owned())
+        );
+        let bad_tmx_len = tmx.replace("0,0,0,1,1,1,0,0", "0,0,0,1");
+        assert_eq!(
+            TileMap::from_tmx(&bad_tmx_len).unwrap_err(),
+            TileMapError::InvalidField("wangtile.wangid".to_owned())
+        );
     }
 }

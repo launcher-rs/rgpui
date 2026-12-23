@@ -63,8 +63,8 @@ pub use play::{
     SceneTransition, Shape, SlideDirection, SlopeDirection, SpatialGrid, Telemetry,
     TelemetryConfig, TileAnimationFrame, TileChunk, TileDef, TileLayerData, TileMap, TileMapError,
     TileOrientation, TileProperty, Tileset, Time, TouchControls, TouchOutcome, Transform2D,
-    TransitionFrame, TransitionKind, TransitionPhase, VirtualButton, VirtualStick, checksum,
-    intersect, raycast, validate_slot,
+    TransitionFrame, TransitionKind, TransitionPhase, VirtualButton, VirtualStick, WangColor,
+    WangId, WangSet, WangTile, checksum, intersect, raycast, validate_slot,
 };
 pub use rng::DeterministicRng;
 #[cfg(feature = "gpu")]
