@@ -121,7 +121,7 @@ impl Scene {
         for operation in &prev.paint_operations[range] {
             if let PaintOperation::Primitive(primitive) = operation {
                 let clipped = primitive
-                    .bounds()
+                    .visual_bounds()
                     .intersect(&primitive.content_mask().bounds);
                 if !clipped.is_empty() {
                     self.damage.add_bounds(&clipped);
@@ -192,7 +192,7 @@ impl Scene {
     /// 动画精灵插入失败时不能登记动画项，否则动画表会指向不存在的图元。
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         let clipped_bounds = primitive
-            .bounds()
+            .visual_bounds()
             .intersect(&primitive.content_mask().bounds);
 
         if clipped_bounds.is_empty() {
@@ -559,6 +559,24 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+        }
+    }
+
+    /// 获取此图元在屏幕上的实际外接 AABB（考虑仿射变换后的四角）。
+    ///
+    /// 变换后的旋转/缩放图元其视觉范围可能超出 `bounds`，脏区与图层排序需据此统计。
+    pub fn visual_bounds(&self) -> Bounds<ScaledPixels> {
+        let bounds = *self.bounds();
+        let transform = match self {
+            Primitive::Quad(quad) => Some(quad.transform),
+            Primitive::MonochromeSprite(sprite) => Some(sprite.transformation),
+            Primitive::SubpixelSprite(sprite) => Some(sprite.transformation),
+            Primitive::PolychromeSprite(sprite) => Some(sprite.transformation),
+            _ => None,
+        };
+        match transform {
+            Some(transform) if !transform.is_unit() => transform.transformed_bounds_scaled(bounds),
+            _ => bounds,
         }
     }
 
@@ -1068,6 +1086,107 @@ impl TransformationMatrix {
             }
         }
         Point::new(output[0].into(), output[1].into())
+    }
+
+    /// 是否为恒等变换（无旋转、无缩放、无平移）。
+    pub fn is_unit(&self) -> bool {
+        *self == Self::unit()
+    }
+
+    /// 围绕 `origin`（逻辑像素坐标）构造「先缩放、再旋转」的仿射变换。
+    ///
+    /// 等价于 `T(origin) · R(rotate) · S(scale) · T(-origin)`，供
+    /// `Style::{rotate, scale, transform_origin}` 的元素变换使用。
+    pub fn around(origin: Point<Pixels>, rotate: Radians, scale: Size<f32>) -> Self {
+        let (sin, cos) = (rotate.0.sin(), rotate.0.cos());
+        let a = cos * scale.width;
+        let b = -sin * scale.height;
+        let c = sin * scale.width;
+        let d = cos * scale.height;
+        let ox = origin.x.0;
+        let oy = origin.y.0;
+        Self {
+            rotation_scale: [[a, b], [c, d]],
+            translation: [ox - (a * ox + b * oy), oy - (c * ox + d * oy)],
+        }
+    }
+
+    /// 将平移分量按 `factor` 缩放（逻辑像素 → 物理像素）。
+    pub fn scale_translation(self, factor: f32) -> Self {
+        Self {
+            rotation_scale: self.rotation_scale,
+            translation: [self.translation[0] * factor, self.translation[1] * factor],
+        }
+    }
+
+    /// 求该仿射变换的逆变换；退化（行列式接近 0）时返回 `None`。
+    pub fn inverse(self) -> Option<Self> {
+        let [[a, b], [c, d]] = self.rotation_scale;
+        let det = a * d - b * c;
+        if det.abs() < 1e-8 {
+            return None;
+        }
+        let inv = [[d / det, -b / det], [-c / det, a / det]];
+        let [tx, ty] = self.translation;
+        let itx = inv[0][0] * tx + inv[0][1] * ty;
+        let ity = inv[1][0] * tx + inv[1][1] * ty;
+        Some(Self {
+            rotation_scale: inv,
+            translation: [-itx, -ity],
+        })
+    }
+
+    /// 对坐标点应用变换，返回 `[x, y]`（逻辑或物理像素，与构造矩阵时使用的一致）。
+    pub fn transform_point(&self, point: [f32; 2]) -> [f32; 2] {
+        let [x, y] = point;
+        [
+            self.translation[0] + self.rotation_scale[0][0] * x + self.rotation_scale[0][1] * y,
+            self.translation[1] + self.rotation_scale[1][0] * x + self.rotation_scale[1][1] * y,
+        ]
+    }
+
+    /// 对矩形四角应用变换后返回外接 AABB `[min_x, min_y, max_x, max_y]`。
+    pub fn transformed_corners(&self, corners: [[f32; 2]; 4]) -> [f32; 4] {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for corner in corners {
+            let [x, y] = self.transform_point(corner);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        [min_x, min_y, max_x, max_y]
+    }
+
+    /// 对逻辑像素矩形四角应用变换后取外接 AABB（用于命中测试与内容遮罩）。
+    pub fn transformed_bounds_px(self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let [min_x, min_y, max_x, max_y] = self.transformed_corners([
+            [bounds.origin.x.0, bounds.origin.y.0],
+            [bounds.bottom_right().x.0, bounds.origin.y.0],
+            [bounds.origin.x.0, bounds.bottom_right().y.0],
+            [bounds.bottom_right().x.0, bounds.bottom_right().y.0],
+        ]);
+        Bounds::from_corners(
+            Point::new(Pixels(min_x), Pixels(min_y)),
+            Point::new(Pixels(max_x), Pixels(max_y)),
+        )
+    }
+
+    /// 对缩放像素矩形四角应用变换后取外接 AABB（用于场景脏区与图层排序）。
+    pub fn transformed_bounds_scaled(self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        let [min_x, min_y, max_x, max_y] = self.transformed_corners([
+            [bounds.origin.x.0, bounds.origin.y.0],
+            [bounds.bottom_right().x.0, bounds.origin.y.0],
+            [bounds.origin.x.0, bounds.bottom_right().y.0],
+            [bounds.bottom_right().x.0, bounds.bottom_right().y.0],
+        ]);
+        Bounds::from_corners(
+            Point::new(ScaledPixels(min_x), ScaledPixels(min_y)),
+            Point::new(ScaledPixels(max_x), ScaledPixels(max_y)),
+        )
     }
 }
 
@@ -1819,6 +1938,88 @@ mod tests {
             vec![(1, 0, 10), (1, 1, 11), (2, 0, 20), (2, 1, 21), (2, 1, 22)],
             "同键精灵必须保持插入顺序"
         );
+    }
+
+    #[test]
+    fn transformation_matrix_around_rotates_clockwise_around_origin() {
+        let center = point(crate::px(50.0), crate::px(50.0));
+        let m = TransformationMatrix::around(
+            center,
+            Radians(std::f32::consts::FRAC_PI_2),
+            size(1.0, 1.0),
+        );
+        let c = m.apply(center);
+        assert!((c.x.0 - 50.0).abs() < 1e-4 && (c.y.0 - 50.0).abs() < 1e-4);
+        // 屏幕坐标 y 向下，顺时针 90° 把中心右侧的点转到中心下方。
+        let p = m.apply(point(crate::px(100.0), crate::px(50.0)));
+        assert!((p.x.0 - 50.0).abs() < 1e-4, "x={}", p.x.0);
+        assert!((p.y.0 - 100.0).abs() < 1e-4, "y={}", p.y.0);
+    }
+
+    #[test]
+    fn transformation_matrix_inverse_round_trips_and_rejects_degenerate() {
+        let m = TransformationMatrix::around(
+            point(crate::px(30.0), crate::px(40.0)),
+            Radians(0.7),
+            size(2.0, 0.5),
+        );
+        let inv = m.inverse().expect("非退化变换可逆");
+        assert!(inv.compose(m).is_unit(), "逆变换与原变换复合应为单位矩阵");
+        let zero = TransformationMatrix::around(Point::default(), Radians(0.0), size(0.0, 1.0));
+        assert!(zero.inverse().is_none(), "退化变换不可逆");
+    }
+
+    #[test]
+    fn transformation_matrix_transformed_bounds_expands_for_rotation() {
+        let bounds = bounds(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(10.0), ScaledPixels(10.0)),
+        );
+        let m = TransformationMatrix::around(
+            point(crate::px(5.0), crate::px(5.0)),
+            Radians(std::f32::consts::FRAC_PI_4),
+            size(1.0, 1.0),
+        );
+        let rotated = m.transformed_bounds_scaled(bounds);
+        let expected = 10.0 * std::f32::consts::SQRT_2;
+        assert!((rotated.size.width.0 - expected).abs() < 1e-3);
+        assert!((rotated.size.height.0 - expected).abs() < 1e-3);
+    }
+
+    #[test]
+    fn primitive_visual_bounds_covers_rotated_quad() {
+        let quad_bounds = bounds(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(10.0), ScaledPixels(10.0)),
+        );
+        let m = TransformationMatrix::around(
+            point(crate::px(5.0), crate::px(5.0)),
+            Radians(std::f32::consts::FRAC_PI_4),
+            size(1.0, 1.0),
+        );
+        let quad = Quad {
+            order: 0,
+            bounds: quad_bounds,
+            content_mask: ContentMask {
+                bounds: bounds(
+                    point(ScaledPixels(-100.0), ScaledPixels(-100.0)),
+                    size(ScaledPixels(200.0), ScaledPixels(200.0)),
+                ),
+            },
+            background: Hsla::default().into(),
+            border_color: Hsla::default(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            border_style: BorderStyle::Solid,
+            continuous_corners: 0,
+            transform: m,
+            blend_mode: 0,
+            depth: 0.0,
+        };
+        let expected = 10.0 * std::f32::consts::SQRT_2;
+        let visual = Primitive::Quad(quad).visual_bounds();
+        assert!((visual.size.width.0 - expected).abs() < 1e-3);
+        assert_eq!(Primitive::Quad(quad).bounds(), &quad_bounds);
     }
 }
 

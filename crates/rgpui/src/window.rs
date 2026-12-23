@@ -823,6 +823,11 @@ pub struct Hitbox {
     pub bounds: Bounds<Pixels>,
     /// 插入 hitbox 时的内容遮罩。
     pub content_mask: ContentMask<Pixels>,
+    /// 元素局部坐标 → 窗口坐标的累积变换（逻辑像素空间）。
+    /// 仅当元素子树存在仿射变换时为 `Some`，供命中测试逆变换鼠标点精确判定。
+    pub transform: Option<TransformationMatrix>,
+    /// 未变换的局部边界，与 `transform` 配套使用。
+    pub local_bounds: Bounds<Pixels>,
     /// 指定 hitbox 行为的标志。
     pub behavior: HitboxBehavior,
     /// 触摸命中此 hitbox 时是否保持软键盘与当前输入焦点（移动端）。
@@ -1120,7 +1125,16 @@ impl Frame {
         let mut hit_test = HitTest::default();
         for hitbox in self.hitboxes.iter().rev() {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            // 先用外接 AABB 粗筛，再对有仿射变换的 hitbox 逆变换鼠标点，
+            // 精确判断旋转/缩放后的元素区域是否被命中。
+            let hit = bounds.contains(&position)
+                && match hitbox.transform {
+                    Some(transform) => transform.inverse().is_some_and(|inverse| {
+                        hitbox.local_bounds.contains(&inverse.apply(position))
+                    }),
+                    None => true,
+                };
+            if hit {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1237,6 +1251,9 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    /// 元素仿射变换栈（逻辑像素空间）：栈顶为从窗口根到当前元素的累积变换。
+    /// 供 `Style::{rotate, scale, transform_origin}` 对通用元素子树实施变换。
+    pub(crate) element_transform_stack: Vec<TransformationMatrix>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
@@ -2305,6 +2322,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            element_transform_stack: Vec::new(),
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -4357,6 +4375,16 @@ impl Window {
     ) -> R {
         self.invalidator.debug_assert_paint_or_prepaint();
         if let Some(mask) = mask {
+            // 内容遮罩按当前元素的累积变换变换后取外接 AABB，使旋转/缩放的
+            // 子树不会沿用未变换的裁剪框而被误裁。
+            let transform = self.element_transform();
+            let mask = if transform.is_unit() {
+                mask
+            } else {
+                ContentMask {
+                    bounds: transform.transformed_bounds_px(mask.bounds),
+                }
+            };
             let mask = mask.intersect(&self.content_mask());
             self.content_mask_stack.push(mask);
             let result = f(self);
@@ -4415,6 +4443,40 @@ impl Window {
         let result = f(self);
         self.element_opacity = previous_opacity;
         result
+    }
+
+    /// 在给定的局部仿射变换（逻辑像素空间）下执行 prepaint 或 paint。
+    ///
+    /// 变换与父级累积变换复合后压栈，使子树内的所有图元、内容遮罩与 hitbox
+    /// 都处于同一变换坐标系中。矩阵为单位变换时直接透传，零额外开销。
+    pub(crate) fn with_element_transform<R>(
+        &mut self,
+        transform: TransformationMatrix,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        if transform.is_unit() {
+            return f(self);
+        }
+        let combined = self.element_transform().compose(transform);
+        self.element_transform_stack.push(combined);
+        let result = f(self);
+        self.element_transform_stack.pop();
+        result
+    }
+
+    /// [`Self::with_element_transform`] 的 `Option` 便捷形式，便于直接传入
+    /// `Style::transform_matrix` 的结果。
+    #[inline]
+    pub(crate) fn with_element_transform_opt<R>(
+        &mut self,
+        transform: Option<TransformationMatrix>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        match transform {
+            Some(transform) => self.with_element_transform(transform, f),
+            None => f(self),
+        }
     }
 
     /// 以"可重试"方式对子元素执行预绘制，以便任何
@@ -4514,6 +4576,29 @@ impl Window {
     pub(crate) fn element_opacity(&self) -> f32 {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.element_opacity
+    }
+
+    /// 获取当前元素累积仿射变换（逻辑像素空间）。
+    #[inline]
+    pub(crate) fn element_transform(&self) -> TransformationMatrix {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        self.element_transform_stack
+            .last()
+            .copied()
+            .unwrap_or_else(TransformationMatrix::unit)
+    }
+
+    /// 获取当前元素累积仿射变换（设备像素空间），供 `Quad.transform` 与
+    /// sprite `transformation` 使用；逻辑像素平移按 scale_factor 放大，
+    /// 旋转/缩放的线性部分不变。
+    #[inline]
+    pub(crate) fn element_transform_device(&self) -> TransformationMatrix {
+        let transform = self.element_transform();
+        if transform.is_unit() {
+            transform
+        } else {
+            transform.scale_translation(self.scale_factor())
+        }
     }
 
     /// 获取当前内容遮罩。此方法只能在元素绘制期间调用。
@@ -4937,7 +5022,7 @@ impl Window {
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
             continuous_corners: 0,
-            transform: TransformationMatrix::default(),
+            transform: self.element_transform_device(),
             blend_mode: 0,
             depth: 0.0,
         };
@@ -5145,6 +5230,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        let element_transform = self.element_transform_device();
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
@@ -5180,7 +5266,9 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: raster_bounds.size.map(Into::into),
             };
-            if !glyph_bounds.intersects(&content_mask.bounds) {
+            // 有元素变换时视觉范围可能超出未变换的 glyph_bounds，跳过粗筛，
+            // 交由场景的 visual_bounds 与着色器 clip_distance 精确裁剪。
+            if element_transform.is_unit() && !glyph_bounds.intersects(&content_mask.bounds) {
                 return Ok(());
             }
 
@@ -5204,7 +5292,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: element_transform,
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -5214,7 +5302,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: element_transform,
                 });
             }
         }
@@ -5257,6 +5345,7 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        let element_transform = self.element_transform_device();
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
@@ -5279,7 +5368,7 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: raster_bounds.size.map(Into::into),
             };
-            if !glyph_bounds.intersects(&content_mask.bounds) {
+            if element_transform.is_unit() && !glyph_bounds.intersects(&content_mask.bounds) {
                 return Ok(());
             }
 
@@ -5306,7 +5395,7 @@ impl Window {
                 content_mask,
                 tile,
                 opacity,
-                transformation: TransformationMatrix::default(),
+                transformation: element_transform,
                 tint: [1.0; 4],
             });
         }
@@ -5329,6 +5418,8 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        // 先应用 SVG 自身的变换，再应用祖先元素累积变换。
+        let transformation = self.element_transform_device().compose(transformation);
         let bounds = self.snap_bounds(bounds);
 
         let params = RenderSvgParams {
@@ -5431,7 +5522,7 @@ impl Window {
             corner_radii,
             tile,
             opacity,
-            transformation: TransformationMatrix::default(),
+            transformation: self.element_transform_device(),
             tint: [1.0; 4],
         });
         Ok(())
@@ -5491,6 +5582,7 @@ impl Window {
         let window_mask = self.snapped_content_mask();
         let scale = self.scale_factor();
         let element_opacity = self.element_opacity();
+        let element_transform = self.element_transform_device();
         for sprite in sprites {
             let tile = atlas_tile_for_sprite(&base, sprite, atlas_size)?;
             let bounds = self.snap_bounds(sprite.bounds);
@@ -5498,12 +5590,14 @@ impl Window {
             if let Some(clip) = sprite.clip {
                 content_mask.bounds = content_mask.bounds.intersect(&self.snap_bounds(clip));
             }
-            if !bounds.intersects(&content_mask.bounds) {
+            if element_transform.is_unit() && !bounds.intersects(&content_mask.bounds) {
                 continue;
             }
             let mut transformation = sprite.transformation;
             transformation.translation[0] *= scale;
             transformation.translation[1] *= scale;
+            // 先应用精灵自身变换，再应用祖先元素累积变换。
+            let transformation = element_transform.compose(transformation);
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 order: 0,
                 pad: 0,
@@ -5765,10 +5859,19 @@ impl Window {
 
         let content_mask = self.content_mask();
         let id = self.allocate_hitbox_id();
+        let transform = self.element_transform();
+        let local_bounds = bounds;
+        let bounds = if transform.is_unit() {
+            bounds
+        } else {
+            transform.transformed_bounds_px(bounds)
+        };
         let hitbox = Hitbox {
             id,
             bounds,
             content_mask,
+            transform: (!transform.is_unit()).then_some(transform),
+            local_bounds,
             behavior,
             keep_soft_keyboard,
         };
@@ -8991,9 +9094,9 @@ mod tests {
     use crate::{
         AppContext as _, AtlasTile, BackgroundTag, BorderStyle, Bounds, BoxShadow, Context,
         Corners, Edges, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-        Keystroke, Modifiers, ParentElement, Pixels, PlatformInput, Quad, Render, Shadow, Styled,
-        TestAppContext, Window, WindowOptions, canvas, div, fill, outline, point, px, quad, size,
-        transparent_black,
+        Keystroke, Modifiers, ParentElement, Pixels, PlatformInput, Point, Quad, Radians, Render,
+        Shadow, Styled, TestAppContext, TransformationMatrix, Window, WindowOptions, canvas, div,
+        fill, outline, point, px, quad, rgba, size, transparent_black,
     };
 
     fn key_down(modifiers: Modifiers, prefer_character_input: bool) -> PlatformInput {
@@ -9677,5 +9780,168 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    struct RotatedDiv {
+        rotate: f32,
+        origin: Option<Point<f32>>,
+    }
+
+    impl Render for RotatedDiv {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut el = div()
+                .id("rotated")
+                .absolute()
+                .left(px(200.0))
+                .top(px(200.0))
+                .w(px(100.0))
+                .h(px(100.0))
+                .bg(rgba(0xff0000ff))
+                .cursor_pointer()
+                .rotate(self.rotate);
+            if let Some(origin) = self.origin {
+                el = el.transform_origin(origin.x, origin.y);
+            }
+            el
+        }
+    }
+
+    fn assert_matrix_close(a: TransformationMatrix, b: TransformationMatrix) {
+        for row in 0..2 {
+            for col in 0..2 {
+                assert!(
+                    (a.rotation_scale[row][col] - b.rotation_scale[row][col]).abs() < 1e-4,
+                    "rotation_scale[{row}][{}]: {} vs {}",
+                    col,
+                    a.rotation_scale[row][col],
+                    b.rotation_scale[row][col]
+                );
+            }
+            assert!(
+                (a.translation[row] - b.translation[row]).abs() < 1e-3,
+                "translation[{row}]: {} vs {}",
+                a.translation[row],
+                b.translation[row]
+            );
+        }
+    }
+
+    #[test]
+    fn test_with_element_transform_applies_to_quad_and_restores() {
+        let mut cx = TestAppContext::single();
+        let expected = Rc::new(RefCell::new(None));
+        let quads = painted_quads(&mut cx, {
+            let expected = expected.clone();
+            move |window| {
+                let m = TransformationMatrix::around(
+                    point(px(50.0), px(50.0)),
+                    Radians(std::f32::consts::FRAC_PI_2),
+                    size(1.0, 1.0),
+                );
+                assert!(window.element_transform().is_unit());
+                window.with_element_transform(m, |window| {
+                    assert_eq!(window.element_transform(), m);
+                    *expected.borrow_mut() = Some(window.element_transform_device());
+                    window.paint_quad(fill(
+                        Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(10.0), px(10.0)),
+                        },
+                        rgba(0xff0000ff),
+                    ));
+                });
+                assert!(window.element_transform().is_unit());
+            }
+        });
+        let quad = quads.last().expect("应当落下一个四边形");
+        assert_matrix_close(quad.transform, expected.borrow().unwrap());
+        assert!(!quad.transform.is_unit());
+    }
+
+    #[test]
+    fn test_div_rotate_applies_transform_to_quad_and_hitbox() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| RotatedDiv {
+            rotate: 90.0,
+            origin: None,
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let quad = window
+                .rendered_frame
+                .scene
+                .quads
+                .last()
+                .expect("旋转 div 应落下背景四边形");
+            let expected = TransformationMatrix::around(
+                point(px(250.0), px(250.0)),
+                Radians(std::f32::consts::FRAC_PI_2),
+                size(1.0, 1.0),
+            )
+            .scale_translation(window.scale_factor());
+            assert_matrix_close(quad.transform, expected);
+
+            let hitbox = window
+                .rendered_frame
+                .hitboxes
+                .iter()
+                .find(|h| h.transform.is_some())
+                .expect("旋转 div 应记录带变换的 hitbox");
+            assert!((hitbox.local_bounds.size.width.0 - 100.0).abs() < 1e-3);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_div_transform_origin_changes_rotation_center() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| RotatedDiv {
+            rotate: 90.0,
+            origin: Some(point(0.0, 0.0)),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let quad = window
+                .rendered_frame
+                .scene
+                .quads
+                .last()
+                .expect("旋转 div 应落下背景四边形");
+            // 原点为 div 左上角 (200, 200)，而非默认中心 (250, 250)。
+            let expected = TransformationMatrix::around(
+                point(px(200.0), px(200.0)),
+                Radians(std::f32::consts::FRAC_PI_2),
+                size(1.0, 1.0),
+            )
+            .scale_translation(window.scale_factor());
+            assert_matrix_close(quad.transform, expected);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_hit_test_respects_rotated_hitbox() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| RotatedDiv {
+            rotate: 45.0,
+            origin: None,
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let frame = &window.rendered_frame;
+            assert!(
+                !frame.hit_test(point(px(250.0), px(250.0))).ids.is_empty(),
+                "旋转矩形中心应命中"
+            );
+            assert!(
+                !frame.hit_test(point(px(250.0), px(190.0))).ids.is_empty(),
+                "旋转 45° 后上顶点附近应命中"
+            );
+            assert!(
+                frame.hit_test(point(px(185.0), px(185.0))).ids.is_empty(),
+                "外接 AABB 角上但位于旋转矩形之外，不应命中"
+            );
+        })
+        .unwrap();
     }
 }

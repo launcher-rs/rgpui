@@ -13,8 +13,8 @@ use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BlendMode, BorderStyle, Bounds, ContentMask,
     Corners, CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement,
     Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels,
-    Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window,
-    black, phi, point, px, quad, rems, size,
+    Point, PointRefinement, Radians, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun,
+    TransformationMatrix, Window, black, phi, point, px, quad, rems, size,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -746,6 +746,30 @@ impl Style {
                 Some(ContentMask { bounds })
             }
         }
+    }
+
+    /// 根据 `rotate`、`scale`、`transform_origin` 计算围绕元素变换原点的仿射变换
+    /// （逻辑像素空间，先缩放再旋转）。三者均为默认时返回 `None`，表示无需包裹子树。
+    pub fn transform_matrix(&self, bounds: Bounds<Pixels>) -> Option<TransformationMatrix> {
+        const EPSILON: f32 = 1e-6;
+        let rotate = self.rotate.unwrap_or(0.0);
+        let scale = self.scale.unwrap_or_else(|| point(1.0, 1.0));
+        if rotate.abs() < EPSILON
+            && (scale.x - 1.0).abs() < EPSILON
+            && (scale.y - 1.0).abs() < EPSILON
+        {
+            return None;
+        }
+        let origin_ratio = self.transform_origin.unwrap_or_else(|| point(0.5, 0.5));
+        let origin = Point::new(
+            bounds.origin.x + bounds.size.width * origin_ratio.x,
+            bounds.origin.y + bounds.size.height * origin_ratio.y,
+        );
+        Some(TransformationMatrix::around(
+            origin,
+            Radians(rotate),
+            size(scale.x, scale.y),
+        ))
     }
 
     /// 使用此样式绘制元素的背景。
