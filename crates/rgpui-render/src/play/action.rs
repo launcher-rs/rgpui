@@ -35,6 +35,20 @@ impl InputKey {
     pub fn mouse(button: MouseButton) -> Self {
         Self::Mouse(button)
     }
+
+    /// 判断两次输入是否指向同一物理按键（忽略 `key_char`）。
+    ///
+    /// 核心 `Keystroke::should_match` 已指出：空格等按键在平台事件里同时携带 `key` 与
+    /// `key_char`，而键位绑定通常只填 `key`；动作匹配应比较 `modifiers` + `key`，否则
+    /// Windows 上的空格、字母等按键会因 `key_char` 差异全部无法触发动作。
+    pub fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Key(a), Self::Key(b)) => a.modifiers == b.modifiers && a.key == b.key,
+            (Self::Mouse(a), Self::Mouse(b)) => a == b,
+            (Self::Gamepad(a), Self::Gamepad(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// 动作在固定步内的显式状态。
@@ -141,7 +155,7 @@ impl ActionMap {
 
     /// 注入按键/按钮按下事件；同一键重复按下保持幂等。
     pub fn press(&mut self, key: InputKey) {
-        if self.pressed_keys.contains(&key) {
+        if self.pressed_keys.iter().any(|k| k.matches(&key)) {
             return;
         }
         let affected = self.actions_for(&key);
@@ -156,20 +170,21 @@ impl ActionMap {
 
     /// 注入按键/按钮释放事件；仅当动作所有绑定键都释放时才产生释放边沿。
     pub fn release(&mut self, key: InputKey) {
-        if !self.pressed_keys.contains(&key) {
+        if !self.pressed_keys.iter().any(|k| k.matches(&key)) {
             return;
         }
-        self.pressed_keys.retain(|k| k != &key);
+        self.pressed_keys.retain(|k| !k.matches(&key));
         let affected: Vec<ActionId> = self
             .bindings
             .iter()
-            .filter(|(_, keys)| keys.contains(&key))
+            .filter(|(_, keys)| keys.iter().any(|k| k.matches(&key)))
             .map(|(action, _)| *action)
             .collect();
         for action in affected {
-            let still_down = self
-                .bindings(action)
-                .is_some_and(|keys| keys.iter().any(|k| self.pressed_keys.contains(k)));
+            let still_down = self.bindings(action).is_some_and(|keys| {
+                keys.iter()
+                    .any(|k| self.pressed_keys.iter().any(|p| p.matches(k)))
+            });
             if !still_down {
                 let state = self.states.entry(action).or_default();
                 if state.is_down() {
@@ -185,7 +200,7 @@ impl ActionMap {
         let affected: BTreeSet<ActionId> = self
             .bindings
             .iter()
-            .filter(|(_, keys)| keys.iter().any(|k| pressed.contains(k)))
+            .filter(|(_, keys)| keys.iter().any(|k| pressed.iter().any(|p| p.matches(k))))
             .map(|(action, _)| *action)
             .collect();
         for action in affected {
@@ -243,7 +258,7 @@ impl ActionMap {
     fn actions_for(&self, key: &InputKey) -> Vec<ActionId> {
         self.bindings
             .iter()
-            .filter(|(_, keys)| keys.contains(key))
+            .filter(|(_, keys)| keys.iter().any(|k| k.matches(key)))
             .map(|(action, _)| *action)
             .collect()
     }
@@ -484,5 +499,25 @@ mod tests {
             ]
         );
         assert!(replay.is_finished());
+    }
+
+    #[test]
+    fn character_key_char_does_not_break_action_matching() {
+        // Windows 平台为空格等可打印按键同时填入 key 与 key_char，
+        // 绑定侧只填 key；动作匹配必须忽略 key_char（回归：跳跃完全无响应）。
+        const JUMP: ActionId = ActionId(7);
+        let mut map = ActionMap::new();
+        map.bind(JUMP, [key("space")]);
+        let InputKey::Key(mut printable) = key("space") else {
+            unreachable!()
+        };
+        printable.key_char = Some(" ".to_string());
+        map.press(InputKey::key(printable.clone()));
+        assert!(map.just_pressed(JUMP));
+        assert!(map.is_down(JUMP));
+        map.step();
+        assert!(map.is_down(JUMP));
+        map.release(InputKey::key(printable));
+        assert!(map.just_released(JUMP));
     }
 }

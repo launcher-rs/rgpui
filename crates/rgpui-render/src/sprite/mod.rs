@@ -38,8 +38,18 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
+mod anim;
+pub use anim::{
+    AnimError, AnimationController, AnimationEvent, AnimationFrame, AnimationId, AnimationMachine,
+    AnimationState, ControllerEffect, ControllerState, LoopMode, Transition, TransitionTrigger,
+    TriggerId,
+};
+
 mod instanced;
 pub use instanced::paint_batch;
+
+mod nine_slice;
+pub use nine_slice::NineSlice;
 
 mod packer;
 pub use packer::{

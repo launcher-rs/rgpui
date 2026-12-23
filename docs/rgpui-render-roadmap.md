@@ -178,7 +178,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 - [x] 输入：`play::{ActionMap, ActionId, InputKey, ActionPhase, InputRecorder, InputReplay}` 已落地（对齐核心 `Keystroke`/`MouseButton`、手柄/虚拟按钮槽位、按动作边沿/轴、重绑定、确定性录制回放）；**`gilrs` 可选 feature、虚拟摇杆/触屏按钮 UI 组件仍待补**。
 - [x] 碰撞：`play::{Shape, Manifold, Collider, CollisionWorld, SpatialGrid, Ray, RayHit, intersect, raycast}` 已落地（AABB/圆/OBB-SAT、射线、分层掩码、均匀网格宽相）；**`rapier2d` 可选 feature 与冲量解算仍待补**。
 - [ ] 瓦片地图：TMX/TSJ 加载（`tiled` 或 `quick-xml` 子集）、瓦片图集、动画瓦片、对象层/碰撞层、分块裁剪与大图渲染。
-- [ ] 精灵与动画：帧动画状态机（整合/升级 `rgpui-character`）、动画事件、Sprite 图集动画、九宫格。
+- [x] 精灵与动画：`sprite::{AnimationMachine, AnimationController, AnimationFrame, AnimationState, AnimationEvent, Transition, ControllerEffect, NineSlice}` 已落地（固定步长确定性的帧序列播放、事件与自动转移、`Once`/`Repeat`/`PingPong`、倍速/暂停/恢复、`SpriteSheet` 与命名区域两种精灵生成、3×3 九宫格拉伸）；`examples/sprite_animation.rs` 已串成可交互闭环。**与 `rgpui-character` 的整合、骨骼动画与九宫格边缘抗锯齿仍待补**。
 - [ ] **音频 `rgpui-audio`**：`AudioBackend` trait + `kira` 实现（或 rodio）；BGM 流式、SFX 池、总线/静音、2D 声像；解码 `symphonia`（MPL-2.0）注意许可证清单；无音频设备降级静默。
 - [ ] 存档：`serde` + `ron`/`postcard`、版本迁移、校验与原子写入；`rgpui` CLI `assets pack` 与 `ResourceReader`。
 - [x] 示例：`examples/breakout`（弹球）已落地：把 `GameLoop` + `Scene` + `ActionMap` + `CollisionWorld` + `paint_batch` 串成完整可玩闭环，Windows 实机截图确认挡板/45 块砖/球与光晕渲染及碰撞击碎（分数 120、剩余 33 块砖、39 quads），附 3 项确定性/暂停/重开单测；`rgpui new --template game2d` 脚手架仍待补。

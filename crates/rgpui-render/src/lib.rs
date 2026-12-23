@@ -14,7 +14,7 @@
 //! [`anim`]（复用核心缓动与 Spring，提供轨道、事件、序列/并行与元素绑定）、**窗口 GPU 上下文**
 //! [`gpu`]（借设备、离屏纹理与 `surface()` 呈现）、**RTT 后处理链** [`effects`]
 //! （模糊、Bloom、色差、调色、噪点与溶解，经离屏纹理呈现）、**2D 精灵批渲染** [`sprite`]
-//! （图集、精灵表、正交相机、z 排序与裁剪、图集打包与 JSON 清单）、**2D 粒子系统** [`particle`]
+//! （图集、精灵表、正交相机、z 排序与裁剪、图集打包与 JSON 清单、帧动画状态机与九宫格）、**2D 粒子系统** [`particle`]
 //! （确定性固定步长模拟、力场/边界碰撞、生命周期渐变与统一实例数据）与 **小游戏运行时基础**
 //! [`play`] / [`rng`]（固定步长主循环、层级场景树、输入动作映射、AABB/圆/OBB 碰撞与确定性随机）。
 //! 生态调查、长期 TODO 与后续模块见仓库 `docs/rgpui-render-roadmap.md`；
@@ -62,8 +62,10 @@ pub use rng::DeterministicRng;
 #[cfg(feature = "gpu")]
 pub use sprite::SpriteSurface;
 pub use sprite::{
-    Atlas, AtlasRegion, Camera2D, ClipRect, OrthoTransform, Sprite, SpriteBatch, SpriteError,
-    SpriteQuad, SpriteSheet, paint_batch,
+    AnimError, AnimationController, AnimationEvent, AnimationFrame, AnimationId, AnimationMachine,
+    AnimationState, Atlas, AtlasRegion, Camera2D, ClipRect, ControllerEffect, ControllerState,
+    LoopMode, NineSlice, OrthoTransform, Sprite, SpriteBatch, SpriteError, SpriteQuad, SpriteSheet,
+    Transition, TransitionTrigger, TriggerId, paint_batch,
 };
 pub use svg::{
     AnimatedSvg, ConicGradientSpec, GlowQuality, LinearGradientSpec, RadialGradientSpec, SvgGlow,

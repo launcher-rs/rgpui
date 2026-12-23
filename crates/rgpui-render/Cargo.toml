@@ -84,6 +84,11 @@ path = "examples/breakout.rs"
 required-features = ["gpu"]
 
 [[example]]
+name = "sprite_animation"
+path = "examples/sprite_animation.rs"
+required-features = ["gpu"]
+
+[[example]]
 name = "shader_cross_compile"
 path = "examples/shader_cross_compile.rs"
 required-features = ["shader-lab"]

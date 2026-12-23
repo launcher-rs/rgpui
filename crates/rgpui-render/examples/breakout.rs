@@ -765,6 +765,7 @@ impl Render for BreakoutDemo {
             .gap_3()
             .p_5()
             .bg(rgb(0x070a16))
+            .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.on_key(InputKey::key(event.keystroke.clone()), true);
                 cx.stop_propagation();
