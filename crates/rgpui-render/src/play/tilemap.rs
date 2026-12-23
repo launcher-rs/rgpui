@@ -15,7 +15,7 @@
 //! 支持正交、等距（`isometric`）、交错（`staggered`）与六边形（`hexagonal`）网格，
 //! 等距/交错/六边形地图由 [`TileMap::tile_to_world`] / [`TileMap::world_to_tile`] 做坐标换算，
 //! 视口剔除按外接 AABB 精确裁剪；另支持 WANG/地形集、图像层与图层组
-//! （递归合成偏移、不透明度、可见性与 z 基址，最大嵌套 32 层），以及图像集合
+//! （递归合成偏移、不透明度、可见性、着色与 z 基址，最大嵌套 32 层），以及图像集合
 //! tileset（每瓦片独立图片，由 [`TileMap::gid_image`] 查询）。
 //! 当前不支持：其他未知压缩算法与图层类型；
 //! 遇到这些结构返回明确错误或跳过，不会 panic。
@@ -437,6 +437,8 @@ pub struct TileLayerData {
     pub visible: bool,
     /// 绘制层级（越小越先绘制）。
     pub z: f32,
+    /// 图层着色（Tiled `tintcolor`，RGBA8，与精灵色相乘）。
+    pub tint_color: Option<[u8; 4]>,
     /// 行优先原始 GID（含翻转标志，0 表示空；无限地图为空）。
     pub gids: Vec<u32>,
     /// 无限地图分块（有限地图为空）。
@@ -598,6 +600,8 @@ pub struct ObjectLayer {
     pub visible: bool,
     /// 绘制层级。
     pub z: f32,
+    /// 图层着色（Tiled `tintcolor`，RGBA8）。
+    pub tint_color: Option<[u8; 4]>,
     /// 对象列表。
     pub objects: Vec<MapObject>,
     /// 自定义属性。
@@ -623,6 +627,8 @@ pub struct ImageLayer {
     pub visible: bool,
     /// 绘制层级。
     pub z: f32,
+    /// 图层着色（Tiled `tintcolor`，RGBA8）。
+    pub tint_color: Option<[u8; 4]>,
     /// 自定义属性。
     pub properties: HashMap<String, TileProperty>,
 }
@@ -652,6 +658,8 @@ pub struct GroupLayer {
     pub visible: bool,
     /// 绘制层级。
     pub z: f32,
+    /// 图层着色（Tiled `tintcolor`，RGBA8，会与子层相乘）。
+    pub tint_color: Option<[u8; 4]>,
     /// 子图层（按文件顺序）。
     pub layers: Vec<Layer>,
     /// 自定义属性。
@@ -722,6 +730,16 @@ impl Layer {
         }
     }
 
+    /// 图层着色（Tiled `tintcolor`，RGBA8）。
+    pub fn tint_color(&self) -> Option<[u8; 4]> {
+        match self {
+            Self::Tiles(layer) => layer.tint_color,
+            Self::Objects(layer) => layer.tint_color,
+            Self::Image(layer) => layer.tint_color,
+            Self::Group(layer) => layer.tint_color,
+        }
+    }
+
     /// 自定义属性。
     pub fn properties(&self) -> &HashMap<String, TileProperty> {
         match self {
@@ -733,16 +751,17 @@ impl Layer {
     }
 }
 
-/// 图层组上下文：沿组层递归合成的偏移、不透明度、可见性与 z 基址。
+/// 图层组上下文：沿组层递归合成的偏移、不透明度、可见性、着色与 z 基址。
 ///
 /// 偏移逐层累加、不透明度逐层相乘、可见性逐层相与；z 基址按组层的 `z` 累加，
-/// 使组内子层保持相对绘制顺序，同时整体落在组层的绘制层级附近。
+/// 使组内子层保持相对绘制顺序，同时整体落在组层的绘制层级附近；着色按通道逐层相乘。
 #[derive(Clone, Copy, Debug)]
 struct LayerContext {
     offset: [f32; 2],
     opacity: f32,
     visible: bool,
     z: f32,
+    tint: [f32; 4],
 }
 
 impl LayerContext {
@@ -752,11 +771,22 @@ impl LayerContext {
             opacity: 1.0,
             visible: true,
             z: 0.0,
+            tint: [1.0, 1.0, 1.0, 1.0],
         }
     }
 
     /// 合成单个子图层的属性到当前上下文。
     fn compose(self, layer: &Layer) -> Self {
+        let tint = match layer.tint_color() {
+            Some(color) => {
+                let mut out = [1.0f32; 4];
+                for (slot, channel) in out.iter_mut().enumerate() {
+                    *channel = self.tint[slot] * color[slot] as f32 / 255.0;
+                }
+                out
+            }
+            None => self.tint,
+        };
         Self {
             offset: [
                 self.offset[0] + layer.offset()[0],
@@ -765,7 +795,18 @@ impl LayerContext {
             opacity: self.opacity * layer.opacity(),
             visible: self.visible && layer.visible(),
             z: self.z + layer.z(),
+            tint,
         }
+    }
+
+    /// 合成后的精灵 tint（融合不透明度与逐层着色）。
+    fn sprite_tint(&self) -> [u8; 4] {
+        let mut out = [0u8; 4];
+        for (slot, channel) in out.iter_mut().enumerate() {
+            let weight = if slot == 3 { self.opacity } else { 1.0 };
+            *channel = (self.tint[slot] * weight * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        out
     }
 }
 
@@ -1272,6 +1313,10 @@ fn parse_layer(value: &Value, index: usize, depth: usize) -> Result<Layer, TileM
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let z = field_f32(value, "z", index as f32)?;
+    let tint_color = value
+        .get("tintcolor")
+        .and_then(Value::as_str)
+        .and_then(parse_hex_color);
     let properties = parse_properties(value.get("properties"));
     match field_str(value, "type", "") {
         "tilelayer" => {
@@ -1316,6 +1361,7 @@ fn parse_layer(value: &Value, index: usize, depth: usize) -> Result<Layer, TileM
                     opacity,
                     visible,
                     z,
+                    tint_color,
                     gids: Vec::new(),
                     chunks,
                     properties,
@@ -1342,6 +1388,7 @@ fn parse_layer(value: &Value, index: usize, depth: usize) -> Result<Layer, TileM
                 opacity,
                 visible,
                 z,
+                tint_color,
                 gids,
                 chunks: Vec::new(),
                 properties,
@@ -1360,6 +1407,7 @@ fn parse_layer(value: &Value, index: usize, depth: usize) -> Result<Layer, TileM
                 opacity,
                 visible,
                 z,
+                tint_color,
                 objects,
                 properties,
             }))
@@ -1380,6 +1428,7 @@ fn parse_layer(value: &Value, index: usize, depth: usize) -> Result<Layer, TileM
                 opacity,
                 visible,
                 z,
+                tint_color,
                 properties,
             }))
         }
@@ -1396,6 +1445,7 @@ fn parse_layer(value: &Value, index: usize, depth: usize) -> Result<Layer, TileM
                 opacity,
                 visible,
                 z,
+                tint_color,
                 layers: children,
                 properties,
             }))
@@ -1404,18 +1454,24 @@ fn parse_layer(value: &Value, index: usize, depth: usize) -> Result<Layer, TileM
     }
 }
 
-fn parse_background_color(value: Option<&Value>) -> Option<[u8; 4]> {
-    let raw = value?.as_str()?;
+/// 解析 Tiled 十六进制色值（`#RRGGBB` 或 `#AARRGGBB`）为 RGBA8。
+fn parse_hex_color(raw: &str) -> Option<[u8; 4]> {
     let hex = raw.trim_start_matches('#');
     if hex.len() != 6 && hex.len() != 8 {
         return None;
     }
-    let mut channels = [255u8; 4];
-    for (index, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let text = std::str::from_utf8(chunk).ok()?;
-        channels[index] = u8::from_str_radix(text, 16).ok()?;
+    let byte =
+        |start: usize| -> Option<u8> { u8::from_str_radix(hex.get(start..start + 2)?, 16).ok() };
+    if hex.len() == 6 {
+        Some([byte(0)?, byte(2)?, byte(4)?, 255])
+    } else {
+        // Tiled 8 位格式Alpha 在前：#AARRGGBB。
+        Some([byte(2)?, byte(4)?, byte(6)?, byte(0)?])
     }
-    Some(channels)
+}
+
+fn parse_background_color(value: Option<&Value>) -> Option<[u8; 4]> {
+    parse_hex_color(value?.as_str()?)
 }
 
 /// 轻量 XML 节点树：只保留解析 Tiled TMX/TSX 需要的标签名、属性、子节点与文本。
@@ -2040,6 +2096,9 @@ fn layer_to_value(node: &XmlNode, kind: &str) -> Result<Value, TileMapError> {
     }
     if let Some(raw) = node.attr("visible") {
         object.insert("visible".to_owned(), Value::Bool(xml_bool(raw, "visible")?));
+    }
+    if let Some(raw) = node.attr("tintcolor") {
+        object.insert("tintcolor".to_owned(), Value::String(raw.to_owned()));
     }
     if let Some(properties) = node.child("properties") {
         object.insert("properties".to_owned(), properties_to_value(properties));
@@ -2696,12 +2755,11 @@ impl TileMap {
             if bounds[0] > max_x || bounds[1] > max_y || bounds[2] < min_x || bounds[3] < min_y {
                 return;
             }
-            let alpha = (ctx.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
             sprites.push(
                 Sprite::new(region)
                     .position(ctx.offset[0] + width * 0.5, ctx.offset[1] + height * 0.5)
                     .size(width, height)
-                    .tint([255, 255, 255, alpha])
+                    .tint(ctx.sprite_tint())
                     .z(ctx.z),
             );
         });
@@ -2744,7 +2802,7 @@ impl TileMap {
             let local_min_y = min_y - ctx.offset[1];
             let local_max_x = max_x - ctx.offset[0];
             let local_max_y = max_y - ctx.offset[1];
-            let alpha = (ctx.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+            let tint = ctx.sprite_tint();
             let tile_w = self.tile_width as f32;
             let tile_h = self.tile_height as f32;
             let layer_offset = ctx.offset;
@@ -2762,7 +2820,7 @@ impl TileMap {
                     Sprite::new(region)
                         .position(cx + layer_offset[0], cy + layer_offset[1])
                         .size(tile_w, tile_h)
-                        .tint([255, 255, 255, alpha])
+                        .tint(tint)
                         .z(layer_z)
                         .flip(raw & GID_FLIP_H != 0, raw & GID_FLIP_V != 0),
                 );
@@ -4437,5 +4495,83 @@ mod tests {
             TileMap::from_tmx(empty_tmx).unwrap_err(),
             TileMapError::InvalidField("tileset.image/columns/tilecount".to_owned())
         );
+    }
+
+    #[test]
+    fn composes_layer_tint_color_through_groups() {
+        let json = r##"{
+          "orientation":"orthogonal","width":1,"height":1,"tilewidth":8,"tileheight":8,
+          "backgroundcolor":"#80ff8040",
+          "layers":[
+            {"type":"group","name":"night","tintcolor":"#ff804020","opacity":0.5,"layers":[
+              {"type":"tilelayer","name":"ground","width":1,"height":1,"data":[1],
+               "tintcolor":"#ffff8080"},
+              {"type":"imagelayer","name":"banner","image":"b.png","imagewidth":8,"imageheight":8,
+               "tintcolor":"#8080ff00"}
+            ]},
+            {"type":"tilelayer","name":"plain","width":1,"height":1,"data":[1],
+             "tintcolor":"#ff0080ff"}
+          ]
+        }"##;
+        let map = TileMap::from_json(json).unwrap();
+        assert_eq!(map.background_color, Some([255, 128, 64, 128]));
+        let tmx = r##"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8"
+            backgroundcolor="#80ff8040">
+          <group name="night" tintcolor="#ff804020" opacity="0.5">
+            <layer name="ground" width="1" height="1" tintcolor="#ffff8080">
+              <data encoding="csv">1</data>
+            </layer>
+            <imagelayer name="banner" tintcolor="#8080ff00">
+              <image source="b.png" width="8" height="8"/>
+            </imagelayer>
+          </group>
+          <layer name="plain" width="1" height="1" tintcolor="#ff0080ff">
+            <data encoding="csv">1</data>
+          </layer>
+        </map>"##;
+        assert_eq!(TileMap::from_tmx(tmx).unwrap(), map, "TMX 与 TMJ 着色一致");
+        let Layer::Group(night) = &map.layers[0] else {
+            panic!("首层应为组层");
+        };
+        assert_eq!(night.tint_color, Some([128, 64, 32, 255]));
+
+        let camera = Camera2D::new([4.0, 4.0], 1.0, 0.0);
+        let viewport = [64.0, 64.0];
+        let region = |_: u32| {
+            Some(AtlasRegion {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            })
+        };
+        let sprites = map.visible_sprites(camera, viewport, 0, region);
+        assert_eq!(sprites.len(), 2);
+        // night([128,64,32,255], opacity 0.5) × ground([255,128,128,255]) → [128,32,16,128]。
+        let tinted = sprites.iter().find(|sprite| sprite.z == 0.0).unwrap();
+        assert_eq!(tinted.tint, [128, 32, 16, 128]);
+        // 顶层 plain 无组着色继承，仅自身着色与不透明度。
+        let plain = sprites.iter().find(|sprite| sprite.z == 1.0).unwrap();
+        assert_eq!(plain.tint, [0, 128, 255, 255]);
+
+        let images = map.visible_image_sprites(camera, viewport, |_| {
+            Some(AtlasRegion {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            })
+        });
+        assert_eq!(images.len(), 1);
+        // night([128,64,32,255], opacity 0.5) × banner([128,255,0,128]) → [64,64,0,64]。
+        assert_eq!(images[0].tint, [64, 64, 0, 64]);
+
+        // 非法色值（长度不对）被忽略为无色。
+        let bad = json.replace("#ff804020", "#12345");
+        let map = TileMap::from_json(&bad).unwrap();
+        let Layer::Group(night) = &map.layers[0] else {
+            panic!("首层应为组层");
+        };
+        assert_eq!(night.tint_color, None);
     }
 }
