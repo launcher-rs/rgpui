@@ -1,7 +1,8 @@
 //! 2D 精灵批渲染：图集、精灵表、正交相机、四边形批处理与 RGBA8 光栅化。
 //!
 //! 这一层是 [`gpu`] 之上的 2D 渲染原语，不依赖具体平台渲染器，也不修改 `rgpui` 核心管线：
-//! - [`Atlas`] 管理 RGBA8 图集像素与命名区域，[`SpriteSheet`] 按网格切分帧；
+//! - [`Atlas`] 管理 RGBA8 图集像素与命名区域，[`SpriteSheet`] 按网格切分帧，
+//!   [`pack_atlas`] 把多张 RGBA8 图像打包为图集并导出 JSON 清单；
 //! - [`Sprite`] 描述单个精灵的位置、尺寸、旋转、缩放、tint、UV 区域与 z 序；
 //! - [`SpriteBatch`] 把这些精灵按正交相机变换为 [`SpriteQuad`]（可复用于 GPU 实例化
 //!   顶点缓冲），做 z 排序、视口与裁剪矩形剔除，再光栅化到 RGBA8 目标缓冲；
@@ -36,6 +37,11 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
+mod packer;
+pub use packer::{
+    AtlasManifest, MANIFEST_VERSION, PackOptions, PackedAtlas, PackerInput, pack_atlas,
+};
+
 #[cfg(feature = "gpu")]
 mod surface;
 #[cfg(feature = "gpu")]
@@ -61,6 +67,8 @@ pub enum SpriteError {
     /// 上传离屏纹理失败（需 `gpu` feature）。
     #[cfg(feature = "gpu")]
     Gpu(String),
+    /// 图集打包或清单解析失败。
+    PackFailed(String),
 }
 
 impl fmt::Display for SpriteError {
@@ -73,6 +81,7 @@ impl fmt::Display for SpriteError {
             Self::RegionOutOfBounds { name } => write!(f, "图集区域越界：{name}"),
             #[cfg(feature = "gpu")]
             Self::Gpu(message) => write!(f, "上传精灵离屏纹理失败：{message}"),
+            Self::PackFailed(message) => write!(f, "图集打包或清单解析失败：{message}"),
         }
     }
 }
@@ -80,7 +89,9 @@ impl fmt::Display for SpriteError {
 impl Error for SpriteError {}
 
 /// 图集内的一块矩形区域（像素坐标，原点在左上角）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct AtlasRegion {
     /// 左上角 x（像素）。
     pub x: u32,
@@ -197,6 +208,27 @@ impl Atlas {
     /// 区域的归一化 UV 坐标 `[u0, v0, u1, v1]`。
     pub fn uv(&self, region: &AtlasRegion) -> [f32; 4] {
         region.uv(self.width, self.height)
+    }
+
+    /// 从 JSON 清单与打包好的 RGBA8 像素还原图集。
+    ///
+    /// 清单版本、图集尺寸与所有区域边界都会被校验，适用于 CLI 打包后在运行时加载。
+    pub fn from_manifest(
+        manifest: &crate::sprite::AtlasManifest,
+        pixels: Vec<u8>,
+    ) -> Result<Self, SpriteError> {
+        if manifest.version != crate::sprite::MANIFEST_VERSION {
+            return Err(SpriteError::PackFailed(format!(
+                "不支持的图集清单版本：{}（期望 {}）",
+                manifest.version,
+                crate::sprite::MANIFEST_VERSION
+            )));
+        }
+        let mut atlas = Self::from_rgba(manifest.width, manifest.height, pixels)?;
+        for (name, region) in &manifest.regions {
+            atlas = atlas.with_region(name.clone(), *region)?;
+        }
+        Ok(atlas)
     }
 }
 
