@@ -210,8 +210,8 @@ pub struct DomStyle {
     pub transform_origin: Option<(f32, f32)>,
     /// 图片适配方式。
     pub object_fit: Option<DomObjectFit>,
-    /// z 轴层级（paint 顺序，由构建器填充）。
-    pub z_index: u32,
+    /// z 轴层级（paint 顺序，由构建器填充，支持负值）。
+    pub z_index: i32,
 }
 
 impl DomStyle {

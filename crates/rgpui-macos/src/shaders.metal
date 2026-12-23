@@ -277,6 +277,7 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid, Hsla co
 struct QuadVertexOutput {
   uint quad_id [[flat]];
   float4 position [[position]];
+  float2 local_position;
   float4 border_color [[flat]];
   float4 background_solid [[flat]];
   float4 background_color0 [[flat]];
@@ -287,6 +288,7 @@ struct QuadVertexOutput {
 struct QuadFragmentInput {
   uint quad_id [[flat]];
   float4 position [[position]];
+  float2 local_position;
   float4 border_color [[flat]];
   float4 background_solid [[flat]];
   float4 background_color0 [[flat]];
@@ -324,6 +326,7 @@ vertex QuadVertexOutput quad_vertex(uint unit_vertex_id [[vertex_id]],
     QuadVertexOutput output;
     output.quad_id = 0u;
     output.position = float4(0.0, 0.0, 0.0, 1.0);
+    output.local_position = float2(0.0);
     output.border_color = float4(0.0);
     output.background_solid = float4(0.0);
     output.background_color0 = float4(0.0);
@@ -335,12 +338,15 @@ vertex QuadVertexOutput quad_vertex(uint unit_vertex_id [[vertex_id]],
     return output;
   }
 
+  float2 local_position =
+      unit_vertex * float2(quad.bounds.size.width, quad.bounds.size.height) +
+      float2(quad.bounds.origin.x, quad.bounds.origin.y);
   float4 device_position =
-      to_device_position(unit_vertex, quad.bounds, viewport_size);
+      to_device_position_transformed(unit_vertex, quad.bounds, quad.transform, viewport_size);
   // 深度取自实例自身（「越大越近」，深度比较用 Greater）。
   device_position.z = quad.depth;
-  float4 clip_distance = distance_from_clip_rect(unit_vertex, quad.bounds,
-                                                 quad.content_mask.bounds);
+  float4 clip_distance = distance_from_clip_rect_transformed(
+      unit_vertex, quad.bounds, quad.content_mask.bounds, quad.transform);
   float4 border_color = hsla_to_rgba(quad.border_color);
 
   GradientColor gradient = prepare_fill_color(
@@ -354,6 +360,7 @@ vertex QuadVertexOutput quad_vertex(uint unit_vertex_id [[vertex_id]],
   QuadVertexOutput output;
   output.quad_id = quad_id;
   output.position = device_position;
+  output.local_position = local_position;
   output.border_color = border_color;
   output.background_solid = gradient.solid;
   output.background_color0 = gradient.color0;
@@ -410,10 +417,10 @@ vertex OpaqueQuadVertexOutput opaque_quad_vertex(
 
   float2 unit_vertex = unit_vertices[unit_vertex_id];
   float4 device_position =
-      to_device_position(unit_vertex, quad.bounds, viewport_size);
+      to_device_position_transformed(unit_vertex, quad.bounds, quad.transform, viewport_size);
   device_position.z = quad.depth;
-  float4 clip_distance = distance_from_clip_rect(unit_vertex, quad.bounds,
-                                                 quad.content_mask.bounds);
+  float4 clip_distance = distance_from_clip_rect_transformed(
+      unit_vertex, quad.bounds, quad.content_mask.bounds, quad.transform);
   output.position = device_position;
   output.color = hsla_to_rgba(quad.background.solid);
   output.clip_distance[0] = clip_distance.x;
@@ -431,7 +438,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
                               [[buffer(QuadInputIndex_Quads)]]) {
   Quad quad = quads[input.quad_id];
-  float4 background_color = fill_color(quad.background, input.position.xy, quad.bounds,
+  float4 background_color = fill_color(quad.background, input.local_position, quad.bounds,
     input.background_solid, input.background_color0, input.background_color1);
 
   bool unrounded = quad.corner_radii.top_left == 0.0 &&
@@ -450,12 +457,17 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
   float2 half_size = size / 2.0;
-  float2 point = input.position.xy - float2(quad.bounds.origin.x, quad.bounds.origin.y);
+  float2 point = input.local_position - float2(quad.bounds.origin.x, quad.bounds.origin.y);
   float2 center_to_point = point - half_size;
 
-  // Signed distance field threshold for inclusion of pixels. 0.5 is the
-  // minimum distance between the center of the pixel and the edge.
-  const float antialias_threshold = 0.5;
+  // Signed distance field threshold for inclusion of pixels. For an untransformed
+  // quad, 0.5 is the minimum distance between the center of the pixel and the edge.
+  // Under rotation/scale, local_position's screen-space derivatives grow, so scale
+  // the threshold accordingly to keep the anti-aliased edge ~1 screen pixel wide.
+  float2 dpdx = dfdx(input.local_position);
+  float2 dpdy = dfdy(input.local_position);
+  float pixel_extent = max(abs(dpdx.x) + abs(dpdy.x), abs(dpdx.y) + abs(dpdy.y));
+  float antialias_threshold = 0.5 * max(pixel_extent, 1e-4);
 
   // Radius of the nearest corner
   float corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);

@@ -781,6 +781,14 @@ pub trait Styled: Sized {
         self
     }
 
+    /// 设置显式绘制层级（类似 CSS `z-index`），支持负值。
+    /// 数值越大，元素（含子树）越后绘制、盖住层级更低的元素；
+    /// 未设置时按元素间的视觉重叠关系自动决定覆盖顺序。
+    fn z_index(mut self, z_index: i32) -> Self {
+        self.style().z_index = Some(z_index);
+        self
+    }
+
     /// 设置此元素的网格列。
     fn grid_cols(mut self, cols: u16) -> Self {
         self.style().grid_cols = Some(GridTemplate {

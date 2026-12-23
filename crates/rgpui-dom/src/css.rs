@@ -428,4 +428,16 @@ mod tests {
         assert!(css.contains("transform:rotate(90deg) scale(1,1);"), "{css}");
         assert!(!css.contains("transform-origin"), "{css}");
     }
+
+    #[test]
+    fn test_dom_style_to_css_negative_z_index() {
+        let style = DomStyle {
+            z_index: -3,
+            ..Default::default()
+        };
+        assert!(
+            dom_style_to_css(&style).contains("z-index:-3;"),
+            "负 z-index 应原样输出"
+        );
+    }
 }

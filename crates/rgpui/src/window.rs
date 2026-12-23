@@ -828,6 +828,8 @@ pub struct Hitbox {
     pub transform: Option<TransformationMatrix>,
     /// 未变换的局部边界，与 `transform` 配套使用。
     pub local_bounds: Bounds<Pixels>,
+    /// 显式绘制层级（来自 `Style::z_index`），用于命中测试排序。
+    pub z_index: i32,
     /// 指定 hitbox 行为的标志。
     pub behavior: HitboxBehavior,
     /// 触摸命中此 hitbox 时是否保持软键盘与当前输入焦点（移动端）。
@@ -1169,6 +1171,12 @@ impl Frame {
         }
 
         self.scene.finish();
+
+        // 命中测试按 hitboxes 逆序进行；按 z_index 稳定排序，使视觉上层级更高
+        // 的元素也优先被命中，同层级内维持原有插入顺序。
+        if self.hitboxes.iter().any(|hitbox| hitbox.z_index != 0) {
+            self.hitboxes.sort_by_key(|hitbox| hitbox.z_index);
+        }
     }
 }
 
@@ -1254,6 +1262,9 @@ pub struct Window {
     /// 元素仿射变换栈（逻辑像素空间）：栈顶为从窗口根到当前元素的累积变换。
     /// 供 `Style::{rotate, scale, transform_origin}` 对通用元素子树实施变换。
     pub(crate) element_transform_stack: Vec<TransformationMatrix>,
+    /// 显式 z-index 栈（栈顶为当前元素的绘制层级，栈空为默认 0）。
+    /// 供 `Style::z_index` 对通用元素子树控制绘制与命中测试顺序。
+    pub(crate) z_index_stack: Vec<i32>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
@@ -2323,6 +2334,7 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             element_transform_stack: Vec::new(),
+            z_index_stack: Vec::new(),
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -4479,6 +4491,62 @@ impl Window {
         }
     }
 
+    /// 当前显式 z-index 层级（栈空为默认 0）。
+    #[inline]
+    pub(crate) fn current_z_index(&self) -> i32 {
+        self.z_index_stack.last().copied().unwrap_or(0)
+    }
+
+    /// 在给定显式 z-index 下执行 prepaint（影响 hitbox 顺序）；paint 阶段请用
+    /// [`Self::with_z_index_paint`] 同步场景绘制顺序。
+    pub(crate) fn with_z_index<R>(&mut self, z_index: i32, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        self.z_index_stack.push(z_index);
+        let result = f(self);
+        self.z_index_stack.pop();
+        result
+    }
+
+    /// [`Self::with_z_index`] 的 `Option` 便捷形式。
+    #[inline]
+    pub(crate) fn with_z_index_opt<R>(
+        &mut self,
+        z_index: Option<i32>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        match z_index {
+            Some(z_index) => self.with_z_index(z_index, f),
+            None => f(self),
+        }
+    }
+
+    /// 在给定显式 z-index 下执行 paint：同时压入场景绘制层级栈与窗口 hitbox 层级栈，
+    /// 保证视觉覆盖顺序与命中测试顺序一致。
+    pub(crate) fn with_z_index_paint<R>(
+        &mut self,
+        z_index: i32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.scene.push_z_index(z_index);
+        let result = self.with_z_index(z_index, f);
+        self.next_frame.scene.pop_z_index();
+        result
+    }
+
+    /// [`Self::with_z_index_paint`] 的 `Option` 便捷形式。
+    #[inline]
+    pub(crate) fn with_z_index_paint_opt<R>(
+        &mut self,
+        z_index: Option<i32>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        match z_index {
+            Some(z_index) => self.with_z_index_paint(z_index, f),
+            None => f(self),
+        }
+    }
+
     /// 以"可重试"方式对子元素执行预绘制，以便任何
     /// 预绘制的副作用可以在再次预绘制之前丢弃。用于支持自动滚动，
     /// 我们需要预绘制子元素以检测自动滚动边界，然后调整
@@ -5881,6 +5949,7 @@ impl Window {
             content_mask,
             transform: (!transform.is_unit()).then_some(transform),
             local_bounds,
+            z_index: self.current_z_index(),
             behavior,
             keep_soft_keyboard,
         };
@@ -9987,6 +10056,127 @@ mod tests {
             assert!(
                 frame.hit_test(point(px(185.0), px(185.0))).ids.is_empty(),
                 "外接 AABB 角上但位于旋转矩形之外，不应命中"
+            );
+        })
+        .unwrap();
+    }
+
+    struct ZIndexDivs {
+        first_z: Option<i32>,
+        second_z: Option<i32>,
+    }
+
+    impl Render for ZIndexDivs {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut first = div()
+                .id("first")
+                .absolute()
+                .left(px(200.0))
+                .top(px(200.0))
+                .w(px(100.0))
+                .h(px(100.0))
+                .bg(rgba(0x0000ffff))
+                .cursor_pointer();
+            if let Some(z) = self.first_z {
+                first = first.z_index(z);
+            }
+            let mut second = div()
+                .id("second")
+                .absolute()
+                .left(px(250.0))
+                .top(px(250.0))
+                .w(px(100.0))
+                .h(px(100.0))
+                .bg(rgba(0xff0000ff))
+                .cursor_pointer();
+            if let Some(z) = self.second_z {
+                second = second.z_index(z);
+            }
+            div().size_full().child(first).child(second)
+        }
+    }
+
+    /// 返回 `Scene::finish` 后 first / second 两个 div 背景四边形在 `quads` 中的下标。
+    /// 下标越大越晚绘制、越靠前（覆盖关系以此为准；同 order 时靠稳定排序下标）。
+    fn z_index_div_quad_positions(first_z: Option<i32>, second_z: Option<i32>) -> (usize, usize) {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| ZIndexDivs { first_z, second_z });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let quads = &window.rendered_frame.scene.quads;
+            let scale = window.scale_factor();
+            let first = quads
+                .iter()
+                .position(|q| (q.bounds.origin.x.0 - 200.0 * scale).abs() < 1.0)
+                .expect("first div 应落下背景四边形");
+            let second = quads
+                .iter()
+                .position(|q| (q.bounds.origin.x.0 - 250.0 * scale).abs() < 1.0)
+                .expect("second div 应落下背景四边形");
+            (first, second)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_div_z_index_affects_draw_order() {
+        // 默认（均未设置）时，DOM 中更晚的 second 绘制在 first 之上。
+        let (first, second) = z_index_div_quad_positions(None, None);
+        assert!(second > first, "默认情况下后插入元素应覆盖先插入元素");
+
+        // 即使 second 在 DOM 中更晚，first 的 z_index 更高时应盖住 second。
+        let (first, second) = z_index_div_quad_positions(Some(5), Some(-1));
+        assert!(first > second, "z_index 更高者应更晚绘制（盖住更低者）");
+
+        // 仅 second 设为负值，应落到 first 之下。
+        let (first, second) = z_index_div_quad_positions(None, Some(-10));
+        assert!(first > second, "负 z_index 应比默认层级 0 更早绘制");
+    }
+
+    #[test]
+    fn test_z_index_hit_test_follows_visual_order() {
+        // 重叠点 (260, 260) 同时落在 first 与 second 内。
+        let overlap = point(px(260.0), px(260.0));
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| ZIndexDivs {
+            first_z: None,
+            second_z: Some(10),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let frame = &window.rendered_frame;
+            let second_id = frame
+                .hitboxes
+                .iter()
+                .find(|h| (h.local_bounds.origin.x.0 - 250.0).abs() < 1.0)
+                .expect("second div 应生成 hitbox")
+                .id;
+            assert_eq!(
+                frame.hit_test(overlap).ids.first().copied(),
+                Some(second_id),
+                "z_index 更高者应优先被命中"
+            );
+        })
+        .unwrap();
+
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| ZIndexDivs {
+            first_z: None,
+            second_z: Some(-10),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let frame = &window.rendered_frame;
+            let first_id = frame
+                .hitboxes
+                .iter()
+                .find(|h| (h.local_bounds.origin.x.0 - 200.0).abs() < 1.0)
+                .expect("first div 应生成 hitbox")
+                .id;
+            assert_eq!(
+                frame.hit_test(overlap).ids.first().copied(),
+                Some(first_id),
+                "z_index 更低者应被上层元素盖住、不优先命中"
             );
         })
         .unwrap();

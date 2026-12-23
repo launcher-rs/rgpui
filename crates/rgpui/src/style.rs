@@ -313,6 +313,10 @@ pub struct Style {
     /// 变换原点，以元素大小的比例表示 (0.0-1.0)。默认为中心 (0.5, 0.5)
     pub transform_origin: Option<Point<f32>>,
 
+    /// 显式的绘制层级（类似 CSS `z-index`）。数值越大越靠前绘制、越晚被覆盖；
+    /// 未设置时按元素之间的视觉重叠关系自动分配绘制顺序。
+    pub z_index: Option<i32>,
+
     /// 此元素的网格列
     /// 大致等效于 Tailwind 的 `grid-cols-<number>`
     pub grid_cols: Option<GridTemplate>,
@@ -951,6 +955,7 @@ impl Default for Style {
             rotate: None,
             scale: None,
             transform_origin: None,
+            z_index: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

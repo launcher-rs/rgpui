@@ -6,6 +6,8 @@
 //! - 拖动「角度」滑块（0–360°）实时旋转中间的红色 div 及其整棵子树；
 //! - 拖动「缩放」滑块观察缩放与旋转的组合；
 //! - 切换变换原点（中心 / 左上角 / 右下角）观察旋转支点变化；
+//! - 拖动「层级 z-index」滑块（0 ~ 5）控制红色卡片与相邻参照 div 重叠时谁覆盖谁
+//!   （左右参照块固定 z-index=2：红卡低于 2 时被盖住，高于 2 时盖住参照块）；
 //! - 左右两侧蓝色 / 绿色 div 是固定参照：旋转**不参与布局**，它们的位置与
 //!   尺寸始终不变；角度增大时旋转块的视觉边角可能探出原本占位并覆盖相邻块，
 //!   而鼠标命中跟随旋转后的真实矩形（把鼠标移到外接框空白角即可验证）。
@@ -29,6 +31,7 @@ enum OriginPreset {
 struct RotateDemo {
     angle: Entity<SliderState>,
     zoom: Entity<SliderState>,
+    z_index: Entity<SliderState>,
     origin: OriginPreset,
 }
 
@@ -48,8 +51,15 @@ impl RotateDemo {
                 .step(5.0)
                 .default_value(100.0)
         });
-        // 滑块数值变化驱动本视图重绘，读取最新角度 / 缩放。
-        for slider in [&angle, &zoom] {
+        let z_index = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(5.0)
+                .step(1.0)
+                .default_value(4.0)
+        });
+        // 滑块数值变化驱动本视图重绘，读取最新角度 / 缩放 / 层级。
+        for slider in [&angle, &zoom, &z_index] {
             cx.subscribe(slider, |_, _, event, cx| {
                 if matches!(event, SliderEvent::Change(_) | SliderEvent::Release(_)) {
                     cx.notify();
@@ -60,6 +70,7 @@ impl RotateDemo {
         Self {
             angle,
             zoom,
+            z_index,
             origin: OriginPreset::Center,
         }
     }
@@ -71,14 +82,19 @@ impl RotateDemo {
     fn zoom_value(&self, cx: &App) -> f32 {
         self.zoom.read(cx).value().start() / 100.0
     }
+
+    fn z_index_value(&self, cx: &App) -> i32 {
+        self.z_index.read(cx).value().start().round() as i32
+    }
 }
 
 impl Render for RotateDemo {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let angle = self.angle_value(cx);
         let zoom = self.zoom_value(cx);
+        let z_index = self.z_index_value(cx);
 
-        let mut target = rotating_card().rotate(angle).scale(zoom);
+        let mut target = rotating_card().rotate(angle).scale(zoom).z_index(z_index);
         match self.origin {
             OriginPreset::Center => {}
             OriginPreset::TopLeft => target = target.transform_origin(0.0, 0.0),
@@ -131,6 +147,10 @@ impl Render for RotateDemo {
                         SharedString::from(format!("缩放  {zoom:.2}x")),
                         &self.zoom,
                     ))
+                    .child(slider_row(
+                        SharedString::from(format!("层级  z-index: {z_index}")),
+                        &self.z_index,
+                    ))
                     .child(
                         h_flex()
                             .gap(px(8.0))
@@ -181,7 +201,7 @@ impl Render for RotateDemo {
                             .text_sm()
                             .text_color(hsla(0.0, 0.0, 0.5, 1.0))
                             .child(SharedString::from(
-                                "主展示区：红色卡片随滑块旋转（左右蓝色 / 绿色为固定参照，布局位置不变）",
+                                "主展示区：红色卡片随滑块旋转（左右蓝色 / 绿色为固定参照，z-index=2；布局位置不变）",
                             )),
                     )
                     .child(
@@ -189,7 +209,7 @@ impl Render for RotateDemo {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(56.0))
+                            .gap(px(24.0))
                             .w_full()
                             .h(px(340.0))
                             .rounded_md()
@@ -205,7 +225,7 @@ impl Render for RotateDemo {
                             .text_sm()
                             .text_color(hsla(0.0, 0.0, 0.45, 1.0))
                             .child(SharedString::from(
-                                "命中测试按旋转后的真实矩形判定：把鼠标移到外接框的空白角，悬停高亮只出现在真实旋转区域内。",
+                                "z-index 高于 2 时红卡盖住参照块，低于 2 时被参照块盖住；命中测试亦按 z-index 与旋转后的真实矩形判定。",
                             )),
                     ),
             )
@@ -248,6 +268,7 @@ fn reference_card(label: &'static str, color: Rgba) -> Div {
         .h(px(140.0))
         .rounded_md()
         .bg(color)
+        .z_index(2)
         .text_color(rgb(0xffffff))
         .gap(px(6.0))
         .hover(move |style| style.bg(color.opacity(0.85)))
