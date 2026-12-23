@@ -2,7 +2,7 @@
 
 rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基于 GPU 加速的 2D / 视觉渲染能力。它扩展了 rgpui 默认的 UI 渲染能力，支持矢量图形、动画、视觉特效以及未来的实时渲染能力。
 
-依赖方向只有 `应用 → rgpui-render → rgpui`：本库只使用 `rgpui` 公开的图元与扩展点（`canvas`、`PathBuilder`、`Window::paint_path`、`Background`、`with_animation` 等），**不向核心添加任何组件或 API**。核心保持精简，其他团队也可以按同样的边界平行编写更多增强库（指南见仓库 `docs/extension-crates-guide.md`）。
+依赖方向只有 `应用 → rgpui-render → rgpui`：与核心协同，通用 GPU 实例化能力（`Window::paint_atlas_sprites` / `AtlasSprite` / `PolychromeSprite.tint`）已下沉到核心，本库复用三端既有 `PolychromeSprite` 管线，不为独立性重复维护第二套着色器；其他团队也可按同样方式平行编写增强库（指南见仓库 `docs/extension-crates-guide.md`）。
 
 > rgpui-render is an advanced GPU-accelerated rendering extension for rgpui, providing vector graphics, SVG animation, visual effects, shaders, and real-time rendering capabilities for modern desktop applications and lightweight interactive experiences.
 
@@ -21,8 +21,8 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
                       └──────────────────────┬───────────────────────┘
                                              │ 同一套元素 / 绘制管线
                       ┌──────────────────────▼───────────────────────┐
-   rgpui-render       │  SVG · Animation · Effects · Sprite · Particle│
-   动态视觉层          │  矢量图形、时间轴动画、发光渐变、精灵与粒子      │
+   rgpui-render       │  SVG · Animation · Effects · Sprite · Particle · Play│
+   动态视觉层          │  矢量图形、时间轴动画、发光渐变、精灵/粒子/主循环  │
                       └──────────────────────┬───────────────────────┘
                                              │ 共享 GPU 设备与纹理
                       ┌──────────────────────▼───────────────────────┐
@@ -51,7 +51,8 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | Shader 特效支持 | 可行性已验证 | `shader-lab` feature 用 `naga` 将一份 WGSL 交叉编译到 HLSL / MSL / SPIR-V（两份效果槽样例、59 项测试通过）；三端原生编译与管线接入待落地，见 [`docs/shader-effects-research.md`](../../docs/shader-effects-research.md) |
 | Particle 粒子系统 | 已落地 | `rgpui_render::particle`：发射器形状、重力/阻尼/径向/涡旋力场、边界反弹、生命周期颜色与尺寸渐变、确定性固定步长模拟与统一实例数据，经 `paint_instanced_all` 核心 GPU 实例化绘制；compute 粒子迁移计划中 |
 | 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
-| 面向小游戏的实时渲染 | 部分落地 | `sprite` 精灵批与 `particle` 粒子系统已可用；输入映射、场景层、碰撞与瓦片地图归属后续 `rgpui-play`，与 `rgpui` 共用窗口与事件 |
+| 固定步长主循环与确定性随机 | 已落地 | `rgpui_render::play::{GameLoop, Time}` 与 `DeterministicRng`：固定步长、渲染插值、失焦暂停、步数预算丢弃提示与可复现随机源；窗口焦点事件接线与后台降频待接入 |
+| 面向小游戏的实时渲染 | 部分落地 | `play` 主循环、`sprite` 精灵批与 `particle` 粒子系统已可用；输入映射、场景层、碰撞与瓦片地图归属后续模块，与 `rgpui` 共用窗口与事件 |
 
 ## 当前已落地：矢量 SVG 特效层
 
@@ -268,7 +269,28 @@ fn paint_sprites(
 - **确定性模拟**：`ParticleSystem::step(dt)` 以 1/120s 固定步长推进，单帧最多推进 0.25s 防止补帧螺旋；同一配置与种子在任意平台产出一致轨迹。`ParticleSystem::emit` 支持手动爆发，`capacity` 限制同时存活数量。
 - **统一实例数据**：`ParticleSystem::instances` / `fill_batch` 导出与后端无关的 `ParticleInstance`（位置、尺寸、旋转、tint、z），既可转成 `Sprite` 交给 `SpriteBatch`，也可送入未来 compute 粒子缓冲。
 - **呈现与降级**：`ParticleSurface::paint_instanced_all` 合并多个发射器到同一图集并经核心 GPU 实例化逐粒子绘制（`ParticleSurface::new` 即可构造，无需借设备）；`render_all` 保留 CPU 光栅化 + 单次同设备纹理上传，`render_buffer_all` 支持无窗口环境单测。核心轻量 `particle_emitter` 面向少量无碰撞 UI 装饰，本模块面向确定性模拟与图集批渲染的场景特效。
-- **示例**：`cargo run -p rgpui-render --example particle_system`，喷泉（重力 + 阻尼 + 边界反弹）与旋涡（环发射 + 涡旋 + 径向吸引）共享同一图集，Windows 实机截图确认 `core-instanced · 371 particles` 动态变化。
+- **示例**：`cargo run -p rgpui-render --example particle_system`，喷泉（重力 + 阻尼 + 边界反弹）与旋涡（环发射 + 涡旋 + 径向吸引）共享同一图集，由 `GameLoop` 以 1/120s 固定步长驱动，Windows 实机截图确认 `core-instanced` 动态变化。
+
+### 固定步长主循环（`play` / `rng`）
+
+`rgpui_render::play::{GameLoop, GameLoopConfig, Time, LoopTick}` 把真实帧时长量化为固定步长，供场景模拟与渲染插值解耦：
+
+```rust
+use rgpui_render::{GameLoop, GameLoopConfig, LoopTick};
+
+let mut game = GameLoop::new(GameLoopConfig::default().fixed_step(1.0 / 120.0))?;
+let end = game.advance(frame_dt, |time| {
+    simulate(time.fixed_step); // 固定步长确定性模拟
+});
+// 渲染阶段按 time.alpha 在上一与当前固定步状态间插值：
+let alpha = game.time().alpha;
+if matches!(end, LoopTick::Render { dropped, .. }) && dropped > 0.0 {
+    // 单帧步数预算耗尽，已丢弃过量累积时间（防死亡螺旋）
+}
+```
+
+- **显式状态机**：`push_frame` + `step` 返回 `FixedUpdate` / `Render` / `Paused` effect，不直接执行用户逻辑；`pause()` / `resume()` 丢弃未消费累积时间，失焦恢复不补帧；`reset()` 同时重置时间、步数与随机源。
+- **确定性随机**：`DeterministicRng`（xorshift64）由粒子系统与游戏逻辑共用，`next_f32` / `range` / `reseed` 支持回放与存档复现。
 
 ### 与核心协同：通用能力下沉、视觉层独立演进
 

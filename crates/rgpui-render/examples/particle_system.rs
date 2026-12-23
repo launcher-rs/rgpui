@@ -20,8 +20,8 @@ use rgpui::{
     WindowBounds, WindowOptions, div, px, rgb, rgba, size, v_flex,
 };
 use rgpui_render::{
-    Atlas, AtlasRegion, Camera2D, ClipRect, ColorRamp, EmitterShape, Force, ParticleConfig,
-    ParticleSurface, ParticleSystem, WorldBounds,
+    Atlas, AtlasRegion, Camera2D, ClipRect, ColorRamp, EmitterShape, Force, GameLoop,
+    GameLoopConfig, LoopTick, ParticleConfig, ParticleSurface, ParticleSystem, WorldBounds,
 };
 
 /// 粒子画布物理尺寸。
@@ -44,6 +44,12 @@ struct DemoState {
     vortex: Option<ParticleSystem>,
     /// 上一帧时间，用于计算真实 `dt`。
     last: Option<Instant>,
+    /// 固定步长主循环（1/120s，与粒子模拟步长一致）。
+    game: Option<GameLoop>,
+    /// 已完成的固定步数（HUD 展示）。
+    tick: u64,
+    /// 渲染插值系数（HUD 展示）。
+    alpha: f32,
     /// 后端名称。
     backend: Option<&'static str>,
     /// 最近一帧实际绘制的粒子四边形数量。
@@ -218,6 +224,8 @@ impl Element for ParticleCanvas {
             state.surface = Some(surface);
             state.fountain = Some(build_fountain());
             state.vortex = Some(build_vortex());
+            state.game =
+                Some(GameLoop::new(GameLoopConfig::default().fixed_step(1.0 / 120.0)).unwrap());
             state.last = Some(now);
         }
 
@@ -226,6 +234,18 @@ impl Element for ParticleCanvas {
             .map(|last| (now - last).as_secs_f32())
             .unwrap_or(0.0);
         state.last = Some(now);
+
+        // 主循环把真实帧时长量化为固定步长，仅用已完成的步长推进粒子模拟。
+        let mut simulated = 0.0;
+        if let Some(game) = state.game.as_mut() {
+            let end = game.advance(dt, |time| simulated += time.fixed_step);
+            let time = game.time();
+            state.tick = time.tick;
+            state.alpha = time.alpha;
+            if matches!(end, LoopTick::Paused { .. }) {
+                simulated = 0.0;
+            }
+        }
 
         let DemoState {
             surface,
@@ -254,7 +274,7 @@ impl Element for ParticleCanvas {
             window,
             bounds,
             &mut [fountain, vortex],
-            dt,
+            simulated,
             camera,
             Some(clip),
             Some(rgpui::Hsla::from(rgba(0x090e1eff))),
@@ -315,9 +335,13 @@ impl Render for ParticleDemo {
             .overflow_hidden(),
         );
 
-        content.child(div().text_sm().text_color(rgb(0x9aa4bf)).child(
-            "固定步长 1/120s → 重力/阻尼/涡旋/边界反弹 → 颜色与尺寸渐变 → 核心 GPU 实例化绘制",
-        ))
+        let (tick, alpha) = {
+            let state = self.state.borrow();
+            (state.tick, state.alpha)
+        };
+        content.child(div().text_sm().text_color(rgb(0x9aa4bf)).child(format!(
+            "GameLoop 固定步长 1/120s · tick {tick} · α {alpha:.2} → 重力/阻尼/涡旋/边界反弹 → 核心 GPU 实例化"
+        )))
     }
 }
 

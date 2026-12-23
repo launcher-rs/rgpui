@@ -173,7 +173,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 ### P2 — 小游戏运行时 `rgpui-play`（6–12 周）
 
-- [ ] `GameLoop`：固定步长 + 插值、失焦/暂停/后台降频、确定性 RNG、帧预算提示；`Time` 资源。
+- [x] `GameLoop`：`play::{GameLoop, GameLoopConfig, Time, LoopTick}` 固定步长 + 渲染插值、失焦/暂停、步数预算丢弃提示，配合 `rng::DeterministicRng`（粒子与游戏逻辑共用）；`examples/particle_system.rs` 已接入；**窗口焦点事件接线与后台降频仍待补**。
 - [ ] 轻量场景层：`Scene`/`Node`/`Transform2D`/`Camera2D`（follow、deadzone、shake、bounds、parallax）；场景栈与转场；无 ECS 起步（`slotmap` + 组件数组），预留 `hecs` 桥。
 - [ ] 输入：`ActionMap`（键鼠/触屏/手柄统一动作）、`gilrs` 可选 feature、虚拟摇杆/触屏按钮组件、重绑定、输入回放与录制。
 - [ ] 碰撞：AABB/圆/OBB-SAT、射线、分层掩码、空间网格宽相；`rapier2d` 可选 feature（vendor 后启用）。

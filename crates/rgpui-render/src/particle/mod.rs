@@ -1,22 +1,15 @@
 //! 2D 粒子系统：确定性 CPU 模拟 + 统一实例数据 + 经精灵批的窗口呈现。
 //!
-//! 这一层构建在 [`crate::sprite`] 之上，不修改 `rgpui` 核心管线：
+//! 这一层构建在 [`crate::sprite`] 之上：
 //! - [`EmitterShape`] 定义出生点分布，[`Force`] 定义重力/阻尼/径向/涡旋力场，
 //!   [`ColorRamp`] 与 [`ParticleConfig::size_curve`] 定义生命周期渐变；
-//! - [`ParticleSystem`] 用固定步长（1/120s）推进模拟，配合内部确定性 RNG，
+//! - [`ParticleSystem`] 用固定步长（1/120s）推进模拟，配合 [`crate::rng::DeterministicRng`]，
 //!   使同一配置与帧序列在任意平台产出完全一致的粒子轨迹；
 //! - [`ParticleInstance`] 是与渲染后端无关的逐粒子实例数据（位置/尺寸/旋转/tint/z），
-//!   既可直接转成 [`Sprite`] 交给 [`SpriteBatch`]，也为未来的 GPU 实例化/计算着色器
-//!   预留统一格式；
-//! - 开启 `gpu` feature（默认）后，[`ParticleSurface`] 借窗口设备把粒子批呈现到窗口；
-//!   无 GPU 设备时仍可独立调用 [`ParticleSystem::fill_batch`] 与 [`SpriteBatch::render_rgba`]。
-//!
-//! # 当前实现与边界
-//!
-//! 模拟与光栅化在 CPU 侧完成，再由同设备纹理单次上传呈现；真正的 GPU 实例化四边形
-//! 绘制与 compute 粒子尚未落地。发射器与核心轻量 `particle_emitter`（CPU 装饰特效）
-//! 的边界：核心组件面向少量、无碰撞的 UI 装饰；本模块面向确定性模拟、力场、边界反弹
-//! 与图集批渲染的 2D 场景/小游戏特效。
+//!   既可直接转成 [`Sprite`] 交给 [`SpriteBatch`]，也为未来的 compute 粒子预留统一格式；
+//! - [`ParticleSurface::paint_instanced_all`] 经核心 `Window::paint_atlas_sprites` 走三端
+//!   `PolychromeSprite` GPU 实例化管线逐粒子绘制；`render_all` 保留 CPU 光栅化 + 单次
+//!   纹理上传路径，用于像素回读与无窗口单测。
 //!
 //! # 示例（元素绘制阶段）
 //!
@@ -24,20 +17,18 @@
 //! use rgpui::prelude::*;
 //! use rgpui_render::particle::{ParticleConfig, ParticleSurface, ParticleSystem};
 //!
-//! fn paint_particles(window: &mut Window, bounds: Bounds<Pixels>, atlas: &Atlas, region: AtlasRegion) {
-//!     let Some(mut surface) = ParticleSurface::from_window(window, 320, 240, atlas.clone(), region)
-//!     else {
-//!         return; // 当前后端不支持：降级
-//!     };
-//!     // 实际用法把 surface 与 system 保存在视图状态中跨帧复用
-//!     let mut system = ParticleSystem::new(ParticleConfig::default()).unwrap();
-//!     let _ = surface.render(window, bounds, &system, Camera2D::default(), None, [9, 14, 30, 255]);
+//! fn paint_particles(window: &mut Window, bounds: Bounds<Pixels>, surface: &mut ParticleSurface, systems: &mut [&mut ParticleSystem]) {
+//!     let _ = surface.paint_instanced_all(
+//!         window, bounds, systems, 1.0 / 60.0,
+//!         Camera2D::default(), None, Some(Hsla::from(rgba(0x090e1eff))),
+//!     );
 //! }
 //! ```
 
 use std::error::Error;
 use std::fmt;
 
+use crate::rng::DeterministicRng;
 use crate::sprite::{AtlasRegion, Sprite, SpriteBatch, SpriteError};
 
 #[cfg(feature = "gpu")]
@@ -651,45 +642,6 @@ impl ParticleInstance {
     }
 }
 
-/// 确定性 xorshift64 伪随机数发生器（仅在粒子模块内部使用）。
-#[derive(Clone, Debug)]
-struct ParticleRng {
-    state: u64,
-}
-
-impl ParticleRng {
-    /// 用种子初始化；0 种子替换为固定非零常量。
-    fn new(seed: u64) -> Self {
-        Self {
-            state: if seed == 0 {
-                0x9E37_79B9_7F4A_7C15
-            } else {
-                seed
-            },
-        }
-    }
-
-    /// 产生下一个 64 位随机值。
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.state = x;
-        x
-    }
-
-    /// 产生 `[0, 1)` 的 24 位精度浮点值。
-    fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
-    }
-
-    /// 产生 `[min, max)` 内的均匀随机值。
-    fn range(&mut self, min: f32, max: f32) -> f32 {
-        min + (max - min) * self.next_f32()
-    }
-}
-
 /// 粒子系统状态机：配置、存活粒子、发射累加器与确定性 RNG。
 #[derive(Clone, Debug)]
 pub struct ParticleSystem {
@@ -697,7 +649,7 @@ pub struct ParticleSystem {
     particles: Vec<Particle>,
     emission: f32,
     accumulator: f32,
-    rng: ParticleRng,
+    rng: DeterministicRng,
     /// 上一个固定步长内实际发射的粒子数，由 `step` 汇总。
     spawned_last_tick: usize,
 }
@@ -706,7 +658,7 @@ impl ParticleSystem {
     /// 创建并校验粒子系统。
     pub fn new(config: ParticleConfig) -> Result<Self, ParticleError> {
         config.validate()?;
-        let rng = ParticleRng::new(config.seed);
+        let rng = DeterministicRng::new(config.seed);
         Ok(Self {
             config,
             particles: Vec::new(),
@@ -743,7 +695,7 @@ impl ParticleSystem {
         self.emission = 0.0;
         self.accumulator = 0.0;
         self.spawned_last_tick = 0;
-        self.rng = ParticleRng::new(self.config.seed);
+        self.rng = DeterministicRng::new(self.config.seed);
     }
 
     /// 立即发射 `count` 个粒子，返回实际发射数（受 `capacity` 限制）。
