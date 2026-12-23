@@ -19,16 +19,17 @@ use std::time::Instant;
 
 use rgpui::prelude::*;
 use rgpui::{
-    App, Bounds, Context, Element, ElementId, FocusHandle, GlobalElementId, InspectorElementId,
-    KeyDownEvent, KeyUpEvent, Keystroke, LayoutId, MouseButton, MouseDownEvent, Pixels, Render,
-    SharedString, Style, StyleRefinement, Styled, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, px, rgb, rgba, size,
+    App, BorderStyle, Bounds, Context, Corners, Edges, Element, ElementId, FocusHandle,
+    GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, KeyUpEvent, Keystroke, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Render,
+    SharedString, Style, StyleRefinement, Styled, TitlebarOptions, TouchId, TouchPhase, Window,
+    WindowBounds, WindowOptions, div, point, px, rgb, rgba, size,
 };
 use rgpui_render::{
     ActionId, ActionMap, Atlas, AtlasRegion, Camera2D, CameraController, ClipRect, ColliderId,
     CollisionWorld, FrameStats, GameLoop, GameLoopConfig, InputKey, LoopTick, MemoryBackend,
     PlatformBody, PlatformInput, PlatformPhysics, SaveManager, Shape, Sprite, SpriteBatch,
-    Telemetry, TelemetryConfig, TileMap, paint_batch,
+    Telemetry, TelemetryConfig, TileMap, TouchControls, VirtualButton, VirtualStick, paint_batch,
 };
 
 /// 画布逻辑宽。
@@ -51,6 +52,17 @@ const MOVE_SPEED: f32 = 140.0;
 const SAVE_VERSION: u32 = 2;
 /// 存档槽名。
 const SAVE_SLOT: &str = "explorer";
+
+/// 虚拟摇杆中心（逻辑画布坐标）。
+const STICK_CENTER: [f32; 2] = [72.0, 250.0];
+/// 虚拟摇杆半径。
+const STICK_RADIUS: f32 = 38.0;
+/// 虚拟跳跃按钮槽位。
+const JUMP_BUTTON_SLOT: u32 = 0;
+/// 虚拟跳跃按钮中心（逻辑画布坐标）。
+const JUMP_BUTTON_CENTER: [f32; 2] = [412.0, 258.0];
+/// 虚拟跳跃按钮半径。
+const JUMP_BUTTON_RADIUS: f32 = 32.0;
 
 /// 静态层碰撞位。
 const LAYER_SOLID: u32 = 1;
@@ -321,6 +333,7 @@ fn region_for_gid(map: &TileMap, gid: u32) -> Option<AtlasRegion> {
 struct ExplorerWorld {
     game: GameLoop,
     actions: ActionMap,
+    touch: TouchControls,
     map: TileMap,
     collision: CollisionWorld,
     player: ColliderId,
@@ -368,7 +381,13 @@ impl ExplorerWorld {
             RIGHT,
             [InputKey::key(key("right")), InputKey::key(key("d"))],
         );
-        actions.bind(JUMP, [InputKey::key(key("space"))]);
+        actions.bind(
+            JUMP,
+            [
+                InputKey::key(key("space")),
+                InputKey::Gamepad(JUMP_BUTTON_SLOT),
+            ],
+        );
         actions.bind(PAUSE, [InputKey::key(key("p"))]);
         actions.bind(RESET, [InputKey::key(key("r"))]);
         actions.bind(SAVE, [InputKey::key(key("s"))]);
@@ -387,6 +406,13 @@ impl ExplorerWorld {
         let mut world = Self {
             game: GameLoop::new(GameLoopConfig::default().fixed_step(1.0 / 120.0)).unwrap(),
             actions,
+            touch: TouchControls::new()
+                .with_stick(VirtualStick::new(STICK_CENTER, STICK_RADIUS))
+                .with_button(VirtualButton::new(
+                    JUMP_BUTTON_SLOT,
+                    JUMP_BUTTON_CENTER,
+                    JUMP_BUTTON_RADIUS,
+                )),
             map,
             collision,
             player,
@@ -508,6 +534,8 @@ impl ExplorerWorld {
             self.telemetry.record(frame_dt, 0.0, 0, 0, 0.0);
             return;
         }
+        // 把触屏/鼠标虚拟控件的按下/释放同步进动作映射，再推进固定步。
+        self.touch.sync_actions(&mut self.actions);
         self.game.push_frame(frame_dt);
         let mut dropped = 0.0;
         loop {
@@ -530,7 +558,7 @@ impl ExplorerWorld {
     /// 单个固定步：输入 → 平台物理 → 收集 → 相机 → 计时。
     fn fixed_update(&mut self) {
         let dt = self.game.config().fixed_step;
-        let axis = self.actions.axis(LEFT, RIGHT);
+        let axis = (self.actions.axis(LEFT, RIGHT) + self.touch.axis()[0]).clamp(-1.0, 1.0);
         let outcome = self.physics.step(
             dt,
             &mut self.body,
@@ -664,6 +692,8 @@ impl ExplorerWorld {
 struct DemoState {
     atlas: Option<Atlas>,
     world: Option<ExplorerWorld>,
+    /// 画布在窗口中的逻辑矩形，用于指针坐标换算。
+    canvas_bounds: Option<Bounds<Pixels>>,
     last: Option<Instant>,
 }
 
@@ -677,6 +707,7 @@ impl MapCanvas {
     fn paint_frame(&mut self, window: &mut Window, bounds: Bounds<Pixels>) {
         let now = Instant::now();
         let mut state = self.state.borrow_mut();
+        state.canvas_bounds = Some(bounds);
         if state.atlas.is_none() {
             state.atlas = Some(build_atlas());
             state.world = Some(ExplorerWorld::new());
@@ -723,6 +754,68 @@ impl MapCanvas {
             Ok(count) => world.drawn = count,
             Err(err) => eprintln!("瓦片地图绘制失败：{err}"),
         }
+        paint_touch_overlay(window, bounds, &world.touch);
+    }
+}
+
+/// 在画布上绘制虚拟摇杆与按钮（半透明叠加层，按画布逻辑坐标换算到窗口像素）。
+fn paint_touch_overlay(window: &mut Window, bounds: Bounds<Pixels>, touch: &TouchControls) {
+    let scale_x = bounds.size.width.as_f32() / CANVAS_W as f32;
+    let scale_y = bounds.size.height.as_f32() / CANVAS_H as f32;
+    let scale = scale_x.min(scale_y);
+    if scale <= 0.0 {
+        return;
+    }
+    let origin = [bounds.origin.x.as_f32(), bounds.origin.y.as_f32()];
+    let quad = |center: [f32; 2], radius: f32, color: Hsla| PaintQuad {
+        bounds: Bounds {
+            origin: point(
+                px(origin[0] + (center[0] - radius) * scale),
+                px(origin[1] + (center[1] - radius) * scale),
+            ),
+            size: size(px(radius * 2.0 * scale), px(radius * 2.0 * scale)),
+        },
+        corner_radii: Corners::all(px(radius * scale)),
+        background: color.into(),
+        border_widths: Edges::default(),
+        border_color: Hsla::from(rgba(0x00000000)),
+        border_style: BorderStyle::default(),
+    };
+    if let Some(stick) = touch.stick() {
+        window.paint_quad(quad(
+            stick.center,
+            stick.radius,
+            Hsla::from(rgba(0xffffff24)),
+        ));
+        window.paint_quad(quad(
+            stick.center,
+            stick.radius * 0.72,
+            Hsla::from(rgba(0xffffff14)),
+        ));
+        if let Some(knob) = touch.stick_knob() {
+            let color = if touch.stick_active() {
+                rgba(0x6fe0c8cc)
+            } else {
+                rgba(0xffffff66)
+            };
+            window.paint_quad(quad(knob, stick.radius * 0.38, Hsla::from(color)));
+        }
+    }
+    let pressed = touch.pressed_buttons();
+    for button in touch.buttons() {
+        let active = pressed.contains(&button.slot);
+        let color = if active {
+            rgba(0x6fe0c8cc)
+        } else {
+            rgba(0xffffff30)
+        };
+        window.paint_quad(quad(button.center, button.radius, Hsla::from(color)));
+        let inner = if active {
+            rgba(0xffffff59)
+        } else {
+            rgba(0xffffff1f)
+        };
+        window.paint_quad(quad(button.center, button.radius * 0.62, Hsla::from(inner)));
     }
 }
 
@@ -806,6 +899,24 @@ impl TilemapDemo {
             }
         }
     }
+
+    /// 把鼠标事件当作单指触摸转发给虚拟控件（桌面调试；画布坐标按当前矩形换算）。
+    fn on_pointer(&mut self, phase: TouchPhase, position: rgpui::Point<Pixels>) {
+        let mut state = self.state.borrow_mut();
+        let Some(bounds) = state.canvas_bounds else {
+            return;
+        };
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let x = (position.x.as_f32() - bounds.origin.x.as_f32()) * (CANVAS_W as f32 / width);
+        let y = (position.y.as_f32() - bounds.origin.y.as_f32()) * (CANVAS_H as f32 / height);
+        if let Some(world) = state.world.as_mut() {
+            world.touch.handle_touch(TouchId(0), phase, [x, y]);
+        }
+    }
 }
 
 impl Render for TilemapDemo {
@@ -846,8 +957,18 @@ impl Render for TilemapDemo {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
+                    this.on_pointer(TouchPhase::Started, event.position);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, _cx| {
+                this.on_pointer(TouchPhase::Moved, event.position);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
+                    this.on_pointer(TouchPhase::Ended, event.position);
                 }),
             )
             .child(div().text_lg().text_color(rgb(0xf4f6ff)).child(title))
@@ -877,7 +998,7 @@ impl Render for TilemapDemo {
                 div()
                     .text_xs()
                     .text_color(rgb(0x6f7b9e))
-                    .child("←/→ 或 A/D：移动 · 空格：跳跃 · P：暂停 · R：重开 · S：存档 · L：读档"),
+                    .child("←/→ 或 A/D：移动 · 空格：跳跃 · P：暂停 · R：重开 · S：存档 · L：读档 · 鼠标/触屏：左下摇杆移动、右下按钮跳跃"),
             )
     }
 }
@@ -954,6 +1075,58 @@ mod tests {
             best = best.max(world.collected);
         }
         assert!(best > 0, "应存在可通过跳跃拾取的水晶路径");
+    }
+
+    #[test]
+    fn touch_controls_drive_stick_and_jump() {
+        let mut world = ExplorerWorld::new();
+        // 先落稳到地面（出生点距地面约 32px，需约 16 帧），确保跳跃边沿在着地时被消费。
+        for _ in 0..40 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(world.body.on_ground);
+        let stick = *world.touch.stick().unwrap();
+        let button = world.touch.buttons()[0];
+        let start_x = world.body.position[0];
+        let stick_out = world.touch.handle_touch(
+            TouchId(1),
+            TouchPhase::Started,
+            [stick.center[0] + stick.radius, stick.center[1]],
+        );
+        assert!(stick_out.captured);
+        assert!(world.touch.axis()[0] > 0.9);
+        let press = world
+            .touch
+            .handle_touch(TouchId(2), TouchPhase::Started, button.center);
+        assert_eq!(press.pressed_button, Some(JUMP_BUTTON_SLOT));
+        world.touch.sync_actions(&mut world.actions);
+        assert!(world.actions.is_down(JUMP));
+        assert!(world.actions.just_pressed(JUMP));
+        for _ in 0..20 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(
+            world.body.position[0] > start_x + 5.0,
+            "摇杆应驱动角色向右移动: {} -> {}",
+            start_x,
+            world.body.position[0]
+        );
+        assert!(
+            world.body.position[1] < world.spawn[1] - 5.0,
+            "按钮应触发跳跃: {}",
+            world.body.position[1]
+        );
+        let release = world
+            .touch
+            .handle_touch(TouchId(2), TouchPhase::Ended, button.center);
+        assert_eq!(release.released_button, Some(JUMP_BUTTON_SLOT));
+        let end = world.touch.handle_touch(
+            TouchId(1),
+            TouchPhase::Ended,
+            [stick.center[0] + stick.radius, stick.center[1]],
+        );
+        assert!(end.captured);
+        assert_eq!(world.touch.axis(), [0.0, 0.0]);
     }
 
     #[test]
