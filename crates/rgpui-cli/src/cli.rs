@@ -68,9 +68,17 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
                     Arg::new("platform")
                         .long("platform")
                         .value_name("P")
-                        .value_parser(["android", "desktop", "web", "tui"])
-                        .default_value("android")
-                        .help("生成哪个平台的工程骨架（默认 android，含 android/ 工程；其它平台只生成 Rust 工程）"),
+                    .value_parser(["android", "desktop", "web", "tui"])
+                    .default_value("android")
+                    .help("生成哪个平台的工程骨架（默认 android，含 android/ 工程；其它平台只生成 Rust 工程）"),
+                )
+                .arg(
+                    Arg::new("template")
+                        .long("template")
+                        .value_name("T")
+                        .value_parser(["default", "game2d"])
+                        .default_value("default")
+                        .help("生成哪类工程骨架（default=常规 UI 应用；game2d=基于 rgpui-render 的 2D 小游戏骨架）"),
                 ),
         )
         .subcommand(
@@ -386,7 +394,11 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
                 Some("tui") => crate::new::ProjectKind::Tui,
                 _ => crate::new::ProjectKind::Android,
             };
-            crate::new::run(name, &cfg, &crate::output::plain(), kind)
+            let template = match m.get_one::<String>("template").map(String::as_str) {
+                Some("game2d") => crate::new::TemplateKind::Game2d,
+                _ => crate::new::TemplateKind::Default,
+            };
+            crate::new::run_with_template(name, &cfg, &crate::output::plain(), kind, template)
         }
         Some(("config", m)) => match m.subcommand() {
             Some(("show", _)) => {
