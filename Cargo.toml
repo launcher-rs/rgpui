@@ -132,6 +132,8 @@ flate2 = "1.1"
 ron = "0.12"
 # postcard 紧凑二进制格式（存档可选编码）
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
+# zstd 压缩（Tiled 压缩 base64 瓦片数据）
+zstd = "0.13"
 # URL 编码序列化
 serde_urlencoded = "0.7.1"
 # 保持插入顺序的哈希表

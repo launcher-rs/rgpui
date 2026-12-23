@@ -11,11 +11,12 @@
 //!
 //! 支持无限地图分块（Tiled `chunks` / `<chunk>`，含负坐标），[`TileLayerData::tile_at`] /
 //! [`TileLayerData::set_tile_at`] 按分块定位，视口剔除与碰撞导出只遍历可见分块。
-//! base64 瓦片数据支持无压缩、zlib 与 gzip（TMJ 图层 / 分块字符串与 TMX `<data>` / `<chunk>`）。
-//! 支持正交与等距（`isometric`）网格：等距地图由 [`TileMap::tile_to_world`] /
-//! [`TileMap::world_to_tile`] 做菱形坐标换算，视口剔除按菱形外接 AABB 精确裁剪。
-//! 当前不支持：六边形/交错地图、WANG/地形集、图像层与组层、其他压缩算法（如 zstd）
-//! 与图像集合 tileset；遇到这些结构返回明确错误或跳过，不会 panic。
+//! base64 瓦片数据支持无压缩、zlib、gzip 与 zstd（TMJ 图层 / 分块字符串与 TMX `<data>` / `<chunk>`）。
+//! 支持正交、等距（`isometric`）、交错（`staggered`）与六边形（`hexagonal`）网格，
+//! 等距/交错/六边形地图由 [`TileMap::tile_to_world`] / [`TileMap::world_to_tile`] 做坐标换算，
+//! 视口剔除按外接 AABB 精确裁剪；另支持 WANG/地形集与图像层。
+//! 当前不支持：组层、图像集合 tileset、其他未知压缩算法与图层类型；
+//! 遇到这些结构返回明确错误或跳过，不会 panic。
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -1670,6 +1671,9 @@ fn decompress_tile_bytes(
                 })?;
             Ok(out)
         }
+        "zstd" => zstd::stream::decode_all(bytes.as_slice()).map_err(|error| {
+            TileMapError::InvalidField(format!("tilelayer.data zstd 解压失败：{error}"))
+        }),
         other => Err(TileMapError::UnsupportedFeature(format!(
             "base64 压缩数据 ({other})"
         ))),
@@ -2817,6 +2821,40 @@ impl TileMap {
 mod tests {
     use super::*;
 
+    /// 把字节编码为标准 base64（供压缩瓦片数据测试构造输入）。
+    fn encode_base64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = (u32::from(chunk[0]) << 16)
+                | (chunk.get(1).copied().unwrap_or(0) as u32) << 8
+                | chunk.get(2).copied().unwrap_or(0) as u32;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    /// 把 GID 序列按 Tiled 小端 u32 编码后做 zstd 压缩并转 base64。
+    fn zstd_base64_gids(gids: &[u32]) -> String {
+        let mut raw = Vec::with_capacity(gids.len() * 4);
+        for gid in gids {
+            raw.extend_from_slice(&gid.to_le_bytes());
+        }
+        encode_base64(&zstd::stream::encode_all(raw.as_slice(), 0).unwrap())
+    }
+
     fn sample_map() -> &'static str {
         r##"{
           "orientation": "orthogonal",
@@ -3180,6 +3218,82 @@ mod tests {
     }
 
     #[test]
+    fn decodes_zstd_compressed_base64_layers_and_chunks() {
+        let finite = zstd_base64_gids(&[1, 2, 3, 4]);
+        let chunk = zstd_base64_gids(&[1, 2, 3, 0]);
+        let json = format!(
+            r#"{{
+              "orientation":"orthogonal","width":2,"height":2,"tilewidth":8,"tileheight":8,
+              "layers":[
+                {{"type":"tilelayer","name":"finite","width":2,"height":2,
+                  "encoding":"base64","compression":"zstd","data":"{finite}"}},
+                {{"type":"tilelayer","name":"chunks","width":0,"height":0,
+                  "encoding":"base64","compression":"zstd",
+                  "chunks":[{{"x":-1,"y":2,"width":2,"height":2,"data":"{chunk}"}}]}}
+              ]
+            }}"#
+        );
+        let map = TileMap::from_json(&json).unwrap();
+        assert_eq!(map.tile_layer("finite").unwrap().gids, vec![1, 2, 3, 4]);
+        let chunks = map.tile_layer("chunks").unwrap();
+        assert_eq!(chunks.chunks[0].gids, vec![1, 2, 3, 0]);
+        assert_eq!(chunks.tile_at(-1, 2), Some(1));
+        assert_eq!(chunks.tile_at(-1, 3), Some(3));
+
+        // TMX：<data> 与 <chunk> 均支持 zstd 压缩。
+        let tmx = format!(
+            r#"<map orientation="orthogonal" width="2" height="2" tilewidth="8" tileheight="8">
+              <layer name="l" width="2" height="2">
+                <data encoding="base64" compression="zstd">{finite}</data>
+              </layer>
+            </map>"#
+        );
+        let map = TileMap::from_tmx(&tmx).unwrap();
+        assert_eq!(map.tile_layer("l").unwrap().gids, vec![1, 2, 3, 4]);
+        let tmx_chunk = format!(
+            r#"<map orientation="orthogonal" infinite="1" width="0" height="0"
+                tilewidth="8" tileheight="8">
+              <layer name="l" width="0" height="0">
+                <data encoding="base64" compression="zstd"><chunk x="-1" y="2"
+                    width="2" height="2">{chunk}</chunk></data>
+              </layer>
+            </map>"#
+        );
+        let map = TileMap::from_tmx(&tmx_chunk).unwrap();
+        assert_eq!(
+            map.tile_layer("l").unwrap().chunks[0].gids,
+            vec![1, 2, 3, 0]
+        );
+
+        // 解压成功但 GID 数量不符、或压缩数据损坏，均报 InvalidField。
+        let too_short = zstd_base64_gids(&[1, 2, 3]);
+        let wrong_len = format!(
+            r#"{{"orientation":"orthogonal","width":2,"height":2,"tilewidth":8,"tileheight":8,
+              "layers":[{{"type":"tilelayer","name":"l","width":2,"height":2,
+                "encoding":"base64","compression":"zstd","data":"{too_short}"}}]}}"#
+        );
+        assert_eq!(
+            TileMap::from_json(&wrong_len).unwrap_err(),
+            TileMapError::InvalidField("tilelayer.data 长度：期望 4，实际 3".to_owned())
+        );
+        let corrupt = r#"{"orientation":"orthogonal","width":1,"height":1,"tilewidth":8,"tileheight":8,
+          "layers":[{"type":"tilelayer","name":"l","width":1,"height":1,
+            "encoding":"base64","compression":"zstd","data":"AAAA"}]}"#;
+        assert!(matches!(
+            TileMap::from_json(corrupt),
+            Err(TileMapError::InvalidField(_))
+        ));
+        // 未知压缩算法仍明确报错。
+        let unknown = r#"{"orientation":"orthogonal","width":1,"height":1,"tilewidth":8,"tileheight":8,
+          "layers":[{"type":"tilelayer","name":"l","width":1,"height":1,
+            "encoding":"base64","compression":"lz4","data":"AAAA"}]}"#;
+        assert_eq!(
+            TileMap::from_json(unknown).unwrap_err(),
+            TileMapError::UnsupportedFeature("base64 压缩数据 (lz4)".to_owned())
+        );
+    }
+
+    #[test]
     fn isometric_map_positions_tiles_and_picks_coordinates() {
         let json = r#"{
           "orientation":"isometric","width":2,"height":2,"tilewidth":16,"tileheight":8,
@@ -3516,10 +3630,10 @@ mod tests {
             <layer name="l" width="1" height="1">
                 <data encoding="base64" compression="zstd">AAAA</data>
             </layer></map>"#;
-        assert_eq!(
-            TileMap::from_tmx(zstd).unwrap_err(),
-            TileMapError::UnsupportedFeature("base64 压缩数据 (zstd)".to_owned())
-        );
+        assert!(matches!(
+            TileMap::from_tmx(zstd),
+            Err(TileMapError::InvalidField(_))
+        ));
         let corrupt = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
             <layer name="l" width="1" height="1">
                 <data encoding="base64" compression="zlib">AAAA</data>

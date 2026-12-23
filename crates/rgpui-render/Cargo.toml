@@ -33,6 +33,7 @@ quick-xml = { workspace = true }
 flate2 = { workspace = true }
 ron = { workspace = true }
 postcard = { workspace = true }
+zstd = { workspace = true }
 image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 naga = { version = "31.0.1", optional = true, features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
