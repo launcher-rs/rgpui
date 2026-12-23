@@ -14,8 +14,9 @@
 //! base64 瓦片数据支持无压缩、zlib、gzip 与 zstd（TMJ 图层 / 分块字符串与 TMX `<data>` / `<chunk>`）。
 //! 支持正交、等距（`isometric`）、交错（`staggered`）与六边形（`hexagonal`）网格，
 //! 等距/交错/六边形地图由 [`TileMap::tile_to_world`] / [`TileMap::world_to_tile`] 做坐标换算，
-//! 视口剔除按外接 AABB 精确裁剪；另支持 WANG/地形集与图像层。
-//! 当前不支持：组层、图像集合 tileset、其他未知压缩算法与图层类型；
+//! 视口剔除按外接 AABB 精确裁剪；另支持 WANG/地形集、图像层与图层组
+//! （递归合成偏移、不透明度、可见性与 z 基址，最大嵌套 32 层）。
+//! 当前不支持：图像集合 tileset、其他未知压缩算法与图层类型；
 //! 遇到这些结构返回明确错误或跳过，不会 panic。
 
 use std::collections::HashMap;
@@ -614,6 +615,25 @@ impl ImageLayer {
     }
 }
 
+/// 图层组：嵌套子图层，渲染/碰撞时把偏移、不透明度、可见性与 z 顺序合成到子层。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupLayer {
+    /// 组名称。
+    pub name: String,
+    /// 图层偏移。
+    pub offset: [f32; 2],
+    /// 图层不透明度。
+    pub opacity: f32,
+    /// 是否可见。
+    pub visible: bool,
+    /// 绘制层级。
+    pub z: f32,
+    /// 子图层（按文件顺序）。
+    pub layers: Vec<Layer>,
+    /// 自定义属性。
+    pub properties: HashMap<String, TileProperty>,
+}
+
 /// 地图图层。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Layer {
@@ -623,6 +643,8 @@ pub enum Layer {
     Objects(ObjectLayer),
     /// 图像层。
     Image(ImageLayer),
+    /// 图层组。
+    Group(GroupLayer),
 }
 
 impl Layer {
@@ -632,6 +654,7 @@ impl Layer {
             Self::Tiles(layer) => &layer.name,
             Self::Objects(layer) => &layer.name,
             Self::Image(layer) => &layer.name,
+            Self::Group(layer) => &layer.name,
         }
     }
 
@@ -641,6 +664,7 @@ impl Layer {
             Self::Tiles(layer) => layer.visible,
             Self::Objects(layer) => layer.visible,
             Self::Image(layer) => layer.visible,
+            Self::Group(layer) => layer.visible,
         }
     }
 
@@ -650,6 +674,7 @@ impl Layer {
             Self::Tiles(layer) => layer.opacity,
             Self::Objects(layer) => layer.opacity,
             Self::Image(layer) => layer.opacity,
+            Self::Group(layer) => layer.opacity,
         }
     }
 
@@ -659,6 +684,7 @@ impl Layer {
             Self::Tiles(layer) => layer.z,
             Self::Objects(layer) => layer.z,
             Self::Image(layer) => layer.z,
+            Self::Group(layer) => layer.z,
         }
     }
 
@@ -668,6 +694,7 @@ impl Layer {
             Self::Tiles(layer) => layer.offset,
             Self::Objects(layer) => layer.offset,
             Self::Image(layer) => layer.offset,
+            Self::Group(layer) => layer.offset,
         }
     }
 
@@ -677,8 +704,77 @@ impl Layer {
             Self::Tiles(layer) => &layer.properties,
             Self::Objects(layer) => &layer.properties,
             Self::Image(layer) => &layer.properties,
+            Self::Group(layer) => &layer.properties,
         }
     }
+}
+
+/// 图层组上下文：沿组层递归合成的偏移、不透明度、可见性与 z 基址。
+///
+/// 偏移逐层累加、不透明度逐层相乘、可见性逐层相与；z 基址按组层的 `z` 累加，
+/// 使组内子层保持相对绘制顺序，同时整体落在组层的绘制层级附近。
+#[derive(Clone, Copy, Debug)]
+struct LayerContext {
+    offset: [f32; 2],
+    opacity: f32,
+    visible: bool,
+    z: f32,
+}
+
+impl LayerContext {
+    fn root() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            opacity: 1.0,
+            visible: true,
+            z: 0.0,
+        }
+    }
+
+    /// 合成单个子图层的属性到当前上下文。
+    fn compose(self, layer: &Layer) -> Self {
+        Self {
+            offset: [
+                self.offset[0] + layer.offset()[0],
+                self.offset[1] + layer.offset()[1],
+            ],
+            opacity: self.opacity * layer.opacity(),
+            visible: self.visible && layer.visible(),
+            z: self.z + layer.z(),
+        }
+    }
+}
+
+/// 递归遍历全部叶子图层（瓦片层 / 对象层 / 图像层），把组层上下文合成到每个叶子。
+///
+/// 按文件顺序深度优先遍历；`ctx` 已包含所有祖先组层合成后的属性。
+fn for_each_leaf_layer<'a>(
+    layers: &'a [Layer],
+    ctx: LayerContext,
+    visit: &mut dyn FnMut(&'a Layer, LayerContext),
+) {
+    for layer in layers {
+        let composed = ctx.compose(layer);
+        match layer {
+            Layer::Group(group) => for_each_leaf_layer(&group.layers, composed, visit),
+            _ => visit(layer, composed),
+        }
+    }
+}
+
+/// 按名称递归查找图层（含组层内的子图层，深度优先按文件顺序）。
+fn find_layer<'a>(layers: &'a [Layer], name: &str) -> Option<&'a Layer> {
+    for layer in layers {
+        if layer.name() == name {
+            return Some(layer);
+        }
+        if let Layer::Group(group) = layer {
+            if let Some(found) = find_layer(&group.layers, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// 解码后的 GID 信息。
@@ -1112,7 +1208,15 @@ fn layer_gids_from_value(
     Ok(gids)
 }
 
-fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
+/// 图层组最大嵌套深度，防止异常输入导致栈溢出。
+const MAX_GROUP_DEPTH: usize = 32;
+
+fn parse_layer(value: &Value, index: usize, depth: usize) -> Result<Layer, TileMapError> {
+    if depth > MAX_GROUP_DEPTH {
+        return Err(TileMapError::UnsupportedFeature(
+            "图层组嵌套过深".to_owned(),
+        ));
+    }
     let name = field_str(value, "name", "").to_owned();
     let offset = [
         field_f32(value, "offsetx", 0.0)?,
@@ -1235,10 +1339,23 @@ fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
                 properties,
             }))
         }
-        "group" => Err(TileMapError::UnsupportedFeature(format!(
-            "图层类型 {} ({name})",
-            field_str(value, "type", "")
-        ))),
+        "group" => {
+            let mut children = Vec::new();
+            if let Some(Value::Array(entries)) = value.get("layers") {
+                for (child_index, entry) in entries.iter().enumerate() {
+                    children.push(parse_layer(entry, child_index, depth + 1)?);
+                }
+            }
+            Ok(Layer::Group(GroupLayer {
+                name,
+                offset,
+                opacity,
+                visible,
+                z,
+                layers: children,
+                properties,
+            }))
+        }
         other => Err(TileMapError::InvalidField(format!("未知图层类型 {other}"))),
     }
 }
@@ -1900,9 +2017,31 @@ fn layer_to_value(node: &XmlNode, kind: &str) -> Result<Value, TileMapError> {
                 }
             }
         }
+        "group" => {
+            object.insert(
+                "layers".to_owned(),
+                Value::Array(child_layers_to_value(node)?),
+            );
+        }
         _ => {}
     }
     Ok(Value::Object(object))
+}
+
+/// 把 `<map>` 或 `<group>` 下的图层子节点转成 TMJ 图层数组（按文件顺序）。
+fn child_layers_to_value(node: &XmlNode) -> Result<Vec<Value>, TileMapError> {
+    let mut layers = Vec::new();
+    for child in &node.children {
+        let kind = match child.name.as_str() {
+            "layer" => "tilelayer",
+            "objectgroup" => "objectgroup",
+            "imagelayer" => "imagelayer",
+            "group" => "group",
+            _ => continue,
+        };
+        layers.push(layer_to_value(child, kind)?);
+    }
+    Ok(layers)
 }
 
 /// 把 TMX 根 `<map>` 转成等价 TMJ 结构；外部 tileset 保留 `source` 交给上层回调读取。
@@ -1946,36 +2085,32 @@ fn xml_to_value(xml: &str) -> Result<Value, TileMapError> {
         object.insert("properties".to_owned(), properties_to_value(properties));
     }
     let mut tilesets = Vec::new();
-    let mut layers = Vec::new();
     for child in &root.children {
-        match child.name.as_str() {
-            "tileset" => {
-                if let Some(source) = child.attr("source") {
-                    let mut entry = Map::new();
-                    entry.insert("source".to_owned(), Value::String(source.to_owned()));
-                    if let Some(raw) = child.attr("firstgid") {
-                        entry.insert("firstgid".to_owned(), xml_number(raw, "firstgid")?);
-                    }
-                    tilesets.push(Value::Object(entry));
-                } else {
-                    let mut tileset = tileset_to_value(child)?;
-                    if let Some(raw) = child.attr("firstgid") {
-                        if let Value::Object(map) = &mut tileset {
-                            map.insert("firstgid".to_owned(), xml_number(raw, "firstgid")?);
-                        }
-                    }
-                    tilesets.push(tileset);
+        if child.name != "tileset" {
+            continue;
+        }
+        if let Some(source) = child.attr("source") {
+            let mut entry = Map::new();
+            entry.insert("source".to_owned(), Value::String(source.to_owned()));
+            if let Some(raw) = child.attr("firstgid") {
+                entry.insert("firstgid".to_owned(), xml_number(raw, "firstgid")?);
+            }
+            tilesets.push(Value::Object(entry));
+        } else {
+            let mut tileset = tileset_to_value(child)?;
+            if let Some(raw) = child.attr("firstgid") {
+                if let Value::Object(map) = &mut tileset {
+                    map.insert("firstgid".to_owned(), xml_number(raw, "firstgid")?);
                 }
             }
-            "layer" => layers.push(layer_to_value(child, "tilelayer")?),
-            "objectgroup" => layers.push(layer_to_value(child, "objectgroup")?),
-            "imagelayer" => layers.push(layer_to_value(child, "imagelayer")?),
-            "group" => layers.push(layer_to_value(child, "group")?),
-            _ => {}
+            tilesets.push(tileset);
         }
     }
     object.insert("tilesets".to_owned(), Value::Array(tilesets));
-    object.insert("layers".to_owned(), Value::Array(layers));
+    object.insert(
+        "layers".to_owned(),
+        Value::Array(child_layers_to_value(&root)?),
+    );
     Ok(Value::Object(object))
 }
 
@@ -2093,7 +2228,7 @@ impl TileMap {
         };
         let mut layers = Vec::with_capacity(raw_layers.len());
         for (index, layer) in raw_layers.iter().enumerate() {
-            layers.push(parse_layer(layer, index)?);
+            layers.push(parse_layer(layer, index, 0)?);
         }
         Ok(Self {
             orientation,
@@ -2278,9 +2413,12 @@ impl TileMap {
     /// 有限地图按行列尺寸计算（等距地图为菱形网格的整体外接矩形）；
     /// 无限地图合并各瓦片层的分块网格范围（可能含负坐标），空地图返回零矩形。
     pub fn world_bounds(&self) -> [f32; 4] {
-        let has_chunks = self.layers.iter().any(
-            |layer| matches!(layer, Layer::Tiles(tile_layer) if !tile_layer.chunks.is_empty()),
-        );
+        let mut has_chunks = false;
+        for_each_leaf_layer(&self.layers, LayerContext::root(), &mut |layer, _| {
+            if matches!(layer, Layer::Tiles(tile_layer) if !tile_layer.chunks.is_empty()) {
+                has_chunks = true;
+            }
+        });
         if self.width > 0 && self.height > 0 && !has_chunks {
             return match self.orientation {
                 TileOrientation::Orthogonal => [
@@ -2301,15 +2439,14 @@ impl TileMap {
         // 无限地图：合并各瓦片层的分块网格范围（可能含负坐标），空地图返回零矩形。
         let mut bounds = [0.0f32; 4];
         let mut first = true;
-        for layer in &self.layers {
+        for_each_leaf_layer(&self.layers, LayerContext::root(), &mut |layer, ctx| {
             let Layer::Tiles(tile_layer) = layer else {
-                continue;
+                return;
             };
             let Some([min_col, min_row, max_col, max_row]) = tile_layer.grid_bounds() else {
-                continue;
+                return;
             };
-            let rect =
-                self.grid_rect_world_bounds(tile_layer.offset, min_col, min_row, max_col, max_row);
+            let rect = self.grid_rect_world_bounds(ctx.offset, min_col, min_row, max_col, max_row);
             if first {
                 bounds = rect;
                 first = false;
@@ -2319,27 +2456,27 @@ impl TileMap {
                 bounds[2] = bounds[2].max(rect[2]);
                 bounds[3] = bounds[3].max(rect[3]);
             }
-        }
+        });
         bounds
     }
 
-    /// 按名称查找图层下标。
+    /// 按名称查找顶层图层下标。
     pub fn layer_index(&self, name: &str) -> Option<usize> {
         self.layers.iter().position(|layer| layer.name() == name)
     }
 
-    /// 按名称查找瓦片层。
+    /// 按名称递归查找瓦片层（含组层内的子图层）。
     pub fn tile_layer(&self, name: &str) -> Option<&TileLayerData> {
-        match self.layers.get(self.layer_index(name)?) {
-            Some(Layer::Tiles(layer)) => Some(layer),
+        match find_layer(&self.layers, name)? {
+            Layer::Tiles(layer) => Some(layer),
             _ => None,
         }
     }
 
-    /// 按名称查找对象层。
+    /// 按名称递归查找对象层（含组层内的子图层）。
     pub fn object_layer(&self, name: &str) -> Option<&ObjectLayer> {
-        match self.layers.get(self.layer_index(name)?) {
-            Some(Layer::Objects(layer)) => Some(layer),
+        match find_layer(&self.layers, name)? {
+            Layer::Objects(layer) => Some(layer),
             _ => None,
         }
     }
@@ -2461,19 +2598,15 @@ impl TileMap {
             return Vec::new();
         };
         let mut sprites = Vec::new();
-        for layer in &self.layers {
+        for_each_leaf_layer(&self.layers, LayerContext::root(), &mut |layer, ctx| {
             let Layer::Image(layer) = layer else {
-                continue;
+                return;
             };
-            if !layer.visible || layer.opacity <= 0.0 {
-                continue;
-            }
-            let bounds = layer.world_bounds();
-            if bounds[0] > max_x || bounds[1] > max_y || bounds[2] < min_x || bounds[3] < min_y {
-                continue;
+            if !ctx.visible || ctx.opacity <= 0.0 {
+                return;
             }
             let Some(region) = region_for_image(&layer.image) else {
-                continue;
+                return;
             };
             let width = if layer.image_width > 0 {
                 layer.image_width as f32
@@ -2485,18 +2618,24 @@ impl TileMap {
             } else {
                 region.height as f32
             };
-            let alpha = (layer.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+            let bounds = [
+                ctx.offset[0],
+                ctx.offset[1],
+                ctx.offset[0] + width,
+                ctx.offset[1] + height,
+            ];
+            if bounds[0] > max_x || bounds[1] > max_y || bounds[2] < min_x || bounds[3] < min_y {
+                return;
+            }
+            let alpha = (ctx.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
             sprites.push(
                 Sprite::new(region)
-                    .position(
-                        layer.offset[0] + width * 0.5,
-                        layer.offset[1] + height * 0.5,
-                    )
+                    .position(ctx.offset[0] + width * 0.5, ctx.offset[1] + height * 0.5)
                     .size(width, height)
                     .tint([255, 255, 255, alpha])
-                    .z(layer.z),
+                    .z(ctx.z),
             );
-        }
+        });
         sprites
     }
 
@@ -2513,34 +2652,34 @@ impl TileMap {
         };
 
         let mut sprites = Vec::new();
-        for layer in &self.layers {
+        for_each_leaf_layer(&self.layers, LayerContext::root(), &mut |layer, ctx| {
             let Layer::Tiles(layer) = layer else {
-                continue;
+                return;
             };
-            if !layer.visible || layer.opacity <= 0.0 || !include_layer(layer) {
-                continue;
+            if !ctx.visible || ctx.opacity <= 0.0 || !include_layer(layer) {
+                return;
             }
             let Some([min_col, min_row, max_col, max_row]) = layer.grid_bounds() else {
-                continue;
+                return;
             };
             let layer_rect =
-                self.grid_rect_world_bounds(layer.offset, min_col, min_row, max_col, max_row);
+                self.grid_rect_world_bounds(ctx.offset, min_col, min_row, max_col, max_row);
             if layer_rect[0] > max_x
                 || layer_rect[1] > max_y
                 || layer_rect[2] < min_x
                 || layer_rect[3] < min_y
             {
-                continue;
+                return;
             }
-            let local_min_x = min_x - layer.offset[0];
-            let local_min_y = min_y - layer.offset[1];
-            let local_max_x = max_x - layer.offset[0];
-            let local_max_y = max_y - layer.offset[1];
-            let alpha = (layer.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+            let local_min_x = min_x - ctx.offset[0];
+            let local_min_y = min_y - ctx.offset[1];
+            let local_max_x = max_x - ctx.offset[0];
+            let local_max_y = max_y - ctx.offset[1];
+            let alpha = (ctx.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
             let tile_w = self.tile_width as f32;
             let tile_h = self.tile_height as f32;
-            let layer_offset = layer.offset;
-            let layer_z = layer.z;
+            let layer_offset = ctx.offset;
+            let layer_z = ctx.z;
             let mut emit = |col: i32, row: i32, raw: u32| {
                 if raw & !GID_FLAGS == 0 {
                     return;
@@ -2652,7 +2791,7 @@ impl TileMap {
                     );
                 }
             }
-        }
+        });
         sprites
     }
 
@@ -2668,19 +2807,19 @@ impl TileMap {
         include: impl Fn(&MapObject) -> bool,
     ) -> Vec<ColliderId> {
         let mut ids = Vec::new();
-        for map_layer in &self.layers {
+        for_each_leaf_layer(&self.layers, LayerContext::root(), &mut |map_layer, ctx| {
             let Layer::Objects(object_layer) = map_layer else {
-                continue;
+                return;
             };
-            if !object_layer.visible {
-                continue;
+            if !ctx.visible {
+                return;
             }
             for object in &object_layer.objects {
                 if !include(object) {
                     continue;
                 }
-                let ox = object.x + object_layer.offset[0];
-                let oy = object.y + object_layer.offset[1];
+                let ox = object.x + ctx.offset[0];
+                let oy = object.y + ctx.offset[1];
                 let rotation = object.rotation.to_radians();
                 let shapes = match &object.shape {
                     ObjectShape::Point => continue,
@@ -2741,7 +2880,7 @@ impl TileMap {
                     ids.push(world.insert(collider));
                 }
             }
-        }
+        });
         ids
     }
 
@@ -2763,12 +2902,12 @@ impl TileMap {
         layer_name: Option<&str>,
     ) -> Vec<ColliderId> {
         let mut ids = Vec::new();
-        for map_layer in &self.layers {
+        for_each_leaf_layer(&self.layers, LayerContext::root(), &mut |map_layer, ctx| {
             let Layer::Tiles(tile_layer) = map_layer else {
-                continue;
+                return;
             };
-            if !tile_layer.visible || layer_name.is_some_and(|name| name != tile_layer.name) {
-                continue;
+            if !ctx.visible || layer_name.is_some_and(|name| name != tile_layer.name) {
+                return;
             }
             tile_layer.for_each_tile(|col, row, raw| {
                 let Some(info) = self.gid_info(raw) else {
@@ -2793,8 +2932,8 @@ impl TileMap {
                     return;
                 }
                 let [mut cx, mut cy] = self.tile_to_world(col, row);
-                cx += tile_layer.offset[0];
-                cy += tile_layer.offset[1];
+                cx += ctx.offset[0];
+                cy += ctx.offset[1];
                 let center = [cx, cy];
                 let half = [self.tile_width as f32 * 0.5, self.tile_height as f32 * 0.5];
                 let mut collider = Collider::new(Shape::aabb(center, half), layer, mask);
@@ -2812,7 +2951,7 @@ impl TileMap {
                 }
                 ids.push(world.insert(collider));
             });
-        }
+        });
         ids
     }
 }
@@ -3946,5 +4085,197 @@ mod tests {
             },)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn composes_group_layers_offset_opacity_visibility_and_z() {
+        let json = r#"{
+          "orientation":"orthogonal","width":2,"height":2,"tilewidth":16,"tileheight":16,
+          "tilesets":[{"firstgid":1,"name":"t","tilewidth":16,"tileheight":16,
+            "columns":2,"tilecount":2,"image":"t.png","imagewidth":32,"imageheight":16,
+            "tiles":[{"id":0,"properties":[{"name":"collision","type":"bool","value":true}]}]}],
+          "layers":[
+            {"type":"tilelayer","name":"ground","width":2,"height":2,"z":0,"data":[1,0,0,0]},
+            {"type":"group","name":"village","offsetx":10,"offsety":20,"opacity":0.5,
+             "z":1,"properties":[{"name":"kind","type":"string","value":"town"}],
+             "layers":[
+               {"type":"tilelayer","name":"houses","width":2,"height":2,
+                "offsetx":4,"offsety":8,"opacity":0.8,"z":0,"data":[1,2,0,0]},
+               {"type":"group","name":"inner","offsetx":100,"offsety":0,"opacity":0.5,"z":1,
+                "layers":[
+                  {"type":"imagelayer","name":"banner","image":"banner.png",
+                   "imagewidth":32,"imageheight":16,"offsetx":2,"offsety":3,"z":0},
+                  {"type":"objectgroup","name":"npcs","z":1,"objects":[
+                    {"id":1,"type":"npc","x":4,"y":6,"width":8,"height":8}
+                  ]}
+                ]},
+               {"type":"objectgroup","name":"guard","z":2,"objects":[
+                 {"id":2,"type":"guard","x":0,"y":0,"width":8,"height":8}
+               ]}
+             ]},
+            {"type":"group","name":"hidden","visible":false,"offsetx":1000,"offsety":0,"z":2,
+             "layers":[
+               {"type":"tilelayer","name":"secret","width":2,"height":2,"z":0,"data":[1,1,1,1]}
+             ]}
+          ]
+        }"#;
+        let map = TileMap::from_json(json).unwrap();
+        let tmx = r#"<map orientation="orthogonal" width="2" height="2" tilewidth="16" tileheight="16">
+          <tileset firstgid="1" name="t" tilewidth="16" tileheight="16" columns="2" tilecount="2">
+            <image source="t.png" width="32" height="16"/>
+            <tile id="0"><properties>
+              <property name="collision" type="bool" value="true"/>
+            </properties></tile>
+          </tileset>
+          <layer name="ground" width="2" height="2" z="0"><data encoding="csv">1,0,0,0</data></layer>
+          <group name="village" offsetx="10" offsety="20" opacity="0.5" z="1">
+            <properties><property name="kind" value="town"/></properties>
+            <layer name="houses" width="2" height="2" offsetx="4" offsety="8" opacity="0.8" z="0">
+              <data encoding="csv">1,2,0,0</data>
+            </layer>
+            <group name="inner" offsetx="100" offsety="0" opacity="0.5" z="1">
+              <imagelayer name="banner" offsetx="2" offsety="3" z="0">
+                <image source="banner.png" width="32" height="16"/>
+              </imagelayer>
+              <objectgroup name="npcs" z="1">
+                <object id="1" type="npc" x="4" y="6" width="8" height="8"/>
+              </objectgroup>
+            </group>
+            <objectgroup name="guard" z="2">
+              <object id="2" type="guard" x="0" y="0" width="8" height="8"/>
+            </objectgroup>
+          </group>
+          <group name="hidden" visible="0" offsetx="1000" offsety="0" z="2">
+            <layer name="secret" width="2" height="2" z="0">
+              <data encoding="csv">1,1,1,1</data>
+            </layer>
+          </group>
+        </map>"#;
+        assert_eq!(
+            TileMap::from_tmx(tmx).unwrap(),
+            map,
+            "TMX 与 TMJ 组层应一致"
+        );
+
+        // 顶层下标只含顶层图层；按名称查找可递归进入组层。
+        assert_eq!(map.layer_index("village"), Some(1));
+        assert_eq!(map.layer_index("houses"), None);
+        assert!(map.tile_layer("houses").is_some());
+        assert!(map.tile_layer("secret").is_some());
+        assert!(map.object_layer("npcs").is_some());
+        assert!(map.object_layer("guard").is_some());
+        assert!(map.object_layer("missing").is_none());
+        let Layer::Group(village) = &map.layers[1] else {
+            panic!("第二层应为组层");
+        };
+        assert_eq!(village.name, "village");
+        assert_eq!(village.offset, [10.0, 20.0]);
+        assert_eq!(village.opacity, 0.5);
+        assert_eq!(village.z, 1.0);
+        assert!(village.visible);
+        assert_eq!(
+            village.properties.get("kind"),
+            Some(&TileProperty::String("town".to_owned()))
+        );
+        assert_eq!(village.layers.len(), 3);
+
+        // 精灵合成：偏移累加、透明度相乘、z 基址累加、可见性继承。
+        let camera = Camera2D::new([500.0, 300.0], 1.0, 0.0);
+        let viewport = [1400.0, 1000.0];
+        let region = |_: u32| {
+            Some(AtlasRegion {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            })
+        };
+        let sprites = map.visible_sprites(camera, viewport, 0, region);
+        // ground (0,0) 与 houses (0,0)/(1,0)；hidden 组内的 secret 不应输出。
+        assert_eq!(sprites.len(), 3, "隐藏组内的瓦片层应被剔除");
+        let ground = sprites
+            .iter()
+            .find(|sprite| sprite.position == [8.0, 8.0])
+            .unwrap();
+        assert_eq!(ground.tint, [255, 255, 255, 255]);
+        assert_eq!(ground.z, 0.0);
+        let houses = sprites
+            .iter()
+            .find(|sprite| sprite.position == [22.0, 36.0])
+            .unwrap();
+        assert_eq!(houses.tint, [255, 255, 255, 102]); // 0.5 * 0.8 * 255
+        assert_eq!(houses.z, 1.0); // village z(1) + houses z(0)
+        assert!(
+            sprites
+                .iter()
+                .any(|sprite| sprite.position == [38.0, 36.0] && sprite.z == 1.0)
+        );
+
+        // 图像层同样受组偏移、透明度与 z 影响。
+        let image_sprites = map.visible_image_sprites(camera, viewport, |path| {
+            (path == "banner.png").then(|| AtlasRegion {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 16,
+            })
+        });
+        assert_eq!(image_sprites.len(), 1);
+        assert_eq!(image_sprites[0].position, [128.0, 31.0]); // [10+100+2+16, 20+0+3+8]
+        assert_eq!(image_sprites[0].tint, [255, 255, 255, 64]); // 0.5 * 0.5 * 255
+        assert_eq!(image_sprites[0].z, 2.0); // village(1) + inner(1) + banner(0)
+
+        // 碰撞导出应用组偏移并跳过隐藏组。
+        let mut world = CollisionWorld::new(16.0);
+        let tile_ids = map.add_tile_colliders(&mut world, 1, 2, None);
+        let mut centers: Vec<[f32; 2]> = tile_ids
+            .iter()
+            .map(|id| match world.get(*id).unwrap().shape {
+                Shape::Aabb { center, .. } => center,
+                _ => panic!("瓦片碰撞体应为 AABB"),
+            })
+            .collect();
+        centers.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(centers, vec![[8.0, 8.0], [22.0, 36.0]]);
+        assert_eq!(
+            map.add_tile_colliders(&mut world, 1, 2, Some("houses"))
+                .len(),
+            1
+        );
+
+        let object_ids = map.add_object_colliders(&mut world, 1, 2, |_| true);
+        assert_eq!(object_ids.len(), 2);
+        let mut obj_centers: Vec<[f32; 2]> = object_ids
+            .iter()
+            .map(|id| world.get(*id).unwrap().shape.center())
+            .collect();
+        obj_centers.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(obj_centers, vec![[14.0, 24.0], [118.0, 30.0]]);
+    }
+
+    #[test]
+    fn rejects_excessive_group_layer_nesting() {
+        let mut nested =
+            String::from(r#"{"type":"tilelayer","name":"deep","width":1,"height":1,"data":[1]}"#);
+        for _ in 0..=MAX_GROUP_DEPTH {
+            nested = format!(r#"{{"type":"group","name":"g","layers":[{nested}]}}"#);
+        }
+        let json = format!(
+            r#"{{"orientation":"orthogonal","width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[{nested}]}}"#
+        );
+        assert_eq!(
+            TileMap::from_json(&json).unwrap_err(),
+            TileMapError::UnsupportedFeature("图层组嵌套过深".to_owned())
+        );
+        // 恰好达到最大深度仍可解析。
+        let mut allowed =
+            String::from(r#"{"type":"tilelayer","name":"deep","width":1,"height":1,"data":[1]}"#);
+        for _ in 0..MAX_GROUP_DEPTH {
+            allowed = format!(r#"{{"type":"group","name":"g","layers":[{allowed}]}}"#);
+        }
+        let ok = format!(
+            r#"{{"orientation":"orthogonal","width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[{allowed}]}}"#
+        );
+        assert!(TileMap::from_json(&ok).is_ok());
     }
 }
