@@ -26,6 +26,8 @@ pub mod scene;
 pub mod telemetry;
 /// Tiled JSON 瓦片地图：图层、动画瓦片、视口剔除与碰撞导出。
 pub mod tilemap;
+/// 虚拟触屏控件：虚拟摇杆、触屏按钮与多指捕获。
+pub mod touch;
 
 pub use action::{
     ActionError, ActionId, ActionMap, ActionPhase, InputEvent, InputKey, InputKind, InputRecorder,
@@ -49,3 +51,4 @@ pub use tilemap::{
     ObjectShape, TileAnimationFrame, TileDef, TileLayerData, TileMap, TileMapError, TileProperty,
     Tileset,
 };
+pub use touch::{TouchControls, TouchOutcome, VirtualButton, VirtualStick};
