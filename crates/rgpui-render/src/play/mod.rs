@@ -59,8 +59,8 @@ pub use telemetry::{FrameStats, Telemetry, TelemetryConfig};
 pub use tilemap::{
     GID_FLAGS, GID_FLIP_D, GID_FLIP_H, GID_FLIP_V, GidInfo, GroupLayer, ImageLayer, Layer,
     MapObject, ObjectLayer, ObjectShape, StaggerAxis, StaggerIndex, TileAnimationFrame, TileChunk,
-    TileDef, TileLayerData, TileMap, TileMapError, TileOrientation, TileProperty, Tileset,
-    WangColor, WangId, WangSet, WangTile,
+    TileDef, TileImage, TileLayerData, TileMap, TileMapError, TileOrientation, TileProperty,
+    Tileset, WangColor, WangId, WangSet, WangTile,
 };
 pub use touch::{TouchControls, TouchOutcome, VirtualButton, VirtualStick};
 pub use transition::{

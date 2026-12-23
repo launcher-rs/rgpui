@@ -15,8 +15,9 @@
 //! 支持正交、等距（`isometric`）、交错（`staggered`）与六边形（`hexagonal`）网格，
 //! 等距/交错/六边形地图由 [`TileMap::tile_to_world`] / [`TileMap::world_to_tile`] 做坐标换算，
 //! 视口剔除按外接 AABB 精确裁剪；另支持 WANG/地形集、图像层与图层组
-//! （递归合成偏移、不透明度、可见性与 z 基址，最大嵌套 32 层）。
-//! 当前不支持：图像集合 tileset、其他未知压缩算法与图层类型；
+//! （递归合成偏移、不透明度、可见性与 z 基址，最大嵌套 32 层），以及图像集合
+//! tileset（每瓦片独立图片，由 [`TileMap::gid_image`] 查询）。
+//! 当前不支持：其他未知压缩算法与图层类型；
 //! 遇到这些结构返回明确错误或跳过，不会 panic。
 
 use std::collections::HashMap;
@@ -176,11 +177,24 @@ pub struct TileAnimationFrame {
     pub duration_ms: u32,
 }
 
-/// tileset 中单个瓦片的定义（动画与自定义属性）。
+/// 图像集合 tileset 中单个瓦片对应的独立图片（Tiled collection of images）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileImage {
+    /// 图片相对路径（相对地图 / tileset 文件）。
+    pub source: String,
+    /// 图片宽度（像素）。
+    pub width: u32,
+    /// 图片高度（像素）。
+    pub height: u32,
+}
+
+/// tileset 中单个瓦片的定义（动画、独立图片与自定义属性）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TileDef {
     /// tileset 内局部瓦片 ID。
     pub id: u32,
+    /// 图像集合 tileset 中该瓦片对应的独立图片；图集 tileset 为 `None`。
+    pub image: Option<TileImage>,
     /// 动画帧序列（为空表示静态瓦片）。
     pub animation: Vec<TileAnimationFrame>,
     /// 自定义属性。
@@ -316,6 +330,16 @@ impl Tileset {
     /// 按名称查询地形集。
     pub fn wang_set(&self, name: &str) -> Option<&WangSet> {
         self.wangsets.iter().find(|set| set.name == name)
+    }
+
+    /// 是否为图像集合 tileset（无整张图集 `image`，每个瓦片各带一张图片）。
+    pub fn is_image_collection(&self) -> bool {
+        self.image.is_empty()
+    }
+
+    /// 查询局部瓦片 ID 对应的独立图片（仅图像集合 tileset 有值）。
+    pub fn tile_image(&self, tile_id: u32) -> Option<&TileImage> {
+        self.tile(tile_id).and_then(|tile| tile.image.as_ref())
     }
 
     /// 对给定局部瓦片 ID 求 `elapsed_ms` 时刻应播放的动画帧（模总时长，确定性）。
@@ -1091,7 +1115,10 @@ fn parse_tileset(value: &Value, first_gid: u32) -> Result<Tileset, TileMapError>
     let image = field_str(value, "image", "").to_owned();
     let image_width = field_u32(value, "imagewidth", 0)?;
     let image_height = field_u32(value, "imageheight", 0)?;
-    if columns == 0 || tile_count == 0 || image_width == 0 || image_height == 0 || image.is_empty()
+    let image_collection = image.is_empty();
+    // 图集 tileset 必须有整张 image 与切帧网格；图像集合 tileset 由每个 tile 自带图片。
+    if !image_collection
+        && (columns == 0 || tile_count == 0 || image_width == 0 || image_height == 0)
     {
         return Err(TileMapError::InvalidField(
             "tileset.image/columns/tilecount".to_owned(),
@@ -1101,6 +1128,17 @@ fn parse_tileset(value: &Value, first_gid: u32) -> Result<Tileset, TileMapError>
     if let Some(Value::Array(entries)) = value.get("tiles") {
         for entry in entries {
             let id = field_u32(entry, "id", 0)?;
+            let tile_image = match entry.get("image").and_then(Value::as_str) {
+                Some(source) if !source.is_empty() => Some(TileImage {
+                    source: source.to_owned(),
+                    width: field_u32(entry, "imagewidth", 0)?,
+                    height: field_u32(entry, "imageheight", 0)?,
+                }),
+                Some(_) => {
+                    return Err(TileMapError::InvalidField("tileset.tiles.image".to_owned()));
+                }
+                None => None,
+            };
             let mut animation = Vec::new();
             if let Some(Value::Array(frames)) = entry.get("animation") {
                 for frame in frames {
@@ -1112,10 +1150,16 @@ fn parse_tileset(value: &Value, first_gid: u32) -> Result<Tileset, TileMapError>
             }
             tiles.push(TileDef {
                 id,
+                image: tile_image,
                 animation,
                 properties: parse_properties(entry.get("properties")),
             });
         }
+    }
+    if image_collection && !tiles.iter().any(|tile| tile.image.is_some()) {
+        return Err(TileMapError::InvalidField(
+            "tileset.image/columns/tilecount".to_owned(),
+        ));
     }
     let wangsets = match value.get("wangsets") {
         Some(Value::Array(entries)) => parse_wangsets(entries)?,
@@ -1624,14 +1668,27 @@ fn tileset_to_value(node: &XmlNode) -> Result<Value, TileMapError> {
     }
     let mut tiles = Vec::new();
     for tile in node.children_named("tile") {
-        if tile.child("image").is_some() {
-            return Err(TileMapError::UnsupportedFeature(
-                "图像集合 tileset".to_owned(),
-            ));
-        }
         let mut entry = Map::new();
         if let Some(raw) = tile.attr("id") {
             entry.insert("id".to_owned(), xml_number(raw, "tile.id")?);
+        }
+        // 图像集合 tileset 的 `<tile><image source width height/>` 转成 TMJ 字段。
+        if let Some(image) = tile.child("image") {
+            if let Some(source) = image.attr("source") {
+                entry.insert("image".to_owned(), Value::String(source.to_owned()));
+            }
+            if let Some(raw) = image.attr("width") {
+                entry.insert(
+                    "imagewidth".to_owned(),
+                    xml_number(raw, "tile.image.width")?,
+                );
+            }
+            if let Some(raw) = image.attr("height") {
+                entry.insert(
+                    "imageheight".to_owned(),
+                    xml_number(raw, "tile.image.height")?,
+                );
+            }
         }
         if let Some(kind) = tile.attr("type").or_else(|| tile.attr("class")) {
             entry.insert("type".to_owned(), Value::String(kind.to_owned()));
@@ -2490,7 +2547,10 @@ impl TileMap {
         let tileset_index = self.tilesets.iter().rposition(|set| set.first_gid <= gid)?;
         let tileset = &self.tilesets[tileset_index];
         let tile_id = gid - tileset.first_gid;
-        if tile_id >= tileset.tile_count {
+        // 图像集合 tileset 可能不写 tilecount，按存在的瓦片定义判定范围。
+        if tile_id >= tileset.tile_count
+            && !(tileset.is_image_collection() && tileset.tile(tile_id).is_some())
+        {
             return None;
         }
         Some(GidInfo {
@@ -2500,6 +2560,15 @@ impl TileMap {
             flip_y: raw_gid & GID_FLIP_V != 0,
             flip_d: raw_gid & GID_FLIP_D != 0,
         })
+    }
+
+    /// 查询原始 GID（含翻转标志）在图像集合 tileset 中对应的独立图片。
+    ///
+    /// 调用方据此把图片加载进图集并映射为 [`AtlasRegion`]，再交给
+    /// [`Self::visible_sprites`] 的 `region_for_gid` 渲染。
+    pub fn gid_image(&self, raw_gid: u32) -> Option<&TileImage> {
+        let info = self.gid_info(raw_gid)?;
+        self.tilesets[info.tileset_index].tile_image(info.tile_id)
     }
 
     /// 按 `elapsed_ms` 求动画瓦片应显示的原始 GID（保留翻转标志）。
@@ -2837,15 +2906,14 @@ impl TileMap {
                             continue;
                         };
                         let tileset = &self.tilesets[info.tileset_index];
+                        // 图像集合 tileset 的瓦片尺寸可各不相同，优先取该瓦片独立图片尺寸。
+                        let (tw, th) = tileset
+                            .tile_image(info.tile_id)
+                            .map(|image| (image.width, image.height))
+                            .unwrap_or((tileset.tile_width, tileset.tile_height));
                         vec![Shape::aabb(
-                            [
-                                ox + tileset.tile_width as f32 * 0.5,
-                                oy + tileset.tile_height as f32 * 0.5,
-                            ],
-                            [
-                                tileset.tile_width as f32 * 0.5,
-                                tileset.tile_height as f32 * 0.5,
-                            ],
+                            [ox + tw as f32 * 0.5, oy + th as f32 * 0.5],
+                            [tw as f32 * 0.5, th as f32 * 0.5],
                         )]
                     }
                     ObjectShape::Polygon(points) | ObjectShape::Polyline(points) => {
@@ -3781,14 +3849,6 @@ mod tests {
             TileMap::from_tmx(corrupt),
             Err(TileMapError::InvalidField(_))
         ));
-        let image_collection = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
-            <tileset firstgid="1" name="t" tilewidth="8" tileheight="8">
-                <tile id="0"><image source="a.png" width="8" height="8"/></tile>
-            </tileset></map>"#;
-        assert_eq!(
-            TileMap::from_tmx(image_collection).unwrap_err(),
-            TileMapError::UnsupportedFeature("图像集合 tileset".to_owned())
-        );
         let imagelayer = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
             <imagelayer name="bg"/></map>"#;
         assert!(matches!(
@@ -4277,5 +4337,105 @@ mod tests {
             r#"{{"orientation":"orthogonal","width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[{allowed}]}}"#
         );
         assert!(TileMap::from_json(&ok).is_ok());
+    }
+
+    #[test]
+    fn parses_image_collection_tilesets_tmj_and_tmx() {
+        let json = r#"{
+          "orientation":"orthogonal","width":2,"height":1,"tilewidth":16,"tileheight":16,
+          "tilesets":[{"firstgid":1,"name":"props","tilewidth":16,"tileheight":16,
+            "tiles":[
+              {"id":0,"image":"grass.png","imagewidth":16,"imageheight":16,
+               "properties":[{"name":"collision","type":"bool","value":true}]},
+              {"id":1,"image":"tree.png","imagewidth":24,"imageheight":32},
+              {"id":2,"animation":[{"tileid":0,"duration":100},{"tileid":1,"duration":100}]}
+            ]}],
+          "layers":[
+            {"type":"tilelayer","name":"ground","width":2,"height":1,"data":[1,2]},
+            {"type":"objectgroup","name":"objects","objects":[
+              {"id":1,"type":"tree","gid":2,"x":16,"y":0,"width":0,"height":0}
+            ]}
+          ]
+        }"#;
+        let map = TileMap::from_json(json).unwrap();
+        let tileset = &map.tilesets[0];
+        assert!(tileset.is_image_collection());
+        assert_eq!(tileset.region(0), None);
+        assert_eq!(
+            tileset.tile_image(0),
+            Some(&TileImage {
+                source: "grass.png".to_owned(),
+                width: 16,
+                height: 16,
+            })
+        );
+        assert_eq!(
+            tileset.tile_image(1),
+            Some(&TileImage {
+                source: "tree.png".to_owned(),
+                width: 24,
+                height: 32,
+            })
+        );
+        assert_eq!(tileset.tile_image(2), None);
+        assert_eq!(tileset.tile_image(9), None);
+        assert_eq!(
+            map.gid_image(1 | GID_FLIP_H),
+            Some(&TileImage {
+                source: "grass.png".to_owned(),
+                width: 16,
+                height: 16,
+            })
+        );
+        assert_eq!(map.gid_image(3), None, "图像集合中的动画瓦片无独立图片");
+        assert_eq!(map.gid_image(0), None);
+        assert_eq!(map.animated_gid(3, 150), 2);
+
+        let tmx = r#"<map orientation="orthogonal" width="2" height="1" tilewidth="16" tileheight="16">
+          <tileset firstgid="1" name="props" tilewidth="16" tileheight="16">
+            <tile id="0">
+              <image source="grass.png" width="16" height="16"/>
+              <properties><property name="collision" type="bool" value="true"/></properties>
+            </tile>
+            <tile id="1"><image source="tree.png" width="24" height="32"/></tile>
+            <tile id="2">
+              <animation><frame tileid="0" duration="100"/><frame tileid="1" duration="100"/></animation>
+            </tile>
+          </tileset>
+          <layer name="ground" width="2" height="1"><data encoding="csv">1,2</data></layer>
+          <objectgroup name="objects">
+            <object id="1" type="tree" gid="2" x="16" y="0" width="0" height="0"/>
+          </objectgroup>
+        </map>"#;
+        assert_eq!(
+            TileMap::from_tmx(tmx).unwrap(),
+            map,
+            "TMX 与 TMJ 图像集合应一致"
+        );
+
+        // 图像集合瓦片对象按其独立图片尺寸导出碰撞体。
+        let mut world = CollisionWorld::new(32.0);
+        let ids = map.add_object_colliders(&mut world, 1, 2, |_| true);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            world.get(ids[0]).unwrap().shape,
+            Shape::aabb([28.0, 16.0], [12.0, 16.0])
+        );
+
+        // 无 tileset image 且没有任何 tile 图片时仍报字段非法。
+        let empty = r#"{"orientation":"orthogonal","width":1,"height":1,"tilewidth":8,"tileheight":8,
+          "tilesets":[{"firstgid":1,"name":"t","tilewidth":8,"tileheight":8}],
+          "layers":[]}"#;
+        assert_eq!(
+            TileMap::from_json(empty).unwrap_err(),
+            TileMapError::InvalidField("tileset.image/columns/tilecount".to_owned())
+        );
+        let empty_tmx = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
+          <tileset firstgid="1" name="t" tilewidth="8" tileheight="8"/>
+        </map>"#;
+        assert_eq!(
+            TileMap::from_tmx(empty_tmx).unwrap_err(),
+            TileMapError::InvalidField("tileset.image/columns/tilecount".to_owned())
+        );
     }
 }
