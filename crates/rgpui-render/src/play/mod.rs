@@ -28,6 +28,8 @@ pub mod telemetry;
 pub mod tilemap;
 /// 虚拟触屏控件：虚拟摇杆、触屏按钮与多指捕获。
 pub mod touch;
+/// 场景转场：淡入淡出与四向滑动。
+pub mod transition;
 
 pub use action::{
     ActionError, ActionId, ActionMap, ActionPhase, InputEvent, InputKey, InputKind, InputRecorder,
@@ -52,3 +54,6 @@ pub use tilemap::{
     Tileset,
 };
 pub use touch::{TouchControls, TouchOutcome, VirtualButton, VirtualStick};
+pub use transition::{
+    SceneTransition, SlideDirection, TransitionFrame, TransitionKind, TransitionPhase,
+};

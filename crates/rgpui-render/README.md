@@ -298,6 +298,7 @@ if matches!(end, LoopTick::Render { dropped, .. }) && dropped > 0.0 {
 ### 场景、输入与碰撞（`play`）
 
 - **场景树**：`Scene` / `Node` / `NodeId` / `Transform2D` / `SceneStack` 用稳定 ID 索引节点，局部变换按「缩放 → 顺时针旋转 → 平移」合成世界矩阵（与 `sprite::OrthoTransform` 同约定），支持逆变换、局部/世界点与包围盒、可见性与透明度继承、按 `z` 序的确定性绘制顺序；`SceneStack` 管理菜单/暂停叠加。
+- **场景转场**：`SceneTransition` 显式状态机 `Idle → Outgoing → Incoming → Idle`，支持 `TransitionKind::Fade`（遮罩 `overlay_alpha` 0→1→0）与 `TransitionKind::Slide(SlideDirection::{Left,Right,Up,Down})`（`outgoing_offset` / `incoming_offset` 视口归一化偏移）；`step(dt)` 返回 `TransitionFrame`，`switched` 标记跨入 Incoming 的那一步（此时调用方切换 `SceneStack` 内容），`completed` 标记转场结束，单步大步长可直接完成。
 - **输入映射**：`ActionMap` 把核心 `Keystroke` / `MouseButton` 与手柄/虚拟按钮槽位映射为 `ActionId`，提供 `JustPressed` / `Held` / `JustReleased` 边沿、二维轴、重绑定与失焦清键；`InputRecorder` / `InputReplay` 按固定步序号录制与回放输入。
 - **虚拟触屏控件**：`play::touch` 提供 `VirtualStick`（中心/半径/死区，`axis_for` 死区外线性重映射并钳制到满量程、`knob_for` 旋钮偏移钳制）、`VirtualButton`（圆形命中区，对应 `InputKey::Gamepad(slot)` 槽位）与 `TouchControls`（`handle_touch(TouchId, TouchPhase, [x, y])` 多指捕获：按下即捕获、滑出按钮不误释放、抬起/取消才释放；`sync_actions` 把按下/释放边沿同步进 `ActionMap`，`clear` 在失焦/暂停时防粘键）。渲染由调用方用元素或 canvas 按 `stick_knob` / `contains` 几何绘制。
 - **碰撞**：`Shape::{Aabb, Circle, Obb}`、`intersect` 返回由 a 指向 b 的分离法线与穿透深度，`raycast` 支持三类形状；`CollisionWorld` 用 `SpatialGrid` 均匀网格做宽相，按 `layer` / `mask` 双向过滤后报告接触对，只负责窄相检测，不强制冲量解算。

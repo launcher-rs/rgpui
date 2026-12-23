@@ -59,10 +59,11 @@ pub use play::{
     InputRecorder, InputReplay, Layer, LoopTick, Manifold, MapObject, MemoryBackend, Migration,
     MovingPlatform, Node, NodeId, ObjectLayer, ObjectShape, PlatformBody, PlatformInput,
     PlatformOutcome, PlatformPhysics, Ray, RayHit, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend,
-    SaveError, SaveManager, Scene, SceneError, SceneStack, Shape, SpatialGrid, Telemetry,
-    TelemetryConfig, TileAnimationFrame, TileDef, TileLayerData, TileMap, TileMapError,
-    TileProperty, Tileset, Time, TouchControls, TouchOutcome, Transform2D, VirtualButton,
-    VirtualStick, checksum, intersect, raycast, validate_slot,
+    SaveError, SaveManager, Scene, SceneError, SceneStack, SceneTransition, Shape, SlideDirection,
+    SpatialGrid, Telemetry, TelemetryConfig, TileAnimationFrame, TileDef, TileLayerData, TileMap,
+    TileMapError, TileProperty, Tileset, Time, TouchControls, TouchOutcome, Transform2D,
+    TransitionFrame, TransitionKind, TransitionPhase, VirtualButton, VirtualStick, checksum,
+    intersect, raycast, validate_slot,
 };
 pub use rng::DeterministicRng;
 #[cfg(feature = "gpu")]
