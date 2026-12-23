@@ -1,7 +1,9 @@
 //! 版本化存档：校验和、顺序迁移、原子写入与内存/文件后端。
 //!
-//! 零新依赖（仅用 `serde` / `serde_json`），面向小游戏进度与设置：
-//! - 每个存档封装为带魔数、版本号与 FNV-1a 校验和的 JSON 信封，损坏或手改可被检出；
+//! 面向小游戏进度与设置：
+//! - 每个存档封装为带魔数、版本号与 FNV-1a 校验和的信封，损坏或手改可被检出；
+//! - [`SaveFormat`] 支持 JSON（默认，向后兼容）、RON 文本与 postcard 紧凑二进制三种编码，
+//!   读取时按字节前缀自动识别，切换编码不影响读取旧存档；
 //! - [`SaveManager::load_with_migrations`] 按版本逐级运行 [`Migration`]，旧版本存档
 //!   可平滑升级到当前结构；
 //! - [`FileBackend`] 采用「临时文件 + `sync_all` + `rename`」原子替换，避免崩溃写坏存档；
@@ -15,8 +17,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// 存档信封魔数。
@@ -98,8 +100,35 @@ pub fn validate_slot(slot: &str) -> Result<(), SaveError> {
     Ok(())
 }
 
-/// 存档信封。
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// 存档数据编码格式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SaveFormat {
+    /// 人类可读的 JSON 信封（默认，与历史存档兼容）。
+    #[default]
+    Json,
+    /// RON 文本信封：保留 `Value` 结构，比 JSON 更贴近 Rust 字面量，便于调试。
+    Ron,
+    /// postcard 紧凑二进制信封：体积最小，适合发布版。
+    Postcard,
+}
+
+impl SaveFormat {
+    /// 按存档字节前缀探测编码格式；无法识别时返回 `None`。
+    ///
+    /// JSON 信封以 `{` 开头，RON 结构以 `(` 开头，postcard 信封以魔数字符串长度
+    /// 前缀 `[4, b'R', b'G', b'P', b'S']` 开头。
+    pub fn detect(bytes: &[u8]) -> Option<Self> {
+        match bytes.first()? {
+            b'{' => Some(Self::Json),
+            b'(' => Some(Self::Ron),
+            _ if bytes.starts_with(&[4, b'R', b'G', b'P', b'S']) => Some(Self::Postcard),
+            _ => None,
+        }
+    }
+}
+
+/// 存档信封（JSON / RON 共用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SaveEnvelope {
     magic: String,
     version: u32,
@@ -107,22 +136,136 @@ struct SaveEnvelope {
     data: Value,
 }
 
+/// postcard 非自描述格式无法直接反序列化 `serde_json::Value`（需要 `deserialize_any`），
+/// 用显式枚举表示 JSON 值树，让解码端无需类型提示即可还原。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum EncodedValue {
+    Null,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Str(String),
+    Array(Vec<EncodedValue>),
+    Map(Vec<(String, EncodedValue)>),
+}
+
+impl EncodedValue {
+    /// 把 JSON 值树编码为 postcard 可序列化的显式枚举。
+    fn from_value(value: &Value) -> Result<Self, SaveError> {
+        Ok(match value {
+            Value::Null => Self::Null,
+            Value::Bool(v) => Self::Bool(*v),
+            Value::Number(n) => {
+                if let Some(v) = n.as_i64() {
+                    Self::I64(v)
+                } else if let Some(v) = n.as_u64() {
+                    Self::U64(v)
+                } else if let Some(v) = n.as_f64() {
+                    Self::F64(v)
+                } else {
+                    return Err(SaveError::Serialize(format!("不支持的数值：{n}")));
+                }
+            }
+            Value::String(s) => Self::Str(s.clone()),
+            Value::Array(items) => Self::Array(
+                items
+                    .iter()
+                    .map(Self::from_value)
+                    .collect::<Result<_, SaveError>>()?,
+            ),
+            Value::Object(map) => Self::Map(
+                map.iter()
+                    .map(|(k, v)| Ok((k.clone(), Self::from_value(v)?)))
+                    .collect::<Result<_, SaveError>>()?,
+            ),
+        })
+    }
+
+    /// 还原为 JSON 值树（保持对象键的插入顺序）。
+    fn into_value(self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(v) => Value::Bool(v),
+            Self::I64(v) => Value::from(v),
+            Self::U64(v) => Value::from(v),
+            Self::F64(v) => Value::from(v),
+            Self::Str(v) => Value::from(v),
+            Self::Array(items) => Value::Array(items.into_iter().map(Self::into_value).collect()),
+            Self::Map(entries) => Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into_value()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// postcard 二进制信封（字段布局与 [`SaveEnvelope`] 一致，仅 `data` 换显式值树）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PostcardEnvelope {
+    magic: String,
+    version: u32,
+    checksum: u32,
+    data: EncodedValue,
+}
+
 impl SaveEnvelope {
-    fn encode(version: u32, data: Value) -> Result<Vec<u8>, SaveError> {
+    /// 按指定格式编码信封；校验和始终基于 `data` 的规范化 JSON 字节，与编码格式无关。
+    fn encode(version: u32, data: Value, format: SaveFormat) -> Result<Vec<u8>, SaveError> {
         let canonical =
             serde_json::to_vec(&data).map_err(|e| SaveError::Serialize(e.to_string()))?;
+        let checksum = checksum(&canonical);
         let envelope = Self {
             magic: SAVE_MAGIC.to_owned(),
             version,
-            checksum: checksum(&canonical),
+            checksum,
             data,
         };
-        serde_json::to_vec(&envelope).map_err(|e| SaveError::Serialize(e.to_string()))
+        match format {
+            SaveFormat::Json => {
+                serde_json::to_vec(&envelope).map_err(|e| SaveError::Serialize(e.to_string()))
+            }
+            SaveFormat::Ron => ron::to_string(&envelope)
+                .map(String::into_bytes)
+                .map_err(|e| SaveError::Serialize(e.to_string())),
+            SaveFormat::Postcard => {
+                let binary = PostcardEnvelope {
+                    magic: envelope.magic,
+                    version,
+                    checksum,
+                    data: EncodedValue::from_value(&envelope.data)?,
+                };
+                postcard::to_stdvec(&binary).map_err(|e| SaveError::Serialize(e.to_string()))
+            }
+        }
     }
 
+    /// 解码信封：按字节前缀自动识别 JSON / RON / postcard，再校验魔数与校验和。
     fn decode(bytes: &[u8]) -> Result<Self, SaveError> {
-        let envelope: Self =
-            serde_json::from_slice(bytes).map_err(|e| SaveError::Deserialize(e.to_string()))?;
+        let format = SaveFormat::detect(bytes)
+            .ok_or_else(|| SaveError::Deserialize("无法识别的存档格式".to_owned()))?;
+        let envelope = match format {
+            SaveFormat::Json => {
+                serde_json::from_slice(bytes).map_err(|e| SaveError::Deserialize(e.to_string()))?
+            }
+            SaveFormat::Ron => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| SaveError::Deserialize(e.to_string()))?;
+                ron::from_str(text).map_err(|e| SaveError::Deserialize(e.to_string()))?
+            }
+            SaveFormat::Postcard => {
+                let binary: PostcardEnvelope = postcard::from_bytes(bytes)
+                    .map_err(|e| SaveError::Deserialize(e.to_string()))?;
+                Self {
+                    magic: binary.magic,
+                    version: binary.version,
+                    checksum: binary.checksum,
+                    data: binary.data.into_value(),
+                }
+            }
+        };
         if envelope.magic != SAVE_MAGIC {
             return Err(SaveError::InvalidMagic);
         }
@@ -313,15 +456,28 @@ impl Migration {
 pub struct SaveManager<B: SaveBackend> {
     backend: B,
     current_version: u32,
+    format: SaveFormat,
 }
 
 impl<B: SaveBackend> SaveManager<B> {
-    /// 创建管理器，并指定当前存档结构版本（必须 >= 1）。
+    /// 创建管理器，并指定当前存档结构版本（必须 >= 1）；默认以 JSON 编码写入。
     pub fn new(backend: B, current_version: u32) -> Self {
         Self {
             backend,
             current_version: current_version.max(1),
+            format: SaveFormat::default(),
         }
+    }
+
+    /// 设置写入编码格式（读取始终按字节前缀自动识别，不受此设置限制）。
+    pub fn with_format(mut self, format: SaveFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// 当前写入编码格式。
+    pub fn format(&self) -> SaveFormat {
+        self.format
     }
 
     /// 当前存档结构版本。
@@ -339,10 +495,10 @@ impl<B: SaveBackend> SaveManager<B> {
         &mut self.backend
     }
 
-    /// 写入存档槽（自动加盖版本与校验和）。
+    /// 写入存档槽（自动加盖版本与校验和，按当前 [`SaveFormat`] 编码）。
     pub fn save<T: Serialize>(&mut self, slot: &str, value: &T) -> Result<(), SaveError> {
         let data = serde_json::to_value(value).map_err(|e| SaveError::Serialize(e.to_string()))?;
-        let bytes = SaveEnvelope::encode(self.current_version, data)?;
+        let bytes = SaveEnvelope::encode(self.current_version, data, self.format)?;
         self.backend.write(slot, &bytes)
     }
 
@@ -472,7 +628,10 @@ mod tests {
         let v1 = b"{\"magic\":\"RGPS\",\"version\":1,\"checksum\":0,\"data\":{\"score\":7}}";
         let data = serde_json::from_slice::<Value>(v1).unwrap()["data"].clone();
         backend
-            .write("old", &SaveEnvelope::encode(1, data).unwrap())
+            .write(
+                "old",
+                &SaveEnvelope::encode(1, data, SaveFormat::Json).unwrap(),
+            )
             .unwrap();
 
         let migrations = vec![
@@ -513,7 +672,12 @@ mod tests {
         backend
             .write(
                 "future",
-                &SaveEnvelope::encode(9, serde_json::json!({"level":1,"score":0})).unwrap(),
+                &SaveEnvelope::encode(
+                    9,
+                    serde_json::json!({"level":1,"score":0}),
+                    SaveFormat::Json,
+                )
+                .unwrap(),
             )
             .unwrap();
         let mut saves = SaveManager::new(backend, 2);
@@ -569,5 +733,80 @@ mod tests {
         assert!(!saves.remove("alpha").unwrap());
         assert_eq!(saves.slots().unwrap(), vec!["beta".to_owned()]);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ron_and_postcard_formats_roundtrip_detect_and_migrate() {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        struct Profile {
+            name: String,
+            level: u32,
+            score: u64,
+            ratio: f32,
+            badges: Vec<String>,
+            extra: Option<u32>,
+        }
+
+        let profile = Profile {
+            name: "探索者".to_owned(),
+            level: 7,
+            score: 98_765,
+            ratio: 0.5,
+            badges: vec!["first-jump".to_owned(), "all-crystals".to_owned()],
+            extra: None,
+        };
+        let mut sizes = Vec::new();
+        for format in [SaveFormat::Json, SaveFormat::Ron, SaveFormat::Postcard] {
+            let mut saves = SaveManager::new(MemoryBackend::new(), 1).with_format(format);
+            assert_eq!(saves.format(), format);
+            saves.save("profile", &profile).unwrap();
+            let bytes = saves.backend().read("profile").unwrap().unwrap();
+            assert_eq!(SaveFormat::detect(&bytes), Some(format));
+            assert_eq!(
+                saves.load::<Profile>("profile").unwrap(),
+                Some(profile.clone())
+            );
+            sizes.push(bytes.len());
+
+            // 读取与写入格式解耦：默认 JSON 管理器也能读任意编码的存档。
+            let mut raw = MemoryBackend::new();
+            raw.write("profile", &bytes).unwrap();
+            let reader = SaveManager::new(raw, 1);
+            assert_eq!(reader.format(), SaveFormat::Json);
+            assert_eq!(
+                reader.load::<Profile>("profile").unwrap(),
+                Some(profile.clone())
+            );
+
+            // 迁移作用于解码后的 JSON 值树，对三种编码一致生效。
+            let mut raw = MemoryBackend::new();
+            raw.write("profile", &bytes).unwrap();
+            let migrator = SaveManager::new(raw, 2).with_format(format);
+            let migration = [Migration::new(1, |mut data| {
+                data["score"] = Value::from(data["score"].as_u64().unwrap_or(0) + 1);
+                Ok(data)
+            })];
+            let migrated: Profile = migrator
+                .load_with_migrations("profile", &migration)
+                .unwrap()
+                .unwrap();
+            assert_eq!(migrated.score, profile.score + 1);
+            assert_eq!(migrated.badges, profile.badges);
+        }
+        assert!(sizes[2] < sizes[0], "postcard 应比 JSON 更紧凑：{sizes:?}");
+
+        // 篡改载荷（翻转末字节）能被解码错误或校验和检出。
+        let mut saves = SaveManager::new(MemoryBackend::new(), 1).with_format(SaveFormat::Postcard);
+        saves.save("slot", &profile).unwrap();
+        let mut bytes = saves.backend().read("slot").unwrap().unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        let mut raw = MemoryBackend::new();
+        raw.write("slot", &bytes).unwrap();
+        assert!(matches!(
+            SaveManager::new(raw, 1).load::<Profile>("slot"),
+            Err(SaveError::Deserialize(_)) | Err(SaveError::ChecksumMismatch { .. })
+        ));
+        assert_eq!(SaveFormat::detect(b"not-a-save"), None);
     }
 }

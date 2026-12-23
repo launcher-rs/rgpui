@@ -50,7 +50,7 @@ pub use physics::{
 };
 pub use save::{
     FileBackend, MemoryBackend, Migration, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend, SaveError,
-    SaveManager, checksum, validate_slot,
+    SaveFormat, SaveManager, checksum, validate_slot,
 };
 pub use scene::{Node, NodeId, Scene, SceneError, SceneStack, Transform2D};
 pub use telemetry::{FrameStats, Telemetry, TelemetryConfig};

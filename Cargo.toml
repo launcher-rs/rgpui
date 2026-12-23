@@ -128,6 +128,10 @@ serde_json_lenient = { version = "0.2.4", features = ["preserve_order"] }
 quick-xml = "0.41"
 # zlib / gzip 解压（Tiled 压缩 base64 瓦片数据）
 flate2 = "1.1"
+# RON 文本格式（存档可选编码）
+ron = "0.12"
+# postcard 紧凑二进制格式（存档可选编码）
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 # URL 编码序列化
 serde_urlencoded = "0.7.1"
 # 保持插入顺序的哈希表
