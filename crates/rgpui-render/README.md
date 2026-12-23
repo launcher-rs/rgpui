@@ -52,7 +52,7 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | Particle 粒子系统 | 已落地 | `rgpui_render::particle`：发射器形状、重力/阻尼/径向/涡旋力场、边界反弹、生命周期颜色与尺寸渐变、确定性固定步长模拟与统一实例数据，经 `paint_instanced_all` 核心 GPU 实例化绘制；compute 粒子迁移计划中 |
 | 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
 | 固定步长主循环与确定性随机 | 已落地 | `rgpui_render::play::{GameLoop, Time}` 与 `DeterministicRng`：固定步长、渲染插值、失焦暂停、步数预算丢弃提示与可复现随机源；窗口焦点事件接线与后台降频待接入 |
-| 面向小游戏的实时渲染 | 部分落地 | `play` 主循环、`sprite` 精灵批与 `particle` 粒子系统已可用；输入映射、场景层、碰撞与瓦片地图归属后续模块，与 `rgpui` 共用窗口与事件 |
+| 面向小游戏的实时渲染 | 部分落地 | `play` 主循环、层级场景树、输入动作映射、AABB/圆/OBB 碰撞、`sprite` 精灵批与 `particle` 粒子系统已串成可玩闭环；瓦片地图、音频、存档与手柄接入归属后续模块，与 `rgpui` 共用窗口与事件 |
 
 ## 当前已落地：矢量 SVG 特效层
 
@@ -291,6 +291,13 @@ if matches!(end, LoopTick::Render { dropped, .. }) && dropped > 0.0 {
 
 - **显式状态机**：`push_frame` + `step` 返回 `FixedUpdate` / `Render` / `Paused` effect，不直接执行用户逻辑；`pause()` / `resume()` 丢弃未消费累积时间，失焦恢复不补帧；`reset()` 同时重置时间、步数与随机源。
 - **确定性随机**：`DeterministicRng`（xorshift64）由粒子系统与游戏逻辑共用，`next_f32` / `range` / `reseed` 支持回放与存档复现。
+
+### 场景、输入与碰撞（`play`）
+
+- **场景树**：`Scene` / `Node` / `NodeId` / `Transform2D` / `SceneStack` 用稳定 ID 索引节点，局部变换按「缩放 → 顺时针旋转 → 平移」合成世界矩阵（与 `sprite::OrthoTransform` 同约定），支持逆变换、局部/世界点与包围盒、可见性与透明度继承、按 `z` 序的确定性绘制顺序；`SceneStack` 管理菜单/暂停叠加。
+- **输入映射**：`ActionMap` 把核心 `Keystroke` / `MouseButton` 与手柄/虚拟按钮槽位映射为 `ActionId`，提供 `JustPressed` / `Held` / `JustReleased` 边沿、二维轴、重绑定与失焦清键；`InputRecorder` / `InputReplay` 按固定步序号录制与回放输入。
+- **碰撞**：`Shape::{Aabb, Circle, Obb}`、`intersect` 返回由 a 指向 b 的分离法线与穿透深度，`raycast` 支持三类形状；`CollisionWorld` 用 `SpatialGrid` 均匀网格做宽相，按 `layer` / `mask` 双向过滤后报告接触对，只负责窄相检测，不强制冲量解算。
+- **示例**：`cargo run -p rgpui-render --example breakout`，用固定步长主循环、场景树、动作映射、分层碰撞与 `paint_batch` 实现完整弹球玩法（←/→ 或 A/D 移动挡板，空格/左键发球，P 暂停，R 重开），并附确定性回放单测。
 
 ### 与核心协同：通用能力下沉、视觉层独立演进
 

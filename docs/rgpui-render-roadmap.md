@@ -174,14 +174,14 @@ rgpui（界面/布局/事件/主题/基础图元）
 ### P2 — 小游戏运行时 `rgpui-play`（6–12 周）
 
 - [x] `GameLoop`：`play::{GameLoop, GameLoopConfig, Time, LoopTick}` 固定步长 + 渲染插值、失焦/暂停、步数预算丢弃提示，配合 `rng::DeterministicRng`（粒子与游戏逻辑共用）；`examples/particle_system.rs` 已接入；**窗口焦点事件接线与后台降频仍待补**。
-- [ ] 轻量场景层：`Scene`/`Node`/`Transform2D`/`Camera2D`（follow、deadzone、shake、bounds、parallax）；场景栈与转场；无 ECS 起步（`slotmap` + 组件数组），预留 `hecs` 桥。
-- [ ] 输入：`ActionMap`（键鼠/触屏/手柄统一动作）、`gilrs` 可选 feature、虚拟摇杆/触屏按钮组件、重绑定、输入回放与录制。
-- [ ] 碰撞：AABB/圆/OBB-SAT、射线、分层掩码、空间网格宽相；`rapier2d` 可选 feature（vendor 后启用）。
+- [x] 轻量场景层：`play::{Scene, Node, NodeId, Transform2D, SceneStack}` 已落地（稳定 ID 节点树、层级仿射合成与逆变换、局部/世界坐标与包围盒、可见性/透明度继承、z 序遍历、场景栈）；与 `sprite::Camera2D` 配合。**相机 follow/deadzone/shake/parallax、场景转场与 ECS/组件数组桥仍待补**。
+- [x] 输入：`play::{ActionMap, ActionId, InputKey, ActionPhase, InputRecorder, InputReplay}` 已落地（对齐核心 `Keystroke`/`MouseButton`、手柄/虚拟按钮槽位、按动作边沿/轴、重绑定、确定性录制回放）；**`gilrs` 可选 feature、虚拟摇杆/触屏按钮 UI 组件仍待补**。
+- [x] 碰撞：`play::{Shape, Manifold, Collider, CollisionWorld, SpatialGrid, Ray, RayHit, intersect, raycast}` 已落地（AABB/圆/OBB-SAT、射线、分层掩码、均匀网格宽相）；**`rapier2d` 可选 feature 与冲量解算仍待补**。
 - [ ] 瓦片地图：TMX/TSJ 加载（`tiled` 或 `quick-xml` 子集）、瓦片图集、动画瓦片、对象层/碰撞层、分块裁剪与大图渲染。
 - [ ] 精灵与动画：帧动画状态机（整合/升级 `rgpui-character`）、动画事件、Sprite 图集动画、九宫格。
 - [ ] **音频 `rgpui-audio`**：`AudioBackend` trait + `kira` 实现（或 rodio）；BGM 流式、SFX 池、总线/静音、2D 声像；解码 `symphonia`（MPL-2.0）注意许可证清单；无音频设备降级静默。
 - [ ] 存档：`serde` + `ron`/`postcard`、版本迁移、校验与原子写入；`rgpui` CLI `assets pack` 与 `ResourceReader`。
-- [ ] 示例：`examples/breakout`（弹球）或 `examples/pet_playground`（桌宠互动），实机运行 + 截图 + 性能记录；`rgpui new --template game2d` 脚手架。
+- [x] 示例：`examples/breakout`（弹球）已落地：把 `GameLoop` + `Scene` + `ActionMap` + `CollisionWorld` + `paint_batch` 串成完整可玩闭环，Windows 实机截图确认挡板/45 块砖/球与光晕渲染及碰撞击碎（分数 120、剩余 33 块砖、39 quads），附 3 项确定性/暂停/重开单测；`rgpui new --template game2d` 脚手架仍待补。
 
 ### P3 — 长期与平台级能力（3–6 个月）
 

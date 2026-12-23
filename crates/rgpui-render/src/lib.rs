@@ -16,7 +16,7 @@
 //! （模糊、Bloom、色差、调色、噪点与溶解，经离屏纹理呈现）、**2D 精灵批渲染** [`sprite`]
 //! （图集、精灵表、正交相机、z 排序与裁剪、图集打包与 JSON 清单）、**2D 粒子系统** [`particle`]
 //! （确定性固定步长模拟、力场/边界碰撞、生命周期渐变与统一实例数据）与 **小游戏运行时基础**
-//! [`play`] / [`rng`]（固定步长主循环、渲染插值、失焦暂停与确定性随机）。
+//! [`play`] / [`rng`]（固定步长主循环、层级场景树、输入动作映射、AABB/圆/OBB 碰撞与确定性随机）。
 //! 生态调查、长期 TODO 与后续模块见仓库 `docs/rgpui-render-roadmap.md`；
 //! SVG 之外的技术路线评估见 `docs/rendering-effects-research.md`。
 
@@ -29,7 +29,7 @@ pub mod effects;
 pub mod gpu;
 /// 2D 粒子系统：确定性固定步长模拟、力场、生命周期渐变与统一实例数据。
 pub mod particle;
-/// 小游戏运行时基础：固定步长主循环、时间插值与失焦暂停。
+/// 小游戏运行时基础：固定步长主循环、场景树、输入映射与 2D 碰撞。
 pub mod play;
 /// 确定性伪随机数发生器：粒子模拟与游戏逻辑共用。
 pub mod rng;
@@ -52,7 +52,12 @@ pub use particle::{
     ColorRamp, EmitterShape, Force, Particle, ParticleConfig, ParticleError, ParticleInstance,
     ParticleSystem, WorldBounds,
 };
-pub use play::{GameLoop, GameLoopConfig, GameLoopError, LoopTick, Time};
+pub use play::{
+    ActionError, ActionId, ActionMap, ActionPhase, Collider, ColliderId, CollisionWorld, GameLoop,
+    GameLoopConfig, GameLoopError, InputEvent, InputKey, InputKind, InputRecorder, InputReplay,
+    LoopTick, Manifold, Node, NodeId, Ray, RayHit, Scene, SceneError, SceneStack, Shape,
+    SpatialGrid, Time, Transform2D, intersect, raycast,
+};
 pub use rng::DeterministicRng;
 #[cfg(feature = "gpu")]
 pub use sprite::SpriteSurface;

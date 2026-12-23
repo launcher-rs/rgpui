@@ -79,6 +79,11 @@ path = "examples/atlas_packer.rs"
 required-features = ["gpu"]
 
 [[example]]
+name = "breakout"
+path = "examples/breakout.rs"
+required-features = ["gpu"]
+
+[[example]]
 name = "shader_cross_compile"
 path = "examples/shader_cross_compile.rs"
 required-features = ["shader-lab"]
