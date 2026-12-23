@@ -174,7 +174,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 ### P2 — 小游戏运行时 `rgpui-play`（6–12 周）
 
 - [x] `GameLoop`：`play::{GameLoop, GameLoopConfig, Time, LoopTick}` 固定步长 + 渲染插值、失焦/暂停、步数预算丢弃提示，配合 `rng::DeterministicRng`（粒子与游戏逻辑共用）；`examples/particle_system.rs` 已接入；**窗口焦点事件接线与后台降频仍待补**。
-- [x] 轻量场景层：`play::{Scene, Node, NodeId, Transform2D, SceneStack}` 已落地（稳定 ID 节点树、层级仿射合成与逆变换、局部/世界坐标与包围盒、可见性/透明度继承、z 序遍历、场景栈）；与 `sprite::Camera2D` 配合。场景转场 `play::transition::{SceneTransition, TransitionKind, SlideDirection, TransitionPhase, TransitionFrame}` 已落地（Fade 与四向 Slide、Outgoing/Incoming 显式阶段、`switched`/`completed` 标记）；**ECS/组件数组桥仍待补**。
+- [x] 轻量场景层：`play::{Scene, Node, NodeId, Transform2D, SceneStack}` 已落地（稳定 ID 节点树、层级仿射合成与逆变换、局部/世界坐标与包围盒、可见性/透明度继承、z 序遍历、场景栈）；与 `sprite::Camera2D` 配合。场景转场 `play::transition::{SceneTransition, TransitionKind, SlideDirection, TransitionPhase, TransitionFrame}` 已落地（Fade 与四向 Slide、Outgoing/Incoming 显式阶段、`switched`/`completed` 标记）；轻量组件表 `play::{ComponentTable, ComponentWorld}` 已落地（`NodeId` 键、`TypeId` 分表、`query2` 双组件交集、`remove_entity`/`retain` 清理，按 `NodeId` 升序确定性迭代）；**完整 ECS 系统调度与 `hecs` 可选扩展口仍留给外部**。
 - [x] 相机控制：`play::CameraController` 已落地（死区跟随、指数位置/缩放平滑、视口边界钳制、确定性震屏与 `parallax_camera` 视差层）；`examples/tilemap_explorer` 实机串联。
 - [x] 输入：`play::{ActionMap, ActionId, InputKey, ActionPhase, InputRecorder, InputReplay}` 已落地（对齐核心 `Keystroke`/`MouseButton`、手柄/虚拟按钮槽位、按动作边沿/轴、重绑定、确定性录制回放）；虚拟触屏控件 `play::touch` 已落地（`VirtualStick`/`VirtualButton`/`TouchControls`：死区重映射、多指捕获、按钮经 `InputKey::Gamepad` 注入 `ActionMap`，`knob_for`/`contains` 提供渲染几何）；**`gilrs` 可选 feature 与示例内触屏 overlay 渲染仍待补**。
 - [x] 碰撞：`play::{Shape, Manifold, Collider, CollisionWorld, SpatialGrid, Ray, RayHit, intersect, raycast}` 已落地（AABB/圆/OBB-SAT、射线、分层掩码、均匀网格宽相）；**`rapier2d` 可选 feature 与冲量解算仍待补**。

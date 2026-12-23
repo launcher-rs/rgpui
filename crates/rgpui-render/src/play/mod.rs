@@ -14,6 +14,8 @@ pub mod action;
 pub mod camera;
 /// 2D 碰撞：AABB / 圆 / OBB-SAT、射线与空间网格宽相。
 pub mod collision;
+/// 轻量组件表：按节点挂载组件、双组件查询与实体清理。
+pub mod components;
 /// 固定步长主循环与时间插值。
 pub mod game_loop;
 /// 平台角色物理：按轴最大分离、贴地探测与确定性跳跃。
@@ -40,6 +42,7 @@ pub use collision::{
     Collider, ColliderId, CollisionWorld, Manifold, Ray, RayHit, Shape, SpatialGrid, intersect,
     raycast,
 };
+pub use components::{ComponentTable, ComponentWorld};
 pub use game_loop::{GameLoop, GameLoopConfig, GameLoopError, LoopTick, Time};
 pub use physics::{MovingPlatform, PlatformBody, PlatformInput, PlatformOutcome, PlatformPhysics};
 pub use save::{
