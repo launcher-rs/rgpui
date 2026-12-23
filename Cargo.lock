@@ -7200,6 +7200,7 @@ dependencies = [
  "image",
  "naga 31.0.1",
  "png",
+ "quick-xml",
  "rgpui",
  "rgpui-platform",
  "rgpui-wgpu",

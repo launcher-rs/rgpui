@@ -52,7 +52,7 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | Particle 粒子系统 | 已落地 | `rgpui_render::particle`：发射器形状、重力/阻尼/径向/涡旋力场、边界反弹、生命周期颜色与尺寸渐变、确定性固定步长模拟与统一实例数据，经 `paint_instanced_all` 核心 GPU 实例化绘制；compute 粒子迁移计划中 |
 | 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
 | 固定步长主循环与确定性随机 | 已落地 | `rgpui_render::play::{GameLoop, Time}` 与 `DeterministicRng`：固定步长、渲染插值、失焦暂停、步数预算丢弃提示与可复现随机源；窗口焦点事件接线与后台降频待接入 |
-| 瓦片地图 · 相机 · 存档 · 遥测 | 已落地 | `play::{TileMap, Tileset, CameraController, SaveManager, Telemetry}`：Tiled TMJ/TSJ 子集（动画瓦片、视口剔除、对象层/瓦片碰撞导出）、死区跟随/边界钳制/确定性震屏/视差、版本化迁移与原子写入、FPS/P95 帧遥测；示例 `tilemap_explorer` 串成可玩闭环 |
+| 瓦片地图 · 相机 · 存档 · 遥测 | 已落地 | `play::{TileMap, Tileset, CameraController, SaveManager, Telemetry}`：Tiled TMJ/TSJ 与 TMX/TSX 子集（CSV / XML / 无压缩 base64 瓦片数据、动画瓦片、视口剔除、对象层/瓦片碰撞导出）、死区跟随/边界钳制/确定性震屏/视差、版本化迁移与原子写入、FPS/P95 帧遥测；示例 `tilemap_explorer` 串成可玩闭环 |
 | 平台角色物理 | 已落地 | `play::{PlatformPhysics, PlatformBody, PlatformInput, PlatformOutcome}`：水平/垂直分轴 AABB 解算、共面瓦片按轴最大分离、向下短射线贴地探测、确定性跳跃与世界边界钳制；`tilemap_explorer` 已改用该模块 |
 | 面向小游戏的实时渲染 | 部分落地 | `play` 主循环、层级场景树、输入动作映射、AABB/圆/OBB 碰撞、瓦片地图、相机、存档、`sprite` 精灵批与 `particle` 粒子系统已串成可玩闭环；音频（`rgpui-audio` 暂缓）、手柄与虚拟触屏控件归属后续模块，与 `rgpui` 共用窗口与事件 |
 
@@ -305,7 +305,7 @@ if matches!(end, LoopTick::Render { dropped, .. }) && dropped > 0.0 {
 
 ### 瓦片地图、相机、存档与遥测（`play`）
 
-- **瓦片地图**：`TileMap::from_json` / `from_json_with_tilesets` 解析 Tiled 正交 TMJ 与内嵌/外部 TSJ（瓦片层、对象层、自定义属性、GID 翻转标志、动画瓦片与瓦片集切帧网格）；`visible_sprites` / `visible_sprites_in_layer` 按相机逆变换做视口剔除并产出 `Sprite` 列表，`add_object_colliders` / `add_tile_colliders` 把对象层与 `collision` 属性瓦片导出到 `CollisionWorld`。无限地图 chunks / 等距 / 图像层明确报错或跳过，不 panic。
+- **瓦片地图**：`TileMap::from_json` / `from_json_with_tilesets` 解析 Tiled 正交 TMJ 与内嵌/外部 TSJ，`TileMap::from_tmx` / `from_tmx_with_tilesets` 解析 Tiled XML（TMX / TSX），两条路径统一到同一 `TileMap`（瓦片层、对象层、自定义属性、GID 翻转标志、动画瓦片与瓦片集切帧网格）；XML 瓦片数据支持 CSV、`<tile gid>` 元素与无压缩 base64，缺失的 `columns` / `tilecount` 按图集尺寸推导。`visible_sprites` / `visible_sprites_in_layer` 按相机逆变换做视口剔除并产出 `Sprite` 列表，`add_object_colliders` / `add_tile_colliders` 把对象层与 `collision` 属性瓦片导出到 `CollisionWorld`。无限地图 chunks / 等距 / 图像层 / 压缩 base64 / 图像集合 tileset 明确报错或跳过，不 panic。
 - **相机控制**：`CameraController` 提供死区跟随、指数平滑、缩放插值、视口边界钳制、基于 `DeterministicRng` 的确定性震屏与 `parallax_camera(factor)` 视差层（0 = 远景固定，1 = 主相机）。
 - **版本化存档**：`SaveManager` + `SaveBackend`（`MemoryBackend` / `FileBackend`）写入带魔数与 FNV-1a 校验和的 JSON 信封，`load_with_migrations` 按 `Migration` 逐级升级旧版数据；`FileBackend` 使用「临时文件 + `sync_all` + `rename`」原子替换，槽名校验防止路径逃逸。
 - **帧遥测**：`Telemetry` / `FrameStats` 用固定容量环形缓冲统计 FPS、平滑帧时间、P95、模拟耗时与 draw call / 精灵计数，不依赖系统时钟，可直接用于回放对比。

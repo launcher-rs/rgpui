@@ -1,21 +1,24 @@
-//! Tiled JSON 瓦片地图（TMJ / TSJ）子集：图层、瓦片集、动画瓦片、视口剔除与碰撞导出。
+//! Tiled 瓦片地图（TMJ / TSJ 与 TMX / TSX）子集：图层、瓦片集、动画瓦片、视口剔除与碰撞导出。
 //!
-//! 零新依赖（仅用 `serde_json`），与 [`super::collision`] / [`crate::sprite`] 直接衔接：
-//! - [`TileMap::from_json`] 解析 Tiled 导出的正交 TMJ（含内嵌 tileset），
-//!   [`TileMap::from_json_with_tilesets`] 额外解析外部 `"source": "*.tsj"`；
+//! 支持 Tiled 导出的正交 JSON（TMJ / TSJ）与 XML（TMX / TSX）两种格式，解析后
+//! 统一为同一 [`TileMap`] 结构，与 [`super::collision`] / [`crate::sprite`] 直接衔接：
+//! - [`TileMap::from_json`] / [`TileMap::from_tmx`] 解析内嵌 tileset 的地图，
+//!   `*_with_tilesets` 额外解析外部 `"source": "*.tsj"` 或 `<tileset source="*.tsx">`；
 //! - [`TileMap::visible_sprites`] 按正交相机做视口剔除与局部帧动画，产出 [`Sprite`]
 //!   列表，交给 [`crate::sprite::paint_batch`] 走核心 GPU 实例化管线；
 //! - [`TileMap::add_object_colliders`] / [`TileMap::add_tile_colliders`] 把对象层与
 //!   带 `collision` 属性的瓦片导出到 [`CollisionWorld`]。
 //!
-//! 当前不支持：等距/六边形地图、无限地图 chunks、WANG/地形集、图像层与组层；
-//! 遇到这些结构返回明确错误或跳过，不会 panic。
+//! 当前不支持：等距/六边形地图、无限地图 chunks、WANG/地形集、图像层与组层、
+//! 压缩的 base64 瓦片数据与图像集合 tileset；遇到这些结构返回明确错误或跳过，不会 panic。
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
-use serde_json::Value;
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use serde_json::{Map, Value};
 
 use crate::play::{Collider, ColliderId, CollisionWorld, Shape};
 use crate::sprite::{AtlasRegion, Camera2D, Sprite};
@@ -34,6 +37,8 @@ pub const GID_FLAGS: u32 = GID_FLIP_H | GID_FLIP_V | GID_FLIP_D;
 pub enum TileMapError {
     /// JSON 解析失败。
     InvalidJson(String),
+    /// XML 解析失败。
+    InvalidXml(String),
     /// 必填字段缺失或格式非法。
     InvalidField(String),
     /// 仅支持正交地图。
@@ -52,6 +57,7 @@ impl fmt::Display for TileMapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidJson(message) => write!(f, "瓦片地图 JSON 非法：{message}"),
+            Self::InvalidXml(message) => write!(f, "瓦片地图 XML 非法：{message}"),
             Self::InvalidField(field) => write!(f, "瓦片地图字段非法或缺失：{field}"),
             Self::UnsupportedOrientation(orientation) => {
                 write!(f, "仅支持正交地图，实际为 {orientation}")
@@ -669,6 +675,544 @@ fn parse_background_color(value: Option<&Value>) -> Option<[u8; 4]> {
     Some(channels)
 }
 
+/// 轻量 XML 节点树：只保留解析 Tiled TMX/TSX 需要的标签名、属性、子节点与文本。
+struct XmlNode {
+    name: String,
+    attrs: HashMap<String, String>,
+    children: Vec<XmlNode>,
+    text: String,
+}
+
+impl XmlNode {
+    /// 读取属性原文。
+    fn attr(&self, key: &str) -> Option<&str> {
+        self.attrs.get(key).map(String::as_str)
+    }
+
+    /// 查找第一个同名子元素。
+    fn child(&self, name: &str) -> Option<&XmlNode> {
+        self.children.iter().find(|child| child.name == name)
+    }
+
+    /// 遍历同名子元素。
+    fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a XmlNode> {
+        self.children.iter().filter(move |child| child.name == name)
+    }
+}
+
+/// 解析 XML 文档为节点树；只支持 Tiled 导出所需的元素、属性、文本与预定义实体。
+fn parse_xml_document(source: &str) -> Result<XmlNode, TileMapError> {
+    let mut reader = Reader::from_str(source);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<XmlNode> = Vec::new();
+    let mut root: Option<XmlNode> = None;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|error| TileMapError::InvalidXml(error.to_string()))?;
+        match event {
+            Event::Start(start) => stack.push(xml_node_from_start(&start)?),
+            Event::Empty(start) => {
+                let node = xml_node_from_start(&start)?;
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(node),
+                    None => root = Some(node),
+                }
+            }
+            Event::End(_) => {
+                let node = stack
+                    .pop()
+                    .ok_or_else(|| TileMapError::InvalidXml("多余的结束标签".to_owned()))?;
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(node),
+                    None => root = Some(node),
+                }
+            }
+            Event::Text(text) => {
+                if let Some(parent) = stack.last_mut() {
+                    let decoded = text
+                        .decode()
+                        .map_err(|error| TileMapError::InvalidXml(error.to_string()))?;
+                    let unescaped = quick_xml::escape::unescape(&decoded)
+                        .map_err(|error| TileMapError::InvalidXml(error.to_string()))?;
+                    parent.text.push_str(&unescaped);
+                }
+            }
+            Event::CData(data) => {
+                if let Some(parent) = stack.last_mut() {
+                    let decoded = data
+                        .decode()
+                        .map_err(|error| TileMapError::InvalidXml(error.to_string()))?;
+                    parent.text.push_str(&decoded);
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(parent) = stack.last_mut() {
+                    let resolved = reference
+                        .resolve_char_ref()
+                        .map_err(|error| TileMapError::InvalidXml(error.to_string()))?;
+                    if let Some(ch) = resolved {
+                        parent.text.push(ch);
+                    } else {
+                        let name = reference
+                            .decode()
+                            .map_err(|error| TileMapError::InvalidXml(error.to_string()))?;
+                        let replacement = match name.as_ref() {
+                            "amp" => "&",
+                            "lt" => "<",
+                            "gt" => ">",
+                            "quot" => "\"",
+                            "apos" => "'",
+                            _ => "",
+                        };
+                        if replacement.is_empty() {
+                            parent.text.push('&');
+                            parent.text.push_str(&name);
+                            parent.text.push(';');
+                        } else {
+                            parent.text.push_str(replacement);
+                        }
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if let Some(unclosed) = stack.last() {
+        return Err(TileMapError::InvalidXml(format!(
+            "标签 <{}> 未闭合",
+            unclosed.name
+        )));
+    }
+    root.ok_or_else(|| TileMapError::InvalidXml("缺少根元素".to_owned()))
+}
+
+/// 由开始标签构造节点并解转义全部属性。
+fn xml_node_from_start(start: &BytesStart<'_>) -> Result<XmlNode, TileMapError> {
+    let name = String::from_utf8_lossy(start.name().as_ref()).into_owned();
+    let mut attrs = HashMap::new();
+    for attribute in start.attributes() {
+        let attribute = attribute.map_err(|error| TileMapError::InvalidXml(error.to_string()))?;
+        let key = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
+        let value = attribute
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|error| TileMapError::InvalidXml(error.to_string()))?
+            .into_owned();
+        attrs.insert(key, value);
+    }
+    Ok(XmlNode {
+        name,
+        attrs,
+        children: Vec::new(),
+        text: String::new(),
+    })
+}
+
+/// 把 XML 数字属性转成 JSON 数字，非法值保留为字符串交给后续字段校验报错。
+fn xml_number(raw: &str, field: &str) -> Result<Value, TileMapError> {
+    let trimmed = raw.trim();
+    if let Ok(int) = trimmed.parse::<i64>() {
+        return Ok(Value::from(int));
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .and_then(serde_json::Number::from_f64)
+        .map(Value::Number)
+        .ok_or_else(|| TileMapError::InvalidField(field.to_owned()))
+}
+
+/// 解析 Tiled 布尔属性（`1` / `0` / `true` / `false`）。
+fn xml_bool(raw: &str, field: &str) -> Result<bool, TileMapError> {
+    match raw.trim() {
+        "1" | "true" | "True" => Ok(true),
+        "0" | "false" | "False" => Ok(false),
+        _ => Err(TileMapError::InvalidField(field.to_owned())),
+    }
+}
+
+/// 把 `<properties>` 子元素转成 TMJ 的属性数组。
+fn properties_to_value(node: &XmlNode) -> Value {
+    let mut items = Vec::new();
+    for property in node.children_named("property") {
+        let Some(name) = property.attr("name") else {
+            continue;
+        };
+        let kind = property.attr("type").unwrap_or("string");
+        let raw = property
+            .attr("value")
+            .map(str::to_owned)
+            .unwrap_or_else(|| property.text.trim().to_owned());
+        let value = match kind {
+            "bool" => Value::Bool(matches!(raw.trim(), "true" | "1")),
+            "int" | "object" => raw
+                .trim()
+                .parse::<i64>()
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+            "float" => raw
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            _ => Value::String(raw),
+        };
+        let mut item = Map::new();
+        item.insert("name".to_owned(), Value::String(name.to_owned()));
+        item.insert("type".to_owned(), Value::String(kind.to_owned()));
+        item.insert("value".to_owned(), value);
+        items.push(Value::Object(item));
+    }
+    Value::Array(items)
+}
+
+/// 把 `<tileset>` 节点（内嵌或 TSX 根）转成 TSJ 对象。
+fn tileset_to_value(node: &XmlNode) -> Result<Value, TileMapError> {
+    let mut object = Map::new();
+    if let Some(name) = node.attr("name") {
+        object.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    for key in [
+        "tilewidth",
+        "tileheight",
+        "spacing",
+        "margin",
+        "columns",
+        "tilecount",
+    ] {
+        if let Some(raw) = node.attr(key) {
+            object.insert(key.to_owned(), xml_number(raw, key)?);
+        }
+    }
+    if let Some(image) = node.child("image") {
+        if let Some(source) = image.attr("source") {
+            object.insert("image".to_owned(), Value::String(source.to_owned()));
+        }
+        if let Some(raw) = image.attr("width") {
+            object.insert("imagewidth".to_owned(), xml_number(raw, "image.width")?);
+        }
+        if let Some(raw) = image.attr("height") {
+            object.insert("imageheight".to_owned(), xml_number(raw, "image.height")?);
+        }
+        // TMX 允许省略 columns / tilecount，按图集尺寸与瓦片尺寸推导。
+        let number = |key: &str| object.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let tile_w = number("tilewidth");
+        let tile_h = number("tileheight");
+        let spacing = number("spacing");
+        let margin = number("margin");
+        let image_w = number("imagewidth");
+        let image_h = number("imageheight");
+        let step_x = tile_w + spacing;
+        let step_y = tile_h + spacing;
+        let has_columns = object.contains_key("columns");
+        let has_tilecount = object.contains_key("tilecount");
+        let derived_columns = if !has_columns && step_x > 0 {
+            Some((image_w.saturating_sub(margin * 2) + spacing) / step_x)
+        } else {
+            None
+        };
+        let columns = derived_columns.unwrap_or_else(|| number("columns"));
+        if let Some(columns) = derived_columns {
+            object.insert("columns".to_owned(), Value::from(columns));
+        }
+        if !has_tilecount && step_y > 0 {
+            let rows = (image_h.saturating_sub(margin * 2) + spacing) / step_y;
+            object.insert("tilecount".to_owned(), Value::from(columns * rows));
+        }
+    }
+    let mut tiles = Vec::new();
+    for tile in node.children_named("tile") {
+        if tile.child("image").is_some() {
+            return Err(TileMapError::UnsupportedFeature(
+                "图像集合 tileset".to_owned(),
+            ));
+        }
+        let mut entry = Map::new();
+        if let Some(raw) = tile.attr("id") {
+            entry.insert("id".to_owned(), xml_number(raw, "tile.id")?);
+        }
+        if let Some(kind) = tile.attr("type").or_else(|| tile.attr("class")) {
+            entry.insert("type".to_owned(), Value::String(kind.to_owned()));
+        }
+        if let Some(properties) = tile.child("properties") {
+            entry.insert("properties".to_owned(), properties_to_value(properties));
+        }
+        let mut frames = Vec::new();
+        for animation in tile.children_named("animation") {
+            for frame in animation.children_named("frame") {
+                let mut entry = Map::new();
+                if let Some(raw) = frame.attr("tileid") {
+                    entry.insert("tileid".to_owned(), xml_number(raw, "frame.tileid")?);
+                }
+                if let Some(raw) = frame.attr("duration") {
+                    entry.insert("duration".to_owned(), xml_number(raw, "frame.duration")?);
+                }
+                frames.push(Value::Object(entry));
+            }
+        }
+        if !frames.is_empty() {
+            entry.insert("animation".to_owned(), Value::Array(frames));
+        }
+        tiles.push(Value::Object(entry));
+    }
+    if !tiles.is_empty() {
+        object.insert("tiles".to_owned(), Value::Array(tiles));
+    }
+    Ok(Value::Object(object))
+}
+
+/// 解码无压缩的 base64 瓦片数据（Tiled `encoding="base64"` 的默认无压缩形式）。
+fn decode_base64(raw: &str) -> Result<Vec<u8>, TileMapError> {
+    let mut out = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in raw.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => {
+                return Err(TileMapError::InvalidField(
+                    "tilelayer.data base64".to_owned(),
+                ));
+            }
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1u32 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+/// 把 `<data>` 节点转成 GID 数组（支持 CSV、XML `<tile gid>` 与无压缩 base64）。
+fn tile_data_to_value(data: &XmlNode) -> Result<Value, TileMapError> {
+    if data.child("chunk").is_some() {
+        return Err(TileMapError::UnsupportedFeature(
+            "无限地图 chunks".to_owned(),
+        ));
+    }
+    match data.attr("encoding").unwrap_or("xml") {
+        "csv" => {
+            let mut gids = Vec::new();
+            for entry in data.text.split(',') {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let gid = entry
+                    .parse::<u32>()
+                    .map_err(|_| TileMapError::InvalidField("tilelayer.data GID".to_owned()))?;
+                gids.push(Value::from(gid));
+            }
+            Ok(Value::Array(gids))
+        }
+        "base64" => {
+            if let Some(compression) = data.attr("compression") {
+                return Err(TileMapError::UnsupportedFeature(format!(
+                    "base64 压缩数据 ({compression})"
+                )));
+            }
+            let bytes = decode_base64(data.text.trim())?;
+            if !bytes.len().is_multiple_of(4) {
+                return Err(TileMapError::InvalidField(
+                    "tilelayer.data base64".to_owned(),
+                ));
+            }
+            let gids = bytes
+                .chunks_exact(4)
+                .map(|chunk| {
+                    Value::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                })
+                .collect();
+            Ok(Value::Array(gids))
+        }
+        "xml" | "" => {
+            let mut gids = Vec::new();
+            for tile in data.children_named("tile") {
+                let gid = match tile.attr("gid") {
+                    Some(raw) => raw
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| TileMapError::InvalidField("tile.gid".to_owned()))?,
+                    None => 0,
+                };
+                gids.push(Value::from(gid));
+            }
+            Ok(Value::Array(gids))
+        }
+        other => Err(TileMapError::UnsupportedFeature(format!(
+            "瓦片数据编码 {other}"
+        ))),
+    }
+}
+
+/// 解析 TMX 多边形 / 折线的 `points="x1,y1 x2,y2"` 属性。
+fn parse_xml_points(raw: &str) -> Result<Vec<Value>, TileMapError> {
+    let mut points = Vec::new();
+    for pair in raw.split_whitespace() {
+        let mut coords = pair.split(',');
+        let x = coords
+            .next()
+            .ok_or_else(|| TileMapError::InvalidField("object.points".to_owned()))?;
+        let y = coords
+            .next()
+            .ok_or_else(|| TileMapError::InvalidField("object.points".to_owned()))?;
+        let mut point = Map::new();
+        point.insert("x".to_owned(), xml_number(x, "object.points.x")?);
+        point.insert("y".to_owned(), xml_number(y, "object.points.y")?);
+        points.push(Value::Object(point));
+    }
+    Ok(points)
+}
+
+/// 把 `<object>` 节点转成 TMJ 对象条目。
+fn object_to_value(node: &XmlNode) -> Result<Value, TileMapError> {
+    let mut object = Map::new();
+    if let Some(name) = node.attr("name") {
+        object.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    if let Some(kind) = node.attr("type").or_else(|| node.attr("class")) {
+        object.insert("type".to_owned(), Value::String(kind.to_owned()));
+    }
+    for key in ["id", "gid"] {
+        if let Some(raw) = node.attr(key) {
+            object.insert(key.to_owned(), xml_number(raw, key)?);
+        }
+    }
+    for key in ["x", "y", "width", "height", "rotation"] {
+        if let Some(raw) = node.attr(key) {
+            object.insert(key.to_owned(), xml_number(raw, key)?);
+        }
+    }
+    if let Some(properties) = node.child("properties") {
+        object.insert("properties".to_owned(), properties_to_value(properties));
+    }
+    if node.child("ellipse").is_some() {
+        object.insert("ellipse".to_owned(), Value::Bool(true));
+    }
+    if node.child("point").is_some() {
+        object.insert("point".to_owned(), Value::Bool(true));
+    }
+    if let Some(polygon) = node.child("polygon") {
+        let points = parse_xml_points(polygon.attr("points").unwrap_or(""))?;
+        object.insert("polygon".to_owned(), Value::Array(points));
+    }
+    if let Some(polyline) = node.child("polyline") {
+        let points = parse_xml_points(polyline.attr("points").unwrap_or(""))?;
+        object.insert("polyline".to_owned(), Value::Array(points));
+    }
+    Ok(Value::Object(object))
+}
+
+/// 把 `<layer>` / `<objectgroup>` / `<imagelayer>` / `<group>` 节点转成 TMJ 图层条目。
+fn layer_to_value(node: &XmlNode, kind: &str) -> Result<Value, TileMapError> {
+    let mut object = Map::new();
+    object.insert("type".to_owned(), Value::String(kind.to_owned()));
+    if let Some(name) = node.attr("name") {
+        object.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    for key in ["id", "width", "height", "offsetx", "offsety", "opacity"] {
+        if let Some(raw) = node.attr(key) {
+            object.insert(key.to_owned(), xml_number(raw, key)?);
+        }
+    }
+    if let Some(raw) = node.attr("visible") {
+        object.insert("visible".to_owned(), Value::Bool(xml_bool(raw, "visible")?));
+    }
+    if let Some(properties) = node.child("properties") {
+        object.insert("properties".to_owned(), properties_to_value(properties));
+    }
+    match kind {
+        "tilelayer" => {
+            if let Some(data) = node.child("data") {
+                object.insert("data".to_owned(), tile_data_to_value(data)?);
+            }
+        }
+        "objectgroup" => {
+            let mut objects = Vec::new();
+            for entry in node.children_named("object") {
+                objects.push(object_to_value(entry)?);
+            }
+            object.insert("objects".to_owned(), Value::Array(objects));
+        }
+        _ => {}
+    }
+    Ok(Value::Object(object))
+}
+
+/// 把 TMX 根 `<map>` 转成等价 TMJ 结构；外部 tileset 保留 `source` 交给上层回调读取。
+fn xml_to_value(xml: &str) -> Result<Value, TileMapError> {
+    let root = parse_xml_document(xml)?;
+    if root.name != "map" {
+        return Err(TileMapError::InvalidXml(format!(
+            "TMX 根元素应为 <map>，实际为 <{}>",
+            root.name
+        )));
+    }
+    let mut object = Map::new();
+    for key in ["orientation", "backgroundcolor"] {
+        if let Some(raw) = root.attr(key) {
+            object.insert(key.to_owned(), Value::String(raw.to_owned()));
+        }
+    }
+    for key in ["width", "height", "tilewidth", "tileheight"] {
+        if let Some(raw) = root.attr(key) {
+            object.insert(key.to_owned(), xml_number(raw, key)?);
+        }
+    }
+    if let Some(raw) = root.attr("infinite") {
+        object.insert(
+            "infinite".to_owned(),
+            Value::Bool(xml_bool(raw, "infinite")?),
+        );
+    }
+    if let Some(properties) = root.child("properties") {
+        object.insert("properties".to_owned(), properties_to_value(properties));
+    }
+    let mut tilesets = Vec::new();
+    let mut layers = Vec::new();
+    for child in &root.children {
+        match child.name.as_str() {
+            "tileset" => {
+                if let Some(source) = child.attr("source") {
+                    let mut entry = Map::new();
+                    entry.insert("source".to_owned(), Value::String(source.to_owned()));
+                    if let Some(raw) = child.attr("firstgid") {
+                        entry.insert("firstgid".to_owned(), xml_number(raw, "firstgid")?);
+                    }
+                    tilesets.push(Value::Object(entry));
+                } else {
+                    let mut tileset = tileset_to_value(child)?;
+                    if let Some(raw) = child.attr("firstgid") {
+                        if let Value::Object(map) = &mut tileset {
+                            map.insert("firstgid".to_owned(), xml_number(raw, "firstgid")?);
+                        }
+                    }
+                    tilesets.push(tileset);
+                }
+            }
+            "layer" => layers.push(layer_to_value(child, "tilelayer")?),
+            "objectgroup" => layers.push(layer_to_value(child, "objectgroup")?),
+            "imagelayer" => layers.push(layer_to_value(child, "imagelayer")?),
+            "group" => layers.push(layer_to_value(child, "group")?),
+            _ => {}
+        }
+    }
+    object.insert("tilesets".to_owned(), Value::Array(tilesets));
+    object.insert("layers".to_owned(), Value::Array(layers));
+    Ok(Value::Object(object))
+}
+
 impl TileMap {
     /// 解析内嵌 tileset 的 Tiled JSON 地图。
     pub fn from_json(json: &str) -> Result<Self, TileMapError> {
@@ -685,6 +1229,46 @@ impl TileMap {
     ) -> Result<Self, TileMapError> {
         let root: Value =
             serde_json::from_str(json).map_err(|e| TileMapError::InvalidJson(e.to_string()))?;
+        Self::from_value(root, |source| {
+            let content =
+                external(source).ok_or_else(|| TileMapError::MissingTileset(source.to_owned()))?;
+            serde_json::from_str(&content).map_err(|e| TileMapError::InvalidJson(e.to_string()))
+        })
+    }
+
+    /// 解析内嵌 tileset 的 Tiled XML 地图（TMX）。
+    pub fn from_tmx(xml: &str) -> Result<Self, TileMapError> {
+        Self::from_tmx_with_tilesets(xml, |_| None)
+    }
+
+    /// 解析 TMX，并为外部 `<tileset source="*.tsx">` 提供 TSX 文本。
+    ///
+    /// `external` 收到的是 tileset 的 `source` 字符串（例如 `"terrain.tsx"`），
+    /// 返回对应 TSX 文本。
+    pub fn from_tmx_with_tilesets(
+        xml: &str,
+        mut external: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Self, TileMapError> {
+        let root = xml_to_value(xml)?;
+        Self::from_value(root, |source| {
+            let content =
+                external(source).ok_or_else(|| TileMapError::MissingTileset(source.to_owned()))?;
+            let node = parse_xml_document(&content)?;
+            if node.name != "tileset" {
+                return Err(TileMapError::InvalidXml(format!(
+                    "外部 tileset 根元素应为 <tileset>，实际为 <{}>",
+                    node.name
+                )));
+            }
+            tileset_to_value(&node)
+        })
+    }
+
+    /// 由统一 JSON 结构（TMJ 或 TMX 转换结果）构造地图。
+    fn from_value(
+        root: Value,
+        mut external: impl FnMut(&str) -> Result<Value, TileMapError>,
+    ) -> Result<Self, TileMapError> {
         let orientation = field_str(&root, "orientation", "orthogonal");
         if orientation != "orthogonal" {
             return Err(TileMapError::UnsupportedOrientation(orientation.to_owned()));
@@ -711,11 +1295,7 @@ impl TileMap {
                     return Err(TileMapError::InvalidField("tilesets.firstgid".to_owned()));
                 }
                 if let Some(source) = entry.get("source").and_then(Value::as_str) {
-                    let content = external(source)
-                        .ok_or_else(|| TileMapError::MissingTileset(source.to_owned()))?;
-                    let tsj: Value = serde_json::from_str(&content)
-                        .map_err(|e| TileMapError::InvalidJson(e.to_string()))?;
-                    let mut merged = tsj;
+                    let mut merged = external(source)?;
                     if let Some(map) = merged.as_object_mut() {
                         map.insert("firstgid".to_owned(), Value::from(first_gid));
                     }
@@ -1310,6 +1890,220 @@ mod tests {
         assert_eq!(
             TileMap::from_json(infinite).unwrap_err(),
             TileMapError::UnsupportedFeature("无限地图".to_owned())
+        );
+    }
+
+    fn sample_tmx() -> &'static str {
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.10" orientation="orthogonal" renderorder="right-down"
+     width="4" height="3" tilewidth="16" tileheight="16" infinite="0" backgroundcolor="#1a2b3c">
+ <properties>
+  <property name="theme" value="cave"/>
+  <property name="dark" type="bool" value="true"/>
+  <property name="layer_count" type="int" value="2"/>
+  <property name="gravity" type="float" value="1.5"/>
+  <property name="note">a &amp; b</property>
+ </properties>
+ <tileset firstgid="1" name="terrain" tilewidth="16" tileheight="16"
+          spacing="2" margin="1" tilecount="8" columns="4">
+  <image source="terrain.png" width="75" height="38"/>
+  <tile id="0">
+   <properties><property name="collision" type="bool" value="true"/></properties>
+   <animation><frame tileid="0" duration="100"/><frame tileid="1" duration="300"/></animation>
+  </tile>
+  <tile id="2">
+   <properties><property name="collision" type="bool" value="true"/></properties>
+  </tile>
+ </tileset>
+ <layer id="1" name="ground" width="4" height="3">
+  <data encoding="csv">
+1,2,3,0,
+0,5,0,0,
+4,0,0,0
+  </data>
+ </layer>
+ <objectgroup id="2" name="entities">
+  <object id="1" name="spawn" type="player" x="8" y="16" width="16" height="16"/>
+  <object id="2" name="hazard" type="spike" x="32" y="32" width="16" height="16"><ellipse/></object>
+  <object id="3" name="wall" type="solid" x="0" y="0"><polyline points="0,0 16,0 16,16"/></object>
+  <object id="4" name="flag" type="goal" x="48" y="8"><point/></object>
+  <object id="5" name="zone" type="trigger" x="4" y="4" width="8" height="8">
+   <polygon points="0,0 8,0 8,8"/>
+   <properties><property name="sensor" type="bool" value="true"/></properties>
+  </object>
+ </objectgroup>
+</map>"##
+    }
+
+    #[test]
+    fn parses_tmx_tileset_animation_properties_and_objects() {
+        let map = TileMap::from_tmx(sample_tmx()).unwrap();
+        assert_eq!(map.world_bounds(), [0.0, 0.0, 64.0, 48.0]);
+        assert_eq!(map.background_color, Some([26, 43, 60, 255]));
+        assert_eq!(
+            map.properties.get("theme"),
+            Some(&TileProperty::String("cave".to_owned()))
+        );
+        assert_eq!(map.properties.get("dark"), Some(&TileProperty::Bool(true)));
+        assert_eq!(
+            map.properties.get("layer_count"),
+            Some(&TileProperty::Int(2))
+        );
+        assert_eq!(
+            map.properties.get("gravity"),
+            Some(&TileProperty::Float(1.5))
+        );
+        assert_eq!(
+            map.properties.get("note"),
+            Some(&TileProperty::String("a & b".to_owned()))
+        );
+        let tileset = &map.tilesets[0];
+        assert_eq!(tileset.name, "terrain");
+        assert_eq!(tileset.first_gid, 1);
+        assert_eq!(
+            tileset.region(0),
+            Some(AtlasRegion {
+                x: 1,
+                y: 1,
+                width: 16,
+                height: 16
+            })
+        );
+        assert_eq!(tileset.animation_frame(0, 100), 1);
+        assert_eq!(
+            tileset.tile(0).unwrap().properties.get("collision"),
+            Some(&TileProperty::Bool(true))
+        );
+        let ground = map.tile_layer("ground").unwrap();
+        assert_eq!(ground.tile(0, 0), Some(1));
+        assert_eq!(ground.tile(1, 1), Some(5));
+        assert_eq!(ground.tile(3, 2), Some(0));
+
+        let entities = map.object_layer("entities").unwrap();
+        assert_eq!(entities.objects.len(), 5);
+        assert_eq!(entities.objects[0].kind, "player");
+        assert_eq!(entities.objects[0].shape, ObjectShape::Rect);
+        assert_eq!(entities.objects[1].shape, ObjectShape::Ellipse);
+        assert_eq!(
+            entities.objects[2].shape,
+            ObjectShape::Polyline(vec![[0.0, 0.0], [16.0, 0.0], [16.0, 16.0]])
+        );
+        assert_eq!(entities.objects[3].shape, ObjectShape::Point);
+        assert_eq!(
+            entities.objects[4].shape,
+            ObjectShape::Polygon(vec![[0.0, 0.0], [8.0, 0.0], [8.0, 8.0]])
+        );
+        assert_eq!(
+            entities.objects[4].properties.get("sensor"),
+            Some(&TileProperty::Bool(true))
+        );
+
+        // 与 JSON 路径产出一致的碰撞导出。
+        let mut world = CollisionWorld::new(32.0);
+        let object_ids = map.add_object_colliders(&mut world, 1, 2, |object| {
+            object.kind == "solid" || object.kind == "spike"
+        });
+        assert_eq!(object_ids.len(), 3);
+        let tile_ids = map.add_tile_colliders(&mut world, 1, 2, Some("ground"));
+        assert_eq!(tile_ids.len(), 2);
+    }
+
+    #[test]
+    fn loads_external_tsx_and_base64_layer_data() {
+        let map_xml = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
+            <tileset firstgid="10" source="terrain.tsx"/>
+            <layer name="l" width="1" height="1"><data encoding="base64">CgAAAA==</data></layer>
+        </map>"#;
+        let tsx = r#"<tileset version="1.10" name="terrain" tilewidth="8" tileheight="8" tilecount="2" columns="2">
+            <image source="terrain.png" width="16" height="8"/>
+        </tileset>"#;
+        assert_eq!(
+            TileMap::from_tmx(map_xml).unwrap_err(),
+            TileMapError::MissingTileset("terrain.tsx".to_owned())
+        );
+        let map = TileMap::from_tmx_with_tilesets(map_xml, |source| {
+            (source == "terrain.tsx").then(|| tsx.to_owned())
+        })
+        .unwrap();
+        assert_eq!(map.tilesets[0].first_gid, 10);
+        assert_eq!(map.gid_info(10).unwrap().tile_id, 0);
+        assert_eq!(map.tile_layer("l").unwrap().tile(0, 0), Some(10));
+    }
+
+    #[test]
+    fn derives_tileset_grid_and_reads_xml_tile_elements() {
+        let map_xml = r#"<map orientation="orthogonal" width="2" height="1" tilewidth="8" tileheight="8">
+            <tileset firstgid="1" name="t" tilewidth="8" tileheight="8">
+                <image source="t.png" width="24" height="8"/>
+            </tileset>
+            <layer name="l" width="2" height="1">
+                <data><tile gid="1"/><tile gid="2147483650"/></data>
+            </layer>
+        </map>"#;
+        let map = TileMap::from_tmx(map_xml).unwrap();
+        let tileset = &map.tilesets[0];
+        assert_eq!(tileset.columns, 3);
+        assert_eq!(tileset.tile_count, 3);
+        let layer = map.tile_layer("l").unwrap();
+        assert_eq!(layer.tile(0, 0), Some(1));
+        let info = map.gid_info(layer.tile(1, 0).unwrap()).unwrap();
+        assert_eq!(info.tile_id, 1);
+        assert!(info.flip_x);
+        assert!(!info.flip_y);
+    }
+
+    #[test]
+    fn reports_tmx_unsupported_and_invalid_inputs() {
+        assert!(matches!(
+            TileMap::from_tmx("<map><layer></map>"),
+            Err(TileMapError::InvalidXml(_))
+        ));
+        assert!(matches!(
+            TileMap::from_tmx("<tileset name=\"x\"/>"),
+            Err(TileMapError::InvalidXml(_))
+        ));
+        let infinite = r#"<map orientation="orthogonal" infinite="1" width="1" height="1"
+            tilewidth="8" tileheight="8"><layer name="l" width="1" height="1">
+            <data><tile gid="1"/></data></layer></map>"#;
+        assert_eq!(
+            TileMap::from_tmx(infinite).unwrap_err(),
+            TileMapError::UnsupportedFeature("无限地图".to_owned())
+        );
+        let chunks = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
+            <layer name="l" width="1" height="1">
+            <data><chunk x="0" y="0" width="1" height="1"><tile gid="1"/></chunk></data>
+            </layer></map>"#;
+        assert_eq!(
+            TileMap::from_tmx(chunks).unwrap_err(),
+            TileMapError::UnsupportedFeature("无限地图 chunks".to_owned())
+        );
+        let compressed = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
+            <layer name="l" width="1" height="1">
+                <data encoding="base64" compression="zlib">eJxjYAAAAAIAAQ==</data>
+            </layer></map>"#;
+        assert_eq!(
+            TileMap::from_tmx(compressed).unwrap_err(),
+            TileMapError::UnsupportedFeature("base64 压缩数据 (zlib)".to_owned())
+        );
+        let image_collection = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
+            <tileset firstgid="1" name="t" tilewidth="8" tileheight="8">
+                <tile id="0"><image source="a.png" width="8" height="8"/></tile>
+            </tileset></map>"#;
+        assert_eq!(
+            TileMap::from_tmx(image_collection).unwrap_err(),
+            TileMapError::UnsupportedFeature("图像集合 tileset".to_owned())
+        );
+        let imagelayer = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
+            <imagelayer name="bg"/></map>"#;
+        assert!(matches!(
+            TileMap::from_tmx(imagelayer),
+            Err(TileMapError::UnsupportedFeature(_))
+        ));
+        let iso =
+            r#"<map orientation="isometric" width="1" height="1" tilewidth="8" tileheight="8"/>"#;
+        assert_eq!(
+            TileMap::from_tmx(iso).unwrap_err(),
+            TileMapError::UnsupportedOrientation("isometric".to_owned())
         );
     }
 
