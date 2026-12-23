@@ -14,7 +14,7 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
             "一站式工具：\n  \
               · 无参数 = 交互控制台（需要终端）；带参数 = 行式 CLI（脚本 / CI / agent）\n  \
               · 交互控制台：`rgpui tui` 显式进入；android dev 面板支持 r 热更新 / R 重启 / q 返回\n  \
-              · 公共命令：doctor（全平台环境检查）/ new / config\n  \
+              · 公共命令：doctor（全平台环境检查）/ new / config / assets pack（PNG 图集打包）\n  \
               · 平台命令：android / ios / windows / linux / macos / web / term（终端渲染后端；doctor / build / run 等）\n  \
               · 热更新：dev serve / patch / symbols ...\n  \
               · 无头自检：scene（转发到应用的场景工具，出 PNG / 元素树 / 时间线）",
@@ -80,6 +80,8 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
                 .subcommand(Command::new("show").about("显示生效配置"))
                 .subcommand(Command::new("init").about("生成默认 rgpui.toml")),
         )
+        // 资产工具：与 atlas-pack 共用 PNG 图集打包核心
+        .subcommand(crate::assets::command())
         // 热更新：dev 子命令原样透传给 dev::run
         .subcommand(
             Command::new("dev")
@@ -403,6 +405,7 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
             }
             _ => unreachable!("subcommand_required"),
         },
+        Some(("assets", m)) => crate::assets::run(m),
         Some(("dev", m)) => {
             let args: Vec<String> = m
                 .get_many::<String>("args")
@@ -560,6 +563,8 @@ mod tests {
             &["config"],
             &["doctor"],
             &["doctor", "plugin"],
+            &["assets"],
+            &["assets", "pack"],
             &["dev"],
             &["scene"],
             &["android"],

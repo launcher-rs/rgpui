@@ -51,14 +51,14 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 ### 1.3 缺口清单（按小游戏闭环排序）
 
-1. ~~**GPU 批渲染/图集**~~（已补齐）：`Window::paint_atlas_sprites` + `AtlasSprite` 提供共享图集的 UV 子矩形/仿射变换/tint/裁剪逐精灵 GPU 实例化提交，三端复用 `PolychromeSprite` 管线；`rgpui-render::sprite::paint_batch` 与 `ParticleSurface::paint_instanced_all` 已接入。核心 `rgpui` CLI 统一 `assets pack` 子命令仍待补。
+1. ~~**GPU 批渲染/图集**~~（已补齐）：`Window::paint_atlas_sprites` + `AtlasSprite` 提供共享图集的 UV 子矩形/仿射变换/tint/裁剪逐精灵 GPU 实例化提交，三端复用 `PolychromeSprite` 管线；`rgpui-render::sprite::paint_batch` 与 `ParticleSurface::paint_instanced_all` 已接入；核心 `rgpui assets pack` 与 `atlas-pack` 共用 `PackCliOptions` / `pack_png_files` 打包核心，实机产物逐字节一致。
 2. **跨后端自定义 GPU 渲染**：Windows 是 D3D11、macOS 是 Metal（且目前**未实现** `with_render_device`）、Linux/Android 是 wgpu；扩展库需要一个统一入口或明确的呈现路径。
 3. **RTT 后处理**：Blur/Glow/Bloom、色调映射、混合模式、Shader 效果槽。
 4. **游戏循环**：固定步长 + 插值 + 失焦暂停/后台降频 + 确定性随机。
 5. **输入映射**：动作映射、手柄（`gilrs`）、虚拟摇杆/触屏按钮、重绑定、回放。
 6. **2D 碰撞/物理、瓦片地图、相机**：小游戏关卡与手感的基础。
 7. **音频**：无任何音频层。
-8. **资源管线**：图集打包、字体子集、压缩纹理、资源 pak、异步加载与热重载；`rgpui` CLI 目前无资产管理子命令。
+8. **资源管线**：图集打包（`rgpui assets pack` 已落地）、字体子集、压缩纹理、资源 pak、异步加载与热重载仍在待办。
 9. **动画与骨骼**：关键帧/时间轴/状态机/骨骼（Lottie/Spine）缺失。
 10. **动图格式**：`img()` 已支持 GIF / 动画 WebP / APNG（已接线 `ApngDecoder`）；Lottie / Rive 仍缺。
 11. **性能遥测**：无 FPS/帧时间/GPU 时间 HUD 与基准套件。
@@ -129,7 +129,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 ### 3.3 资源与工具链
 
-`rgpui` CLI 增加 `assets` 子命令：`pack`（图集/字体子集/音频转码/资源 pak + 清单校验）、`preview`（本地预览 Lottie/图集/地图）、`new --template game2d`。运行时 `AssetServer` 走 `BackgroundExecutor` 异步加载（前台线程不阻塞），支持内存/文件/zip 三种 `ResourceReader`，开发模式可文件监听热重载。资源格式坚持开放：PNG/WebP、SVG、Lottie JSON、Tiled TMX/JSON、JSON 配置。
+`rgpui` CLI 的 `assets pack` 已落地（PNG 图集打包 + JSON 清单往返自检，与 `atlas-pack` 共用 `rgpui_render::sprite::pack_png_files`，CLI 只加 `atlas-cli` 工具链依赖、不带 GPU）；后续扩展 `pack` 的字体子集/音频转码/资源 pak、`preview`（本地预览 Lottie/图集/地图）与 `new --template game2d`。运行时 `AssetServer` 走 `BackgroundExecutor` 异步加载（前台线程不阻塞），支持内存/文件/zip 三种 `ResourceReader`，开发模式可文件监听热重载。资源格式坚持开放：PNG/WebP、SVG、Lottie JSON、Tiled TMX/JSON、JSON 配置。
 
 ### 3.4 渲染分层
 
@@ -164,7 +164,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 - [x] **RTT 后处理管线**：`EffectChain` / `EffectSurface`（离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色调/对比度/饱和度、色差、确定性噪点/溶解、暗角，经 `GpuContext` 上传呈现；示例 `examples/effects_showcase.rs` 实机截图确认；无 `gpu` feature 时 `EffectChain` 仍可独立用于 CPU 像素；TUI/Web/macOS 降级）。
 - [ ] `SvgPath` 大半径发光自动切换 RTT（需核心提供离屏渲染目标 API，当前 `EffectChain` 仅处理调用方提供的 RGBA8 图像）。
-- [x] **`SpriteBatch`**：`Atlas` / `SpriteSheet` 图集与网格切帧、`Sprite` 平移/旋转/缩放/tint/UV 翻转、`Camera2D` 正交变换、z 序与裁剪剔除、`SpriteQuad` 烘焙；**GPU 实例化已落地**：`paint_batch` 把四边形反解为核心 `AtlasSprite`（外接矩形 + 仿射矩阵 + tint/opacity + flip UV）经 `Window::paint_atlas_sprites` 由三端 `PolychromeSprite` 管线逐精灵绘制（核心同步扩展 `PolychromeSprite.tint` 与 WGSL/HLSL/MSL 着色器）；`SpriteSurface` 保留 CPU 光栅化 + 单次上传路径（示例 `examples/sprite_batch.rs`、`examples/atlas_packer.rs` 实机截图确认 `core-instanced · 49 / 24 quads`）。**`sprite::packer` 图集打包与 JSON 清单已落地（`pack_atlas` / `AtlasManifest` / `Atlas::from_manifest`）；可选 `atlas-cli` feature 的 `atlas-pack` 命令行工具已落地；核心 `rgpui` CLI 统一 `assets pack` 子命令仍待补**。
+- [x] **`SpriteBatch`**：`Atlas` / `SpriteSheet` 图集与网格切帧、`Sprite` 平移/旋转/缩放/tint/UV 翻转、`Camera2D` 正交变换、z 序与裁剪剔除、`SpriteQuad` 烘焙；**GPU 实例化已落地**：`paint_batch` 把四边形反解为核心 `AtlasSprite`（外接矩形 + 仿射矩阵 + tint/opacity + flip UV）经 `Window::paint_atlas_sprites` 由三端 `PolychromeSprite` 管线逐精灵绘制（核心同步扩展 `PolychromeSprite.tint` 与 WGSL/HLSL/MSL 着色器）；`SpriteSurface` 保留 CPU 光栅化 + 单次上传路径（示例 `examples/sprite_batch.rs`、`examples/atlas_packer.rs` 实机截图确认 `core-instanced · 49 / 24 quads`）。**`sprite::packer` 图集打包与 JSON 清单已落地（`pack_atlas` / `AtlasManifest` / `Atlas::from_manifest`）；可选 `atlas-cli` feature 的 `atlas-pack` 与核心 `rgpui assets pack` 共用 `PackCliOptions` / `pack_png_files` 打包核心，参数语义与产物逐字节一致**。
 - [x] **粒子系统（CPU 确定性模拟 + GPU 实例化呈现）**：`EmitterShape`（点/圆盘/圆环/矩形/线段）、`Force`（重力/阻尼/径向/涡旋）、`WorldBounds` 反弹、`ColorRamp` 与尺寸曲线、1/120s 固定步长与确定性 RNG、统一 `ParticleInstance` 与 `ParticleSurface::paint_instanced_all` 多发射器合批实例化绘制（`ParticleSurface::new` 无需借设备；`render_all` 保留 CPU + 单次上传路径）；示例 `examples/particle_system.rs` 实机截图确认（`core-instanced · 371 particles` 动态变化）；与核心轻量 `particle_emitter` 的边界已写明。**compute 粒子迁移仍待补**。
 - [x] **`anim` 时间轴模块**：关键帧轨道（位置/缩放/旋转/颜色/路径参数）、缓动曲线（复用核心 easing/Spring）、时间轴事件、Tween/序列/并行动画；驱动任意 `SvgPath`/`AnimatedSvg` 属性与普通 `IntoElement`（`TimelinePlayer` / `TimelineBind`，配合 `SvgPath::transform`；示例 `examples/anim_timeline.rs` 实机截图确认。不做 path 命令 morph，留给 P3 Lottie）。
 - [x] **Shader 效果槽研究稿**：WGSL 唯一源码 + `naga 31` 交叉编译可行性已实测（`shader-lab` feature；`blur.wgsl` / `dissolve.wgsl` 在 `Capabilities::empty()` 下通过并产出 HLSL SM5.1 / MSL 2.0 / SPIR-V 1.0，59 项测试全绿），明确三端阻塞与接入路径见 [`docs/shader-effects-research.md`](shader-effects-research.md)；**三端原生着色器编译与管线接入（D3D11 DXBC、Metal MTLLibrary、wgpu WGSL 效果槽）仍待落地**。

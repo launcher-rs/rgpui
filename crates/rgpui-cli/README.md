@@ -32,6 +32,7 @@ cargo install --path crates/rgpui-cli
 | `rgpui doctor [PLATFORM]` | 检查全部或指定平台环境 |
 | `rgpui new <name>` | 生成新的 rgpui 项目骨架（Cargo.toml + src + android/ + rgpui.toml） |
 | `rgpui config show` / `config init` | 显示合并后的生效配置 / 在当前目录生成 `rgpui.toml` |
+| `rgpui assets pack [选项] <输入...>` | 把 PNG 精灵/目录打包为图集 PNG + JSON 清单（与 `atlas-pack` 共用打包核心，支持 `--padding` / `--max-width` / `--max-height` / `--power-of-two` / `--trim` / `--recursive` 与 `name=path.png`） |
 | `rgpui <platform> doctor` | 检查平台环境（`android` / `ios` / `windows` / `linux` / `macos` / `term`；省略子命令时默认 doctor） |
 | `rgpui <platform> build [--release] [--target T] [--bin B] [--no-strip]` | 构建（桌面透传 `cargo build`；Android 走 `cargo ndk → llvm-strip → gradlew`） |
 | `rgpui <platform> run [通用参数]` | 构建并运行 |

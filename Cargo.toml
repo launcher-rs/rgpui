@@ -60,6 +60,7 @@ rgpui-3d = {path = "crates/rgpui-3d",version = "1.9.0"}
 rgpui-term = {path = "crates/rgpui-term", version = "1.9.0"}
 rgpui-tui = { path = "crates/rgpui-tui", version = "1.9.0" }
 rgpui-markdown = {path = "crates/rgpui-markdown", version = "1.9.0"}
+rgpui-render = { path = "crates/rgpui-render", default-features = false, version = "1.9.0" }
 
 
 # ---- 辅助功能（AccessKit） ----

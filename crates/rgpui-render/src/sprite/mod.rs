@@ -46,6 +46,13 @@ pub use packer::{
     AtlasManifest, MANIFEST_VERSION, PackOptions, PackedAtlas, PackerInput, pack_atlas,
 };
 
+#[cfg(feature = "atlas-cli")]
+mod atlas_cli;
+#[cfg(feature = "atlas-cli")]
+pub use atlas_cli::{
+    PACK_HELP, PackCliOptions, PackCliReport, format_report, pack_png_files, parse_pack_args,
+};
+
 #[cfg(feature = "gpu")]
 mod surface;
 #[cfg(feature = "gpu")]
