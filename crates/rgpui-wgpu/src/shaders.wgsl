@@ -1699,6 +1699,7 @@ struct PolychromeSprite {
     corner_radii: Corners,
     tile: AtlasTile,
     transformation: TransformationMatrix,
+    tint: vec4<f32>,
 }
 @group(1) @binding(0) var<storage, read> b_poly_sprites: array<PolychromeSprite>;
 
@@ -1741,7 +1742,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         let grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = vec4<f32>(vec3<f32>(grayscale), sample.a);
     }
-    return blend_color(color, sprite.opacity * saturate(0.5 - distance));
+    return blend_color(color * sprite.tint, sprite.opacity * saturate(0.5 - distance));
 }
 
 // --- surfaces (RGBA, same-device wgpu texture) --- //

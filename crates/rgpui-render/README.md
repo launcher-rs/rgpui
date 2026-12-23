@@ -47,9 +47,9 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` / `RadialGradientSpec` / `ConicGradientSpec` 渐变已可用；`SvgPath` 大半径发光自动切换 RTT 计划中 |
 | RTT 后处理链 | 已落地 | `rgpui_render::effects::EffectChain` / `EffectSurface`：离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、确定性噪点与溶解、暗角；经 `GpuContext` 上传呈现，无 GPU 设备时安全降级 |
 | 窗口 GPU 上下文 | 已落地 | `rgpui_render::gpu::GpuContext`：绘制阶段借窗口渲染设备（Windows D3D11 / Linux·Android wgpu）、创建同设备离屏纹理、上传 RGBA8、经 `surface()` 呈现；macOS / Web / TUI 安全降级 |
-| 2D 精灵批渲染 | 已落地 | `rgpui_render::sprite::{Atlas, SpriteSheet, SpriteBatch, SpriteSurface, pack_atlas}`：图集打包与 JSON 清单、网格帧、正交相机、平移/旋转/缩放、tint/UV 翻转、z 排序与裁剪；CPU 侧批量烘焙四边形并光栅化后单次上传呈现 |
+| 2D 精灵批渲染 | 已落地 | `rgpui_render::sprite::{Atlas, SpriteSheet, SpriteBatch, SpriteSurface, paint_batch, pack_atlas}`：图集打包与 JSON 清单、网格帧、正交相机、平移/旋转/缩放、tint/UV 翻转、z 排序与裁剪；`paint_batch` 经核心 `Window::paint_atlas_sprites` 逐精灵 GPU 实例化绘制，另保留 CPU 光栅化 + 单次上传路径 |
 | Shader 特效支持 | 可行性已验证 | `shader-lab` feature 用 `naga` 将一份 WGSL 交叉编译到 HLSL / MSL / SPIR-V（两份效果槽样例、59 项测试通过）；三端原生编译与管线接入待落地，见 [`docs/shader-effects-research.md`](../../docs/shader-effects-research.md) |
-| Particle 粒子系统 | 已落地 | `rgpui_render::particle`：发射器形状、重力/阻尼/径向/涡旋力场、边界反弹、生命周期颜色与尺寸渐变、确定性固定步长模拟与统一实例数据，经精灵批单次上传呈现；GPU 实例化 shader 与 compute 粒子计划中 |
+| Particle 粒子系统 | 已落地 | `rgpui_render::particle`：发射器形状、重力/阻尼/径向/涡旋力场、边界反弹、生命周期颜色与尺寸渐变、确定性固定步长模拟与统一实例数据，经 `paint_instanced_all` 核心 GPU 实例化绘制；compute 粒子迁移计划中 |
 | 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`）；Lottie 等矢量动画资源计划中 |
 | 面向小游戏的实时渲染 | 部分落地 | `sprite` 精灵批与 `particle` 粒子系统已可用；输入映射、场景层、碰撞与瓦片地图归属后续 `rgpui-play`，与 `rgpui` 共用窗口与事件 |
 
@@ -115,7 +115,7 @@ AnimatedSvg::new(LOGO_R_PATH)
       .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
   ```
 
-公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`、`sprite::{Atlas, AtlasManifest, AtlasRegion, Camera2D, ClipRect, OrthoTransform, PackOptions, PackedAtlas, PackerInput, Sprite, SpriteBatch, SpriteError, SpriteQuad, SpriteSheet, SpriteSurface, pack_atlas}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`、`sprite::{Atlas, AtlasManifest, AtlasRegion, Camera2D, ClipRect, OrthoTransform, PackOptions, PackedAtlas, PackerInput, Sprite, SpriteBatch, SpriteError, SpriteQuad, SpriteSheet, SpriteSurface, pack_atlas, paint_batch}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
 
 ### 关键帧时间轴（轨道 · 事件 · 序列/并行）
 
@@ -220,17 +220,16 @@ fn paint_post(
 
 ### 2D 精灵批渲染（图集 · 正交相机 · z 排序 · 裁剪）
 
-`sprite` 模块提供轻量 2D 渲染原语：`pack_atlas` 把多张 RGBA8 精灵打包为图集并导出 JSON 清单（`Atlas::from_manifest` 在运行时还原），`Atlas` 保存 RGBA8 图集与命名区域，`SpriteSheet` 按均匀网格切分帧动画，`SpriteBatch` 累积精灵并烘焙为统一 [`SpriteQuad`] 几何，再光栅化到 RGBA8 缓冲；`SpriteSurface` 借窗口 GPU 设备完成单次纹理上传与呈现。
+`sprite` 模块提供轻量 2D 渲染原语：`pack_atlas` 把多张 RGBA8 精灵打包为图集并导出 JSON 清单（`Atlas::from_manifest` 在运行时还原），`Atlas` 保存 RGBA8 图集与命名区域，`SpriteSheet` 按均匀网格切分帧动画，`SpriteBatch` 累积精灵并烘焙为统一 [`SpriteQuad`] 几何；`paint_batch` 把这些四边形转为核心 `AtlasSprite` 提交给平台 GPU 实例化管线，`SpriteSurface` 保留 CPU 光栅化 + 单次上传路径。
 
 ```rust
 use rgpui::prelude::*;
-use rgpui_render::sprite::{Atlas, Camera2D, ClipRect, Sprite, SpriteBatch, SpriteSurface};
+use rgpui_render::sprite::{Atlas, Camera2D, ClipRect, Sprite, SpriteBatch, paint_batch};
 
 // 保存在视图状态中跨帧复用，在 Element::paint 中调用
 fn paint_sprites(
     window: &mut Window,
     bounds: Bounds<Pixels>,
-    surface: &mut SpriteSurface,
     atlas: &Atlas,
     batch: &mut SpriteBatch,
 ) {
@@ -245,15 +244,15 @@ fn paint_sprites(
     );
     let camera = Camera2D::new([120.0, 90.0], 1.0, 0.0);
     let clip = ClipRect { x: 8, y: 8, width: 224, height: 164 };
-    let _ = surface.render(window, bounds, atlas, batch, camera, Some(clip), [9, 14, 30, 255]);
+    let _ = paint_batch(window, bounds, atlas, batch, camera, Some(clip), None);
 }
 ```
 
 - **几何与排序**：`SpriteBatch::build(atlas, camera, clip)` 返回按 z 升序稳定排序的 `Vec<SpriteQuad>`（含目标像素坐标四角、图集 UV、tint），可做视口/裁剪包围盒剔除；`Camera2D::transform` 提供正交仿射矩阵（平移、缩放、旋转）。
-- **光栅化**：预乘 Alpha 双线性采样并限制在图集区域内部（避免相邻帧渗色），支持 src-over 混合、tint、UV 翻转与裁剪；关闭 `gpu` feature 时仍可直接调用 `SpriteBatch::render_rgba`。
-- **边界与降级**：四边形几何/排序/光栅化在 CPU 侧完成，再通过 `GpuContext` 单次上传同设备纹理；D3D11 / wgpu 的 GPU 实例化 shader 绘制尚未落地（roadmap P1 后续项）。`SpriteSurface::from_window` 在 macOS / iOS / Web / TUI 返回 `None`，调用方降级显示静态内容。
-- **示例**：`cargo run -p rgpui-render --example sprite_batch`，程序化生成 2×2 图集与 49 个精灵（旋转、呼吸缩放、帧动画、z 交错、裁剪），Windows 实机截图确认。
-- **图集打包与清单**：`pack_atlas(&[PackerInput], PackOptions)` 按高度降序 Shelf 装箱，四周留 `padding`、相邻留 `2 × padding` 防渗色，可选对齐 2 的幂；`PackedAtlas::to_json()` 输出稳定 JSON 清单（版本、尺寸、留白、命名区域），`AtlasManifest::from_json` + `Atlas::from_manifest` 校验并还原图集。示例 `cargo run -p rgpui-render --example atlas_packer` 演示「打包 → JSON 往返 → 还原 → 24 精灵批渲染」（Windows 实机截图确认 `d3d11 · 24 quads · 64×64 · 4 regions`）。
+- **GPU 实例化（推荐）**：`paint_batch` 把图集转换一次 BGRA8 后按内容哈希注册到核心精灵图集（跨帧复用），每个 `SpriteQuad` 反解为核心 `AtlasSprite`（外接矩形 + 仿射变换 + tint/opacity + flip UV），经 `Window::paint_atlas_sprites` 由 Windows D3D11 / Linux·Android wgpu / macOS Metal 既有 `PolychromeSprite` 实例化管线逐精灵绘制。不需要 `gpu` feature 或 `with_render_device`，不烘焙整帧像素、不上传整帧纹理。
+- **CPU 光栅化（保留）**：`SpriteBatch::render_rgba` / `SpriteSurface::render_buffer` 采用预乘 Alpha 双线性采样并限制在图集区域内部防渗色，支持 src-over 混合、tint、UV 翻转与裁剪；`SpriteSurface` 借 `GpuContext` 单次上传呈现，适合像素回读与无窗口单测，在 macOS / iOS / Web / TUI 需要 `with_render_device` 时返回 `None` 降级。
+- **示例**：`cargo run -p rgpui-render --example sprite_batch`，程序化生成 2×2 图集与 49 个精灵（旋转、呼吸缩放、帧动画、z 交错、裁剪），Windows 实机截图确认 `core-instanced · 49 quads`。
+- **图集打包与清单**：`pack_atlas(&[PackerInput], PackOptions)` 按高度降序 Shelf 装箱，四周留 `padding`、相邻留 `2 × padding` 防渗色，可选对齐 2 的幂；`PackedAtlas::to_json()` 输出稳定 JSON 清单（版本、尺寸、留白、命名区域），`AtlasManifest::from_json` + `Atlas::from_manifest` 校验并还原图集。示例 `cargo run -p rgpui-render --example atlas_packer` 演示「打包 → JSON 往返 → 还原 → 24 精灵批渲染」（Windows 实机截图确认 `core-instanced · 24 quads · 128×64 · 4 regions`）。
 - **命令行工具 `atlas-pack`**（可选 `atlas-cli` feature，仅工具链引入 `image` / `png`，默认依赖图不含解码器）：把 PNG 文件/目录打包为单张图集 PNG + JSON 清单，支持 `name=path.png` 命名、`--padding`、`--max-width/height`、`--power-of-two`、`--trim`（裁剪透明边）、`--recursive`（递归收集目录并以相对路径命名），写出后自动校验清单往返一致：
   ```bash
   cargo run -p rgpui-render --features atlas-cli --bin atlas-pack -- \
@@ -267,20 +266,20 @@ fn paint_sprites(
 
 - **发射器与力场**：`EmitterShape`（点/圆盘/圆环/矩形/线段）与 `Force`（重力、线性阻尼、径向吸引/排斥、涡旋切向力），`WorldBounds` 支持世界边界反弹；`ColorRamp` 与 `ParticleConfig::size_curve` 定义生命周期渐变。
 - **确定性模拟**：`ParticleSystem::step(dt)` 以 1/120s 固定步长推进，单帧最多推进 0.25s 防止补帧螺旋；同一配置与种子在任意平台产出一致轨迹。`ParticleSystem::emit` 支持手动爆发，`capacity` 限制同时存活数量。
-- **统一实例数据**：`ParticleSystem::instances` / `fill_batch` 导出与后端无关的 `ParticleInstance`（位置、尺寸、旋转、tint、z），既可转成 `Sprite` 交给 `SpriteBatch`，也为未来 GPU 实例化与 compute 粒子预留格式。
-- **呈现与降级**：`ParticleSurface::render_all` 合并多个发射器到同一图集与单次 GPU 纹理上传；`render_buffer_all` 支持无窗口环境的 CPU 光栅化测试；`from_window` 在 macOS / iOS / Web / TUI 返回 `None` 降级。核心轻量 `particle_emitter` 面向少量无碰撞 UI 装饰，本模块面向确定性模拟与图集批渲染的场景特效。
-- **示例**：`cargo run -p rgpui-render --example particle_system`，喷泉（重力 + 阻尼 + 边界反弹）与旋涡（环发射 + 涡旋 + 径向吸引）共享一次 GPU 上传，Windows 实机截图确认 371→376 粒子动态变化。
+- **统一实例数据**：`ParticleSystem::instances` / `fill_batch` 导出与后端无关的 `ParticleInstance`（位置、尺寸、旋转、tint、z），既可转成 `Sprite` 交给 `SpriteBatch`，也可送入未来 compute 粒子缓冲。
+- **呈现与降级**：`ParticleSurface::paint_instanced_all` 合并多个发射器到同一图集并经核心 GPU 实例化逐粒子绘制（`ParticleSurface::new` 即可构造，无需借设备）；`render_all` 保留 CPU 光栅化 + 单次同设备纹理上传，`render_buffer_all` 支持无窗口环境单测。核心轻量 `particle_emitter` 面向少量无碰撞 UI 装饰，本模块面向确定性模拟与图集批渲染的场景特效。
+- **示例**：`cargo run -p rgpui-render --example particle_system`，喷泉（重力 + 阻尼 + 边界反弹）与旋涡（环发射 + 涡旋 + 径向吸引）共享同一图集，Windows 实机截图确认 `core-instanced · 371 particles` 动态变化。
 
-### 独立扩展，不侵入核心
+### 与核心协同：通用能力下沉、视觉层独立演进
 
 | 层 | 职责 | 依赖方向 |
 |----|------|----------|
-| `rgpui` | 界面、布局、事件、主题、GPU 路径/精灵/动画时钟等**基础图元** | 不依赖任何增强库 |
-| `rgpui-render` | 矢量 SVG 特效与动画、精灵批与粒子系统（未来：Shader、Lottie） | 只依赖 `rgpui` 公开 API |
+| `rgpui` | 界面、布局、事件、主题、GPU 路径/精灵/动画时钟等**基础图元**；按需提供通用 GPU 能力（如 `Window::paint_atlas_sprites`、`AtlasSprite`、`PolychromeSprite.tint`） | 不依赖任何增强库 |
+| `rgpui-render` | 矢量 SVG 特效与动画、精灵批与粒子系统（未来：Shader、Lottie） | 依赖 `rgpui` 公开 API（与核心同仓迭代，不为独立性重复造轮子） |
 | 第三方 `rgpui-*` | 各自领域的增强库（图表、粒子、视频、动效等） | 同样只依赖 `rgpui` 公开 API |
 
 - 应用按需引入 `rgpui-render`，不使用的应用不增加任何编译/运行成本；
-- 核心 `rgpui` 中的 `SVGRenderer` 保持原有纯色实现，不被本 crate 的特效 API 污染；
+- 核心 `rgpui` 中的 `SVGRenderer` 保持原有纯色实现，不被本 crate 的特效 API 污染；需要新 GPU 能力时在核心做通用扩展并同步三端后端，而不是在扩展库里维护第二套着色器；
 - 可选 `dom-backend` feature：开启后（需同步开启 `rgpui/dom-backend`）输出等价 SVG `<img>` 回退——线性渐变输出 `<linearGradient>`（完整停止点列表）、径向输出 `<radialGradient>`、锥形退化为沿起始角度的线性渐变、发光输出 `<filter><feGaussianBlur>`。
 
 ## 特点

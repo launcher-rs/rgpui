@@ -169,18 +169,18 @@
 
 ## 6. 路线图建议
 
-- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg, SvgTransform}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光 / 仿射变换；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；`gpu::{GpuContext, GpuTexture}` 借窗口设备 + 离屏纹理 + `surface()` 呈现（Windows D3D11 实机示例、Linux/Android wgpu 实现与单测，Windows 共享纹理 `gpu-tests` 54 项通过）；`anim::{Timeline, Track, Tween, Easing, TimelinePlayer, TimelineBind}` 关键帧时间轴（含事件与序列/并行）；`effects::{EffectChain, EffectSurface, Effect, BlurQuality, EffectError}` 离屏 RTT 后处理链（缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、噪点/溶解、暗角，示例 `examples/effects_showcase.rs` 实机截图确认）；`sprite::{Atlas, SpriteSheet, Camera2D, SpriteBatch, SpriteSurface}` 2D 精灵批渲染（图集、正交相机、z 排序/裁剪、预乘 Alpha 双线性光栅化，示例 `examples/sprite_batch.rs` 实机截图确认）；核心仅修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
+- **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg, SvgTransform}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光 / 仿射变换；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；`gpu::{GpuContext, GpuTexture}` 借窗口设备 + 离屏纹理 + `surface()` 呈现（Windows D3D11 实机示例、Linux/Android wgpu 实现与单测，Windows 共享纹理 `gpu-tests` 54 项通过）；`anim::{Timeline, Track, Tween, Easing, TimelinePlayer, TimelineBind}` 关键帧时间轴（含事件与序列/并行）；`effects::{EffectChain, EffectSurface, Effect, BlurQuality, EffectError}` 离屏 RTT 后处理链（缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、噪点/溶解、暗角，示例 `examples/effects_showcase.rs` 实机截图确认）；`sprite::{Atlas, SpriteSheet, Camera2D, SpriteBatch, SpriteSurface, paint_batch}` 2D 精灵批渲染（图集、正交相机、z 排序/裁剪、核心 GPU 实例化 + CPU 光栅化双路径，示例 `examples/sprite_batch.rs` 实机截图确认）；核心新增 `Window::paint_atlas_sprites` / `AtlasSprite` 与 `PolychromeSprite.tint` 并同步三端着色器，另修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。
 - **P1（近期）**：
   1. ~~`AnimatedSvg` 解析结果缓存、发光质量档位~~（已完成：解析一次 + 布局级 `PathBuildCache` + `GlowQuality`/`with_layers`）；
      - ~~`anim` 时间轴模块~~（已完成：关键帧轨道、核心缓动/Spring、事件、序列/并行与元素绑定，示例 `examples/anim_timeline.rs` 实机截图）；
   2. Metal 渐变补齐（核心 `shaders.metal`：径向/锥形/4 停止点）；
   3. ~~APNG 接入 `img()`~~（已完成：`decode_apng_frames`，与 GIF / WebP 同一多帧模型）；
   4. ~~路径特效基准测试~~（已完成 `criterion` 基准，基线见 §5.4）；下一步补真机 GPU 帧时间与 FPS HUD 联动。
-  5. ~~`SpriteBatch` 精灵批与 `particle` 粒子系统~~（已完成：图集/相机/z 排序/裁剪 + 确定性固定步长模拟/力场/边界反弹/生命周期渐变，经同设备纹理单次上传呈现；示例 `examples/sprite_batch.rs` 与 `examples/particle_system.rs` 实机截图）；完整激进路线（GPU 实例化批/粒子、`rgpui-play` 小游戏运行时、音频、瓦片地图、Lottie 等）见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
+  5. ~~`SpriteBatch` 精灵批与 `particle` 粒子系统~~（已完成：图集/相机/z 排序/裁剪 + 确定性固定步长模拟/力场/边界反弹/生命周期渐变，经核心 `Window::paint_atlas_sprites` GPU 实例化逐精灵/逐粒子绘制，保留 CPU + 单次上传路径；示例 `examples/sprite_batch.rs` 与 `examples/particle_system.rs` 实机截图）；完整激进路线（compute 粒子、`rgpui-play` 小游戏运行时、音频、瓦片地图、Lottie 等）见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
 - **P2（中期）**：
   1. RTT + 模糊后的 Glow / Blur 视觉层；
   2. 自定义 Shader 效果槽（WGSL + `naga` 三端交叉编译可行性已验证，详见 [`shader-effects-research.md`](shader-effects-research.md)；原生编译与管线接入仍待落地）；
-  3. 粒子与精灵的 GPU 实例化四边形 shader / compute 迁移（当前 CPU 模拟与光栅化 + 单次上传已落地）；
+  3. 粒子与精灵的 compute 着色器迁移（当前 GPU 实例化四边形绘制已落地，CPU 固定步长模拟与光栅化路径保留）；
   4. Lottie 子集渲染器（形状 / 描边 / 渐变 / 修剪路径 / 关键帧），放在 `rgpui-render` 内复用自身的 `SvgPath` 路径管线。
 - **P3（远期）**：完整 Lottie / Rive / Spine 接入评估；轻量 2D 小游戏精灵批处理与固定步长循环。
 
@@ -199,7 +199,7 @@
 - `crates/rgpui-render/src/gpu/{mod.rs, backend.rs}`：`GpuContext` / `GpuTexture` 与 D3D11 / wgpu / 降级后端。
 - `crates/rgpui-render/src/anim/{timeline.rs, player.rs}`：`Timeline` / `Track` / `Tween` / `Easing` / `TimelinePlayer` / `TimelineBind`。
 - `crates/rgpui-render/src/effects/mod.rs`：`EffectChain` / `EffectSurface` / `Effect` / `BlurQuality` / `EffectError`——RGBA8 缓冲池、预乘 Alpha 空间可分离盒式模糊（1/2/3 次逼近高斯）、Bloom、色差、调色、确定性噪点/溶解与暗角；`EffectSurface` 经 `GpuContext` 上传到同设备纹理并 `paint_surface` 呈现。示例：`cargo run -p rgpui-render --example effects_showcase`（时间轴驱动两张画布，Windows 实机截图确认；33 项单测含 WARP 上传验证）。
-- `crates/rgpui-render/src/sprite/{mod.rs, surface.rs}`：`Atlas` / `AtlasRegion` / `SpriteSheet` / `Sprite` / `Camera2D` / `OrthoTransform` / `ClipRect` / `SpriteBatch` / `SpriteQuad` / `SpriteSurface`——图集与网格帧切分、正交相机、z 升序稳定排序与视口剔除、预乘 Alpha 双线性采样光栅化（限制在图集区域内防渗色）、单次同设备纹理上传呈现。示例：`cargo run -p rgpui-render --example sprite_batch`（49 个精灵，Windows 实机截图确认；9 项单测含 WARP 上传验证）。`src/sprite/packer.rs` 提供 Shelf 装箱、防渗色留白与 JSON 清单（示例 `cargo run -p rgpui-render --example atlas_packer`，Windows 实机截图确认 24 quads / 4 regions）；`src/bin/atlas-pack.rs`（可选 `atlas-cli` feature）提供 PNG 文件/目录 → 图集 PNG + JSON 清单的命令行打包，支持透明边裁剪、2 的幂对齐与清单往返自检（55 项库测试 + 6 项工具单测全绿）。GPU 实例化四边形绘制与核心 `rgpui` CLI 统一 `assets pack` 子命令仍待补。
+- `crates/rgpui-render/src/sprite/{mod.rs, surface.rs}`：`Atlas` / `AtlasRegion` / `SpriteSheet` / `Sprite` / `Camera2D` / `OrthoTransform` / `ClipRect` / `SpriteBatch` / `SpriteQuad` / `SpriteSurface`——图集与网格帧切分、正交相机、z 升序稳定排序与视口剔除、预乘 Alpha 双线性采样光栅化（限制在图集区域内防渗色）、单次同设备纹理上传呈现。示例：`cargo run -p rgpui-render --example sprite_batch`（49 个精灵，Windows 实机截图确认；9 项单测含 WARP 上传验证）。`src/sprite/packer.rs` 提供 Shelf 装箱、防渗色留白与 JSON 清单（示例 `cargo run -p rgpui-render --example atlas_packer`，Windows 实机截图确认 24 quads / 4 regions）；`src/bin/atlas-pack.rs`（可选 `atlas-cli` feature）提供 PNG 文件/目录 → 图集 PNG + JSON 清单的命令行打包，支持透明边裁剪、2 的幂对齐与清单往返自检（56 项库测试 + 6 项工具单测全绿）；`src/sprite/instanced.rs` 的 `paint_batch` 把 `SpriteQuad` 反解为核心 `AtlasSprite` 走三端 GPU 实例化管线（核心 `crates/rgpui/src/window.rs` 的 `paint_atlas_sprites` + `scene.rs` 的 `PolychromeSprite.tint`）。核心 `rgpui` CLI 统一 `assets pack` 子命令仍待补。
 - `crates/rgpui-render/examples/gpu_checkerboard.rs`：GPU 离屏纹理棋盘格实机演示。
 - `crates/rgpui-render/examples/anim_timeline.rs`：关键帧时间轴 / 事件 / 元素绑定实机演示。
 - `docs/extension-crates-guide.md`：面向第三方的增强库编写指南。

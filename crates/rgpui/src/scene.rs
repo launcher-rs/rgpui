@@ -1191,6 +1191,8 @@ pub struct PolychromeSprite {
     pub tile: AtlasTile,
     /// 二维变换矩阵。
     pub transformation: TransformationMatrix,
+    /// RGBA 颜色乘数（默认 `[1.0; 4]` 表示不改色），供 GPU 实例化精灵批逐实例着色。
+    pub tint: [f32; 4],
 }
 
 impl From<PolychromeSprite> for Primitive {

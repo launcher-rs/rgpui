@@ -681,6 +681,7 @@ impl BatchRenderer<'_> {
                 },
             },
             transformation: TransformationMatrix::unit(),
+            tint: [1.0; 4],
         }
     }
 

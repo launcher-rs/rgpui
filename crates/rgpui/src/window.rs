@@ -30,11 +30,11 @@ use crate::Inspector;
 use crate::menu::NativeMenu;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
-    Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
+    BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-    Hsla, ImeEvent, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Hsla, ImageId, ImeEvent, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
     Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
     MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent,
     PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
@@ -5307,6 +5307,7 @@ impl Window {
                 tile,
                 opacity,
                 transformation: TransformationMatrix::default(),
+                tint: [1.0; 4],
             });
         }
         Ok(())
@@ -5431,7 +5432,96 @@ impl Window {
             tile,
             opacity,
             transformation: TransformationMatrix::default(),
+            tint: [1.0; 4],
         });
+        Ok(())
+    }
+
+    /// 以 GPU 实例化方式批量提交共享图集的精灵。
+    ///
+    /// `atlas_bgra` 为 `atlas_size` 尺寸的 BGRA8 像素（与 `RenderImage::as_bytes`
+    /// 及平台精灵图集格式一致），按内容哈希注册到平台图集，同一张图集跨帧复用、
+    /// 无需重复上传；`sprites` 中每个实例独立指定图集子区域、仿射变换、tint、
+    /// 不透明度与裁剪。图集应为稳定复用的资源：每帧生成不同像素会不断占用新瓦片。
+    ///
+    /// 此方法只能作为元素绘制阶段的一部分调用；各平台沿用核心 `PolychromeSprite`
+    /// 的既有渲染与降级路径（Windows D3D11 / Linux·Android wgpu / macOS Metal 均已支持）。
+    pub fn paint_atlas_sprites(
+        &mut self,
+        atlas_size: Size<DevicePixels>,
+        atlas_bgra: &[u8],
+        sprites: &[AtlasSprite],
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        if sprites.is_empty() {
+            return Ok(());
+        }
+        let width = atlas_size.width.0;
+        let height = atlas_size.height.0;
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(|| anyhow!("图集尺寸溢出"))?;
+        if width <= 0 || height <= 0 || atlas_bgra.len() != expected {
+            return Err(anyhow!(
+                "图集 BGRA8 像素长度不匹配：{}×{} 期望 {} 字节，实际 {}",
+                width,
+                height,
+                expected,
+                atlas_bgra.len()
+            ));
+        }
+
+        // 内容哈希作为图集键：同一张图集跨帧命中同一瓦片，避免重复上传。
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        width.hash(&mut hasher);
+        height.hash(&mut hasher);
+        atlas_bgra.hash(&mut hasher);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(hasher.finish() as usize),
+            frame_index: 0,
+        });
+        let base = self
+            .sprite_atlas
+            .get_or_insert_with(&key, &mut || {
+                Ok(Some((atlas_size, Cow::Borrowed(atlas_bgra))))
+            })?
+            .ok_or_else(|| anyhow!("图集瓦片分配失败"))?;
+
+        let window_mask = self.snapped_content_mask();
+        let scale = self.scale_factor();
+        let element_opacity = self.element_opacity();
+        for sprite in sprites {
+            let tile = atlas_tile_for_sprite(&base, sprite, atlas_size)?;
+            let bounds = self.snap_bounds(sprite.bounds);
+            let mut content_mask = window_mask;
+            if let Some(clip) = sprite.clip {
+                content_mask.bounds = content_mask.bounds.intersect(&self.snap_bounds(clip));
+            }
+            if !bounds.intersects(&content_mask.bounds) {
+                continue;
+            }
+            let mut transformation = sprite.transformation;
+            transformation.translation[0] *= scale;
+            transformation.translation[1] *= scale;
+            self.next_frame.scene.insert_primitive(PolychromeSprite {
+                order: 0,
+                pad: 0,
+                grayscale: sprite.grayscale,
+                bounds,
+                content_mask,
+                corner_radii: Corners::default(),
+                tile,
+                opacity: element_opacity * sprite.opacity.clamp(0.0, 1.0),
+                transformation,
+                tint: [
+                    sprite.tint[0].clamp(0.0, 1.0),
+                    sprite.tint[1].clamp(0.0, 1.0),
+                    sprite.tint[2].clamp(0.0, 1.0),
+                    sprite.tint[3].clamp(0.0, 1.0),
+                ],
+            });
+        }
         Ok(())
     }
 
@@ -8717,6 +8807,132 @@ impl PaintQuad {
     }
 }
 
+/// 图集精灵批绘制中的单个实例（逻辑像素空间）。
+///
+/// 与 [`Window::paint_atlas_sprites`] 配合使用：所有精灵共享一张 RGBA8 图集，
+/// 图集只上传一次，每个精灵由平台后端的 GPU 实例化管线单独绘制。
+#[derive(Clone, Copy, Debug)]
+pub struct AtlasSprite {
+    /// 图集内子区域 `[x, y, width, height]`（图集像素，原点在左上角）。
+    pub region: [u32; 4],
+    /// 屏幕空间外接矩形（逻辑像素），同时作为裁剪与 damage 计算依据。
+    pub bounds: Bounds<Pixels>,
+    /// 相对 `bounds` 的二维仿射变换（逻辑像素空间；单位矩阵表示轴对齐矩形）。
+    pub transformation: TransformationMatrix,
+    /// RGBA 颜色乘数（各通道 `0..=1`）。
+    pub tint: [f32; 4],
+    /// 额外不透明度（`0..=1`），与 `tint[3]` 相乘。
+    pub opacity: f32,
+    /// 是否灰度化。
+    pub grayscale: bool,
+    /// 水平翻转图集 UV。
+    pub flip_x: bool,
+    /// 垂直翻转图集 UV。
+    pub flip_y: bool,
+    /// 可选裁剪矩形（逻辑像素），与当前内容蒙版取交集。
+    pub clip: Option<Bounds<Pixels>>,
+}
+
+impl AtlasSprite {
+    /// 用图集区域与屏幕外接矩形创建白色不透明精灵。
+    pub fn new(region: [u32; 4], bounds: Bounds<Pixels>) -> Self {
+        Self {
+            region,
+            bounds,
+            transformation: TransformationMatrix::unit(),
+            tint: [1.0; 4],
+            opacity: 1.0,
+            grayscale: false,
+            flip_x: false,
+            flip_y: false,
+            clip: None,
+        }
+    }
+
+    /// 设置相对 `bounds` 的二维仿射变换。
+    pub fn transformation(mut self, transformation: TransformationMatrix) -> Self {
+        self.transformation = transformation;
+        self
+    }
+
+    /// 设置 RGBA 颜色乘数。
+    pub fn tint(mut self, tint: [f32; 4]) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    /// 设置额外不透明度。
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
+    /// 启用灰度化。
+    pub fn grayscale(mut self, grayscale: bool) -> Self {
+        self.grayscale = grayscale;
+        self
+    }
+
+    /// 水平翻转图集 UV。
+    pub fn flip_x(mut self, flip_x: bool) -> Self {
+        self.flip_x = flip_x;
+        self
+    }
+
+    /// 垂直翻转图集 UV。
+    pub fn flip_y(mut self, flip_y: bool) -> Self {
+        self.flip_y = flip_y;
+        self
+    }
+
+    /// 设置裁剪矩形。
+    pub fn clip(mut self, clip: Bounds<Pixels>) -> Self {
+        self.clip = Some(clip);
+        self
+    }
+}
+
+/// 由共享图集基瓦片与精灵子区域构造 `AtlasTile`。
+///
+/// 图集 UV 翻转通过负瓦片尺寸表达：三端着色器的 `to_tile_position` 均为
+/// `origin + unit_vertex * size`，因此负尺寸可反向采样而无需额外着色器变体。
+fn atlas_tile_for_sprite(
+    base: &AtlasTile,
+    sprite: &AtlasSprite,
+    atlas_size: Size<DevicePixels>,
+) -> Result<AtlasTile> {
+    let [x, y, w, h] = sprite.region;
+    if w == 0
+        || h == 0
+        || x.saturating_add(w) > atlas_size.width.0 as u32
+        || y.saturating_add(h) > atlas_size.height.0 as u32
+    {
+        return Err(anyhow!("精灵图集区域越界：{:?}", sprite.region));
+    }
+    let mut origin = point(
+        base.bounds.origin.x + DevicePixels(x as i32),
+        base.bounds.origin.y + DevicePixels(y as i32),
+    );
+    let mut tile_size = size(DevicePixels(w as i32), DevicePixels(h as i32));
+    if sprite.flip_x {
+        origin.x += tile_size.width;
+        tile_size.width = DevicePixels(-tile_size.width.0);
+    }
+    if sprite.flip_y {
+        origin.y += tile_size.height;
+        tile_size.height = DevicePixels(-tile_size.height.0);
+    }
+    Ok(AtlasTile {
+        texture_id: base.texture_id,
+        tile_id: base.tile_id,
+        padding: 0,
+        bounds: Bounds {
+            origin,
+            size: tile_size,
+        },
+    })
+}
+
 /// 使用给定参数创建四边形。
 pub fn quad(
     bounds: Bounds<Pixels>,
@@ -8773,9 +8989,9 @@ mod tests {
 
     use super::{InputModality, input_modality_for};
     use crate::{
-        AppContext as _, BackgroundTag, BorderStyle, Bounds, BoxShadow, Context, Corners, Edges,
-        FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-        Modifiers, ParentElement, Pixels, PlatformInput, Quad, Render, Shadow, Styled,
+        AppContext as _, AtlasTile, BackgroundTag, BorderStyle, Bounds, BoxShadow, Context,
+        Corners, Edges, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+        Keystroke, Modifiers, ParentElement, Pixels, PlatformInput, Quad, Render, Shadow, Styled,
         TestAppContext, Window, WindowOptions, canvas, div, fill, outline, point, px, quad, size,
         transparent_black,
     };
@@ -9412,5 +9628,54 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn atlas_tile_maps_sub_region_and_flips() {
+        use crate::{
+            AtlasTextureId, AtlasTextureKind, DevicePixels, TileId,
+            window::{AtlasSprite, atlas_tile_for_sprite},
+        };
+        let base = AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 3,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(7),
+            padding: 0,
+            bounds: Bounds {
+                origin: point(DevicePixels(10), DevicePixels(20)),
+                size: size(DevicePixels(64), DevicePixels(64)),
+            },
+        };
+        let atlas_size = size(DevicePixels(64), DevicePixels(64));
+        let sprite = AtlasSprite::new([4, 6, 8, 12], Bounds::default());
+        let tile = atlas_tile_for_sprite(&base, &sprite, atlas_size).unwrap();
+        assert_eq!(
+            tile.bounds.origin,
+            point(DevicePixels(14), DevicePixels(26))
+        );
+        assert_eq!(tile.bounds.size, size(DevicePixels(8), DevicePixels(12)));
+        assert_eq!(tile.tile_id, TileId(7));
+
+        let flipped =
+            atlas_tile_for_sprite(&base, &sprite.flip_x(true).flip_y(true), atlas_size).unwrap();
+        assert_eq!(
+            flipped.bounds.origin,
+            point(DevicePixels(22), DevicePixels(38))
+        );
+        assert_eq!(
+            flipped.bounds.size,
+            size(DevicePixels(-8), DevicePixels(-12))
+        );
+
+        assert!(
+            atlas_tile_for_sprite(
+                &base,
+                &AtlasSprite::new([60, 0, 8, 4], Bounds::default()),
+                atlas_size
+            )
+            .is_err()
+        );
     }
 }

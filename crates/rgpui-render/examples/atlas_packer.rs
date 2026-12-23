@@ -1,6 +1,6 @@
 //! 图集打包与清单往返演示：程序化生成 4 张不同尺寸的 RGBA8 精灵，
 //! 经 `pack_atlas` 合成单张图集并导出 JSON 清单，再按清单还原为 `Atlas`，
-//! 最后交给 `SpriteBatch` / `SpriteSurface` 批量呈现。
+//! 最后交给 `SpriteBatch` / `paint_batch` 经核心 GPU 实例化管线呈现。
 //!
 //! 运行：
 //!
@@ -22,7 +22,7 @@ use rgpui::{
 };
 use rgpui_render::sprite::{
     Atlas, AtlasManifest, Camera2D, ClipRect, PackOptions, PackerInput, Sprite, SpriteBatch,
-    SpriteSurface, pack_atlas,
+    pack_atlas, paint_batch,
 };
 
 /// 精灵画布物理尺寸。
@@ -36,13 +36,11 @@ const SPRITE_COUNT: usize = 24;
 
 #[derive(Default)]
 struct DemoState {
-    surface: Option<SpriteSurface>,
     atlas: Option<Atlas>,
     region_names: Vec<String>,
     batch: SpriteBatch,
     started: Option<Instant>,
     backend: Option<&'static str>,
-    unsupported: bool,
     drawn: usize,
     manifest_summary: String,
 }
@@ -233,20 +231,13 @@ impl Element for AtlasCanvas {
             state.region_names = names;
             state.manifest_summary = summary;
         }
-        if state.surface.is_none() {
-            let Some(surface) = SpriteSurface::from_window(window, CANVAS_WIDTH, CANVAS_HEIGHT)
-            else {
-                state.unsupported = true;
-                return;
-            };
-            state.backend = Some(surface.backend_name());
-            state.surface = Some(surface);
+        if state.started.is_none() {
+            state.backend = Some("core-instanced");
             state.started = Some(Instant::now());
             state.batch = SpriteBatch::new(CANVAS_WIDTH, CANVAS_HEIGHT);
         }
 
         let DemoState {
-            surface,
             atlas,
             region_names,
             batch,
@@ -257,7 +248,7 @@ impl Element for AtlasCanvas {
         let elapsed_ms = started
             .map(|started| started.elapsed().as_millis() as u32)
             .unwrap_or(0);
-        let (Some(surface), Some(atlas)) = (surface.as_mut(), atlas.as_ref()) else {
+        let Some(atlas) = atlas.as_ref() else {
             return;
         };
         Self::fill_batch(atlas, region_names, batch, elapsed_ms);
@@ -272,14 +263,14 @@ impl Element for AtlasCanvas {
             width: CANVAS_WIDTH - 20,
             height: CANVAS_HEIGHT - 20,
         };
-        match surface.render(
+        match paint_batch(
             window,
             bounds,
             atlas,
             batch,
             camera,
             Some(clip),
-            [9, 14, 30, 255],
+            Some(rgpui::Hsla::from(rgba(0x090e1eff))),
         ) {
             Ok(count) => *drawn = count,
             Err(err) => eprintln!("图集呈现失败：{err}"),
@@ -309,19 +300,15 @@ impl Render for PackerDemo {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         window.request_animation_frame();
 
-        let (backend, unsupported, drawn, summary) = {
+        let (backend, drawn, summary) = {
             let state = self.state.borrow();
             (
-                state.backend.unwrap_or("探测中"),
-                state.unsupported && state.surface.is_none(),
+                state.backend.unwrap_or("core-instanced"),
                 state.drawn,
                 state.manifest_summary.clone(),
             )
         };
-        let title: SharedString = match backend {
-            "探测中" => "Atlas Packer 图集打包".into(),
-            name => format!("Atlas Packer · {name} · {drawn} quads").into(),
-        };
+        let title: SharedString = format!("Atlas Packer · {backend} · {drawn} quads").into();
 
         let mut content = v_flex()
             .size_full()
@@ -332,29 +319,16 @@ impl Render for PackerDemo {
             .bg(rgb(0x070a16))
             .child(div().text_lg().text_color(rgb(0xf4f6ff)).child(title));
 
-        if unsupported {
-            content = content.child(
-                div()
-                    .p_4()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(rgba(0xffffff33))
-                    .text_sm()
-                    .text_color(rgb(0x9aa4bf))
-                    .child("当前平台没有可借出的窗口 GPU 设备（SpriteSurface::from_window 返回 None），已安全降级"),
-            );
-        } else {
-            content = content.child(
-                AtlasCanvas {
-                    state: Rc::clone(&self.state),
-                    style: StyleRefinement::default(),
-                }
-                .w(px(CANVAS_WIDTH as f32))
-                .h(px(CANVAS_HEIGHT as f32))
-                .rounded(px(12.0))
-                .overflow_hidden(),
-            );
-        }
+        content = content.child(
+            AtlasCanvas {
+                state: Rc::clone(&self.state),
+                style: StyleRefinement::default(),
+            }
+            .w(px(CANVAS_WIDTH as f32))
+            .h(px(CANVAS_HEIGHT as f32))
+            .rounded(px(12.0))
+            .overflow_hidden(),
+        );
 
         content.child(
             div()

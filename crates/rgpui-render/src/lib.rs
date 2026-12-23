@@ -50,7 +50,7 @@ pub use particle::{
 pub use sprite::SpriteSurface;
 pub use sprite::{
     Atlas, AtlasRegion, Camera2D, ClipRect, OrthoTransform, Sprite, SpriteBatch, SpriteError,
-    SpriteQuad, SpriteSheet,
+    SpriteQuad, SpriteSheet, paint_batch,
 };
 pub use svg::{
     AnimatedSvg, ConicGradientSpec, GlowQuality, LinearGradientSpec, RadialGradientSpec, SvgGlow,

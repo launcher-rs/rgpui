@@ -1180,6 +1180,7 @@ mod tests {
             corner_radii: Default::default(),
             tile,
             transformation: rgpui::TransformationMatrix::unit(),
+            tint: [1.0; 4],
         });
         let grid = rasterize_text(
             &scene,
@@ -1219,6 +1220,7 @@ mod tests {
             corner_radii: Default::default(),
             tile,
             transformation: rgpui::TransformationMatrix::unit(),
+            tint: [1.0; 4],
         });
         let grid = rasterize_text(
             &masked,

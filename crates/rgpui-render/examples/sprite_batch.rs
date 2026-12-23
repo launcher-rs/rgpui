@@ -1,6 +1,6 @@
 //! 2D 精灵批渲染演示：程序化生成图集与精灵表，按正交相机和时间轴/轨道参数
 //! 批量构建 48 个精灵四边形（旋转、缩放、tint、z 排序、UV 帧切换、裁剪），
-//! 光栅化后经 `SpriteSurface` 上传到同设备纹理并贴回窗口。
+//! 经核心 `Window::paint_atlas_sprites` 由平台 GPU 实例化管线逐精灵绘制。
 //!
 //! 运行：
 //!
@@ -20,7 +20,7 @@ use rgpui::{
     Pixels, Render, SharedString, Style, StyleRefinement, Styled, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, px, rgb, rgba, size, v_flex,
 };
-use rgpui_render::{Atlas, Camera2D, ClipRect, Sprite, SpriteBatch, SpriteSheet, SpriteSurface};
+use rgpui_render::{Atlas, Camera2D, ClipRect, Sprite, SpriteBatch, SpriteSheet, paint_batch};
 
 /// 精灵画布物理尺寸。
 const CANVAS_WIDTH: u32 = 480;
@@ -40,8 +40,6 @@ const SPRITE_COUNT: usize = 48;
 /// 视图与绘制元素共享的状态（只在窗口 UI 线程访问）。
 #[derive(Default)]
 struct DemoState {
-    /// 借窗口设备创建的精灵呈现面。
-    surface: Option<SpriteSurface>,
     /// 程序化图集。
     atlas: Option<Atlas>,
     /// 精灵表（用于帧动画 UV 切换）。
@@ -52,8 +50,6 @@ struct DemoState {
     started: Option<Instant>,
     /// 后端名称。
     backend: Option<&'static str>,
-    /// 当前平台不支持借设备时为 true。
-    unsupported: bool,
     /// 最近一帧实际绘制的四边形数量。
     drawn: usize,
 }
@@ -248,20 +244,13 @@ impl Element for SpriteCanvas {
             state.atlas = Some(atlas);
             state.sheet = Some(sheet);
         }
-        if state.surface.is_none() {
-            let Some(surface) = SpriteSurface::from_window(window, CANVAS_WIDTH, CANVAS_HEIGHT)
-            else {
-                state.unsupported = true;
-                return;
-            };
-            state.backend = Some(surface.backend_name());
-            state.surface = Some(surface);
+        if state.started.is_none() {
+            state.backend = Some("core-instanced");
             state.started = Some(Instant::now());
             state.batch = SpriteBatch::new(CANVAS_WIDTH, CANVAS_HEIGHT);
         }
 
         let DemoState {
-            surface,
             atlas,
             sheet,
             batch,
@@ -272,9 +261,7 @@ impl Element for SpriteCanvas {
         let elapsed_ms = started
             .map(|started| started.elapsed().as_millis() as u32)
             .unwrap_or(0);
-        let (Some(surface), Some(atlas), Some(sheet)) =
-            (surface.as_mut(), atlas.as_ref(), sheet.as_ref())
-        else {
+        let (Some(atlas), Some(sheet)) = (atlas.as_ref(), sheet.as_ref()) else {
             return;
         };
         Self::fill_batch(sheet, batch, elapsed_ms);
@@ -290,14 +277,14 @@ impl Element for SpriteCanvas {
             width: CANVAS_WIDTH - 24,
             height: CANVAS_HEIGHT - 24,
         };
-        match surface.render(
+        match paint_batch(
             window,
             bounds,
             atlas,
             batch,
             camera,
             Some(clip),
-            [9, 14, 30, 255],
+            Some(rgpui::Hsla::from(rgba(0x090e1eff))),
         ) {
             Ok(count) => *drawn = count,
             Err(err) => eprintln!("精灵批呈现失败：{err}"),
@@ -328,18 +315,11 @@ impl Render for SpriteDemo {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         window.request_animation_frame();
 
-        let (backend, unsupported, drawn) = {
+        let (backend, drawn) = {
             let state = self.state.borrow();
-            (
-                state.backend.unwrap_or("探测中"),
-                state.unsupported && state.surface.is_none(),
-                state.drawn,
-            )
+            (state.backend.unwrap_or("core-instanced"), state.drawn)
         };
-        let title: SharedString = match backend {
-            "探测中" => "SpriteBatch 精灵批".into(),
-            name => format!("SpriteBatch 精灵批 · {name} · {drawn} quads").into(),
-        };
+        let title: SharedString = format!("SpriteBatch 精灵批 · {backend} · {drawn} quads").into();
 
         let mut content = v_flex()
             .size_full()
@@ -350,32 +330,19 @@ impl Render for SpriteDemo {
             .bg(rgb(0x070a16))
             .child(div().text_lg().text_color(rgb(0xf4f6ff)).child(title));
 
-        if unsupported {
-            content = content.child(
-                div()
-                    .p_4()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(rgba(0xffffff33))
-                    .text_sm()
-                    .text_color(rgb(0x9aa4bf))
-                    .child("当前平台没有可借出的窗口 GPU 设备（SpriteSurface::from_window 返回 None），已安全降级"),
-            );
-        } else {
-            content = content.child(
-                SpriteCanvas {
-                    state: Rc::clone(&self.state),
-                    style: StyleRefinement::default(),
-                }
-                .w(px(CANVAS_WIDTH as f32))
-                .h(px(CANVAS_HEIGHT as f32))
-                .rounded(px(12.0))
-                .overflow_hidden(),
-            );
-        }
+        content = content.child(
+            SpriteCanvas {
+                state: Rc::clone(&self.state),
+                style: StyleRefinement::default(),
+            }
+            .w(px(CANVAS_WIDTH as f32))
+            .h(px(CANVAS_HEIGHT as f32))
+            .rounded(px(12.0))
+            .overflow_hidden(),
+        );
 
         content.child(div().text_sm().text_color(rgb(0x9aa4bf)).child(
-            "Atlas → SpriteSheet → SpriteBatch::build（z 排序 / 相机 / 裁剪）→ SpriteSurface::render",
+            "Atlas → SpriteSheet → SpriteBatch::build（z 排序 / 相机 / 裁剪）→ paint_batch（核心 GPU 实例化）",
         ))
     }
 }

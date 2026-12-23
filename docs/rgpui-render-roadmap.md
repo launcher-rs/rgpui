@@ -2,7 +2,7 @@
 
 > 调查时间：2026-12。范围：把 `rgpui-render` 从「矢量 SVG 特效层」推进为 rgpui 的 **2D 实时视觉与交互运行时**，重点服务动态 UI、桌宠/角色、数据可视化与 **2D 小游戏**。
 >
-> 约束不变：核心 `rgpui` 保持精简；增强库只依赖 `rgpui` 公开 API；CI 使用 `--offline`，新增依赖前必须确认本地缓存与 CI 均可拉取。既有技术路线评估见 [`rendering-effects-research.md`](rendering-effects-research.md)。
+> 约束：核心 `rgpui` 保持精简但**允许按需下沉通用 GPU 能力**（如 `Window::paint_atlas_sprites` / `AtlasSprite` / `PolychromeSprite.tint`），`rgpui-render` 与核心同仓迭代、不为「独立性」重复造轮子；CI 使用 `--offline`，新增依赖前必须确认本地缓存与 CI 均可拉取。既有技术路线评估见 [`rendering-effects-research.md`](rendering-effects-research.md)。
 
 ## 0. 北极星与三个赌注
 
@@ -34,7 +34,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 |------|----------|-------------------|
 | 自绘画布 | `canvas(prepaint, paint)`、`Canvas::with_dom`、`Canvas::a11y*` | 所有自定义渲染元素的载体 |
 | GPU 路径 | `PathBuilder`、`PathStyle`、`Window::paint_path`、`Background`（纯色/4 停止点线性·径向·锥形渐变） | 矢量图形、发光描边、特效层基础 |
-| 四边形/图片/字形 | `Window::paint_quad`、`paint_image`、`paint_emoji`、`paint_glyph`、`img()`、`RenderImage::new(Frame)` | 位图精灵、序列帧、图标、UI 内嵌 |
+| 四边形/图片/字形 | `Window::paint_quad`、`Window::paint_atlas_sprites`、`AtlasSprite`、`paint_image`、`paint_emoji`、`paint_glyph`、`img()`、`RenderImage::new(Frame)` | 位图精灵、序列帧、图标、UI 内嵌；**共享图集 GPU 实例化批绘制**（UV 子区域/仿射/tint/裁剪） |
 | 外部表面 | `Window::paint_surface`、`SurfaceSource`（`WgpuTexture`/CoreVideo/dma-buf）、`surface()`、`SurfaceProducer`、`PlaybackClock`、`FrameLease` | **自定义 GPU 渲染器呈现帧的现成通道** |
 | 借设备 | `Window::with_render_device` → `rgpui_wgpu::WgpuRenderDevice`（Linux/Android）、`rgpui_windows::WindowsRenderDevice`（D3D11） | 同设备创建纹理/管线，避免跨设备拷贝 |
 | 动画 | `Animation`、`AnimationExt::with_animation`、`repeat_synced()`、`with_max_fps()`、`App::reduce_motion()`、`animation::{Spring, easing}` | 驱动补间/呼吸/流光/游戏节拍；尊重减少动效与焦点节流 |
@@ -51,7 +51,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 ### 1.3 缺口清单（按小游戏闭环排序）
 
-1. **GPU 批渲染/图集**：`paint_image` 单张提交，没有公开的旋转/仿射/实例化/UV 矩形/atlas 批绘制；`Surface` 贴帧适合整帧呈现，不适合逐个精灵。
+1. ~~**GPU 批渲染/图集**~~（已补齐）：`Window::paint_atlas_sprites` + `AtlasSprite` 提供共享图集的 UV 子矩形/仿射变换/tint/裁剪逐精灵 GPU 实例化提交，三端复用 `PolychromeSprite` 管线；`rgpui-render::sprite::paint_batch` 与 `ParticleSurface::paint_instanced_all` 已接入。核心 `rgpui` CLI 统一 `assets pack` 子命令仍待补。
 2. **跨后端自定义 GPU 渲染**：Windows 是 D3D11、macOS 是 Metal（且目前**未实现** `with_render_device`）、Linux/Android 是 wgpu；扩展库需要一个统一入口或明确的呈现路径。
 3. **RTT 后处理**：Blur/Glow/Bloom、色调映射、混合模式、Shader 效果槽。
 4. **游戏循环**：固定步长 + 插值 + 失焦暂停/后台降频 + 确定性随机。
@@ -116,7 +116,8 @@ rgpui（界面/布局/事件/主题/基础图元）
 现状是**异构后端**：Linux/Android 用 `rgpui-wgpu`（wgpu 30/31），Windows 用 D3D11（HLSL），macOS 用 Metal（MSL；且 `with_render_device` 尚未实现），TUI 走 CPU，DOM 走浏览器。
 
 - **已落地（本分支）**：`rgpui-render::gpu::{GpuContext, GpuTexture}`（默认 `gpu` feature）统一封装「借设备 → 离屏纹理 → 上传 RGBA8 → `surface()` 呈现」：Windows 借 `WindowsRenderDevice` 的 D3D11 设备创建同设备 `B8G8R8A8_UNORM` 纹理，走 `SharedTextureFrame::new_local_texture` 同设备 local 快路径（`examples/gpu_checkerboard` 实机截图验证）；Linux/Android 借 `WgpuRenderDevice` 创建 `Rgba8Unorm` 纹理走 `SurfaceSource::WgpuTexture`（端到端无头单测已写且 `aarch64-linux-android --tests` 交叉编译通过，未在本机运行，真机截图待补）；macOS / iOS / Web / TUI 明确返回 `None` 降级（macOS 仍缺核心 `with_render_device`）。
-- **中期（P2）**：在 `GpuContext` 之上继续扩展（离屏渲染通道、RTT 后处理、实例化精灵批处理与粒子），**不改核心既有渲染管线**，只要求平台提供设备借出与表面导入。
+- **已落地（核心协同）**：核心新增 `Window::paint_atlas_sprites` / `AtlasSprite` 与 `PolychromeSprite.tint`，把共享图集的逐精灵 GPU 实例化绘制复用到 D3D11 / wgpu / Metal 三端既有管线；`rgpui-render` 的 `paint_batch` 与 `ParticleSurface::paint_instanced_all` 已切换，无需扩展库自维护第二套着色器。
+- **中期（P2）**：在 `GpuContext` 之上继续扩展离屏渲染通道与 RTT 后处理；需要新的核心图元能力时按需下沉到核心并同步三端后端，不以「独立性」为由重复实现管线。
 - **长期战略项**：若要让自定义 Shader 在 D3D11/Metal/wgpu 三端一致，可选两条路：
   1. 着色器以 WGSL 为唯一源码，构建期用 `naga` 交叉编译为 HLSL（SM5）与 MSL，再由各后端管线加载；
   2. 推动核心桌面后端统一到 wgpu（大工程，收益是公开 wgpu 设备/管线、减少三套着色器维护，需专门立项评估）。
@@ -134,7 +135,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 1. **静态/轻量 UI**：继续用核心元素与 `Svg`（CPU 一次光栅化 + Sprite）；不要用游戏渲染器画普通按钮。
 2. **矢量特效**：`rgpui-render::svg`（当前）+ 径向/锥形/多段渐变 + 关键帧时间轴；大发光半径切 RTT Bloom。
-3. **2D 场景/精灵**：自研 `SpriteBatch`（图集、实例化四边形、per-instance 变换/色 tint/UV 矩形、z 序、相机矩阵、裁剪矩形），渲染到自有 wgpu 纹理后经 `surface()` 呈现；UI 叠加仍用 rgpui 元素。
+3. **2D 场景/精灵**：自研 `SpriteBatch`（图集、实例化四边形、per-instance 变换/色 tint/UV 矩形、z 序、相机矩阵、裁剪矩形），经 `paint_batch` 提交核心 GPU 实例化管线；`SpriteSurface` 保留 CPU 光栅化 + 单次纹理上传路径；UI 叠加仍用 rgpui 元素。
 4. **重度特效**：GPU 粒子、后处理链、可选自定义 Shader 槽。
 5. **不做的**：完整 3D、通用游戏编辑器、多语言脚本运行时——分别留给 `rgpui-3d` 与第三方。
 
@@ -163,8 +164,8 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 - [x] **RTT 后处理管线**：`EffectChain` / `EffectSurface`（离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色调/对比度/饱和度、色差、确定性噪点/溶解、暗角，经 `GpuContext` 上传呈现；示例 `examples/effects_showcase.rs` 实机截图确认；无 `gpu` feature 时 `EffectChain` 仍可独立用于 CPU 像素；TUI/Web/macOS 降级）。
 - [ ] `SvgPath` 大半径发光自动切换 RTT（需核心提供离屏渲染目标 API，当前 `EffectChain` 仅处理调用方提供的 RGBA8 图像）。
-- [x] **`SpriteBatch`**：`Atlas` / `SpriteSheet` 图集与网格切帧、`Sprite` 平移/旋转/缩放/tint/UV 翻转、`Camera2D` 正交变换、z 序与裁剪剔除、`SpriteQuad` 烘焙与 RGBA8 光栅化、`SpriteSurface` 经 `GpuContext` 单次上传呈现（示例 `examples/sprite_batch.rs` 实机截图确认；**`sprite::packer` 图集打包与 JSON 清单已落地（`pack_atlas` / `AtlasManifest` / `Atlas::from_manifest`，示例 `atlas_packer` 实机确认）；可选 `atlas-cli` feature 的 `atlas-pack` 命令行工具已落地，支持 PNG 文件/目录、padding、2 的幂、透明边裁剪与清单往返自检；D3D11 / wgpu GPU 实例化四边形绘制与核心 `rgpui` CLI 统一 `assets pack` 子命令仍待补**）。
-- [x] **粒子系统（CPU 确定性模拟 + GPU 批呈现）**：`EmitterShape`（点/圆盘/圆环/矩形/线段）、`Force`（重力/阻尼/径向/涡旋）、`WorldBounds` 反弹、`ColorRamp` 与尺寸曲线、1/120s 固定步长与确定性 RNG、统一 `ParticleInstance` 与 `ParticleSurface::render_all` 多发射器合批单次上传；示例 `examples/particle_system.rs` 实机截图确认（371→376 粒子动态变化）；与核心轻量 `particle_emitter` 的边界已写明。**GPU 实例化四边形 shader 与 compute 粒子迁移仍待补**（与 `SpriteBatch` 共用后续实例化管线）。
+- [x] **`SpriteBatch`**：`Atlas` / `SpriteSheet` 图集与网格切帧、`Sprite` 平移/旋转/缩放/tint/UV 翻转、`Camera2D` 正交变换、z 序与裁剪剔除、`SpriteQuad` 烘焙；**GPU 实例化已落地**：`paint_batch` 把四边形反解为核心 `AtlasSprite`（外接矩形 + 仿射矩阵 + tint/opacity + flip UV）经 `Window::paint_atlas_sprites` 由三端 `PolychromeSprite` 管线逐精灵绘制（核心同步扩展 `PolychromeSprite.tint` 与 WGSL/HLSL/MSL 着色器）；`SpriteSurface` 保留 CPU 光栅化 + 单次上传路径（示例 `examples/sprite_batch.rs`、`examples/atlas_packer.rs` 实机截图确认 `core-instanced · 49 / 24 quads`）。**`sprite::packer` 图集打包与 JSON 清单已落地（`pack_atlas` / `AtlasManifest` / `Atlas::from_manifest`）；可选 `atlas-cli` feature 的 `atlas-pack` 命令行工具已落地；核心 `rgpui` CLI 统一 `assets pack` 子命令仍待补**。
+- [x] **粒子系统（CPU 确定性模拟 + GPU 实例化呈现）**：`EmitterShape`（点/圆盘/圆环/矩形/线段）、`Force`（重力/阻尼/径向/涡旋）、`WorldBounds` 反弹、`ColorRamp` 与尺寸曲线、1/120s 固定步长与确定性 RNG、统一 `ParticleInstance` 与 `ParticleSurface::paint_instanced_all` 多发射器合批实例化绘制（`ParticleSurface::new` 无需借设备；`render_all` 保留 CPU + 单次上传路径）；示例 `examples/particle_system.rs` 实机截图确认（`core-instanced · 371 particles` 动态变化）；与核心轻量 `particle_emitter` 的边界已写明。**compute 粒子迁移仍待补**。
 - [x] **`anim` 时间轴模块**：关键帧轨道（位置/缩放/旋转/颜色/路径参数）、缓动曲线（复用核心 easing/Spring）、时间轴事件、Tween/序列/并行动画；驱动任意 `SvgPath`/`AnimatedSvg` 属性与普通 `IntoElement`（`TimelinePlayer` / `TimelineBind`，配合 `SvgPath::transform`；示例 `examples/anim_timeline.rs` 实机截图确认。不做 path 命令 morph，留给 P3 Lottie）。
 - [x] **Shader 效果槽研究稿**：WGSL 唯一源码 + `naga 31` 交叉编译可行性已实测（`shader-lab` feature；`blur.wgsl` / `dissolve.wgsl` 在 `Capabilities::empty()` 下通过并产出 HLSL SM5.1 / MSL 2.0 / SPIR-V 1.0，59 项测试全绿），明确三端阻塞与接入路径见 [`docs/shader-effects-research.md`](shader-effects-research.md)；**三端原生着色器编译与管线接入（D3D11 DXBC、Metal MTLLibrary、wgpu WGSL 效果槽）仍待落地**。
 - [ ] **文本渲染增强**：MSDF/SDF 字形图集用于游戏内大字号缩放文本（先用 `cosmic-text` 排版与 `image` 字形生成验证）；与核心文本系统边界清晰。

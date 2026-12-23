@@ -11,10 +11,11 @@
 //!
 //! # 当前实现与边界
 //!
-//! 四边形变换、排序、裁剪与 UV/tint 在 CPU 侧批量完成，光栅化采用预乘 Alpha 的双线性
-//! 采样并限制在图集区域内部（避免相邻帧渗色）；再通过同设备纹理单次上传呈现。真正的
-//! GPU 实例化顶点/索引绘制（D3D11 / wgpu 各自 shader）尚未落地，[`SpriteBatch::build`]
-//! 产出的 [`SpriteQuad`] 已按该目标预留统一几何格式。
+//! 推荐路径为 [`paint_batch`]：把 [`SpriteBatch::build`] 的 [`SpriteQuad`] 转为核心
+//! `AtlasSprite`，经 `Window::paint_atlas_sprites` 由平台既有 GPU 实例化管线逐精灵绘制
+//! （图集只上传一次，不需要 `gpu` feature 或 `with_render_device`）。
+//! [`SpriteSurface`] 保留 CPU 光栅化 + 单次纹理上传路径，用于无窗口单测、像素回读与
+//! 需要离屏缓冲的场景；CPU 光栅化采用预乘 Alpha 的双线性采样并限制在图集区域内部防渗色。
 //!
 //! # 示例（元素绘制阶段）
 //!
@@ -36,6 +37,9 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+
+mod instanced;
+pub use instanced::paint_batch;
 
 mod packer;
 pub use packer::{
@@ -67,6 +71,8 @@ pub enum SpriteError {
     /// 上传离屏纹理失败（需 `gpu` feature）。
     #[cfg(feature = "gpu")]
     Gpu(String),
+    /// 提交核心 GPU 实例化精灵批失败。
+    Paint(String),
     /// 图集打包或清单解析失败。
     PackFailed(String),
 }
@@ -81,6 +87,7 @@ impl fmt::Display for SpriteError {
             Self::RegionOutOfBounds { name } => write!(f, "图集区域越界：{name}"),
             #[cfg(feature = "gpu")]
             Self::Gpu(message) => write!(f, "上传精灵离屏纹理失败：{message}"),
+            Self::Paint(message) => write!(f, "提交核心实例化精灵批失败：{message}"),
             Self::PackFailed(message) => write!(f, "图集打包或清单解析失败：{message}"),
         }
     }

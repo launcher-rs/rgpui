@@ -68,8 +68,7 @@ pub enum ParticleError {
     },
     /// 精灵批光栅化或几何错误。
     Sprite(SpriteError),
-    /// 上传离屏纹理失败（需 `gpu` feature）。
-    #[cfg(feature = "gpu")]
+    /// 上传离屏纹理失败或当前平台不支持离屏纹理。
     Gpu(String),
 }
 
@@ -82,8 +81,7 @@ impl fmt::Display for ParticleError {
                 write!(f, "RGBA8 像素长度不符：期望 {expected}，实际 {actual}")
             }
             Self::Sprite(err) => write!(f, "粒子精灵批错误：{err}"),
-            #[cfg(feature = "gpu")]
-            Self::Gpu(message) => write!(f, "上传粒子离屏纹理失败：{message}"),
+            Self::Gpu(message) => write!(f, "粒子离屏纹理不可用或上传失败：{message}"),
         }
     }
 }

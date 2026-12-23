@@ -1,4 +1,4 @@
-//! 2D 粒子系统演示：同一图集与同设备纹理上合批呈现两组发射器
+//! 2D 粒子系统演示：同一图集上经核心 GPU 实例化管线呈现两组发射器
 //! （左下喷泉：重力 + 阻尼 + 边界反弹；右侧旋涡：环发射 + 涡旋切向力 + 径向吸引）。
 //!
 //! 运行：
@@ -36,7 +36,7 @@ const FRAME_SIZE: u32 = 24;
 /// 视图与绘制元素共享的状态（只在窗口 UI 线程访问）。
 #[derive(Default)]
 struct DemoState {
-    /// 借窗口设备创建的粒子呈现面。
+    /// 粒子呈现面（复用图集、精灵批与 CPU 缓冲）。
     surface: Option<ParticleSurface>,
     /// 左侧喷泉发射器。
     fountain: Option<ParticleSystem>,
@@ -46,8 +46,6 @@ struct DemoState {
     last: Option<Instant>,
     /// 后端名称。
     backend: Option<&'static str>,
-    /// 当前平台不支持借设备时为 true。
-    unsupported: bool,
     /// 最近一帧实际绘制的粒子四边形数量。
     drawn: usize,
 }
@@ -212,10 +210,8 @@ impl Element for ParticleCanvas {
         let now = Instant::now();
         if state.surface.is_none() {
             let (atlas, region) = build_atlas();
-            let Some(surface) =
-                ParticleSurface::from_window(window, CANVAS_WIDTH, CANVAS_HEIGHT, atlas, region)
+            let Some(surface) = ParticleSurface::new(CANVAS_WIDTH, CANVAS_HEIGHT, atlas, region)
             else {
-                state.unsupported = true;
                 return;
             };
             state.backend = Some(surface.backend_name());
@@ -254,14 +250,14 @@ impl Element for ParticleCanvas {
             width: CANVAS_WIDTH - 24,
             height: CANVAS_HEIGHT - 24,
         };
-        match surface.render_all(
+        match surface.paint_instanced_all(
             window,
             bounds,
             &mut [fountain, vortex],
             dt,
             camera,
             Some(clip),
-            [9, 14, 30, 255],
+            Some(rgpui::Hsla::from(rgba(0x090e1eff))),
         ) {
             Ok(count) => *drawn = count,
             Err(err) => eprintln!("粒子呈现失败：{err}"),
@@ -292,18 +288,12 @@ impl Render for ParticleDemo {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         window.request_animation_frame();
 
-        let (backend, unsupported, drawn) = {
+        let (backend, drawn) = {
             let state = self.state.borrow();
-            (
-                state.backend.unwrap_or("探测中"),
-                state.unsupported && state.surface.is_none(),
-                state.drawn,
-            )
+            (state.backend.unwrap_or("core-instanced"), state.drawn)
         };
-        let title: SharedString = match backend {
-            "探测中" => "ParticleSystem 粒子系统".into(),
-            name => format!("ParticleSystem 粒子系统 · {name} · {drawn} particles").into(),
-        };
+        let title: SharedString =
+            format!("ParticleSystem 粒子系统 · {backend} · {drawn} particles").into();
 
         let mut content = v_flex()
             .size_full()
@@ -314,32 +304,19 @@ impl Render for ParticleDemo {
             .bg(rgb(0x070a16))
             .child(div().text_lg().text_color(rgb(0xf4f6ff)).child(title));
 
-        if unsupported {
-            content = content.child(
-                div()
-                    .p_4()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(rgba(0xffffff33))
-                    .text_sm()
-                    .text_color(rgb(0x9aa4bf))
-                    .child("当前平台没有可借出的窗口 GPU 设备（ParticleSurface::from_window 返回 None），已安全降级"),
-            );
-        } else {
-            content = content.child(
-                ParticleCanvas {
-                    state: Rc::clone(&self.state),
-                    style: StyleRefinement::default(),
-                }
-                .w(px(CANVAS_WIDTH as f32))
-                .h(px(CANVAS_HEIGHT as f32))
-                .rounded(px(12.0))
-                .overflow_hidden(),
-            );
-        }
+        content = content.child(
+            ParticleCanvas {
+                state: Rc::clone(&self.state),
+                style: StyleRefinement::default(),
+            }
+            .w(px(CANVAS_WIDTH as f32))
+            .h(px(CANVAS_HEIGHT as f32))
+            .rounded(px(12.0))
+            .overflow_hidden(),
+        );
 
         content.child(div().text_sm().text_color(rgb(0x9aa4bf)).child(
-            "固定步长 1/120s → 重力/阻尼/涡旋/边界反弹 → 颜色与尺寸渐变 → 单次 GPU 纹理上传",
+            "固定步长 1/120s → 重力/阻尼/涡旋/边界反弹 → 颜色与尺寸渐变 → 核心 GPU 实例化绘制",
         ))
     }
 }

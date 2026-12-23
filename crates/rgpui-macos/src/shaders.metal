@@ -151,6 +151,7 @@ struct PolychromeSprite {
   Corners_ScaledPixels corner_radii;
   AtlasTile tile;
   TransformationMatrix transformation;
+  float4 tint;
 };
 
 struct PathCurve {
@@ -1068,6 +1069,7 @@ fragment float4 polychrome_sprite_fragment(
     color.g = grayscale;
     color.b = grayscale;
   }
+  color *= sprite.tint;
   color.a *= sprite.opacity * saturate(0.5 - distance);
   return color;
 }
