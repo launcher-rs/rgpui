@@ -43,7 +43,9 @@ pub use collision::{
     raycast,
 };
 pub use components::{ComponentTable, ComponentWorld};
-pub use game_loop::{GameLoop, GameLoopConfig, GameLoopError, LoopTick, PauseReason, Time};
+pub use game_loop::{
+    BackgroundPolicy, GameLoop, GameLoopConfig, GameLoopError, LoopTick, PauseReason, Time,
+};
 pub use physics::{
     Locomotion, MovingPlatform, PlatformBody, PlatformInput, PlatformOutcome, PlatformPhysics,
     SlopeDirection,

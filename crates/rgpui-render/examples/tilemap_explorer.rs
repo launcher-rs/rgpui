@@ -545,7 +545,7 @@ impl ExplorerWorld {
                     dropped = d;
                     break;
                 }
-                LoopTick::Paused { .. } => break,
+                LoopTick::Throttled { .. } | LoopTick::Paused { .. } => break,
             }
         }
         // 输入边沿按帧消费一次：同一帧内所有固定步都观察到同一次 JustPressed/Held。

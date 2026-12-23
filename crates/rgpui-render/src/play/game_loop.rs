@@ -14,6 +14,8 @@ pub struct GameLoopConfig {
     pub max_frame_dt: f32,
     /// 单帧最多执行的固定步数（默认 8）。
     pub max_steps_per_frame: u32,
+    /// 窗口失焦时的策略（默认 [`BackgroundPolicy::Pause`]）。
+    pub background: BackgroundPolicy,
     /// 确定性随机种子（默认固定非零常量）。
     pub seed: u64,
 }
@@ -24,6 +26,7 @@ impl Default for GameLoopConfig {
             fixed_step: 1.0 / 60.0,
             max_frame_dt: 0.25,
             max_steps_per_frame: 8,
+            background: BackgroundPolicy::default(),
             seed: 0x9E37_79B9_7F4A_7C15,
         }
     }
@@ -48,6 +51,12 @@ impl GameLoopConfig {
         self
     }
 
+    /// 设置窗口失焦时的策略。
+    pub fn background(mut self, background: BackgroundPolicy) -> Self {
+        self.background = background;
+        self
+    }
+
     /// 设置确定性随机种子。
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
@@ -65,8 +74,23 @@ impl GameLoopConfig {
         if self.max_steps_per_frame == 0 {
             return Err(GameLoopError::InvalidMaxSteps);
         }
+        if let BackgroundPolicy::Throttle(fps) = self.background {
+            if !fps.is_finite() || fps <= 0.0 {
+                return Err(GameLoopError::InvalidBackgroundPolicy);
+            }
+        }
         Ok(())
     }
+}
+
+/// 窗口失焦时主循环的策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BackgroundPolicy {
+    /// 失焦自动暂停模拟，重新聚焦后从空累积恢复（默认）。
+    #[default]
+    Pause,
+    /// 失焦继续运行，但把推入帧时间按目标帧率合并降频（如 `30.0` 表示后台约 30 FPS）。
+    Throttle(f32),
 }
 
 /// 主循环配置错误。
@@ -78,6 +102,8 @@ pub enum GameLoopError {
     InvalidMaxFrameDt,
     /// 单帧最多步数必须大于 0。
     InvalidMaxSteps,
+    /// 后台降频目标帧率必须为正的有限数。
+    InvalidBackgroundPolicy,
 }
 
 impl fmt::Display for GameLoopError {
@@ -86,6 +112,7 @@ impl fmt::Display for GameLoopError {
             Self::InvalidFixedStep => write!(f, "固定步长必须为正的有限数"),
             Self::InvalidMaxFrameDt => write!(f, "单帧时长上限必须为正的有限数"),
             Self::InvalidMaxSteps => write!(f, "单帧最多步数必须大于 0"),
+            Self::InvalidBackgroundPolicy => write!(f, "后台降频目标帧率必须为正的有限数"),
         }
     }
 }
@@ -146,6 +173,11 @@ pub enum LoopTick {
         /// 暂停前最后的插值系数。
         alpha: f32,
     },
+    /// 后台降频：本帧不渲染也不推进固定步，等待累积到目标帧率间隔。
+    Throttled {
+        /// 当前插值系数。
+        alpha: f32,
+    },
 }
 
 /// 暂停原因：区分主动暂停与窗口失焦自动暂停，避免重新聚焦时误恢复手动暂停。
@@ -170,6 +202,8 @@ enum LoopState {
         steps: u32,
         /// 本帧因步数预算被丢弃的时长（秒）。
         dropped: f32,
+        /// 本帧是否因后台降频跳过渲染。
+        throttled: bool,
     },
     /// 失焦/暂停：丢弃累积时间，避免恢复时瞬间补帧。
     Paused {
@@ -184,6 +218,8 @@ pub struct GameLoop {
     config: GameLoopConfig,
     state: LoopState,
     focused: bool,
+    /// 后台降频时累计的未消费帧时间（秒）。
+    throttle_accum: f32,
     tick: u64,
     elapsed: f32,
     alpha: f32,
@@ -201,8 +237,10 @@ impl GameLoop {
                 accumulator: 0.0,
                 steps: 0,
                 dropped: 0.0,
+                throttled: false,
             },
             focused: true,
+            throttle_accum: 0.0,
             tick: 0,
             elapsed: 0.0,
             alpha: 0.0,
@@ -266,16 +304,18 @@ impl GameLoop {
             accumulator: 0.0,
             steps: 0,
             dropped: 0.0,
+            throttled: false,
         };
     }
 
-    /// 把窗口焦点变化接到主循环：失焦自动暂停（不覆盖手动暂停），
-    /// 重新聚焦时仅恢复因失焦而暂停的循环。
+    /// 把窗口焦点变化接到主循环：失焦时按 [`BackgroundPolicy`] 暂停或降频（不覆盖手动暂停），
+    /// 重新聚焦时清空降频累积并仅恢复因失焦而暂停的循环。
     ///
     /// 在窗口激活观察者中调用：
     /// `cx.observe_window_activation(window, |this, window, _| this.game.set_focused(window.is_window_active()))`。
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
+        self.throttle_accum = 0.0;
         if focused {
             if matches!(
                 self.state,
@@ -285,7 +325,9 @@ impl GameLoop {
             ) {
                 self.resume();
             }
-        } else if matches!(self.state, LoopState::Running { .. }) {
+        } else if self.config.background == BackgroundPolicy::Pause
+            && matches!(self.state, LoopState::Running { .. })
+        {
             self.state = LoopState::Paused {
                 reason: PauseReason::Unfocused,
             };
@@ -302,19 +344,39 @@ impl GameLoop {
     }
 
     /// 推入一帧真实经过时长（秒）；负值/非有限值视为 0，超过上限被钳制，暂停时忽略。
+    ///
+    /// 失焦且配置为 [`BackgroundPolicy::Throttle`] 时，把帧时间累积到目标帧率间隔
+    /// 再一次性推入，间隔内 `step()` 返回 [`LoopTick::Throttled`]（不渲染、不推进固定步）。
     pub fn push_frame(&mut self, frame_dt: f32) {
         if let LoopState::Running {
             frame_dt: slot,
             accumulator,
             steps,
             dropped,
+            throttled,
         } = &mut self.state
         {
-            let clamped = if frame_dt.is_finite() && frame_dt > 0.0 {
+            *throttled = false;
+            let mut clamped = if frame_dt.is_finite() && frame_dt > 0.0 {
                 frame_dt.min(self.config.max_frame_dt)
             } else {
                 0.0
             };
+            if !self.focused {
+                if let BackgroundPolicy::Throttle(fps) = self.config.background {
+                    self.throttle_accum += clamped;
+                    let interval = 1.0 / fps;
+                    if self.throttle_accum < interval {
+                        *slot = 0.0;
+                        *steps = 0;
+                        *dropped = 0.0;
+                        *throttled = true;
+                        return;
+                    }
+                    clamped = self.throttle_accum.min(self.config.max_frame_dt);
+                    self.throttle_accum = 0.0;
+                }
+            }
             *slot = clamped;
             *accumulator += clamped;
             *steps = 0;
@@ -329,6 +391,7 @@ impl GameLoop {
             accumulator,
             steps,
             dropped,
+            throttled,
             ..
         } = &mut self.state
         else {
@@ -347,6 +410,11 @@ impl GameLoop {
                 dt: fixed,
                 alpha: self.alpha,
             };
+        }
+
+        if *throttled {
+            *throttled = false;
+            return LoopTick::Throttled { alpha: self.alpha };
         }
 
         // 单帧步数达到预算仍有剩余累积时间：丢弃余量，防止死亡螺旋。
@@ -396,6 +464,15 @@ mod tests {
             GameLoop::new(base.max_steps_per_frame(0)).unwrap_err(),
             GameLoopError::InvalidMaxSteps
         );
+        assert_eq!(
+            GameLoop::new(base.background(BackgroundPolicy::Throttle(0.0))).unwrap_err(),
+            GameLoopError::InvalidBackgroundPolicy
+        );
+        assert_eq!(
+            GameLoop::new(base.background(BackgroundPolicy::Throttle(f32::NAN))).unwrap_err(),
+            GameLoopError::InvalidBackgroundPolicy
+        );
+        assert!(GameLoop::new(base.background(BackgroundPolicy::Throttle(30.0))).is_ok());
         assert!(GameLoop::new(base).is_ok());
     }
 
@@ -535,6 +612,46 @@ mod tests {
         game.resume();
         assert_eq!(game.pause_reason(), None);
         assert!(!game.is_paused());
+    }
+
+    #[test]
+    fn background_throttle_reduces_unfocused_steps() {
+        let cfg = GameLoopConfig::default()
+            .fixed_step(0.1)
+            .max_frame_dt(1.0)
+            .background(BackgroundPolicy::Throttle(10.0));
+        let mut game = GameLoop::new(cfg).unwrap();
+        game.set_focused(false);
+        assert!(!game.is_paused(), "降频策略下失焦不应暂停");
+        let mut throttled = 0;
+        let mut rendered = 0;
+        for _ in 0..60 {
+            game.push_frame(1.0 / 60.0);
+            loop {
+                match game.step() {
+                    LoopTick::FixedUpdate { .. } => {}
+                    LoopTick::Render { .. } => {
+                        rendered += 1;
+                        break;
+                    }
+                    LoopTick::Throttled { .. } => {
+                        throttled += 1;
+                        break;
+                    }
+                    LoopTick::Paused { .. } => panic!("降频策略下不应暂停"),
+                }
+            }
+        }
+        // 1s / 10fps ≈ 10 次实际渲染，其余帧被降频跳过；模拟仍前进 10 个固定步。
+        assert_eq!(game.time().tick, 10);
+        assert!((9..=11).contains(&rendered), "实际渲染次数：{rendered}");
+        assert!((49..=51).contains(&throttled), "实际跳过次数：{throttled}");
+        // 重新聚焦后恢复逐帧正常推进，不残留降频累积。
+        game.set_focused(true);
+        for _ in 0..8 {
+            game.advance(1.0 / 60.0, |_| {});
+        }
+        assert_eq!(game.time().tick, 11);
     }
 
     #[test]
