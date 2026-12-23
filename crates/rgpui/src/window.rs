@@ -5078,6 +5078,19 @@ impl Window {
             quad
         };
 
+        // 拆分出的子四边形几何范围已由自身 bounds 限定；仅在无变换时把
+        // content_mask 收紧到子矩形。存在仿射变换时，inner_bounds / strip 仍是
+        // 未变换坐标，若用它去 intersect 裁剪框会把旋转后的图元裁成碎片。
+        let clip_for = |rect: Bounds<ScaledPixels>| -> ContentMask<ScaledPixels> {
+            if quad.transform.is_unit() {
+                ContentMask {
+                    bounds: quad.content_mask.bounds.intersect(&rect),
+                }
+            } else {
+                quad.content_mask
+            }
+        };
+
         if inner_bounds.is_empty() {
             self.next_frame.scene.insert_primitive(strip_quad);
             return;
@@ -5085,9 +5098,7 @@ impl Window {
 
         if has_background {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&inner_bounds),
-                },
+                content_mask: clip_for(inner_bounds),
                 border_widths: Edges::default(),
                 corner_radii: Corners::default(),
                 ..quad
@@ -5120,9 +5131,7 @@ impl Window {
 
         for strip in strips {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&strip),
-                },
+                content_mask: clip_for(strip),
                 ..strip_quad
             });
         }
@@ -9568,6 +9577,44 @@ mod tests {
                 && interior_mask.bottom() < outer.bottom(),
             "内部图元的蒙版应严格落在原矩形之内（边界仍属原矩形）"
         );
+    }
+
+    /// 旋转的圆角/边框矩形拆分后，子图元的蒙版不得用未变换的 inner_bounds/strip
+    /// 收紧，否则旋转后会被裁成三角形；所有子图元都应共享同一变换。
+    #[test]
+    fn test_paint_quad_split_under_transform_keeps_unclipped_mask() {
+        let mut cx = TestAppContext::single();
+        let quads = painted_quads(&mut cx, |window| {
+            let m = TransformationMatrix::around(
+                point(px(60.0), px(60.0)),
+                Radians(std::f32::consts::FRAC_PI_4),
+                size(1.0, 1.0),
+            );
+            window.with_element_transform(m, |window| {
+                window.paint_quad(quad(
+                    Bounds {
+                        origin: point(px(10.), px(10.)),
+                        size: size(px(100.), px(100.)),
+                    },
+                    px(8.),
+                    opaque_red(),
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            });
+        });
+        assert_eq!(quads.len(), 5, "一个内部 + 四条边带");
+        let transform = quads[0].transform;
+        assert!(!transform.is_unit(), "拆分图元应带元素变换");
+        let mask = quads[0].content_mask.bounds;
+        for q in &quads {
+            assert_eq!(q.transform, transform, "所有子图元共享同一变换");
+            assert_eq!(
+                q.content_mask.bounds, mask,
+                "存在变换时不得用未变换坐标收紧蒙版"
+            );
+        }
     }
 
     /// 无填充的纯直角不透明边框：边带退化为边框色的实心矩形（不继承边框宽度）。

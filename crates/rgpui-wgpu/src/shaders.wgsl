@@ -917,9 +917,12 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     let point = input.local_position - quad.bounds.origin;
     let center_to_point = point - half_size;
 
-    // Signed distance field threshold for inclusion of pixels. 0.5 is the
-    // minimum distance between the center of the pixel and the edge.
-    let antialias_threshold = 0.5;
+    // 抗锯齿阈值以局部像素为单位。旋转/缩放后局部坐标与屏幕像素不再 1:1，
+    // 用屏幕空间导数把 0.5 屏幕像素的过渡带换算到局部坐标，消除边缘锯齿。
+    let dpdx = dpdx(input.local_position);
+    let dpdy = dpdy(input.local_position);
+    let pixel_extent = max(abs(dpdx.x) + abs(dpdy.x), abs(dpdx.y) + abs(dpdy.y));
+    let antialias_threshold = 0.5 * max(pixel_extent, 1e-4);
 
     // Radius of the nearest corner
     let corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);

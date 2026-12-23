@@ -27,6 +27,7 @@ members = [
     "examples/mobile_lab",
     "examples/desktop_pet",
     "examples/desktop_pet_3d",
+    "examples/rotate_demo",
     "examples/rgpui_story",
     "examples/rgpui_term_basic",
     "examples/rgpui_term_integration",
