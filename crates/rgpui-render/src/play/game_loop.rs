@@ -148,6 +148,15 @@ pub enum LoopTick {
     },
 }
 
+/// 暂停原因：区分主动暂停与窗口失焦自动暂停，避免重新聚焦时误恢复手动暂停。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseReason {
+    /// 调用方主动暂停（如暂停菜单）。
+    Manual,
+    /// 窗口失焦自动暂停（重新激活时自动恢复）。
+    Unfocused,
+}
+
 /// 主循环的显式状态：只保留当前状态下有效的字段。
 #[derive(Clone, Debug)]
 enum LoopState {
@@ -163,7 +172,10 @@ enum LoopState {
         dropped: f32,
     },
     /// 失焦/暂停：丢弃累积时间，避免恢复时瞬间补帧。
-    Paused,
+    Paused {
+        /// 进入暂停的原因。
+        reason: PauseReason,
+    },
 }
 
 /// 固定步长主循环：状态机 + 确定性随机源。
@@ -171,6 +183,7 @@ enum LoopState {
 pub struct GameLoop {
     config: GameLoopConfig,
     state: LoopState,
+    focused: bool,
     tick: u64,
     elapsed: f32,
     alpha: f32,
@@ -189,6 +202,7 @@ impl GameLoop {
                 steps: 0,
                 dropped: 0.0,
             },
+            focused: true,
             tick: 0,
             elapsed: 0.0,
             alpha: 0.0,
@@ -219,12 +233,30 @@ impl GameLoop {
 
     /// 是否处于失焦/暂停状态。
     pub fn is_paused(&self) -> bool {
-        matches!(self.state, LoopState::Paused)
+        matches!(self.state, LoopState::Paused { .. })
+    }
+
+    /// 暂停原因；运行中返回 `None`。
+    pub fn pause_reason(&self) -> Option<PauseReason> {
+        match self.state {
+            LoopState::Paused { reason } => Some(reason),
+            LoopState::Running { .. } => None,
+        }
+    }
+
+    /// 窗口当前是否处于聚焦状态（默认 `true`）。
+    pub fn is_focused(&self) -> bool {
+        self.focused
     }
 
     /// 失焦或主动暂停：丢弃未消费的累积时间，冻结插值系数。
+    ///
+    /// 若当前是因失焦暂停，主动暂停会接管为 [`PauseReason::Manual`]，
+    /// 这样重新聚焦时不会把手动暂停误恢复。
     pub fn pause(&mut self) {
-        self.state = LoopState::Paused;
+        self.state = LoopState::Paused {
+            reason: PauseReason::Manual,
+        };
     }
 
     /// 恢复运行：从空累积重新开始，不补暂停期间的时间。
@@ -235,6 +267,29 @@ impl GameLoop {
             steps: 0,
             dropped: 0.0,
         };
+    }
+
+    /// 把窗口焦点变化接到主循环：失焦自动暂停（不覆盖手动暂停），
+    /// 重新聚焦时仅恢复因失焦而暂停的循环。
+    ///
+    /// 在窗口激活观察者中调用：
+    /// `cx.observe_window_activation(window, |this, window, _| this.game.set_focused(window.is_window_active()))`。
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        if focused {
+            if matches!(
+                self.state,
+                LoopState::Paused {
+                    reason: PauseReason::Unfocused
+                }
+            ) {
+                self.resume();
+            }
+        } else if matches!(self.state, LoopState::Running { .. }) {
+            self.state = LoopState::Paused {
+                reason: PauseReason::Unfocused,
+            };
+        }
     }
 
     /// 重置模拟时间、步数与随机源，用于确定性回放。
@@ -441,6 +496,45 @@ mod tests {
                 dropped: 0.0
             }
         );
+    }
+
+    #[test]
+    fn focus_loss_pauses_and_restores_only_auto_pause() {
+        let mut game = GameLoop::new(GameLoopConfig::default().fixed_step(0.1)).unwrap();
+        assert!(game.is_focused());
+        assert_eq!(game.pause_reason(), None);
+        game.push_frame(0.05);
+        game.set_focused(false);
+        assert!(!game.is_focused());
+        assert_eq!(game.pause_reason(), Some(PauseReason::Unfocused));
+        assert_eq!(game.step(), LoopTick::Paused { alpha: 0.0 });
+        // 失焦期间推入的帧被忽略，重新聚焦后不补帧。
+        game.push_frame(5.0);
+        game.set_focused(true);
+        assert_eq!(game.pause_reason(), None);
+        assert_eq!(
+            game.step(),
+            LoopTick::Render {
+                alpha: 0.0,
+                dropped: 0.0
+            }
+        );
+        // 手动暂停后失焦/重新聚焦不会自动恢复。
+        game.pause();
+        game.set_focused(false);
+        game.set_focused(true);
+        assert_eq!(game.pause_reason(), Some(PauseReason::Manual));
+        assert!(game.is_paused());
+        // 失焦自动暂停期间调用 pause 会接管为 Manual，重新聚焦仍保持暂停。
+        game.resume();
+        game.set_focused(false);
+        assert_eq!(game.pause_reason(), Some(PauseReason::Unfocused));
+        game.pause();
+        game.set_focused(true);
+        assert_eq!(game.pause_reason(), Some(PauseReason::Manual));
+        game.resume();
+        assert_eq!(game.pause_reason(), None);
+        assert!(!game.is_paused());
     }
 
     #[test]

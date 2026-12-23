@@ -22,8 +22,8 @@ use rgpui::{
     App, BorderStyle, Bounds, Context, Corners, Edges, Element, ElementId, FocusHandle,
     GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, KeyUpEvent, Keystroke, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Render,
-    SharedString, Style, StyleRefinement, Styled, TitlebarOptions, TouchId, TouchPhase, Window,
-    WindowBounds, WindowOptions, div, point, px, rgb, rgba, size,
+    SharedString, Style, StyleRefinement, Styled, Subscription, TitlebarOptions, TouchId,
+    TouchPhase, Window, WindowBounds, WindowOptions, div, point, px, rgb, rgba, size,
 };
 use rgpui_render::{
     ActionId, ActionMap, Atlas, AtlasRegion, Camera2D, CameraController, ClipRect, ColliderId,
@@ -688,13 +688,26 @@ impl ExplorerWorld {
 }
 
 /// 共享状态。
-#[derive(Default)]
 struct DemoState {
     atlas: Option<Atlas>,
     world: Option<ExplorerWorld>,
     /// 画布在窗口中的逻辑矩形，用于指针坐标换算。
     canvas_bounds: Option<Bounds<Pixels>>,
     last: Option<Instant>,
+    /// 窗口当前是否聚焦（失焦时主循环自动暂停）。
+    focused: bool,
+}
+
+impl Default for DemoState {
+    fn default() -> Self {
+        Self {
+            atlas: None,
+            world: None,
+            canvas_bounds: None,
+            last: None,
+            focused: true,
+        }
+    }
 }
 
 /// 承载核心 GPU 实例化绘制的自定义元素。
@@ -710,7 +723,9 @@ impl MapCanvas {
         state.canvas_bounds = Some(bounds);
         if state.atlas.is_none() {
             state.atlas = Some(build_atlas());
-            state.world = Some(ExplorerWorld::new());
+            let mut world = ExplorerWorld::new();
+            world.game.set_focused(state.focused);
+            state.world = Some(world);
         }
         let dt = state
             .last
@@ -887,6 +902,8 @@ impl Element for MapCanvas {
 struct TilemapDemo {
     state: Rc<RefCell<DemoState>>,
     focus: FocusHandle,
+    /// 保持窗口激活观察者订阅存活。
+    _activation: Subscription,
 }
 
 impl TilemapDemo {
@@ -1020,9 +1037,27 @@ fn main() {
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
+                    let state = Rc::new(RefCell::new(DemoState::default()));
+                    let _activation = cx.observe_window_activation(window, {
+                        let state = Rc::clone(&state);
+                        move |_this, window, _cx| {
+                            let mut state = state.borrow_mut();
+                            let focused = window.is_window_active();
+                            state.focused = focused;
+                            if let Some(world) = state.world.as_mut() {
+                                world.game.set_focused(focused);
+                                if !focused {
+                                    // 失焦时清空按键与触控捕获，避免恢复后粘键。
+                                    world.actions.clear();
+                                    world.touch.clear();
+                                }
+                            }
+                        }
+                    });
                     TilemapDemo {
-                        state: Rc::new(RefCell::new(DemoState::default())),
+                        state,
                         focus,
+                        _activation,
                     }
                 })
             },
