@@ -1,17 +1,90 @@
-//! 资产工具：`rgpui assets pack` 把 PNG 精灵打包为图集 PNG + JSON 清单。
+//! 资产工具：`pack` 打包 PNG 图集、`pak` 打包/检视 RGPK 资源包、`zip` 打包/检视标准 ZIP、
+//! `preview` 预览资源摘要、`subset` 按字符集裁剪 TrueType 字体。
 //!
-//! 与 `rgpui-render` 的 `atlas-pack` 共用 [`rgpui_render::sprite::pack_png_files`] 打包核心，
-//! 参数语义与输出格式保持一致，避免两套实现漂移。
+//! 图集打包与 `rgpui-render` 的 `atlas-pack` 共用 [`rgpui_render::sprite::pack_png_files`]；
+//! 资源包与预览共用 `rgpui_render::asset`，与预览器/热重载保持同一套解析与校验规则。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use rgpui_render::asset::{
+    AssetChecksum, AssetEntry, AssetKey, AssetVersion, FileReader, PakReader, PakWriter,
+    ResourceReader, ZipCompression, ZipReader, ZipWriter, ZipWriterOptions, preview_entry,
+};
 use rgpui_render::sprite::{PackCliOptions, PackOptions, format_report, pack_png_files};
+use rgpui_render::{FontSubsetOptions, subset_font};
 
 /// 构建 `assets` 命令树。
 pub fn command() -> Command {
     Command::new("assets")
-        .about("资产处理工具（PNG 图集打包）")
+        .about("资产处理工具（图集打包、RGPK/ZIP 资源包、字体子集与预览）")
+        .subcommand(
+            Command::new("zip")
+                .about("打包或检视标准 ZIP 归档（支持 RGPK / ZIP 互转）")
+                .long_about(
+                    "把文件/目录/ZIP/RGPK 打包为确定性标准 ZIP（固定时间戳、UTF-8 键名、CRC-32、\n\
+                     可选 Zip64），或配合 --list 列出校验、--extract 安全解包。\n\
+                     目录默认递归收集；指定 --root 时所有输入统一按相对该根目录的路径命名；\n\
+                     .zip / .pak 输入会原样展开内部资源键，不能与 --root 同用。",
+                )
+                .arg(
+                    Arg::new("out")
+                        .short('o')
+                        .long("out")
+                        .value_name("FILE")
+                        .help("输出归档文件（默认 assets.zip）"),
+                )
+                .arg(
+                    Arg::new("root")
+                        .long("root")
+                        .value_name("DIR")
+                        .help("资源根：所有输入的键都相对该目录计算"),
+                )
+                .arg(
+                    Arg::new("list")
+                        .long("list")
+                        .help("仅列出归档内容并校验，不打包")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("extract")
+                        .long("extract")
+                        .value_name("DIR")
+                        .help("解包归档到指定目录（自动创建，拒绝路径逃逸）"),
+                )
+                .arg(
+                    Arg::new("store")
+                        .long("store")
+                        .help("使用 Store 原样存储，不执行 Deflate 压缩")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("level")
+                        .long("level")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u32))
+                        .help("Deflate 压缩级别 0..=9（默认 6）"),
+                )
+                .arg(
+                    Arg::new("comment")
+                        .long("comment")
+                        .value_name("TEXT")
+                        .help("写入 UTF-8 归档注释（最长 65535 字节）"),
+                )
+                .arg(
+                    Arg::new("zip64")
+                        .long("zip64")
+                        .help("强制写出 Zip64 扩展字段与 Zip64 EOCD")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("inputs")
+                        .required(true)
+                        .num_args(1..)
+                        .value_name("INPUT")
+                        .help("输入文件/目录/ZIP/RGPK；--list 或 --extract 时为 ZIP 归档"),
+                ),
+        )
         .subcommand_required(true)
         .subcommand(
             Command::new("pack")
@@ -82,6 +155,112 @@ pub fn command() -> Command {
                         .help("输入 PNG、name=path.png 或目录"),
                 ),
         )
+        .subcommand(
+            Command::new("pak")
+                .about("打包或检视 RGPK 资源包（支持 ZIP 输入）")
+                .long_about(
+                    "把文件/目录/ZIP 归档为确定性 RGPK 单文件（排序、FNV-1a 逐项与整包校验），\n\
+                     或配合 --list 列出并校验既有归档。目录默认递归收集；\n\
+                     指定 --root 时，所有输入统一按相对该根目录的路径命名；\n\
+                     .zip / .pak 输入会原样展开内部资源键，不能与 --root 同用。",
+                )
+                .arg(
+                    Arg::new("out")
+                        .short('o')
+                        .long("out")
+                        .value_name("FILE")
+                        .help("输出归档文件（默认 assets.pak）"),
+                )
+                .arg(
+                    Arg::new("root")
+                        .long("root")
+                        .value_name("DIR")
+                        .help("资源根：所有输入的键都相对该目录计算"),
+                )
+                .arg(
+                    Arg::new("list")
+                        .long("list")
+                        .help("仅列出归档内容并校验，不打包")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("inputs")
+                        .required(true)
+                        .num_args(1..)
+                        .value_name("INPUT")
+                        .help("输入文件/目录/ZIP；--list 时为 RGPK 归档文件"),
+                ),
+        )
+        .subcommand(
+            Command::new("preview")
+                .about("预览资源摘要（Lottie / 图集 / 地图 / 字体 / KTX2 / RGPK / ZIP）")
+                .long_about(
+                    "按内容嗅探并解析资源，打印类型、尺寸、帧率、图层/区域/瓦片/UPM、纹理格式与校验和。\n\
+                     支持文件、目录（递归）、.pak 与 .zip 归档；解析失败会汇总报错并以非零码退出。",
+                )
+                .arg(
+                    Arg::new("inputs")
+                        .required(true)
+                        .num_args(1..)
+                        .value_name("INPUT")
+                        .help("输入文件、目录、RGPK 或 ZIP 归档"),
+                ),
+        )
+        .subcommand(
+            Command::new("subset")
+                .about("按字符集裁剪 TrueType 字体（输出最小 TTF）")
+                .long_about(
+                    "解析 TTF / TTC 轮廓并重建 glyf / loca / hmtx / cmap / head 等表，\n\
+                     仅保留请求字符与复合字形组件，输出确定性最小字体；\n\
+                     --chars 与 --text-file 可同时使用，字符集按并集合并。\n\
+                     仅支持 TrueType glyf 轮廓，CFF/OTTO 会给出明确错误。",
+                )
+                .arg(
+                    Arg::new("out")
+                        .short('o')
+                        .long("out")
+                        .required(true)
+                        .value_name("FILE")
+                        .help("输出子集字体路径（.ttf）"),
+                )
+                .arg(
+                    Arg::new("chars")
+                        .long("chars")
+                        .value_name("TEXT")
+                        .help("需要保留的字符集合"),
+                )
+                .arg(
+                    Arg::new("text-file")
+                        .long("text-file")
+                        .value_name("FILE")
+                        .help("从 UTF-8 文本文件读取需要保留的字符"),
+                )
+                .arg(
+                    Arg::new("face")
+                        .long("face")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u32))
+                        .help("TTC 字体集合中的 face 序号（默认 0）"),
+                )
+                .arg(
+                    Arg::new("keep-ascii")
+                        .long("keep-ascii")
+                        .help("额外保留可打印 ASCII（0x20..=0x7E）")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("no-hinting")
+                        .long("no-hinting")
+                        .help("丢弃 fpgm / prep / cvt 提示表以进一步缩小体积")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("input")
+                        .required(true)
+                        .value_name("INPUT")
+                        .help("输入 TTF / TTC 字体文件"),
+                ),
+        )
 }
 
 /// 执行 `assets` 子命令。
@@ -92,8 +271,398 @@ pub fn run(matches: &ArgMatches) -> anyhow::Result<()> {
             println!("{}", format_report("rgpui assets pack", &report));
             Ok(())
         }
+        Some(("pak", m)) => run_pak(m),
+        Some(("zip", m)) => run_zip(m),
+        Some(("preview", m)) => run_preview(m),
+        Some(("subset", m)) => run_subset(m),
         _ => unreachable!("subcommand_required"),
     }
+}
+
+/// 收集磁盘输入为 `(资源键, 字节)` 列表。
+fn collect_from_disk(
+    inputs: &[String],
+    root: Option<&Path>,
+) -> anyhow::Result<Vec<(AssetKey, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for input in inputs {
+        let path = PathBuf::from(input);
+        if path.is_dir() {
+            let reader = FileReader::new(&path);
+            for key in reader.keys() {
+                let bytes = reader.read(&key).map_err(|err| anyhow::anyhow!("{err}"))?;
+                let full = match root {
+                    Some(root) => {
+                        let rel = path
+                            .strip_prefix(root)
+                            .map_err(|_| anyhow::anyhow!("目录不在 --root 下：{input}"))?;
+                        join_key(rel, key.as_str())
+                    }
+                    None => key.as_str().to_owned(),
+                };
+                out.push((AssetKey::new(full), bytes));
+            }
+        } else if path.is_file() {
+            let full = match root {
+                Some(root) => {
+                    let rel = path
+                        .strip_prefix(root)
+                        .map_err(|_| anyhow::anyhow!("文件不在 --root 下：{input}"))?;
+                    normalize_key(rel)
+                }
+                None => normalize_key(
+                    path.file_name()
+                        .ok_or_else(|| anyhow::anyhow!("无法取得文件名：{input}"))?,
+                ),
+            };
+            out.push((AssetKey::new(full), std::fs::read(&path)?));
+        } else {
+            anyhow::bail!("输入不存在：{input}");
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// 将路径片段统一为 `/` 分隔的资源键。
+fn normalize_key(path: impl AsRef<Path>) -> String {
+    path.as_ref()
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_owned()
+}
+
+/// 拼接目录相对根路径与目录内资源键。
+fn join_key(dir: &Path, inner: &str) -> String {
+    let dir_key = normalize_key(dir);
+    if dir_key.is_empty() || dir_key == "." {
+        inner.to_owned()
+    } else {
+        format!("{}/{}", dir_key.trim_end_matches('/'), inner)
+    }
+}
+
+/// 返回归档输入的扩展名（小写）；非归档输入返回 `None`。
+fn archive_ext(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(ext.as_str(), "pak" | "zip").then_some(ext)
+}
+
+/// 从归档文件（RGPK / ZIP）收集全部资源；非归档返回 `None`。
+fn collect_from_archive(path: &Path) -> anyhow::Result<Option<Vec<(AssetKey, Vec<u8>)>>> {
+    match archive_ext(path).as_deref() {
+        Some("pak") => {
+            let reader = PakReader::open(path)?;
+            let mut items = Vec::new();
+            for key in reader.keys() {
+                items.push((key.clone(), reader.read(&key)?));
+            }
+            Ok(Some(items))
+        }
+        Some("zip") => {
+            let reader = ZipReader::open(path)?;
+            let mut items = Vec::new();
+            for key in reader.keys() {
+                items.push((key.clone(), reader.read(&key)?));
+            }
+            Ok(Some(items))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 构造资源服务器同款的预览条目。
+fn preview_entry_of(bytes: Vec<u8>) -> AssetEntry {
+    AssetEntry {
+        checksum: AssetChecksum::of(&bytes),
+        version: AssetVersion(1),
+        meta: None,
+        bytes,
+    }
+}
+
+/// 格式化单个资源的预览摘要。
+fn format_preview(key: &AssetKey, bytes: Vec<u8>) -> anyhow::Result<String> {
+    let entry = preview_entry_of(bytes);
+    let (_, summary) =
+        preview_entry(key, &entry).map_err(|err| anyhow::anyhow!("{}：{err}", key.as_str()))?;
+    Ok(format!(
+        "{}\n{}",
+        key.as_str(),
+        summary
+            .lines
+            .iter()
+            .map(|line| format!("  {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
+}
+
+/// 执行 `assets pak`。
+fn run_pak(m: &ArgMatches) -> anyhow::Result<()> {
+    let inputs: Vec<String> = m
+        .get_many::<String>("inputs")
+        .expect("required")
+        .cloned()
+        .collect();
+    if m.get_flag("list") {
+        let mut total = 0usize;
+        for input in &inputs {
+            let reader = PakReader::open(input)?;
+            println!(
+                "{} · {} 项 · 数据区校验和 {:016X}",
+                input,
+                reader.len(),
+                reader.checksum()
+            );
+            for key in reader.keys() {
+                let bytes = reader.read(&key)?;
+                let checksum = AssetChecksum::of(&bytes);
+                println!(
+                    "  {:08X}  {:>8} B  {}",
+                    checksum.0,
+                    bytes.len(),
+                    key.as_str()
+                );
+                total += 1;
+            }
+        }
+        println!("共 {total} 项，全部校验通过");
+        return Ok(());
+    }
+    let root = m.get_one::<String>("root").map(PathBuf::from);
+    let mut writer = PakWriter::new();
+    if root.is_some() && inputs.iter().any(|i| archive_ext(Path::new(i)).is_some()) {
+        anyhow::bail!("ZIP / RGPK 归档输入已自带资源键，不能与 --root 同时使用");
+    }
+    for input in &inputs {
+        let path = PathBuf::from(input);
+        let items = match collect_from_archive(&path)? {
+            Some(items) => items,
+            None => collect_from_disk(std::slice::from_ref(input), root.as_deref())?,
+        };
+        for (key, bytes) in items {
+            writer
+                .add(key, bytes)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+        }
+    }
+    let out = m
+        .get_one::<String>("out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("assets.pak"));
+    let pak = writer.finish();
+    let reader = PakReader::from_bytes(pak.clone()).map_err(|err| anyhow::anyhow!("{err}"))?;
+    std::fs::write(&out, &pak)?;
+    println!(
+        "已写出 {} · {} 项 · {} B · 数据区校验和 {:016X}",
+        out.display(),
+        reader.len(),
+        pak.len(),
+        reader.checksum()
+    );
+    Ok(())
+}
+
+/// 执行 `assets zip`。
+fn run_zip(m: &ArgMatches) -> anyhow::Result<()> {
+    let inputs: Vec<String> = m
+        .get_many::<String>("inputs")
+        .expect("required")
+        .cloned()
+        .collect();
+    let extract = m.get_one::<String>("extract").map(PathBuf::from);
+    if m.get_flag("list") && extract.is_some() {
+        anyhow::bail!("--list 与 --extract 不能同时使用");
+    }
+    if m.get_flag("list") || extract.is_some() {
+        let mut total = 0usize;
+        for input in &inputs {
+            let reader = ZipReader::open(input)?;
+            println!("{} · {} 项 · 标准 ZIP", input, reader.len());
+            for key in reader.keys() {
+                let bytes = reader.read(&key)?;
+                let crc = reader
+                    .metadata(&key)
+                    .map(|meta| meta.revision >> 32)
+                    .unwrap_or(0);
+                if m.get_flag("list") {
+                    println!("  {:08X}  {:>8} B  {}", crc, bytes.len(), key.as_str());
+                } else {
+                    let dest = safe_extract_path(extract.as_deref().expect("extract"), &key)?;
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&dest, &bytes)?;
+                    println!("  → {}  ({} B)", dest.display(), bytes.len());
+                }
+                total += 1;
+            }
+        }
+        if let Some(dir) = extract.as_deref() {
+            println!(
+                "共解包 {total} 项到 {}，全部 CRC-32 校验通过",
+                dir.display()
+            );
+        } else {
+            println!("共 {total} 项，全部 CRC-32 校验通过");
+        }
+        return Ok(());
+    }
+
+    let root = m.get_one::<String>("root").map(PathBuf::from);
+    if root.is_some() && inputs.iter().any(|i| archive_ext(Path::new(i)).is_some()) {
+        anyhow::bail!("ZIP / RGPK 归档输入已自带资源键，不能与 --root 同时使用");
+    }
+    let compression = if m.get_flag("store") {
+        ZipCompression::Store
+    } else {
+        ZipCompression::Deflate
+    };
+    let options = ZipWriterOptions {
+        compression,
+        deflate_level: m.get_one::<u32>("level").copied().unwrap_or(6),
+        comment: m
+            .get_one::<String>("comment")
+            .map(|s| s.as_bytes().to_vec())
+            .unwrap_or_default(),
+        force_zip64: m.get_flag("zip64"),
+        ..ZipWriterOptions::default()
+    };
+    let mut writer = ZipWriter::with_options(options).map_err(|err| anyhow::anyhow!("{err}"))?;
+    for input in &inputs {
+        let path = PathBuf::from(input);
+        let items = match collect_from_archive(&path)? {
+            Some(items) => items,
+            None => collect_from_disk(std::slice::from_ref(input), root.as_deref())?,
+        };
+        for (key, bytes) in items {
+            writer
+                .add(key.as_str(), &bytes)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+        }
+    }
+    let out = m
+        .get_one::<String>("out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("assets.zip"));
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = writer.finish().map_err(|err| anyhow::anyhow!("{err}"))?;
+    std::fs::write(&out, &bytes)?;
+    // 写出后立刻用读取器自检，确保 CRC-32 与目录结构无歧义。
+    let reader = ZipReader::open(&out).map_err(|err| anyhow::anyhow!("{err}"))?;
+    println!(
+        "已写出 {} · {} 项 · {} B · {} · CRC-32 校验通过",
+        out.display(),
+        reader.len(),
+        bytes.len(),
+        compression_label(compression)
+    );
+    Ok(())
+}
+
+/// 压缩方式的展示名。
+fn compression_label(compression: ZipCompression) -> &'static str {
+    match compression {
+        ZipCompression::Store => "store",
+        ZipCompression::Deflate => "deflate",
+    }
+}
+
+/// 把归档键安全映射为解包路径，拒绝绝对路径、`..` 与非法分隔符。
+fn safe_extract_path(root: &Path, key: &AssetKey) -> anyhow::Result<PathBuf> {
+    AssetKey::validate(key.as_str()).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let mut target = root.to_path_buf();
+    for part in key.as_str().split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            anyhow::bail!("非法解包路径：{}", key.as_str());
+        }
+        target.push(part);
+    }
+    Ok(target)
+}
+
+/// 执行 `assets preview`。
+fn run_preview(m: &ArgMatches) -> anyhow::Result<()> {
+    let inputs: Vec<String> = m
+        .get_many::<String>("inputs")
+        .expect("required")
+        .cloned()
+        .collect();
+    let mut items: Vec<(AssetKey, Vec<u8>)> = Vec::new();
+    for input in &inputs {
+        let path = PathBuf::from(input);
+        if let Some(archived) = collect_from_archive(&path)? {
+            items.extend(archived);
+        } else {
+            items.extend(collect_from_disk(std::slice::from_ref(input), None)?);
+        }
+    }
+    let mut failures = 0usize;
+    for (key, bytes) in items {
+        match format_preview(&key, bytes) {
+            Ok(text) => println!("{text}\n"),
+            Err(err) => {
+                eprintln!("{err}");
+                failures += 1;
+            }
+        }
+    }
+    if failures > 0 {
+        anyhow::bail!("{failures} 个资源预览失败");
+    }
+    Ok(())
+}
+
+/// 执行 `assets subset`。
+fn run_subset(m: &ArgMatches) -> anyhow::Result<()> {
+    let input = PathBuf::from(m.get_one::<String>("input").expect("required"));
+    let out = PathBuf::from(m.get_one::<String>("out").expect("required"));
+    let mut chars = String::new();
+    if let Some(text) = m.get_one::<String>("chars") {
+        chars.push_str(text);
+    }
+    if let Some(path) = m.get_one::<String>("text-file") {
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| anyhow::anyhow!("读取字符集文件 {} 失败：{err}", path))?;
+        chars.push_str(&text);
+    }
+    let keep_ascii = m.get_flag("keep-ascii");
+    if chars.is_empty() && !keep_ascii {
+        anyhow::bail!("请通过 --chars 或 --text-file 指定字符集，或使用 --keep-ascii");
+    }
+    let data = std::fs::read(&input)
+        .map_err(|err| anyhow::anyhow!("读取字体 {} 失败：{err}", input.display()))?;
+    let options = FontSubsetOptions {
+        face_index: m.get_one::<u32>("face").copied().unwrap_or(0),
+        keep_ascii,
+        keep_hinting: !m.get_flag("no-hinting"),
+    };
+    let (bytes, report) =
+        subset_font(&data, chars.chars(), options).map_err(|err| anyhow::anyhow!("{err}"))?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&out, &bytes)?;
+    println!(
+        "已写出 {} · {} B → {} B（节省 {:.1}%）· 字形 {}/{} · 映射 {} 字符 · 缺失 {} 字符",
+        out.display(),
+        report.original_bytes,
+        report.bytes,
+        report.saved_ratio() * 100.0,
+        report.glyph_count,
+        report.original_glyph_count,
+        report.mapped_chars,
+        report.missing_chars,
+    );
+    Ok(())
 }
 
 fn opts_from(m: &ArgMatches) -> anyhow::Result<PackCliOptions> {
@@ -196,5 +765,514 @@ mod tests {
             panic!("应有 pack 子命令");
         };
         assert!(opts_from(m).is_err());
+    }
+
+    /// 端到端：目录打包为 RGPK、按键升序、--root 保留相对层级、--list 校验通过。
+    #[test]
+    fn pak_cli_packs_and_lists() {
+        let root = std::env::temp_dir().join(format!("rgpui_cli_pak_{}", std::process::id()));
+        let demo = root.join("demo");
+        std::fs::create_dir_all(&demo).unwrap();
+        let lottie = br#"{"v":"5.9","fr":30,"ip":0,"op":60,"w":320,"h":180,"layers":[]}"#;
+        std::fs::write(demo.join("badge.lottie.json"), lottie).unwrap();
+        std::fs::write(root.join("note.txt"), b"hello").unwrap();
+        let out = root.join("bundle.pak");
+
+        let args = [
+            "assets".to_string(),
+            "pak".to_string(),
+            "--root".to_string(),
+            root.to_string_lossy().into_owned(),
+            "--out".to_string(),
+            out.to_string_lossy().into_owned(),
+            demo.to_string_lossy().into_owned(),
+            root.join("note.txt").to_string_lossy().into_owned(),
+        ];
+        let matches = command().try_get_matches_from(args).unwrap();
+        run(&matches).unwrap();
+
+        let reader = PakReader::open(&out).unwrap();
+        assert_eq!(
+            reader.keys(),
+            vec![
+                AssetKey::new("demo/badge.lottie.json"),
+                AssetKey::new("note.txt")
+            ]
+        );
+        assert_eq!(reader.read(&AssetKey::new("note.txt")).unwrap(), b"hello");
+        assert_eq!(
+            reader
+                .read(&AssetKey::new("demo/badge.lottie.json"))
+                .unwrap(),
+            lottie
+        );
+
+        let list_args = [
+            "assets".to_string(),
+            "pak".to_string(),
+            "--list".to_string(),
+            out.to_string_lossy().into_owned(),
+        ];
+        let list_matches = command().try_get_matches_from(list_args).unwrap();
+        run(&list_matches).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `assets preview` 对目录与 RGPK 归档均可输出结构化摘要，解析失败应报错。
+    #[test]
+    fn preview_cli_recognizes_assets_and_reports_errors() {
+        let root = std::env::temp_dir().join(format!("rgpui_cli_preview_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("badge.lottie.json"),
+            br#"{"v":"5.9","fr":30,"ip":0,"op":60,"w":320,"h":180,"layers":[]}"#,
+        )
+        .unwrap();
+        let dir_matches = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "preview".to_string(),
+                root.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+        run(&dir_matches).unwrap();
+
+        let out = root.join("bundle.pak");
+        let pak_matches = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "pak".to_string(),
+                "--root".to_string(),
+                root.to_string_lossy().into_owned(),
+                "--out".to_string(),
+                out.to_string_lossy().into_owned(),
+                root.join("badge.lottie.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ])
+            .unwrap();
+        run(&pak_matches).unwrap();
+        let preview_pak = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "preview".to_string(),
+                out.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+        run(&preview_pak).unwrap();
+
+        std::fs::write(
+            root.join("broken.lottie.json"),
+            br#"{"layers":[],"fr":30,"ip":0,"op":"#,
+        )
+        .unwrap();
+        let broken = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "preview".to_string(),
+                root.join("broken.lottie.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ])
+            .unwrap();
+        assert!(run(&broken).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 构造 Store 方式的最小标准 ZIP，仅供 CLI 端到端测试。
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use rgpui_render::crc32_ieee;
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let raw_name = name.as_bytes();
+            let offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(raw_name);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&45u16.to_le_bytes());
+            central.extend_from_slice(&45u16.to_le_bytes());
+            central.extend_from_slice(&0x0800u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(raw_name);
+        }
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// `assets preview` / `assets pak` 支持 ZIP 输入，并可转换为 RGPK。
+    #[test]
+    fn zip_cli_previews_and_packs() {
+        let root = std::env::temp_dir().join(format!("rgpui_cli_zip_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let zip_path = root.join("bundle.zip");
+        let lottie = br#"{"v":"5.9","fr":30,"ip":0,"op":60,"w":320,"h":180,"layers":[]}"#;
+        write_test_zip(
+            &zip_path,
+            &[("demo/badge.lottie.json", lottie), ("note.txt", b"hello")],
+        );
+        let zip_str = zip_path.to_string_lossy().into_owned();
+
+        let preview = command()
+            .try_get_matches_from(["assets".to_string(), "preview".to_string(), zip_str.clone()])
+            .unwrap();
+        run(&preview).unwrap();
+
+        let out = root.join("converted.pak");
+        let pak = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "pak".to_string(),
+                "--out".to_string(),
+                out.to_string_lossy().into_owned(),
+                zip_str.clone(),
+            ])
+            .unwrap();
+        run(&pak).unwrap();
+        let reader = PakReader::open(&out).unwrap();
+        assert_eq!(
+            reader.keys(),
+            vec![
+                AssetKey::new("demo/badge.lottie.json"),
+                AssetKey::new("note.txt")
+            ]
+        );
+        assert_eq!(reader.read(&AssetKey::new("note.txt")).unwrap(), b"hello");
+        assert_eq!(
+            reader
+                .read(&AssetKey::new("demo/badge.lottie.json"))
+                .unwrap(),
+            lottie
+        );
+
+        let conflict = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "pak".to_string(),
+                "--root".to_string(),
+                root.to_string_lossy().into_owned(),
+                "--out".to_string(),
+                out.to_string_lossy().into_owned(),
+                zip_str,
+            ])
+            .unwrap();
+        assert!(run(&conflict).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_key_uses_forward_slashes() {
+        assert_eq!(normalize_key("demo/sub/a.json"), "demo/sub/a.json");
+        assert_eq!(join_key(Path::new("demo"), "sub/a.json"), "demo/sub/a.json");
+        assert_eq!(join_key(Path::new("."), "a.json"), "a.json");
+    }
+
+    /// 构造最小 RGBA8 KTX2 文件，供预览命令测试。
+    fn write_test_ktx2(path: &Path) {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[
+            0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n',
+        ]);
+        out.extend_from_slice(&37u32.to_le_bytes()); // VK_FORMAT_R8G8B8A8_UNORM
+        out.extend_from_slice(&1u32.to_le_bytes()); // typeSize
+        out.extend_from_slice(&4u32.to_le_bytes()); // width
+        out.extend_from_slice(&4u32.to_le_bytes()); // height
+        out.extend_from_slice(&0u32.to_le_bytes()); // depth
+        out.extend_from_slice(&1u32.to_le_bytes()); // layers
+        out.extend_from_slice(&1u32.to_le_bytes()); // faces
+        out.extend_from_slice(&1u32.to_le_bytes()); // levels
+        out.extend_from_slice(&0u32.to_le_bytes()); // supercompression = none
+        out.extend_from_slice(&104u32.to_le_bytes()); // dfdByteOffset
+        out.extend_from_slice(&28u32.to_le_bytes()); // dfdByteLength
+        out.extend_from_slice(&132u32.to_le_bytes()); // kvdByteOffset
+        out.extend_from_slice(&0u32.to_le_bytes()); // kvdByteLength
+        out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteOffset
+        out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteLength
+        out.extend_from_slice(&132u64.to_le_bytes()); // level0 byteOffset
+        out.extend_from_slice(&64u64.to_le_bytes()); // level0 byteLength
+        out.extend_from_slice(&0u64.to_le_bytes()); // level0 uncompressedByteLength
+        // DFD：4 字节总长 + 8 字节 DfdHeader + 16 字节基础头。
+        out.extend_from_slice(&28u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // vendorId | descriptorType
+        out.extend_from_slice(&2u16.to_le_bytes()); // versionNumber
+        out.extend_from_slice(&24u16.to_le_bytes()); // descriptorBlockSize
+        out.push(1); // RGBSDA
+        out.push(1); // BT709
+        out.push(1); // linear
+        out.push(0); // flags
+        out.extend_from_slice(&[0, 0, 0, 0]); // texelBlockDimension = 1×1×1×1
+        out.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0]); // bytesPlane[0] = 4
+        out.extend_from_slice(&[0x11u8; 64]); // RGBA8 数据
+        assert_eq!(out.len(), 196);
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// `assets preview` 识别 KTX2 纹理并输出格式与尺寸摘要；损坏文件报错。
+    #[test]
+    fn preview_cli_recognizes_ktx2() {
+        let root = std::env::temp_dir().join(format!("rgpui_cli_ktx2_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sprite.ktx2");
+        write_test_ktx2(&path);
+        let matches = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "preview".to_string(),
+                path.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+        run(&matches).unwrap();
+
+        let broken = root.join("broken.ktx2");
+        std::fs::write(&broken, b"not a ktx2 file").unwrap();
+        let matches = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "preview".to_string(),
+                broken.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+        assert!(run(&matches).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `assets subset` 端到端：按字符集裁剪字体，输出可被预览解析为合法字体。
+    #[test]
+    fn subset_cli_creates_smaller_valid_font() {
+        let root = std::env::temp_dir().join(format!("rgpui_cli_subset_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let font = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        let text_file = root.join("chars.txt");
+        std::fs::write(&text_file, "LEVEL UP").unwrap();
+        let out = root.join("out/ui.subset.ttf");
+        let matches = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "subset".to_string(),
+                "--out".to_string(),
+                out.to_string_lossy().into_owned(),
+                "--chars".to_string(),
+                "GAME OVER 123".to_string(),
+                "--text-file".to_string(),
+                text_file.to_string_lossy().into_owned(),
+                "--no-hinting".to_string(),
+                font.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+        run(&matches).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.len() < std::fs::metadata(&font).unwrap().len() as usize / 3);
+        let value =
+            rgpui_render::asset::parse_asset(&AssetKey::new("ui.subset.ttf"), &bytes).unwrap();
+        let rgpui_render::AssetValue::Font(parsed) = value else {
+            panic!("子集输出应被识别为字体");
+        };
+        assert!(parsed.metrics().units_per_em >= 1000);
+        assert!(parsed.outline('G').is_some());
+        assert!(parsed.outline('U').is_some());
+        assert!(parsed.outline('Q').is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subset_cli_requires_charset() {
+        let matches = command()
+            .try_get_matches_from(["assets", "subset", "--out", "subset.ttf", "font.ttf"])
+            .unwrap();
+        assert!(run(&matches).is_err());
+    }
+
+    /// 端到端：`assets zip` 打包 / 列出 / 解包，并与 RGPK 双向互转。
+    #[test]
+    fn zip_cli_packs_lists_extracts_and_converts() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "rgpui_cli_zip_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let demo = root.join("demo");
+        std::fs::create_dir_all(&demo).unwrap();
+        let lottie = br#"{"v":"5.9","fr":30,"ip":0,"op":60,"w":320,"h":180,"layers":[]}"#;
+        std::fs::write(demo.join("badge.lottie.json"), lottie).unwrap();
+        std::fs::write(root.join("note.txt"), b"hello zip").unwrap();
+        let zip_path = root.join("bundle.zip");
+        let zip_str = zip_path.to_string_lossy().into_owned();
+
+        let matches = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "zip".to_string(),
+                "--root".to_string(),
+                root.to_string_lossy().into_owned(),
+                "--out".to_string(),
+                zip_str.clone(),
+                "--comment".to_string(),
+                "rgpui zip".to_string(),
+                "--level".to_string(),
+                "9".to_string(),
+                demo.to_string_lossy().into_owned(),
+                root.join("note.txt").to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+        run(&matches).unwrap();
+        let bytes = std::fs::read(&zip_path).unwrap();
+        assert!(bytes.ends_with(b"rgpui zip"));
+        let reader = ZipReader::from_bytes(bytes).unwrap();
+        assert_eq!(reader.len(), 2);
+        assert_eq!(
+            reader.read(&AssetKey::new("note.txt")).unwrap(),
+            b"hello zip"
+        );
+        assert_eq!(
+            reader
+                .read(&AssetKey::new("demo/badge.lottie.json"))
+                .unwrap(),
+            lottie
+        );
+
+        let list = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "zip".to_string(),
+                "--list".to_string(),
+                zip_str.clone(),
+            ])
+            .unwrap();
+        run(&list).unwrap();
+
+        let extract_dir = root.join("unpacked");
+        let extract = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "zip".to_string(),
+                "--extract".to_string(),
+                extract_dir.to_string_lossy().into_owned(),
+                zip_str.clone(),
+            ])
+            .unwrap();
+        run(&extract).unwrap();
+        assert_eq!(
+            std::fs::read(extract_dir.join("note.txt")).unwrap(),
+            b"hello zip"
+        );
+        assert_eq!(
+            std::fs::read(extract_dir.join("demo/badge.lottie.json")).unwrap(),
+            lottie
+        );
+
+        // ZIP → RGPK → ZIP 双向互转，资源键与内容保持一致。
+        let pak_path = root.join("bundle.pak");
+        let to_pak = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "pak".to_string(),
+                "--out".to_string(),
+                pak_path.to_string_lossy().into_owned(),
+                zip_str,
+            ])
+            .unwrap();
+        run(&to_pak).unwrap();
+        let pak_reader = PakReader::open(&pak_path).unwrap();
+        assert_eq!(pak_reader.len(), 2);
+        assert_eq!(
+            pak_reader.read(&AssetKey::new("note.txt")).unwrap(),
+            b"hello zip"
+        );
+
+        let plain_zip = root.join("plain.zip");
+        let to_zip = command()
+            .try_get_matches_from([
+                "assets".to_string(),
+                "zip".to_string(),
+                "--store".to_string(),
+                "--zip64".to_string(),
+                "--out".to_string(),
+                plain_zip.to_string_lossy().into_owned(),
+                pak_path.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+        run(&to_zip).unwrap();
+        let plain_reader = ZipReader::open(&plain_zip).unwrap();
+        assert_eq!(plain_reader.len(), 2);
+        assert_eq!(
+            plain_reader
+                .read(&AssetKey::new("demo/badge.lottie.json"))
+                .unwrap(),
+            lottie
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_cli_rejects_invalid_options() {
+        let conflict = command()
+            .try_get_matches_from(["assets", "zip", "--list", "--extract", "out", "a.zip"])
+            .unwrap();
+        assert!(run(&conflict).is_err());
+
+        let root_conflict = command()
+            .try_get_matches_from(["assets", "zip", "--root", ".", "a.zip"])
+            .unwrap();
+        assert!(run(&root_conflict).is_err());
+
+        let bad_level = command()
+            .try_get_matches_from(["assets", "zip", "--level", "10", "a.txt"])
+            .unwrap();
+        assert!(run(&bad_level).is_err());
+    }
+
+    #[test]
+    fn safe_extract_path_blocks_escape() {
+        let root = Path::new("out");
+        assert_eq!(
+            safe_extract_path(root, &AssetKey::new("a/b.json")).unwrap(),
+            PathBuf::from("out/a/b.json")
+        );
+        for bad in [
+            "../evil.txt",
+            "/abs.txt",
+            "a/../b.txt",
+            "C:/win.ini",
+            "a\\b.txt",
+        ] {
+            assert!(safe_extract_path(root, &AssetKey::new(bad)).is_err());
+        }
     }
 }

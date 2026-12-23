@@ -206,6 +206,8 @@ enum HomeAction {
     AndroidEnv,
     /// 桌面热更新开发（dev serve）。
     DesktopDev,
+    /// 运行桌面可执行文件（cargo run，不依赖热更新埋点）。
+    DesktopRun,
     /// 构建桌面可执行文件（cargo build）。
     DesktopBuild,
     /// 构建 Web/WASM 产物（trunk build）。
@@ -240,6 +242,7 @@ impl HomeAction {
                 | Self::AndroidBuild
                 | Self::AndroidTools
                 | Self::DesktopDev
+                | Self::DesktopRun
                 | Self::DesktopBuild
                 | Self::WebBuild
                 | Self::WebPreview
@@ -261,6 +264,7 @@ impl HomeAction {
                 | Self::AndroidBuild
                 | Self::AndroidTools
                 | Self::DesktopDev
+                | Self::DesktopRun
                 | Self::DesktopBuild
                 | Self::WebBuild
                 | Self::WebPreview
@@ -287,6 +291,10 @@ impl HomeAction {
             Self::DesktopDev => (
                 "热更新开发（dev serve）",
                 "胖构建 → 启动桌面应用 → 监看源码并打补丁",
+            ),
+            Self::DesktopRun => (
+                "运行桌面程序",
+                "后台跑 cargo run（本机桌面程序，无需热更新埋点）",
             ),
             Self::DesktopBuild => ("构建可执行文件", "后台跑 cargo build（本机桌面程序）"),
             Self::WebBuild => ("构建 WASM", "后台跑 trunk build（生成 dist/ 静态站点）"),
@@ -353,7 +361,11 @@ fn actions_for(
             HomeAction::AndroidTools,
             HomeAction::AndroidEnv,
         ],
-        HomePlatform::Desktop => vec![HomeAction::DesktopDev, HomeAction::DesktopBuild],
+        HomePlatform::Desktop => vec![
+            HomeAction::DesktopDev,
+            HomeAction::DesktopRun,
+            HomeAction::DesktopBuild,
+        ],
         HomePlatform::Web => vec![HomeAction::WebBuild, HomeAction::WebPreview],
         HomePlatform::Tui => vec![HomeAction::TuiBuild, HomeAction::TuiExamples],
     };
@@ -1258,6 +1270,8 @@ struct Console {
     /// 快捷动作列表顶部对应的动作下标（小终端下随选中项滚动）。
     home_scroll: usize,
     home_note: Option<String>,
+    /// 桌面热更新前置确认：项目未开启 hot-reload 时等待用户确认是否自动配置。
+    pending_hot_reload_setup: bool,
     screen: Screen,
     /// 上一会话的工作线程是否仍在收尾（避免同时跑两个内核抢设备/状态目录）。
     last_busy: Option<Arc<AtomicBool>>,
@@ -1335,6 +1349,7 @@ impl Console {
             home_platform: HomePlatform::Android,
             home_scroll: 0,
             home_note: None,
+            pending_hot_reload_setup: false,
             screen: Screen::Home,
             last_busy: None,
             build_release: false,
@@ -1878,6 +1893,14 @@ impl Console {
     }
 
     fn home_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        // 自动配置热更新的待确认态：y/Enter 确认，其余键一律取消（避免误触累积）。
+        if self.pending_hot_reload_setup {
+            match key {
+                "y" | "enter" => self.confirm_hot_reload_setup(cx),
+                _ => self.cancel_hot_reload_setup(cx, "已取消自动配置热更新"),
+            }
+            return;
+        }
         let len = self.home_actions().len();
         match key {
             "j" | "down" => {
@@ -1899,7 +1922,18 @@ impl Console {
                 };
                 self.home_selected = 0;
                 self.home_scroll = 0;
-                self.home_note = None;
+                self.pending_hot_reload_setup = false;
+                let hot_reload = crate::dev::detect_hot_reload_feature(Path::new("."));
+                self.home_note = if self.home_platform == HomePlatform::Desktop
+                    && !hot_reload.is_enabled()
+                {
+                    Some(format!(
+                        "当前项目未开启热更新，选择「热更新开发」时可自动配置；也可直接用 cargo run：{}",
+                        hot_reload.hint()
+                    ))
+                } else {
+                    None
+                };
                 cx.notify();
             }
             "enter" | "l" | "space" => self.home_activate(cx),
@@ -1917,6 +1951,10 @@ impl Console {
     }
 
     fn home_activate(&mut self, cx: &mut Context<Self>) {
+        if self.pending_hot_reload_setup {
+            self.cancel_hot_reload_setup(cx, "已取消自动配置热更新");
+            return;
+        }
         let list = self.home_actions();
         let Some(action) = list.get(self.home_selected).copied() else {
             return;
@@ -1928,6 +1966,7 @@ impl Console {
             HomeAction::AndroidTools => self.try_start_android_tools(cx),
             HomeAction::AndroidEnv => self.try_start_android_env(cx),
             HomeAction::DesktopDev => self.try_start_desktop(cx),
+            HomeAction::DesktopRun => self.try_start_desktop_run(cx),
             HomeAction::DesktopBuild => self.try_start_desktop_build(cx),
             HomeAction::WebBuild => self.try_start_web_build(cx),
             HomeAction::WebPreview => self.try_start_web_preview(cx),
@@ -2007,7 +2046,7 @@ impl Console {
     fn try_start_desktop(&mut self, cx: &mut Context<Self>) {
         if !cfg!(any(target_os = "windows", target_os = "linux")) {
             self.home_note = Some(
-                "桌面热更新面板当前仅支持 Windows / Linux；其它平台请用 `rgpui dev serve`".into(),
+                "桌面热更新面板当前仅支持 Windows / Linux；其它平台请用「运行桌面程序（cargo run）」".into(),
             );
             cx.notify();
             return;
@@ -2019,10 +2058,103 @@ impl Console {
         if !self.can_start_dev(cx) {
             return;
         }
+        // 项目未开启热更新时不降级、也不直接跑必然失败的 dev serve：
+        // 先询问是否自动配置热更新（Cargo.toml feature 转发与入口 connect()）。
+        let hot_reload = crate::dev::detect_hot_reload_feature(Path::new("."));
+        if !hot_reload.is_enabled() {
+            self.pending_hot_reload_setup = true;
+            self.home_note = Some(format!(
+                "当前项目未开启热更新：{}\n\
+                 是否自动配置热更新？y/Enter 确认（将修改工程文件），n/Esc 取消",
+                hot_reload.hint()
+            ));
+            cx.notify();
+            return;
+        }
+        self.start_desktop_dev(cx);
+    }
+
+    /// 启动桌面热更新面板（`dev serve` 内核），调用前应确认前置条件已满足。
+    fn start_desktop_dev(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
         let busy = Arc::new(AtomicBool::new(false));
         let dev = DevScreen::start_desktop(serve::Options::default(), busy.clone());
         self.last_busy = Some(busy);
         self.screen = Screen::Dev(dev);
+        self.home_note = None;
+        cx.notify();
+    }
+
+    /// 用户确认自动配置热更新：写入工程配置后启动桌面热更新会话。
+    fn confirm_hot_reload_setup(&mut self, cx: &mut Context<Self>) {
+        self.pending_hot_reload_setup = false;
+        match crate::dev::auto_configure_hot_reload(Path::new(".")) {
+            Ok(setup) => {
+                let mut note = String::from("已自动配置热更新");
+                if !setup.modified.is_empty() {
+                    note.push_str("（修改 ");
+                    note.push_str(
+                        &setup
+                            .modified
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("、"),
+                    );
+                    note.push('）');
+                }
+                for line in &setup.notices {
+                    note.push('\n');
+                    note.push_str(line);
+                }
+                self.start_desktop_dev(cx);
+                self.home_note = Some(note);
+            }
+            Err(err) => {
+                self.home_note = Some(format!("自动配置热更新失败：{err:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 取消自动配置热更新询问，留在首页。
+    fn cancel_hot_reload_setup(&mut self, cx: &mut Context<Self>, reason: &str) {
+        self.pending_hot_reload_setup = false;
+        self.home_note = Some(format!(
+            "{reason}；可使用「运行桌面程序（cargo run）」或手动开启热更新"
+        ));
+        cx.notify();
+    }
+
+    /// 进入「运行桌面程序」任务面板：后台跑长驻的 `cargo run`，返回首页时置取消标志停掉它。
+    fn try_start_desktop_run(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let recipe: TaskRecipe = Arc::new(move |out| {
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.args(["run", "--color", "never"]);
+            match crate::output::run_command_cancellable(&mut cmd, out, &worker_cancel)? {
+                Some(status) if !status.success() => {
+                    anyhow::bail!("cargo run 退出码：{status}");
+                }
+                Some(_) => {}
+                None => out.log("", LogLevel::Info, "桌面程序已停止"),
+            }
+            Ok(())
+        });
+        let busy = Arc::new(AtomicBool::new(false));
+        let title = format!("运行桌面程序（cargo run） · {}", current_dir_name());
+        let task = TaskScreen::start(title, recipe, busy.clone());
+        self.last_busy = Some(busy);
+        // 复用长驻任务的取消通道：任务面板 q / Esc 返回首页时终止子进程。
+        self.preview_cancel = Some(cancel);
+        self.task_profile = false;
+        self.screen = Screen::Task(task);
         self.home_note = None;
         cx.notify();
     }
@@ -5455,6 +5587,19 @@ mod tests {
             "Android 平台应有环境/设备配置入口"
         );
         assert!(desktop.contains(&HomeAction::DesktopDev));
+        assert!(desktop.contains(&HomeAction::DesktopRun));
+        assert!(desktop.contains(&HomeAction::DesktopBuild));
+        assert_eq!(
+            desktop
+                .iter()
+                .filter(|a| matches!(
+                    a,
+                    HomeAction::DesktopDev | HomeAction::DesktopRun | HomeAction::DesktopBuild
+                ))
+                .count(),
+            3,
+            "桌面端应同时提供热更新 / cargo run / cargo build 三个入口"
+        );
         assert!(web.contains(&HomeAction::WebBuild) && web.contains(&HomeAction::WebPreview));
         assert!(tui.contains(&HomeAction::TuiBuild) && tui.contains(&HomeAction::TuiExamples));
         for list in [&android, &desktop, &web, &tui] {
@@ -5508,6 +5653,7 @@ mod tests {
         assert!(HomeAction::AndroidDev.needs_project());
         assert!(HomeAction::AndroidBuild.needs_project());
         assert!(HomeAction::DesktopDev.needs_project());
+        assert!(HomeAction::DesktopRun.needs_project());
         assert!(HomeAction::WebBuild.needs_project());
         assert!(HomeAction::TuiBuild.needs_project());
         assert!(HomeAction::Scene.needs_project());
@@ -5551,6 +5697,7 @@ mod tests {
             HomeAction::AndroidBuild,
             HomeAction::AndroidTools,
             HomeAction::DesktopDev,
+            HomeAction::DesktopRun,
             HomeAction::DesktopBuild,
             HomeAction::WebBuild,
             HomeAction::WebPreview,

@@ -50,14 +50,17 @@ pub mod shader;
 pub mod sprite;
 /// 游戏内 SDF / 伪 MSDF 字形图集与任意缩放文本渲染。
 pub mod text;
+/// KTX2 压缩纹理容器解析与 CPU 解码。
+pub mod texture;
 
 pub mod svg;
 
 pub use asset::{
     AssetChange, AssetChecksum, AssetEntry, AssetError, AssetEvent, AssetKey, AssetKind,
     AssetLoadOutcome, AssetServer, AssetState, AssetSummary, AssetTicket, AssetValue, AssetVersion,
-    AssetWatcher, FileReader, MemoryReader, OverlayReader, ResourceMeta, ResourceReader,
-    parse_asset, preview_entry,
+    AssetWatcher, AutoWatchConfig, AutoWatchPhase, AutoWatcher, DEFAULT_MAX_UNCOMPRESSED,
+    FileReader, MemoryReader, OverlayReader, ResourceMeta, ResourceReader, ZipError, ZipReader,
+    crc32_ieee, parse_asset, preview_entry,
 };
 #[cfg(feature = "gpu")]
 pub use effects::EffectSurface;
@@ -114,6 +117,11 @@ pub use svg::{
     SvgPaint, SvgPath, SvgTransform,
 };
 pub use text::{
-    DEFAULT_SPREAD, FontMetrics, GlyphOutline, OutlineCmd, PlacedGlyph, SdfAtlas, SdfFont,
-    SdfGlyph, SdfText, TextAlign, TextError, TextLayout, TextSpan, layout_text, tint_to_hsla,
+    DEFAULT_SPREAD, FontMetrics, FontSubsetOptions, GlyphOutline, OutlineCmd, PlacedGlyph,
+    SdfAtlas, SdfFont, SdfGlyph, SdfText, SubsetError, SubsetReport, TextAlign, TextError,
+    TextLayout, TextSpan, layout_text, subset_font, tint_to_hsla,
+};
+pub use texture::{
+    KTX2_DEFAULT_MAX_DIMENSION, KTX2_DEFAULT_MAX_UNCOMPRESSED, Ktx2Error, Ktx2Format, Ktx2Image,
+    Ktx2Info, Ktx2Options, Ktx2Reader, Ktx2Supercompression,
 };

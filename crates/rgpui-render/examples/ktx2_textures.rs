@@ -1,0 +1,669 @@
+//! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 三种 KTX2 容器
+//! （含 ZLIB 与 Zstandard 超压缩）→ 解码为 RGBA8 → 转为 `Atlas` → `SpriteBatch`
+//! → 核心 GPU 实例化管线；同时用 SDF 文本显示格式、尺寸、超压缩与校验摘要。
+//!
+//! 交互：←/→ 切换纹理，空格暂停/恢复呼吸缩放，R 重置。
+//!
+//! 运行：
+//!
+//! ```text
+//! cargo run -p rgpui-render --example ktx2_textures
+//! ```
+
+#![cfg_attr(target_family = "wasm", no_main)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use rgpui::prelude::*;
+use rgpui::{
+    App, Bounds, Context, Element, ElementId, FocusHandle, GlobalElementId, InspectorElementId,
+    KeyDownEvent, LayoutId, Pixels, Render, SharedString, Style, StyleRefinement, Styled,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, rgba, size,
+};
+use rgpui_render::{
+    Atlas, AtlasRegion, Camera2D, ClipRect, Ktx2Format, Ktx2Reader, Ktx2Supercompression, SdfAtlas,
+    SdfFont, SdfText, Sprite, SpriteBatch, TextAlign, TextSpan, paint_batch,
+};
+
+/// 画布宽度。
+const CANVAS_WIDTH: u32 = 560;
+/// 画布高度。
+const CANVAS_HEIGHT: u32 = 340;
+/// 内置字体（仓库自有，Apache-2.0 / OFL）。
+const FONT_REGULAR: &[u8] =
+    include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+
+/// 一组内置 KTX2 纹理样本。
+struct Sample {
+    /// 展示名。
+    name: &'static str,
+    /// 格式展示名。
+    format: &'static str,
+    /// 超压缩展示名。
+    supercompression: &'static str,
+    /// KTX2 容器字节。
+    ktx2: Vec<u8>,
+}
+
+impl Sample {
+    /// 生成 KTX2 并立即解码校验。
+    fn new(
+        name: &'static str,
+        format: Ktx2Format,
+        scheme: Ktx2Supercompression,
+        block: &[u8],
+        expected: Vec<u8>,
+    ) -> Self {
+        let ktx2 = build_ktx2(format, 8, 8, scheme, block);
+        let tex = Ktx2Reader::from_bytes(ktx2.clone()).expect("解析内置 KTX2");
+        assert_eq!(
+            tex.rgba8_preview().expect("解码内置 KTX2").rgba,
+            expected,
+            "样本 {name} 解码结果应与期望一致"
+        );
+        Self {
+            name,
+            format: format.label(),
+            supercompression: scheme.label(),
+            ktx2,
+        }
+    }
+}
+
+/// 构造单 mip、单 layer、单 face 的规范 KTX2 容器。
+fn build_ktx2(
+    format: Ktx2Format,
+    width: u32,
+    height: u32,
+    scheme: Ktx2Supercompression,
+    block: &[u8],
+) -> Vec<u8> {
+    let raw_len = width.div_ceil(format.block_width()) as usize
+        * height.div_ceil(format.block_height()) as usize
+        * format.block_bytes();
+    assert_eq!(block.len(), raw_len, "示例纹理需覆盖全部块");
+    let payload = match scheme {
+        Ktx2Supercompression::None => block.to_vec(),
+        Ktx2Supercompression::Zlib => {
+            use std::io::Write;
+            let mut enc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(block).unwrap();
+            enc.finish().unwrap()
+        }
+        Ktx2Supercompression::Zstandard => zstd::stream::encode_all(block, 0).unwrap(),
+    };
+
+    let level_index_end = 80 + 24;
+    // DFD：4 字节总长 + 8 字节 DfdHeader + 16 字节 BasicHeader + 4×16 字节 Sample。
+    let dfd_block_size = 8 + 16 + 4 * 16;
+    let dfd_len = 4 + dfd_block_size;
+    let dfd_offset = level_index_end as u32;
+    let kvd_offset = dfd_offset + dfd_len;
+    let data_offset = kvd_offset;
+    let color_model = if matches!(
+        format,
+        Ktx2Format::Etc2RgbUnorm
+            | Ktx2Format::Etc2RgbSrgb
+            | Ktx2Format::Etc2RgbA1Unorm
+            | Ktx2Format::Etc2RgbA1Srgb
+            | Ktx2Format::Etc2RgbA8Unorm
+            | Ktx2Format::Etc2RgbA8Srgb
+            | Ktx2Format::EacR11Unorm
+            | Ktx2Format::EacR11G11Unorm
+    ) {
+        161u8
+    } else {
+        1u8
+    };
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&[
+        0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n',
+    ]);
+    out.extend_from_slice(&format.vk_format().to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // typeSize
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // pixelDepth
+    out.extend_from_slice(&1u32.to_le_bytes()); // layerCount
+    out.extend_from_slice(&1u32.to_le_bytes()); // faceCount
+    out.extend_from_slice(&1u32.to_le_bytes()); // levelCount
+    out.extend_from_slice(
+        &match scheme {
+            Ktx2Supercompression::None => 0u32,
+            Ktx2Supercompression::Zstandard => 2,
+            Ktx2Supercompression::Zlib => 3,
+        }
+        .to_le_bytes(),
+    );
+    out.extend_from_slice(&dfd_offset.to_le_bytes());
+    out.extend_from_slice(&dfd_len.to_le_bytes());
+    out.extend_from_slice(&kvd_offset.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // kvdByteLength
+    out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteOffset
+    out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteLength
+    assert_eq!(out.len(), 80);
+    out.extend_from_slice(&(data_offset as u64).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(
+        &if scheme == Ktx2Supercompression::None {
+            0u64
+        } else {
+            raw_len as u64
+        }
+        .to_le_bytes(),
+    );
+    assert_eq!(out.len(), level_index_end);
+
+    out.extend_from_slice(&dfd_len.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // vendorId | descriptorType
+    out.extend_from_slice(&2u16.to_le_bytes()); // versionNumber
+    out.extend_from_slice(&(dfd_block_size as u16).to_le_bytes());
+    out.push(color_model);
+    out.push(1); // colorPrimaries BT709
+    out.push(if format.is_srgb() { 2 } else { 1 });
+    out.push(0); // flags
+    out.push(format.block_width() as u8 - 1);
+    out.push(format.block_height() as u8 - 1);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&[format.block_bytes() as u8, 0, 0, 0, 0, 0, 0, 0]);
+    for i in 0..4u16 {
+        out.extend_from_slice(&(i * 8).to_le_bytes());
+        out.push(7); // bitLength - 1
+        out.push(i as u8); // R/G/B/A
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&255u32.to_le_bytes());
+    }
+    while out.len() < data_offset as usize {
+        out.push(0);
+    }
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// 构造 8×8 RGBA8 棋盘的原始像素与 BC1 块。
+fn checkerboard_rgba() -> Vec<u8> {
+    let mut rgba = Vec::new();
+    for y in 0..8 {
+        for x in 0..8 {
+            let on = (x + y) % 2 == 0;
+            rgba.extend_from_slice(if on {
+                &[40, 210, 240, 255]
+            } else {
+                &[220, 60, 140, 255]
+            });
+        }
+    }
+    rgba
+}
+
+/// 构造 BC1 不透明块（c0 青、c1 品红、四色棋盘选择器）。
+fn bc1_checker_block() -> Vec<u8> {
+    let mut block = Vec::new();
+    // 8×8 由 2×2 块组成，每块 8 字节（c0/c1 + 16 个 2bit 索引）。
+    for by in 0..2 {
+        for bx in 0..2 {
+            block.extend_from_slice(&0x04E7u16.to_le_bytes()); // RGB565 青近似
+            block.extend_from_slice(&0xD825u16.to_le_bytes()); // RGB565 品红近似
+            let mut indices = 0u32;
+            for y in 0..4 {
+                for x in 0..4 {
+                    let i = y * 4 + x;
+                    let sel = if ((bx * 4 + x) + (by * 4 + y)) % 2 == 0 {
+                        0
+                    } else {
+                        1
+                    };
+                    indices |= (sel as u32) << (2 * i);
+                }
+            }
+            block.extend_from_slice(&indices.to_le_bytes());
+        }
+    }
+    block
+}
+
+/// 按 BC1 块解码出期望的 8×8 RGBA8（独立计算，与库实现无关）。
+fn bc1_expected_rgba() -> Vec<u8> {
+    let expand5 = |v: u32| ((v * 255 + 15) / 31) as u8;
+    let expand6 = |v: u32| ((v * 255 + 31) / 63) as u8;
+    let rgb565 = |w: u16| {
+        [
+            expand5(((w >> 11) & 0x1f) as u32),
+            expand6(((w >> 5) & 0x3f) as u32),
+            expand5((w & 0x1f) as u32),
+        ]
+    };
+    let c0 = rgb565(0x04E7);
+    let c1 = rgb565(0xD825);
+    let mut rgba = Vec::new();
+    for y in 0..8 {
+        for x in 0..8 {
+            let color = if (x + y) % 2 == 0 { c0 } else { c1 };
+            rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
+        }
+    }
+    rgba
+}
+
+/// 构造 ETC2 RGBA8 块：EAC alpha 恒 128，ETC2 RGB Individual 基色红/绿。
+fn etc2_rgba8_block() -> Vec<u8> {
+    let mut block = [0u8; 16];
+    // EAC：base=128, mult=0 → 全 128。
+    block[0] = 128;
+    // ETC2 RGB Individual：R1=0xF, G2=0xF，diff=0，selector 全 0（+2）。
+    let w = (0xFu64 << 60) | (0xFu64 << 48);
+    block[8..16].copy_from_slice(&w.to_be_bytes());
+    block.to_vec().repeat(4)
+}
+
+/// 按 ETC2 RGBA8 块定义独立计算期望像素。
+fn etc2_expected_rgba() -> Vec<u8> {
+    let mut rgba = Vec::new();
+    for _ in 0..8 {
+        for x in 0..8 {
+            rgba.extend_from_slice(if x % 4 < 2 {
+                &[255, 2, 2, 128]
+            } else {
+                &[2, 255, 2, 128]
+            });
+        }
+    }
+    rgba
+}
+
+/// 内置三款纹理样本。
+fn samples() -> Vec<Sample> {
+    let rgba = checkerboard_rgba();
+    vec![
+        Sample::new(
+            "RGBA8 / ZLIB",
+            Ktx2Format::R8G8B8A8Unorm,
+            Ktx2Supercompression::Zlib,
+            &rgba,
+            rgba.clone(),
+        ),
+        Sample::new(
+            "BC1 / ZSTD",
+            Ktx2Format::Bc1RgbUnorm,
+            Ktx2Supercompression::Zstandard,
+            &bc1_checker_block(),
+            bc1_expected_rgba(),
+        ),
+        Sample::new(
+            "ETC2 RGBA8",
+            Ktx2Format::Etc2RgbA8Unorm,
+            Ktx2Supercompression::None,
+            &etc2_rgba8_block(),
+            etc2_expected_rgba(),
+        ),
+    ]
+}
+
+/// 示例共享状态。
+struct DemoState {
+    samples: Vec<Sample>,
+    text: SdfText,
+    selected: usize,
+    started: Option<Instant>,
+    frozen_t: f32,
+    paused: bool,
+    drawn: usize,
+    /// 最近一次解码的像素，用于自检。
+    last_rgba: Vec<u8>,
+}
+
+impl DemoState {
+    fn new() -> Self {
+        let font = Rc::new(SdfFont::from_bytes(FONT_REGULAR, 0).expect("解析内置字体"));
+        let chars = "KTX2RGBABCSDEETCZLIBZSTDNONE0123456789·×/-:()|. ";
+        let atlas = SdfAtlas::new(font, 36, 6, chars).expect("构建预览字体图集");
+        let mut state = Self {
+            samples: samples(),
+            text: SdfText::new(atlas),
+            selected: 0,
+            started: None,
+            frozen_t: 0.0,
+            paused: false,
+            drawn: 0,
+            last_rgba: Vec::new(),
+        };
+        state.decode_selected();
+        state
+    }
+
+    /// 解码当前纹理并缓存像素。
+    fn decode_selected(&mut self) {
+        let tex = Ktx2Reader::from_bytes(self.samples[self.selected].ktx2.clone())
+            .expect("解析内置 KTX2");
+        self.last_rgba = tex.rgba8_preview().expect("解码内置 KTX2").rgba;
+    }
+
+    fn time(&mut self) -> f32 {
+        if self.paused {
+            return self.frozen_t;
+        }
+        let t = self.started.map_or(0.0, |s| s.elapsed().as_secs_f32());
+        self.frozen_t = t;
+        t
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = index;
+        self.decode_selected();
+    }
+
+    /// 生成 HUD 文本段。
+    fn spans(&mut self) -> Vec<TextSpan> {
+        let t = self.time();
+        let sample = &self.samples[self.selected];
+        let headline = format!("KTX2 · {} / {}", sample.name, self.selected + 1);
+        let detail = format!(
+            "{} · {}x{} · {} B · SUPERCOMPRESSION {}",
+            sample.format,
+            8,
+            8,
+            sample.ktx2.len(),
+            sample.supercompression
+        );
+        vec![
+            TextSpan::new(
+                "KTX2 COMPRESSED TEXTURE",
+                0.0,
+                12.0,
+                14.0,
+                [28, 42, 78, 255],
+            )
+            .align(TextAlign::Center, Some(CANVAS_WIDTH as f32)),
+            TextSpan::new(&headline, 0.0, 28.0, 24.0, [240, 246, 255, 255])
+                .align(TextAlign::Center, Some(CANVAS_WIDTH as f32)),
+            TextSpan::new(&detail, 0.0, 56.0, 12.0, [110, 232, 255, 255])
+                .align(TextAlign::Center, Some(CANVAS_WIDTH as f32)),
+            TextSpan::new(
+                "DECODED RGBA8 -> ATLAS -> SPRITEBATCH",
+                0.0,
+                262.0,
+                12.0,
+                [164, 178, 210, 255],
+            )
+            .align(TextAlign::Center, Some(CANVAS_WIDTH as f32)),
+            TextSpan::new(
+                &format!(
+                    "SCALE {:.2} · SPRITES {}",
+                    1.0 + 0.06 * (t * 1.4).sin(),
+                    self.drawn
+                ),
+                0.0,
+                284.0,
+                11.0,
+                [128, 146, 186, 255],
+            )
+            .align(TextAlign::Center, Some(CANVAS_WIDTH as f32)),
+        ]
+    }
+}
+
+/// 示例主视图。
+struct Ktx2Demo {
+    focus: FocusHandle,
+    state: Rc<RefCell<DemoState>>,
+}
+
+impl Render for Ktx2Demo {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = SharedString::from("rgpui-render · KTX2 压缩纹理");
+        let state = self.state.borrow();
+        let selected = state.selected;
+        let paused = state.paused;
+        let total = state.samples.len();
+        let rgba_len = state.last_rgba.len();
+        drop(state);
+
+        div()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_5()
+            .bg(rgb(0x070a16))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                let key = event.keystroke.key.as_str();
+                let mut state = this.state.borrow_mut();
+                let count = state.samples.len();
+                match key {
+                    "right" => {
+                        let next = (state.selected + 1) % count;
+                        state.select(next);
+                    }
+                    "left" => {
+                        let next = (state.selected + count - 1) % count;
+                        state.select(next);
+                    }
+                    "space" => {
+                        state.paused = !state.paused;
+                        let _ = state.time();
+                    }
+                    "r" => {
+                        state.paused = false;
+                        state.started = Some(Instant::now());
+                        state.select(0);
+                    }
+                    _ => {}
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(rgb(0xf4f6ff))
+                    .child(title),
+            )
+            .child(
+                Ktx2Canvas {
+                    state: Rc::clone(&self.state),
+                    style: StyleRefinement::default(),
+                }
+                .w(px(CANVAS_WIDTH as f32))
+                .h(px(CANVAS_HEIGHT as f32))
+                .rounded(px(12.0))
+                .overflow_hidden(),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0x9aa4bf))
+                    .child(format!(
+                        "样本 {}/{} · {} · 解码 RGBA8 {} B · 纹理 8×8 放大显示",
+                        selected + 1,
+                        total,
+                        if paused { "已暂停" } else { "播放中" },
+                        rgba_len
+                    )),
+            )
+            .child(
+                div().text_xs().text_color(rgb(0x6d7a9c)).child(
+                    "←/→ 切换纹理 · 空格 暂停 · R 重置 | KTX2 容器 → ZLIB/ZSTD 解压 → BC1/ETC2 解码 → GPU 实例化",
+                ),
+            )
+    }
+}
+
+/// 自定义画布：把 KTX2 解码 RGBA8 转为图集并提交精灵批，叠加 SDF 文本 HUD。
+struct Ktx2Canvas {
+    state: Rc<RefCell<DemoState>>,
+    style: StyleRefinement,
+}
+
+impl Element for Ktx2Canvas {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.refine(&self.style);
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let mut state = self.state.borrow_mut();
+        if state.started.is_none() {
+            state.started = Some(Instant::now());
+        }
+        let spans = state.spans();
+        let t = state.time();
+        let scale = 1.0 + 0.06 * (t * 1.4).sin();
+        let atlas = Atlas::from_rgba(8, 8, state.last_rgba.clone()).expect("RGBA8 转图集");
+        let mut batch = SpriteBatch::new(CANVAS_WIDTH, CANVAS_HEIGHT);
+        let region = AtlasRegion {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        batch.push(
+            Sprite::new(region)
+                .position(CANVAS_WIDTH as f32 * 0.5, 158.0)
+                .size(8.0, 8.0)
+                .scale(24.0 * scale, 24.0 * scale),
+        );
+        let camera = Camera2D::new(
+            [CANVAS_WIDTH as f32 * 0.5, CANVAS_HEIGHT as f32 * 0.5],
+            1.0,
+            0.0,
+        );
+        let clip = ClipRect {
+            x: 0,
+            y: 0,
+            width: CANVAS_WIDTH,
+            height: CANVAS_HEIGHT,
+        };
+        state.drawn = paint_batch(
+            window,
+            bounds,
+            &atlas,
+            &batch,
+            camera,
+            Some(clip),
+            Some(rgpui::Hsla::from(rgba(0x090e1eff))),
+        )
+        .unwrap_or(0);
+        let _ = state
+            .text
+            .paint_spans(window, bounds, &spans, camera, Some(clip));
+        window.request_animation_frame();
+    }
+}
+
+impl IntoElement for Ktx2Canvas {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Styled for Ktx2Canvas {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+fn main() {
+    let state = Rc::new(RefCell::new(DemoState::new()));
+    rgpui_platform::application().run(move |cx| {
+        cx.open_window(
+            WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("rgpui-render · KTX2 压缩纹理")),
+                    ..Default::default()
+                }),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(760.0), px(620.0)),
+                    cx,
+                ))),
+                ..Default::default()
+            },
+            |_window, cx| {
+                cx.new(|cx| Ktx2Demo {
+                    focus: cx.focus_handle(),
+                    state: Rc::clone(&state),
+                })
+            },
+        )
+        .unwrap();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_samples_decode_deterministically() {
+        let a = DemoState::new();
+        let b = DemoState::new();
+        assert_eq!(a.samples.len(), 3);
+        assert_eq!(a.last_rgba, b.last_rgba);
+        assert_eq!(a.last_rgba.len(), 8 * 8 * 4);
+        for sample in &a.samples {
+            let tex = Ktx2Reader::from_bytes(sample.ktx2.clone()).unwrap();
+            assert_eq!(tex.info().width, 8);
+            assert_eq!(tex.info().height, 8);
+            assert_eq!(tex.rgba8_preview().unwrap().rgba.len(), 8 * 8 * 4);
+            assert_eq!(tex.summary_lines().len(), 2);
+        }
+    }
+
+    #[test]
+    fn switching_samples_decodes_alpha_and_formats() {
+        let mut state = DemoState::new();
+        assert_eq!(state.last_rgba[3], 255); // RGBA8 / ZLIB
+        state.select(1);
+        assert_eq!(state.last_rgba[3], 255); // BC1 / ZSTD
+        state.select(2);
+        assert_eq!(state.last_rgba[3], 128); // ETC2 RGBA8 / EAC alpha
+        assert_eq!(&state.last_rgba[0..4], &[255, 2, 2, 128]);
+        assert_eq!(&state.last_rgba[2 * 4..2 * 4 + 4], &[2, 255, 2, 128]);
+    }
+}

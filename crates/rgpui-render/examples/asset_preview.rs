@@ -1,8 +1,11 @@
-//! 资源加载与热重载预览器：内存打包资源 + 磁盘覆盖层 → 后台异步加载 →
-//! 版本化缓存 → 显式变更检测 → Lottie / 图集清单 / Tiled 地图 / 字体统一预览。
+//! 资源加载与热重载预览器：ZIP 打包资源 + 磁盘覆盖层 → 后台异步加载 →
+//! 版本化缓存 → 后台自动监听 → Lottie / 图集清单 / Tiled 地图 / 字体统一预览。
 //!
-//! 交互：←/→ 切换预览资源，R 扫描磁盘并热重载，空格暂停/恢复。
-//! 修改 `assets/` 下的同名资源或向 `assets/demo/` 放入新文件后按 R 即可看到版本递增。
+//! 交互：←/→ 切换预览资源，A 开关自动监听，R 立即扫描磁盘，空格暂停/恢复。
+//! 默认每 15 帧在后台扫描一次元数据；修改 `assets/` 下的同名资源或向
+//! `assets/demo/` 放入新文件后会自动看到版本递增，也可按 R 立即触发。
+//! 内置包在启动时用标准 Store ZIP 构造并由 [`ZipReader`] 读取，
+//! 与 `rgpui assets pak` 产出的 RGPK 一样可直接作为 [`OverlayReader`] 底层。
 //!
 //! 运行：
 //!
@@ -17,6 +20,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
+use rgpui::BackgroundExecutor;
 use rgpui::prelude::*;
 use rgpui::{
     App, Bounds, Context, Element, ElementId, FocusHandle, GlobalElementId, InspectorElementId,
@@ -24,8 +28,9 @@ use rgpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
 use rgpui_render::{
-    AssetEvent, AssetKey, AssetServer, AssetSummary, AssetWatcher, Camera2D, ClipRect, FileReader,
-    MemoryReader, OverlayReader, SdfAtlas, SdfFont, SdfText, TextAlign, TextSpan, preview_entry,
+    AssetEvent, AssetKey, AssetServer, AssetSummary, AutoWatchConfig, AutoWatcher, Camera2D,
+    ClipRect, FileReader, OverlayReader, SdfAtlas, SdfFont, SdfText, TextAlign, TextSpan,
+    ZipReader, crc32_ieee, preview_entry,
 };
 
 /// 预览画布宽度。
@@ -55,13 +60,13 @@ const PREVIEW_KEYS: &[&str] = &[
 struct DemoState {
     /// 版本化资源服务器。
     server: AssetServer<OverlayReader>,
-    /// 显式变更检测器。
-    watcher: AssetWatcher<OverlayReader>,
+    /// 后台自动监听器。
+    watcher: AutoWatcher<OverlayReader>,
     /// SDF 文本渲染器（绘制摘要行）。
     text: SdfText,
     /// 当前选中的资源序号。
     selected: usize,
-    /// 最近一次热重载产生的事件文本。
+    /// 最近的热重载事件文本（最多保留最近 4 条）。
     last_events: Vec<String>,
     /// 累计热重载次数。
     reloads: usize,
@@ -71,24 +76,38 @@ struct DemoState {
     frozen_t: f32,
     /// 是否暂停。
     paused: bool,
+    /// 是否开启后台自动监听。
+    auto_enabled: bool,
 }
 
 impl DemoState {
-    /// 构造内置打包资源 + 仓库 `assets/` 覆盖层，并加载全部预览资源。
-    fn new(assets_dir: PathBuf) -> Self {
-        let bundled = MemoryReader::new();
-        bundled.insert(PREVIEW_KEYS[0], BUNDLED_LOTTIE.as_bytes().to_vec());
-        bundled.insert(PREVIEW_KEYS[1], BUNDLED_ATLAS.as_bytes().to_vec());
-        bundled.insert(PREVIEW_KEYS[2], BUNDLED_TILEMAP.as_bytes().to_vec());
-        bundled.insert(PREVIEW_KEYS[3], FONT_REGULAR.to_vec());
+    /// 构造内置 ZIP 打包资源 + 仓库 `assets/` 覆盖层，并加载全部预览资源。
+    fn new(assets_dir: PathBuf, executor: &BackgroundExecutor) -> Self {
+        let zip_bytes = build_bundled_zip(&[
+            (PREVIEW_KEYS[0], BUNDLED_LOTTIE.as_bytes()),
+            (PREVIEW_KEYS[1], BUNDLED_ATLAS.as_bytes()),
+            (PREVIEW_KEYS[2], BUNDLED_TILEMAP.as_bytes()),
+            (PREVIEW_KEYS[3], FONT_REGULAR),
+        ]);
+        let bundled = ZipReader::from_bytes(zip_bytes).expect("解析内置 ZIP 资源包");
         let reader = OverlayReader::new(
             Box::new(FileReader::new(assets_dir).scoped("demo/")),
             Box::new(bundled),
         );
-        let mut watcher = AssetWatcher::new(std::sync::Arc::new(reader));
-        let mut server = AssetServer::new(std::sync::Arc::clone(watcher.reader()));
-        let changes = watcher.check();
-        let _ = server.apply_changes(&changes, None);
+        // 启动时同步加载内置资源，之后由后台自动监听器负责增量热重载。
+        let mut server = AssetServer::new(std::sync::Arc::new(reader));
+        for key in PREVIEW_KEYS {
+            let _ = server.load(AssetKey::new(*key), None);
+        }
+        let _ = server.poll();
+        let watcher = AutoWatcher::with_config(
+            std::sync::Arc::clone(server.reader()),
+            executor.clone(),
+            AutoWatchConfig {
+                interval_ticks: 15,
+                scan_on_start: true,
+            },
+        );
 
         let font = Rc::new(SdfFont::from_bytes(FONT_SEMIBOLD, 0).expect("解析内置 SemiBold 字体"));
         let chars = "ASSET0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz·×/:.#-_()";
@@ -103,41 +122,53 @@ impl DemoState {
             started: None,
             frozen_t: 0.0,
             paused: false,
+            auto_enabled: true,
         }
     }
 
-    /// 扫描变更并重载；返回本次产生的事件文本。
-    fn hot_reload(&mut self, executor: Option<&rgpui::BackgroundExecutor>) -> Vec<String> {
-        let changes = self.watcher.check();
-        let events = self.server.apply_changes(&changes, executor);
+    /// 帧节拍驱动的自动监听：仅在开启时按间隔发起后台扫描，始终收取已完成结果。
+    fn tick_auto(&mut self, executor: &BackgroundExecutor) {
+        let changes = if self.auto_enabled {
+            self.watcher.tick()
+        } else {
+            self.watcher.poll()
+        };
+        if changes.is_empty() {
+            return;
+        }
         self.reloads += changes.len();
-        let messages: Vec<String> = events
-            .iter()
-            .map(|event| match event {
+        let events = self.server.apply_changes(&changes, Some(executor));
+        self.record_events(&events);
+    }
+
+    /// 追加事件文本到最近事件列表。
+    fn record_events(&mut self, events: &[AssetEvent]) -> Vec<String> {
+        for event in events {
+            let message = match event {
                 AssetEvent::Loaded {
                     key,
                     version,
                     bytes,
                     ..
-                } => {
-                    format!("已加载 {} · v{} · {bytes}B", key.as_str(), version.0)
-                }
+                } => format!("已加载 {} · v{} · {bytes}B", key.as_str(), version.0),
                 AssetEvent::Reloaded {
                     key,
                     version,
                     bytes,
                     ..
-                } => {
-                    format!("已热重载 {} · v{} · {bytes}B", key.as_str(), version.0)
-                }
+                } => format!("已热重载 {} · v{} · {bytes}B", key.as_str(), version.0),
                 AssetEvent::Failed { key, message } => {
                     format!("失败 {}：{message}", key.as_str())
                 }
                 AssetEvent::Removed { key } => format!("已移除 {}", key.as_str()),
-            })
-            .collect();
-        self.last_events = messages.clone();
-        messages
+            };
+            self.last_events.push(message);
+        }
+        if self.last_events.len() > 4 {
+            let drain = self.last_events.len() - 4;
+            self.last_events.drain(..drain);
+        }
+        self.last_events.clone()
     }
 
     /// 当前选中资源的预览摘要。
@@ -185,6 +216,7 @@ impl AssetPreviewDemo {
                 rgpui_render::AssetKind::AtlasManifest => "ATLAS MANIFEST",
                 rgpui_render::AssetKind::TileMap => "TILED MAP",
                 rgpui_render::AssetKind::Font => "SDF FONT",
+                rgpui_render::AssetKind::Ktx2 => "KTX2 TEXTURE",
             };
             spans.push(
                 TextSpan::new(kind, 24.0, 108.0, 20.0, [240, 245, 255, 255])
@@ -220,7 +252,11 @@ impl AssetPreviewDemo {
         }
         spans.push(
             TextSpan::new(
-                format!("R RELOAD · {:.1}s", t),
+                format!(
+                    "AUTO {} · R RESCAN · {:.1}s",
+                    if state.auto_enabled { "ON" } else { "OFF" },
+                    t
+                ),
                 0.0,
                 232.0,
                 11.0,
@@ -236,23 +272,11 @@ impl Render for AssetPreviewDemo {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = SharedString::from("rgpui-render · 资源加载与热重载预览器");
         let mut state = self.state.borrow_mut();
-        for event in state.server.poll() {
-            let message = match event {
-                AssetEvent::Loaded { key, version, .. } => {
-                    format!("已加载 {} · v{}", key.as_str(), version.0)
-                }
-                AssetEvent::Reloaded { key, version, .. } => {
-                    format!("已热重载 {} · v{}", key.as_str(), version.0)
-                }
-                AssetEvent::Failed { key, message } => {
-                    format!("失败 {}：{message}", key.as_str())
-                }
-                AssetEvent::Removed { key } => format!("已移除 {}", key.as_str()),
-            };
-            state.last_events.push(message);
-        }
+        let pending = state.server.poll();
+        state.record_events(&pending);
         let selected = state.selected;
         let reloads = state.reloads;
+        let auto_enabled = state.auto_enabled;
         let events = state.last_events.join(" | ");
         let list: String = PREVIEW_KEYS
             .iter()
@@ -290,9 +314,11 @@ impl Render for AssetPreviewDemo {
                     "right" => {
                         state.selected = (state.selected + 1).min(PREVIEW_KEYS.len() - 1);
                     }
+                    "a" => {
+                        state.auto_enabled = !state.auto_enabled;
+                    }
                     "r" => {
-                        state.hot_reload(Some(cx.background_executor()));
-                        let _ = state.server.poll();
+                        state.watcher.rescan();
                     }
                     " " => {
                         state.paused = !state.paused;
@@ -322,14 +348,15 @@ impl Render for AssetPreviewDemo {
             .child(div().text_sm().text_color(rgb(0x9fe8d0)).child(summary))
             .child(
                 div().text_xs().text_color(rgb(0x9aa4bf)).child(format!(
-                    "热重载扫描 {} 次 · 最近事件：{}",
+                    "自动监听 {} · 扫描 {} 次 · 最近事件：{}",
+                    if auto_enabled { "ON" } else { "OFF" },
                     reloads,
                     if events.is_empty() { "无变更" } else { events.as_str() }
                 )),
             )
             .child(
                 div().text_xs().text_color(rgb(0x6d7a9c)).child(
-                    "←/→ 切换资源 · R 扫描磁盘并热重载 · 空格 暂停 | MemoryReader + FileReader 覆盖层 → BackgroundExecutor → 版本化缓存",
+                    "←/→ 切换资源 · A 自动监听开关 · R 立即扫描 · 空格 暂停 | ZipReader + FileReader 覆盖层 → BackgroundExecutor → 版本化缓存",
                 ),
             )
     }
@@ -384,12 +411,13 @@ impl Element for PreviewCanvas {
         _request_layout: &mut Self::RequestLayoutState,
         _prepaint: &mut Self::PrepaintState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) {
         let mut state = self.state.borrow_mut();
         if state.started.is_none() {
             state.started = Some(Instant::now());
         }
+        state.tick_auto(cx.background_executor());
         let spans = AssetPreviewDemo::spans(&mut state);
         let camera = Camera2D::new(
             [CANVAS_WIDTH as f32 * 0.5, CANVAS_HEIGHT as f32 * 0.5],
@@ -423,6 +451,61 @@ impl Styled for PreviewCanvas {
     }
 }
 
+/// 用 Store 方式构造标准 ZIP 归档，作为内置打包资源演示（零外部文件）。
+fn build_bundled_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let raw_name = name.as_bytes();
+        let offset = out.len() as u32;
+        let crc = crc32_ieee(data);
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(raw_name);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(raw_name);
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 /// 示例默认磁盘覆盖目录。
 fn default_assets_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets")
@@ -445,7 +528,10 @@ fn main() {
             |_, cx| {
                 cx.new(|cx| AssetPreviewDemo {
                     focus: cx.focus_handle(),
-                    state: Rc::new(RefCell::new(DemoState::new(default_assets_dir()))),
+                    state: Rc::new(RefCell::new(DemoState::new(
+                        default_assets_dir(),
+                        cx.background_executor(),
+                    ))),
                 })
             },
         )
@@ -457,12 +543,41 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgpui::TestDispatcher;
     use rgpui_render::{AssetChange, AssetKind, AssetVersion, MemoryReader, ResourceReader};
     use std::sync::Arc;
 
+    /// 构造确定性测试后台执行器。
+    fn test_executor() -> (TestDispatcher, BackgroundExecutor) {
+        let dispatcher = TestDispatcher::new(0);
+        let executor = BackgroundExecutor::new(Arc::new(dispatcher.clone()));
+        (dispatcher, executor)
+    }
+
+    #[test]
+    fn builtin_zip_reader_matches_source_entries() {
+        let bytes = build_bundled_zip(&[
+            (PREVIEW_KEYS[0], BUNDLED_LOTTIE.as_bytes()),
+            (PREVIEW_KEYS[1], BUNDLED_ATLAS.as_bytes()),
+            (PREVIEW_KEYS[2], BUNDLED_TILEMAP.as_bytes()),
+            (PREVIEW_KEYS[3], FONT_REGULAR),
+        ]);
+        let reader = ZipReader::from_bytes(bytes).unwrap();
+        assert_eq!(reader.len(), 4);
+        assert_eq!(
+            reader.read(&AssetKey::new(PREVIEW_KEYS[0])).unwrap(),
+            BUNDLED_LOTTIE.as_bytes()
+        );
+        assert_eq!(
+            reader.read(&AssetKey::new(PREVIEW_KEYS[3])).unwrap(),
+            FONT_REGULAR
+        );
+    }
+
     #[test]
     fn bundled_assets_parse_into_four_kinds() {
-        let mut state = DemoState::new(default_assets_dir());
+        let (_dispatcher, executor) = test_executor();
+        let mut state = DemoState::new(default_assets_dir(), &executor);
         assert_eq!(state.server.len(), 4);
         for (i, expected) in [
             AssetKind::Lottie,
@@ -503,21 +618,32 @@ mod tests {
             Box::new(FileReader::new(&dir).scoped("demo/")),
             Box::new(memory),
         ));
-        let mut watcher = AssetWatcher::new(Arc::clone(&overlay));
+        let (dispatcher, executor) = test_executor();
+        let mut watcher = AutoWatcher::with_config(
+            Arc::clone(&overlay),
+            executor,
+            AutoWatchConfig {
+                interval_ticks: 1,
+                scan_on_start: false,
+            },
+        );
         let mut server = AssetServer::new(Arc::clone(&overlay));
         let key = AssetKey::new("demo/badge.lottie.json");
-        let added = watcher.check();
+        // 帧节拍触发后台扫描，收取后应用到服务器。
+        assert_eq!(watcher.tick(), Vec::<AssetChange>::new());
+        dispatcher.run_until_parked();
+        let added = watcher.poll();
         assert_eq!(added, vec![AssetChange::Added(key.clone())]);
         assert_eq!(server.apply_changes(&added, None).len(), 1);
 
         std::fs::write(
             &path,
-            br#"{"v":"5.9","fr":60,"ip":0,"op":120,"w":800,"h":450,"layers":[]}"#,
+            br#"{"v":"5.9","fr":60,"ip":0,"op":120,"w":800,"h":450,"nm":"updated","layers":[]}"#,
         )
         .unwrap();
-        let modified = watcher.check();
-        assert_eq!(modified, vec![AssetChange::Modified(key.clone())]);
-        let events = server.apply_changes(&modified, None);
+        assert!(watcher.rescan());
+        dispatcher.run_until_parked();
+        let events = watcher.apply_to(&mut server, None);
         assert!(
             events
                 .iter()
@@ -530,9 +656,9 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         // 磁盘覆盖移除后回落到底层打包资源，表现为一次内容修改。
-        let fallback = watcher.check();
-        assert_eq!(fallback, vec![AssetChange::Modified(key.clone())]);
-        let events = server.apply_changes(&fallback, None);
+        assert!(watcher.rescan());
+        dispatcher.run_until_parked();
+        let events = watcher.apply_to(&mut server, None);
         assert!(
             events
                 .iter()
@@ -546,8 +672,10 @@ mod tests {
 
     #[test]
     fn preview_spans_render_deterministically() {
-        let mut a = DemoState::new(default_assets_dir());
-        let mut b = DemoState::new(default_assets_dir());
+        let (_dispatcher, executor_a) = test_executor();
+        let (_dispatcher_b, executor_b) = test_executor();
+        let mut a = DemoState::new(default_assets_dir(), &executor_a);
+        let mut b = DemoState::new(default_assets_dir(), &executor_b);
         a.frozen_t = 1.5;
         b.frozen_t = 1.5;
         let a_spans = AssetPreviewDemo::spans(&mut a);

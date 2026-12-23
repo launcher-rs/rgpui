@@ -126,6 +126,29 @@ pub enum AssetChange {
     Removed(AssetKey),
 }
 
+/// 比较两份元数据快照，按资源键升序产出新增、修改与删除。
+pub(crate) fn diff_snapshots(
+    old: &BTreeMap<AssetKey, ResourceMeta>,
+    current: &BTreeMap<AssetKey, ResourceMeta>,
+) -> Vec<AssetChange> {
+    let mut changes = Vec::new();
+    for (key, meta) in current {
+        match old.get(key) {
+            None => changes.push(AssetChange::Added(key.clone())),
+            Some(previous) if *previous != *meta => {
+                changes.push(AssetChange::Modified(key.clone()))
+            }
+            _ => {}
+        }
+    }
+    for key in old.keys() {
+        if !current.contains_key(key) {
+            changes.push(AssetChange::Removed(key.clone()));
+        }
+    }
+    changes
+}
+
 /// 版本化资源服务器。
 pub struct AssetServer<R: ResourceReader + 'static> {
     reader: Arc<R>,
@@ -382,23 +405,13 @@ impl<R: ResourceReader + 'static> AssetWatcher<R> {
 
     /// 检测自上次调用以来的新增、修改与删除，并更新内部快照。
     pub fn check(&mut self) -> Vec<AssetChange> {
-        let mut changes = Vec::new();
         let mut current = BTreeMap::new();
         for key in self.reader.keys() {
             if let Some(meta) = self.reader.metadata(&key) {
-                match self.snapshots.get(&key) {
-                    None => changes.push(AssetChange::Added(key.clone())),
-                    Some(old) if *old != meta => changes.push(AssetChange::Modified(key.clone())),
-                    _ => {}
-                }
                 current.insert(key, meta);
             }
         }
-        for key in self.snapshots.keys() {
-            if !current.contains_key(key) {
-                changes.push(AssetChange::Removed(key.clone()));
-            }
-        }
+        let changes = diff_snapshots(&self.snapshots, &current);
         self.snapshots = current;
         changes
     }

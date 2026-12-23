@@ -11,6 +11,8 @@ pub mod atlas;
 pub mod outline;
 /// 扫描线光栅化、精确欧氏距离变换与 SDF / 伪 MSDF 生成重建。
 pub mod sdf;
+/// TrueType 字体子集化（按字符集裁剪 `glyf` 轮廓，输出最小 TTF）。
+pub mod subset;
 
 pub use atlas::{
     PlacedGlyph, SdfAtlas, SdfGlyph, SdfText, TextAlign, TextLayout, TextSpan, layout_text,
@@ -22,3 +24,4 @@ pub use sdf::{
     msdf_from_contours, rasterize_coverage, reconstruct_glyph_rgba, sample_msdf, sdf_from_contours,
     sdf_from_coverage,
 };
+pub use subset::{FontSubsetOptions, SubsetError, SubsetReport, subset_font};

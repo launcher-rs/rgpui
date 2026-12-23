@@ -60,6 +60,7 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 ├── new <name> [--platform P]        生成新项目骨架（按平台裁剪：android 含 android/，其它只 Rust 工程）
 ├── config show | init               查看生效配置 / 生成默认 rgpui.toml
 ├── dev <子命令>                     桌面热更新与底层诊断（见 §5）
+├── assets <子命令>                  资产工具：pack / pak / preview / subset（见 §2）
 ├── scene [选项] [--] [参数...]       无头场景自检入口（转发给应用的 scene bin）
 └── <platform>                       android | ios | windows | linux | macos | web | term
     ├── doctor                       检查该平台环境（省略子命令时默认执行 doctor）
@@ -87,6 +88,33 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
 
 ## 2. 快速上手
 
+### 资产工具（`rgpui assets`）
+
+与 `rgpui_render::asset` / `text::subset` 共用同一套解析与校验规则，可在构建期把资源整理成确定性包：
+
+```bash
+rgpui assets pack --out dist --name ui --padding 1 assets/sprites   # PNG → 图集 + JSON 清单
+rgpui assets subset --out dist/ui.ttf --text-file ui-copy.txt assets/fonts/ui.ttf
+rgpui assets zip --root assets --out dist/assets.zip assets/demo assets/ui  # 确定性标准 ZIP
+rgpui assets zip --list dist/assets.zip                            # 列出并逐项 CRC-32 校验
+rgpui assets zip --extract dist/unpacked dist/assets.zip           # 安全解包（拒绝路径逃逸）
+rgpui assets pak --root assets --out dist/assets.pak assets/demo assets/ui
+rgpui assets pak --out dist/assets.pak dist/assets.zip              # ZIP → RGPK
+rgpui assets zip --out dist/assets.zip dist/assets.pak             # RGPK → ZIP
+rgpui assets pak --list dist/assets.pak                            # 列出并逐项校验
+rgpui assets preview assets/demo dist/assets.zip dist/assets.pak   # 内容嗅探与摘要
+rgpui assets preview assets/hero.ktx2                            # KTX2 纹理格式与尺寸摘要
+```
+
+`assets subset` 仅支持 TrueType `glyf` 轮廓（含 TTC `--face`），可按 `--chars` 与 `--text-file` 合并字符集，
+递归保留复合字形组件、重建 cmap（format 4 + 12）与整包校验和；`--keep-ascii` 额外保留可打印 ASCII，
+`--no-hinting` 丢弃 `fpgm` / `prep` / `cvt ` 进一步缩小体积，缺字计入输出的「缺失字符」统计。
+
+`assets zip` 与 `assets pak` 共用文件/目录/ZIP/RGPK 收集逻辑，写出固定 DOS 时间戳的确定性 ZIP：
+`--store` 关闭 Deflate（默认级别 6，可用 `--level 0..=9` 调整）、`--comment` 写 UTF-8 归档注释、
+`--zip64` 强制写 Zip64 扩展与 EOCD；`--root` 统一按相对目录命名，归档输入不能与 `--root` 同用；
+`--list` 与 `--extract` 互斥，解包按 `AssetKey::validate` 与逐段检查拒绝绝对路径与 `..` 逃逸。
+
 ### 交互控制台（`rgpui` 无参数 / `rgpui tui`）
 
 直接运行不带参数的 `rgpui`（或 `rgpui tui`）进入全屏控制台。控制台是跑在 `rgpui-tui` 上的普通 rgpui 应用，
@@ -97,8 +125,11 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
   `↑↓` / `j k` / 滚轮在动作间选择，`Enter` 执行，`q` / `Esc` 退出；
   鼠标点击动作项直接执行，底栏的「q 退出」也可点击退出（与键盘 `q` 等价）。
   - Android 平台动作：热更新开发 / 构建 APK / Android 工程维护 / Android 环境 / 设备（查看 SDK / NDK / 设备，快捷配置 `ANDROID_HOME`）；
-  - 桌面平台动作：热更新开发（dev serve）/ 构建可执行文件（cargo build）。桌面热更新跑的是**当前 OS**，
-    补丁链路 Windows 走 MSVC thin dll、Linux 走 ELF .so，其它平台给出提示（不假装有支持）；
+  - 桌面平台动作：热更新开发（dev serve）/ 运行桌面程序（cargo run）/ 构建可执行文件（cargo build）。
+    项目未开启 `[features] hot-reload`（未转发给 `rgpui/hot-reload`）时，选择「热更新开发」会询问是否自动配置热更新
+    （`y`/`Enter` 确认写入 `Cargo.toml` 的 feature 转发与常见模板入口的 `rgpui::hot_reload::connect()`；
+    `n`/`Esc` 取消并留在首页，可改用 `cargo run`），不自动降级也不报 cargo 原生 feature 错误。
+    桌面热更新跑的是**当前 OS**，补丁链路 Windows 走 MSVC thin dll、Linux 走 ELF .so，其它平台给出提示（不假装有支持）；
   - Web 平台动作：构建 WASM（trunk build）/ 本地预览（trunk serve，返回首页时自动停掉）；
   - TUI 平台动作：构建 TUI（cargo build，产物隔离到 target/tui）/ 列出 rgpui-tui 自带示例；
   - 四个平台共有的通用动作：场景自检（scene）/ 环境检查（doctor）/ 配置 / 新建项目 / 退出控制台。
@@ -176,6 +207,9 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
     切换平台进入时也会先结束挂起的旧会话。
   - 桌面热更新内核就是 `rgpui dev serve`（Windows 走 MSVC 垫片 + thin 补丁，Linux 走 `cargo build --lib` + ELF `.so` 补丁），
     仅支持 Windows / Linux，其它平台给出提示；`x` 退出时结束本 CLI 启动的应用进程。
+    前置条件是工程在 `Cargo.toml` 声明 `[features] hot-reload = ["rgpui/hot-reload"]` 并在入口调用
+    `rgpui::hot_reload::connect()`；TUI 入口可确认自动配置，行式 `rgpui dev serve` 未开启时胖构建前置校验直接给出可读诊断
+    （含开启方法与 `cargo run` 替代方案），不再抛 cargo 的 feature 错误。
 - **构建 Android APK（一次性任务面板）**：后台线程跑与 `rgpui android build` 相同的内核（默认 Debug 档），
   日志区实时回显构建步骤与子进程输出（含 `BUILD SUCCESSFUL` / `构建成功！APK` 等），日志行支持字符级框选与
   `c`/`Ctrl+C`/右键菜单复制；状态条显示 `运行中 / 成功 / 失败`。`r` 重新构建（清空旧日志重跑），

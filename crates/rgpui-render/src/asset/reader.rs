@@ -29,6 +29,25 @@ impl AssetKey {
         let (_, ext) = name.rsplit_once('.')?;
         if ext.is_empty() { None } else { Some(ext) }
     }
+
+    /// 校验资源键是否为安全的相对路径（统一 `/` 分隔、无 `..` 逃逸与盘符）。
+    pub fn validate(raw: &str) -> Result<(), AssetError> {
+        if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') || raw.contains(':') {
+            return Err(AssetError::InvalidPath(raw.to_owned()));
+        }
+        for part in raw.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(AssetError::InvalidPath(raw.to_owned()));
+            }
+            if Path::new(part)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err(AssetError::InvalidPath(raw.to_owned()));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl From<&str> for AssetKey {
@@ -222,29 +241,14 @@ impl FileReader {
     /// 把资源键解析为根目录内的安全路径；非法键或越出前缀时返回 `AssetError::InvalidPath`。
     pub fn resolve(&self, key: &AssetKey) -> Result<PathBuf, AssetError> {
         let raw = key.as_str();
-        if raw.is_empty()
-            || raw.starts_with('/')
-            || raw.contains('\\')
-            || raw.contains(':')
-            || !raw.starts_with(&self.prefix)
-        {
+        if !raw.starts_with(&self.prefix) {
             return Err(AssetError::InvalidPath(raw.to_owned()));
         }
-        let mut path = self.root.clone();
-        for part in raw.split('/') {
-            if part.is_empty() || part == "." || part == ".." {
-                return Err(AssetError::InvalidPath(raw.to_owned()));
-            }
-            let component = Path::new(part);
-            if component
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-            {
-                return Err(AssetError::InvalidPath(raw.to_owned()));
-            }
-            path.push(component);
-        }
-        Ok(path)
+        AssetKey::validate(raw)?;
+        Ok(raw.split('/').fold(self.root.clone(), |mut path, part| {
+            path.push(part);
+            path
+        }))
     }
 
     /// 把文件系统修改时间转换为确定性修订号（纳秒），不可用时退回 0。

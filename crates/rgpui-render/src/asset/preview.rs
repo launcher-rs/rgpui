@@ -7,6 +7,7 @@ use crate::lottie::LottieComposition;
 use crate::play::{TileMap, TileOrientation};
 use crate::sprite::AtlasManifest;
 use crate::text::SdfFont;
+use crate::texture::Ktx2Reader;
 
 use super::reader::{AssetChecksum, AssetError, AssetKey, AssetVersion};
 use super::server::AssetEntry;
@@ -24,13 +25,21 @@ pub enum AssetKind {
     TileMap,
     /// TrueType / OpenType 字体。
     Font,
+    /// KTX2 压缩纹理。
+    Ktx2,
 }
 
 impl AssetKind {
     /// 根据资源键扩展名与内容嗅探资源种类。
     pub fn detect(key: &AssetKey, bytes: &[u8]) -> Self {
+        if bytes.starts_with(&[
+            0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n',
+        ]) {
+            return Self::Ktx2;
+        }
         let ext = key.extension().unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
+            "ktx2" => return Self::Ktx2,
             "ttf" | "otf" => return Self::Font,
             "tmx" => return Self::TileMap,
             "tmj" => return Self::TileMap,
@@ -66,6 +75,7 @@ impl AssetKind {
             Self::AtlasManifest => "图集清单",
             Self::TileMap => "瓦片地图",
             Self::Font => "字体",
+            Self::Ktx2 => "KTX2 纹理",
         }
     }
 }
@@ -82,6 +92,8 @@ pub enum AssetValue {
     TileMap(TileMap),
     /// SDF 字体。
     Font(SdfFont),
+    /// KTX2 压缩纹理。
+    Ktx2(Ktx2Reader),
 }
 
 impl AssetValue {
@@ -93,6 +105,7 @@ impl AssetValue {
             Self::Atlas(_) => AssetKind::AtlasManifest,
             Self::TileMap(_) => AssetKind::TileMap,
             Self::Font(_) => AssetKind::Font,
+            Self::Ktx2(_) => AssetKind::Ktx2,
         }
     }
 }
@@ -147,6 +160,9 @@ pub fn parse_asset(key: &AssetKey, bytes: &[u8]) -> Result<AssetValue, AssetErro
         AssetKind::Font => SdfFont::from_bytes(bytes, 0)
             .map(AssetValue::Font)
             .map_err(|err| AssetError::Parse(format!("字体：{err}"))),
+        AssetKind::Ktx2 => Ktx2Reader::from_bytes(bytes.to_vec())
+            .map(AssetValue::Ktx2)
+            .map_err(|err| AssetError::Parse(format!("KTX2：{err}"))),
     }
 }
 
@@ -226,6 +242,7 @@ fn summary_lines(key: &AssetKey, value: &AssetValue) -> Vec<String> {
                 metrics.units_per_em, metrics.line_height, metrics.ascender, metrics.descender
             ));
         }
+        AssetValue::Ktx2(tex) => lines.extend(tex.summary_lines()),
     }
     lines
 }
@@ -262,6 +279,13 @@ mod tests {
         assert_eq!(
             AssetKind::detect(&AssetKey::new("e.bin"), b"hello"),
             AssetKind::Raw
+        );
+        assert_eq!(
+            AssetKind::detect(
+                &AssetKey::new("unknown.bin"),
+                &crate::texture::ktx2::tests::rgba8_ktx2(2, 2, &[0; 16])
+            ),
+            AssetKind::Ktx2
         );
         assert_eq!(
             AssetKind::detect(&AssetKey::new("f.ttf"), b"junk"),
@@ -312,6 +336,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(raw.1.bytes, 5);
+    }
+
+    #[test]
+    fn ktx2_decodes_through_asset_server() {
+        let bytes = crate::texture::ktx2::tests::rgba8_ktx2(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        );
+        let reader = MemoryReader::new();
+        reader.insert("tex.ktx2", bytes);
+        let mut server = AssetServer::new(Arc::new(reader));
+        let key = AssetKey::new("tex.ktx2");
+        let _ = server.load(key.clone(), None).unwrap();
+        assert_eq!(server.poll().len(), 1);
+        let (value, summary) = preview_entry(&key, server.get(&key).unwrap()).unwrap();
+        assert_eq!(summary.kind, AssetKind::Ktx2);
+        assert!(summary.lines[1].contains("2×2"));
+        let AssetValue::Ktx2(tex) = value else {
+            panic!("应解析为 KTX2 纹理");
+        };
+        assert_eq!(tex.rgba8_preview().unwrap().rgba[0..4], [255, 0, 0, 255]);
     }
 
     #[test]

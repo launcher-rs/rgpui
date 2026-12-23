@@ -53,7 +53,9 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | 多帧位图动图（GIF / 动画 WebP / APNG） | 已由核心支持 | `rgpui` 的 `img()` 解码为多帧 `RenderImage`（APNG 复用 `png` / `image` 的 `ApngDecoder`） |
 | Lottie 子集管线（Phase 1/2/3） | 已落地 | `rgpui_render::lottie`：自研 JSON 解析、关键帧三次贝塞尔缓动 / hold / 空间切线、预合成/图片/文本/形状/纯色/空层与父子变换、贝塞尔路径/椭圆/矩形/星形、纯色与线性/径向渐变填充描边、按弧长虚线与修剪路径、重复器、圆角、图层遮罩、16 种混合模式与模糊/投影/填充效果；输出核心 `paint_path` / `paint_image` / 排版文本与 `SvgPath` 画刷，附确定性播放器与示例；默认零新依赖，`lottie-raster` feature 启用 `tiny-skia` 整帧分层光栅合成与内嵌图片解码 |
 | 游戏内 SDF / MSDF 文本 | 已落地 | `rgpui_render::text`：`ttf-parser` 解析 TTF/CFF 字形轮廓、超采样扫描线覆盖与亚像素精确距离场，生成 Y/C/M 伪 MSDF 字形图集；按目标字号与颜色重建预乘 RGBA8 字形并缓存到精灵图集，经 `paint_spans` 一次合批走核心 GPU 实例化管线；支持多行换行、字距、对齐与确定性 CPU 光栅化，默认零新依赖 |
-| 资源加载与热重载 | 已落地 | `rgpui_render::asset`：内存/文件/覆盖读取器（路径逃逸防护与前缀限定）、后台 `BackgroundExecutor` 异步加载、版本化缓存与事件、显式 `AssetWatcher` 变更检测、Lottie/图集清单/Tiled 地图/SDF 字体统一解析与预览摘要；前台只做非阻塞 `poll()`，无系统时钟，默认零新依赖 |
+| TrueType 字体子集 | 已落地 | `rgpui_render::text::subset_font`：按字符集裁剪 `glyf` 轮廓字体（支持 TTC face 索引、复合字形组件递归闭包与 gid 重映射），重建 `glyf` / `loca` / `hmtx` / `hhea` / `maxp` / `cmap`（format 4 + 12）/ `post` / `head` 与 SFNT 校验和，输出确定性最小 TTF；CFF/OTTO 明确报错；`rgpui assets subset` 提供命令行闭环，零新依赖 |
+| 资源加载与热重载 | 已落地 | `rgpui_render::asset`：内存/文件/覆盖/ZIP/RGPK 读取器（路径逃逸防护与前缀限定、ZIP 支持 Store/Deflate/Zip64/CRC-32/解压上限）、确定性 `RGPK` 资源包（`PakWriter`/`PakReader`）与确定性 `ZIP` 写入器（`ZipWriter`，固定 DOS 时间戳、UTF-8 注释、Zip64、可从任意 `ResourceReader` 打包）、后台 `BackgroundExecutor` 异步加载、版本化缓存与事件、显式 `AssetWatcher` 与帧节拍驱动的后台 `AutoWatcher` 自动变更检测、Lottie/图集清单/Tiled 地图/SDF 字体统一解析与预览摘要；`rgpui assets pak|zip|preview|subset` 工具链闭环；前台只做非阻塞 `poll()`，无系统时钟，默认零新依赖 |
+| KTX2 压缩纹理 | 已落地 | `rgpui_render::texture::Ktx2Reader`：复用已在 lock 的 `ktx2` 解析 KTX2 头 / mip 索引 / DFD / KVD，自研超压缩解压（None / ZLIB / Zstandard，复用 `flate2` / `zstd`）与 CPU 块解码（RGBA8·BGRA8·RGB8·RG8·R8、BC1–BC5、ETC2 RGB/A1/A8、EAC）；支持 mip / layer / face 随机读取、上限防护、确定性 RGBA8 输出并可直连 `Atlas` / `SpriteBatch`；`rgpui assets preview` 可识别 .ktx2，BasisLZ/ASTC/BC7 给出明确诊断 |
 | 固定步长主循环与确定性随机 | 已落地 | `rgpui_render::play::{GameLoop, Time, PauseReason}` 与 `DeterministicRng`：固定步长、渲染插值、失焦暂停（`set_focused` 区分 `PauseReason::{Manual, Unfocused}`，失焦自动暂停且不覆盖手动暂停；`BackgroundPolicy::{Pause, Throttle(fps)}` 支持失焦暂停或按目标帧率合并降频并返回 `LoopTick::Throttled` 跳过渲染，示例经 `observe_window_activation` 接线）、步数预算丢弃提示与可复现随机源 |
 | 瓦片地图 · 相机 · 存档 · 遥测 · 回放调试 | 已落地 | `play::{TileMap, Tileset, CameraController, SaveManager, Telemetry, DebugHud, ReplayDebugger}`：Tiled TMJ/TSJ 与 TMX/TSX 子集（正交/等距/交错/六边形网格、CSV / XML / base64（含 zlib、gzip、zstd 压缩）瓦片数据、无限地图 chunks 与负坐标、动画瓦片、Wang sets 地形集、图像层与图层组、图像集合 tileset、视口剔除、对象层/瓦片碰撞导出）、死区跟随/边界钳制/确定性震屏/视差、版本化迁移（JSON / RON / postcard 编码自动识别）与原子写入、FPS/P95 帧遥测与迷你曲线 HUD、确定性输入录制/回放/逐帧步进/跳转与状态校验和；示例 `tilemap_explorer` / `dynamics_demo` 串成可玩闭环 |
 | 平台角色物理 | 已落地 | `play::{PlatformPhysics, PlatformBody, PlatformInput, PlatformOutcome, Locomotion, SlopeDirection, MovingPlatform}`：水平/垂直分轴 AABB 解算、共面瓦片按轴最大分离、向下短射线贴地探测、确定性跳跃与世界边界钳制、单向平台（`Collider::one_way`）、单向斜坡（`Collider::slope`，上下坡贴面行走）、梯子（`Collider::ladder`，`Locomotion::Climbing` 显式攀爬状态）与往返移动平台（载人）；`tilemap_explorer` 已改用该模块 |
@@ -122,7 +124,7 @@ AnimatedSvg::new(LOGO_R_PATH)
       .glow_style(SvgGlow::new(hsla(0.62, 1.0, 0.62, 0.8), px(10.0)).with_quality(GlowQuality::Low))
   ```
 
-公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`asset::{AssetChange, AssetChecksum, AssetEntry, AssetError, AssetEvent, AssetKey, AssetKind, AssetServer, AssetState, AssetSummary, AssetTicket, AssetValue, AssetVersion, AssetWatcher, FileReader, MemoryReader, OverlayReader, ResourceMeta, ResourceReader, parse_asset, preview_entry}`、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`、`sprite::{Atlas, AtlasManifest, AtlasRegion, Camera2D, ClipRect, OrthoTransform, PackOptions, PackedAtlas, PackerInput, Sprite, SpriteBatch, SpriteError, SpriteQuad, SpriteSheet, SpriteSurface, pack_atlas, paint_batch}`、`text::{FontMetrics, GlyphOutline, OutlineCmd, PlacedGlyph, SdfAtlas, SdfFont, SdfGlyph, SdfText, TextAlign, TextError, TextLayout, TextSpan, layout_text, tint_to_hsla}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
+公开 API 一览：`SvgPath`、`AnimatedSvg`、`SvgGlow`、`GlowQuality`、`SvgPaint`、`LinearGradientSpec`、`RadialGradientSpec`、`ConicGradientSpec`、`SvgTransform`（均可从 crate 根或 `rgpui_render::svg` 导入）、`asset::{AssetChange, AssetChecksum, AssetEntry, AssetError, AssetEvent, AssetKey, AssetKind, AssetServer, AssetState, AssetSummary, AssetTicket, AssetValue, AssetVersion, AssetWatcher, AutoWatchConfig, AutoWatchPhase, AutoWatcher, DEFAULT_MAX_UNCOMPRESSED, FileReader, MemoryReader, OverlayReader, PakError, PakReader, PakWriter, ResourceMeta, ResourceReader, ZipError, ZipReader, crc32_ieee, fnv1a64, parse_asset, preview_entry}`、`anim::{Easing, EventId, Frame, Keyframe, Repeat, Timeline, TimelineBind, TimelineEvent, TimelinePlayer, Track, TrackId, Tween, Value}`、`effects::{BlurQuality, Effect, EffectChain, EffectError, EffectSurface}`、`gpu::{GpuContext, GpuTexture}`、`sprite::{Atlas, AtlasManifest, AtlasRegion, Camera2D, ClipRect, OrthoTransform, PackOptions, PackedAtlas, PackerInput, Sprite, SpriteBatch, SpriteError, SpriteQuad, SpriteSheet, SpriteSurface, pack_atlas, paint_batch}`、`text::{FontMetrics, FontSubsetOptions, GlyphOutline, OutlineCmd, PlacedGlyph, SdfAtlas, SdfFont, SdfGlyph, SdfText, SubsetError, SubsetReport, TextAlign, TextError, TextLayout, TextSpan, layout_text, subset_font, tint_to_hsla}`、`texture::{KTX2_DEFAULT_MAX_DIMENSION, KTX2_DEFAULT_MAX_UNCOMPRESSED, Ktx2Error, Ktx2Format, Ktx2Image, Ktx2Info, Ktx2Options, Ktx2Reader, Ktx2Supercompression}`（crate 根同样导出）。各平台渲染管线的能力差异（例如 macOS Metal 后端目前只取前两个渐变停止点）属于 `rgpui` 路径着色器的既有行为。
 
 ### 关键帧时间轴（轨道 · 事件 · 序列/并行）
 
@@ -358,10 +360,30 @@ let _ = text.paint_spans(window, bounds, &spans, camera, clip);
 - **排版**：`layout_text` 支持换行符、按单词边界自动换行、左/中/右对齐、字距与行高；`TextSpan` 可分别指定字号、直通 sRGB 颜色、对齐与最大行宽。
 - **边界**：纯文本按单字形顺序排布，不含复杂脚本整形（HarfBuzz）、双向文字与 emoji 彩色字形；不参与核心 IME 与无障碍文本树。示例 `cargo run -p rgpui-render --example sdf_text` 演示呼吸缩放、循环变色、多行换行与缓存命中统计。
 
+### 字体子集（`text::subset`）
+
+按屏幕实际文案裁剪 TTF，减小随包字体体积后再交给 `SdfFont` / `SdfAtlas`：
+
+```rust
+use rgpui_render::{FontSubsetOptions, SdfFont, subset_font};
+
+let (subset_ttf, report) = subset_font(
+    font_bytes,
+    "GAME OVER / COMBO x12".chars(),
+    FontSubsetOptions { keep_ascii: true, ..Default::default() },
+)?;
+let font = SdfFont::from_bytes(&subset_ttf, 0)?;
+println!("{} B → {} B，字形 {}/{}", report.original_bytes, report.bytes, report.glyph_count, report.original_glyph_count);
+```
+
+- **范围与确定性**：仅支持 TrueType `glyf` 轮廓（含 TTC 集合按 `face_index` 选 face），CFF/OTTO 明确返回 `SubsetError::UnsupportedFormat`；输出按输入字节与字符集唯一确定，无系统时钟。
+- **表重建**：从 `cmap` 收集字符到字形映射，递归加入复合字形组件并检测环，按升序重映射 gid 后重写 `glyf` / `loca`（long 格式、4 字节对齐）/ `hmtx` / `hhea` / `maxp` / `cmap`（BMP format 4 + 全 Unicode format 12）/ `post`（format 3.0）/ `head` 与 `OS/2`，最后按 SFNT 规范重算每张表与整包校验和；丢弃 `DSIG` 与依赖旧 gid 的布局表。
+- **验证与 CLI**：单测逐命令比对子集前后轮廓/advance/包围盒、检查校验和与整包校验、覆盖真实复合字形与 TTC；命令行 `rgpui assets subset --out ui.ttf --chars "GAME OVER" font.ttf` 亦可从 UTF-8 文本文件读取字符集（`--text-file`），示例 `cargo run -p rgpui-render --example font_subset` 演示按文案实时子集化并构建 MSDF 图集。
+
 ### 资源加载与热重载（`asset`）
 
 ```rust
-use rgpui_render::{AssetKey, AssetServer, AssetWatcher, FileReader, MemoryReader, OverlayReader, preview_entry};
+use rgpui_render::{AssetKey, AssetServer, AutoWatchConfig, AutoWatcher, FileReader, MemoryReader, OverlayReader, preview_entry};
 use std::sync::Arc;
 
 let bundled = MemoryReader::new();
@@ -370,20 +392,57 @@ let reader = OverlayReader::new(
     Box::new(FileReader::new("assets").scoped("demo/")),
     Box::new(bundled),
 );
-let mut watcher = AssetWatcher::new(Arc::new(reader));
+let executor = cx.background_executor(); // 在 rgpui 视图回调中取得
+let mut watcher = AutoWatcher::with_config(
+    Arc::new(reader),
+    executor.clone(),
+    AutoWatchConfig { interval_ticks: 30, scan_on_start: true },
+);
 let mut server = AssetServer::new(Arc::clone(watcher.reader()));
-let changes = watcher.check();
-server.apply_changes(&changes, executor); // 传入 Some(&cx.background_executor()) 在后台读取
-for event in server.poll() { /* AssetEvent::{Loaded, Reloaded, Failed, Removed} */ }
+// 每帧调用一次：按间隔在后台采集元数据快照，前台非阻塞收取差异并重载。
+let events = watcher.apply_to(&mut server, executor);
+for event in events { /* AssetEvent::{Loaded, Reloaded, Failed, Removed} */ }
 if let Some(entry) = server.get(&AssetKey::new("demo/badge.lottie.json")) {
     let (value, summary) = preview_entry(&AssetKey::new("demo/badge.lottie.json"), entry).unwrap();
 }
 ```
 
-- **读取器**：`ResourceReader` 统一 `read` / `metadata` / `keys`；`MemoryReader` 克隆共享同一资源池并显式递增 revision（供确定性测试），`FileReader` 拒绝绝对路径、`..`、盘符与反斜杠逃逸并支持 `scoped("demo/")` 前缀限定，`OverlayReader` 让磁盘覆盖打包资源并在撤回覆盖时自动回落。
+- **读取器**：`ResourceReader` 统一 `read` / `metadata` / `keys`；`MemoryReader` 克隆共享同一资源池并显式递增 revision（供确定性测试），`FileReader` 拒绝绝对路径、`..`、盘符与反斜杠逃逸并支持 `scoped("demo/")` 前缀限定，元数据修订号由文件大小与修改时间决定，`OverlayReader` 让磁盘覆盖打包资源并在撤回覆盖时自动回落。
 - **异步与缓存**：`AssetServer::load` / `reload` 接受 `Option<&BackgroundExecutor>`，后台读取经共享完成槽回传（同一键合并请求），前台只调用非阻塞 `poll()` 收取 `AssetEvent` 并分配全局单调 `AssetVersion`；失败时保留上一次成功版本，`AssetState::{Loading, Ready, Failed { message, previous }}` 明确表达状态。
-- **热重载**：`AssetWatcher::check` 显式比较元数据快照产出 `AssetChange::{Added, Modified, Removed}`，`AssetServer::apply_changes` 自动失效并重载；无后台轮询、无系统时钟。
-- **预览**：`AssetKind::detect` 按扩展名与内容特征识别 Lottie / 图集清单 / Tiled TMJ·TMX / SDF 字体，`parse_asset` 产出的 `AssetValue` 与 `AssetSummary`（尺寸、帧率、图层/区域/瓦片/UPM 摘要与 FNV-1a 校验和）可直接用于开发者 HUD。示例 `cargo run -p rgpui-render --example asset_preview` 内置四类资源并支持 ←/→ 切换、R 扫描磁盘热重载、空格暂停。
+- **热重载**：`AssetWatcher::check` 显式比较元数据快照产出 `AssetChange::{Added, Modified, Removed}`，`AssetServer::apply_changes` 自动失效并重载；`AutoWatcher` 在 `BackgroundExecutor` 上按帧节拍（`interval_ticks`）采集快照，前台仅 `tick()` / `poll()` / `rescan()`，状态机 `AutoWatchPhase::{Idle, Scanning}` 合并扫描在途请求，无系统时钟、无独立常驻监听线程。
+- **预览**：`AssetKind::detect` 按扩展名与内容特征识别 Lottie / 图集清单 / Tiled TMJ·TMX / SDF 字体 / KTX2 纹理，`parse_asset` 产出的 `AssetValue` 与 `AssetSummary`（尺寸、帧率、图层/区域/瓦片/UPM 摘要与 FNV-1a 校验和）可直接用于开发者 HUD。示例 `cargo run -p rgpui-render --example asset_preview` 内置四类资源并支持 ←/→ 切换、A 自动监听开关、R 立即扫描、空格暂停。
+- **ZIP 与 RGPK 资源包、CLI 闭环**：`ZipReader`（零新依赖，复用已在 lock 的 `flate2`）解析标准 ZIP 的 EOCD / Zip64 / 中心目录 / 本地文件头，支持 Store 与 Deflate、UTF-8 / Latin-1 文件名、CRC-32 校验与解压上限（默认 128 MiB，可 `with_limit` 调整），拒绝加密、路径逃逸、重复键与越界；对称的 `ZipWriter` 与 `ZipWriterOptions` 以固定 DOS 时间戳（1980-01-01 00:00:00）、UTF-8 标志与 CRC-32 产出逐字节一致的标准 ZIP，支持 Store / Deflate（0..=9）、归档注释、Zip64 扩展与 EOCD、`add_all(&impl ResourceReader)`，且可直接 `write_to` 落盘；`PakWriter` / `PakReader` 以 `28B 头部 + 按键升序条目表 + 数据区 + 8B FNV-1a 64 尾校验` 归档资源，读取时逐项验证键名、数据范围、键/数据校验和与整包校验和。两者均直接实现 `ResourceReader`，可叠加在 `OverlayReader` 之上做开发期磁盘热重载（`examples/asset_preview` 演示内置 ZIP 包 + 磁盘覆盖层）。命令行闭环：
+
+```bash
+rgpui assets zip --root assets --out dist/assets.zip assets/demo assets/ui  # 打包确定性 ZIP
+rgpui assets zip --list dist/assets.zip                                    # 列出并逐项 CRC-32 校验
+rgpui assets zip --extract dist/unpacked dist/assets.zip                   # 安全解包（拒绝路径逃逸）
+rgpui assets pak --root assets --out dist/assets.pak assets/demo assets/ui
+rgpui assets pak --out dist/assets.pak dist/assets.zip   # ZIP → RGPK
+rgpui assets zip --out dist/assets.zip dist/assets.pak   # RGPK → ZIP
+rgpui assets pak --list dist/assets.pak
+rgpui assets preview assets/demo dist/assets.zip dist/assets.pak
+```
+
+### KTX2 压缩纹理（`texture`）
+
+`Ktx2Reader` 复用已在 `Cargo.lock` 中的 `ktx2`（容器 / DFD / KVD 解析，零新版本依赖），
+本 crate 负责超压缩解压与块解码，输出行优先 RGBA8 缓冲；无需系统时钟，相同输入逐字节复现：
+
+```rust
+use rgpui_render::{Atlas, AtlasRegion, Ktx2Reader, Sprite, SpriteBatch};
+
+let tex = Ktx2Reader::open("assets/hero.ktx2")?;
+let image = tex.rgba8_preview()?; // Ktx2Image { width, height, rgba }
+let atlas = Atlas::from_rgba(image.width, image.height, image.rgba)?;
+let mut batch = SpriteBatch::new(640, 360);
+batch.push(Sprite::new(AtlasRegion { x: 0, y: 0, width: image.width, height: image.height }));
+```
+
+- **容器与超压缩**：校验魔数、4 字节对齐、mip/level 索引与 DFD 块尺寸/颜色模型一致性；支持 None / ZLIB / Zstandard（复用 `flate2` / `zstd`），解压受 `Ktx2Options`（单级默认 128 MiB、0 级最大边长 16384）约束，BasisLZ 与 LZMA 明确报错。
+- **块解码**：无压缩 RGBA8 / BGRA8 / RGB8 / RG8 / R8，桌面 BC1–BC5（含透明与 6/8 级 alpha 插值），移动端 ETC2 RGB / RGB+A1 / RGBA8 与 EAC R11 / R11G11；非 4 倍数尺寸按右/下边界裁剪；sRGB 变体保留编码值供 GPU 采样或 PNG 输出，不在此处线性化。
+- **资产与 CLI 闭环**：`AssetKind::Ktx2` / `AssetValue::Ktx2` 纳入 `AssetServer` 与 `preview_entry`，`rgpui assets preview hero.ktx2` 输出格式、尺寸、mip/层/面、超压缩与 KVD 摘要。示例 `cargo run -p rgpui-render --example ktx2_textures` 演示 RGBA8·ZLIB、BC1·Zstandard 与 ETC2 RGBA8 解码后经 `Atlas` → `SpriteBatch` → `paint_batch` 呈现。
+- **边界**：BasisLZ / UASTC 需外部 `basis-universal` 转码器，ASTC / BC6H / BC7 / PVRTC 与 3D 纹理暂不支持，均返回 `Ktx2Error::UnsupportedFormat` / `UnsupportedSupercompression`，不静默输出错误像素。
 
 ### 与核心协同：通用能力下沉、视觉层独立演进
 
@@ -427,6 +486,8 @@ cargo run -p rgpui-render --example particle_system
 cargo run -p rgpui-render --example lottie_player
 cargo run -p rgpui-render --features lottie-raster --example lottie_raster
 cargo run -p rgpui-render --example sdf_text
+cargo run -p rgpui-render --example font_subset
+cargo run -p rgpui-render --example ktx2_textures
 cargo run -p rgpui-render --example asset_preview
 cargo run -p rgpui-render --features atlas-cli --bin atlas-pack -- --help
 cargo run -p rgpui-render --features shader-lab --example shader_cross_compile

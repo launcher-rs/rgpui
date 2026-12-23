@@ -549,38 +549,17 @@ pub(crate) fn preflight(opts: &Options, root: &Path, out: &Arc<dyn Output>) {
         );
     }
 
-    let feature_manifest = nearest_manifest(root, |table| {
-        table
-            .get("features")
-            .and_then(|features| features.get("hot-reload"))
-            .is_some()
-    });
-    let forwarded = feature_manifest
-        .as_ref()
-        .and_then(|manifest| std::fs::read_to_string(manifest).ok())
-        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-        .and_then(|value| {
-            value
-                .get("features")
-                .and_then(|f| f.get("hot-reload"))
-                .cloned()
-        })
-        .and_then(|feature| {
-            feature.as_array().map(|items| {
-                items
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .any(|item| item == "rgpui/hot-reload" || item.ends_with("/hot-reload"))
-            })
-        })
-        .unwrap_or(false);
-    if !forwarded {
-        out.log(
+    match crate::dev::detect_hot_reload_feature(root) {
+        crate::dev::HotReloadFeature::Enabled => {}
+        status => out.log(
             "preflight",
             LogLevel::Warn,
-            "[features] hot-reload 没转发给 rgpui；\n\
-             \x20 应用里 #![cfg(feature = \"hot-reload\")] 的埋点全部是空实现",
-        );
+            &format!(
+                "热更新 feature 不可用：{}\n\
+                 \x20 应用里 #![cfg(feature = \"hot-reload\")] 的埋点全部是空实现",
+                status.hint()
+            ),
+        ),
     }
 
     // exe 导出 main 是 subsecond 的运行时基准，早发现胜过等应用连上来才发现。
