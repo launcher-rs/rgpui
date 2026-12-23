@@ -6,10 +6,13 @@
 //! 3. 水平/垂直分轴解算与固定的更新顺序，保证同一输入序列逐 bit 可复现。
 //!
 //! 这里只做运动学角色与静态/移动碰撞体解算：支持单向平台（[`Collider::one_way`]，
-//! 只从上方阻挡下落角色）与往返移动平台（[`MovingPlatform`]，确定性推进并携带站立
-//! 角色）；不含动力学刚体与斜坡，需要完整物理时可在外部接入 `rapier2d` 等后端。
+//! 只从上方阻挡下落角色）、往返移动平台（[`MovingPlatform`]，确定性推进并携带站立
+//! 角色）、单向斜坡（[`Collider::slope`]，AABB 顶面解释为线性坡面，按菱形/坡面高度
+//! 吸附与行走）与梯子（[`Collider::ladder`]，`Locomotion::Climbing` 显式攀爬状态，
+//! 不受重力、由 [`PlatformInput::move_y`] 驱动）；不含动力学刚体，需要完整物理时可在
+//! 外部接入 `rapier2d` 等后端。
 
-use crate::play::collision::{Collider, ColliderId, CollisionWorld, Ray, Shape};
+use crate::play::collision::{Collider, ColliderId, CollisionWorld, Ray, Shape, intersect};
 
 /// 平台角色物理参数（像素与秒为单位，y 轴向下）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,6 +25,8 @@ pub struct PlatformPhysics {
     pub jump_speed: f32,
     /// 贴地探测射线长度（像素，从角色底边内侧 0.5px 起算）。
     pub ground_probe: f32,
+    /// 梯子攀爬最大速度（像素/秒，钳制 [`PlatformInput::move_y`]）。
+    pub climb_speed: f32,
     /// 固体层位标志（用于贴地射线筛选）。
     pub solid_layer: u32,
     /// 角色碰撞体所在层。
@@ -39,6 +44,7 @@ impl Default for PlatformPhysics {
             max_fall_speed: 520.0,
             jump_speed: 540.0,
             ground_probe: 1.5,
+            climb_speed: 120.0,
             solid_layer: 1,
             body_layer: 2,
             body_mask: 1,
@@ -62,10 +68,11 @@ impl PlatformPhysics {
         self
     }
 
-    /// 推进一个固定步：水平移动 → 重力与垂直移动 → 贴地探测 → 跳跃 → 同步碰撞体。
+    /// 推进一个固定步：水平移动 → 梯子状态切换 → 重力/攀爬垂直移动 → 接触解算 →
+    /// 斜坡吸附 → 贴地探测 → 边界钳制 → 跳跃 → 同步碰撞体。
     ///
     /// `collider` 必须是已在 `world` 中注册、对应 `body` 的角色碰撞体；
-    /// 传感器碰撞体不参与分离，但仍保留在 `world` 中供上层做拾取/伤害判定。
+    /// 传感器、斜坡与梯子碰撞体不参与实心分离，但仍保留在 `world` 中供上层做拾取/伤害判定。
     pub fn step(
         &self,
         dt: f32,
@@ -79,21 +86,44 @@ impl PlatformPhysics {
         let hx = body.half_extents[0];
         let hy = body.half_extents[1];
 
-        // 水平分轴移动并按轴分离，避免斜向接触把角色卡进墙角；单向平台不参与水平阻挡。
+        // 水平分轴移动并按轴分离，避免斜向接触把角色卡进墙角；单向平台、斜坡与梯子不参与水平阻挡。
         // 网格宽相只在 `world.update` 时刷新，因此每次取接触前先同步当前位置。
-        body.position[0] += input.move_x * dt;
+        let move_dx = input.move_x * dt;
+        body.position[0] += move_dx;
         world.update(collider, body.collider(self.body_layer, self.body_mask));
         let horizontal = self.resolve_contacts(body, world, collider, ContactPass::Horizontal);
         outcome.hit_wall = horizontal.wall;
         body.velocity[0] = if horizontal.wall { 0.0 } else { input.move_x };
 
-        // 垂直分轴移动：记录移动前底边供单向平台判定「是否从上方落下」，
-        // 重力先积分再位移，接触后清零对应方向速度。
+        // 梯子状态机：Normal 在梯子上有垂直输入时进入 Climbing；Climbing 离开梯子即恢复 Normal，
+        // 跳跃在步末统一处理。站在地面按下（向下）不触发攀爬，避免与地面解算来回抖动。
+        body.on_ladder = self.overlaps_ladder(body, world, collider);
+        match body.mode {
+            Locomotion::Normal => {
+                let holding_down_on_ground = body.on_ground && input.move_y >= 0.0;
+                if body.on_ladder && input.move_y != 0.0 && !holding_down_on_ground {
+                    body.mode = Locomotion::Climbing;
+                }
+            }
+            Locomotion::Climbing => {
+                if !body.on_ladder {
+                    body.mode = Locomotion::Normal;
+                }
+            }
+        }
+
+        // 垂直分轴移动：Climbing 不受重力、由 move_y 驱动；Normal 先积分重力再位移。
+        // 记录移动前底边供单向平台判定「是否从上方落下」。
         let previous_bottom = body.position[1] + hy;
-        body.velocity[1] = (body.velocity[1] + self.gravity * dt).min(self.max_fall_speed);
-        body.position[1] += body.velocity[1] * dt;
         body.on_ground = false;
         body.on_ceiling = false;
+        let climbing = body.mode == Locomotion::Climbing;
+        if climbing {
+            body.velocity[1] = input.move_y.clamp(-self.climb_speed, self.climb_speed);
+        } else {
+            body.velocity[1] = (body.velocity[1] + self.gravity * dt).min(self.max_fall_speed);
+        }
+        body.position[1] += body.velocity[1] * dt;
         world.update(collider, body.collider(self.body_layer, self.body_mask));
         let vertical = self.resolve_contacts(
             body,
@@ -113,10 +143,26 @@ impl PlatformPhysics {
         } else if body.on_ceiling {
             body.velocity[1] = body.velocity[1].max(0.0);
         }
+        // 沿梯子向下落到实地后退出攀爬状态。
+        if body.mode == Locomotion::Climbing && body.on_ground && input.move_y >= 0.0 {
+            body.mode = Locomotion::Normal;
+        }
+
+        // 斜坡吸附：只从上方站立/行走，不阻挡从下方或侧面穿过。
+        if body.mode == Locomotion::Normal {
+            self.resolve_slopes(
+                body,
+                world,
+                collider,
+                was_grounded,
+                move_dx,
+                previous_bottom,
+            );
+        }
 
         // 恰好贴地时 AABB 重叠深度为 0，用向下短射线补探测，避免跳跃键偶发失效；
         // 单向平台只有在其顶面位于射线起点下方时才算地面，避免从下方穿过时被误判贴地。
-        if !body.on_ground && self.ground_probe > 0.0 {
+        if body.mode == Locomotion::Normal && !body.on_ground && self.ground_probe > 0.0 {
             let origin_y = body.position[1] + hy - 0.5;
             if let Some(ray) = Ray::new([body.position[0], origin_y], [0.0, 1.0], self.ground_probe)
             {
@@ -125,7 +171,10 @@ impl PlatformPhysics {
                         continue;
                     }
                     let Some(c) = world.get(id) else { continue };
-                    if c.sensor || c.layer & self.solid_layer == 0 {
+                    if c.sensor || c.ladder || c.slope.is_some() {
+                        continue;
+                    }
+                    if c.layer & self.solid_layer == 0 {
                         continue;
                     }
                     if c.one_way && !one_way_allows_ground(c, origin_y, body.velocity[1]) {
@@ -162,15 +211,122 @@ impl PlatformPhysics {
         }
 
         outcome.landed = body.on_ground && !was_grounded;
-        if input.jump && body.on_ground {
+        let can_jump = body.on_ground || body.mode == Locomotion::Climbing;
+        if input.jump && can_jump {
             body.velocity[1] = -self.jump_speed;
             body.on_ground = false;
             body.ground = None;
+            body.mode = Locomotion::Normal;
             outcome.jumped = true;
         }
 
         world.update(collider, body.collider(self.body_layer, self.body_mask));
         outcome
+    }
+
+    /// 角色是否与梯子碰撞体相交（宽相粗筛 + 窄相，按 ID 升序确定性）。
+    fn overlaps_ladder(
+        &self,
+        body: &PlatformBody,
+        world: &CollisionWorld,
+        collider: ColliderId,
+    ) -> bool {
+        let bounds = body.shape().aabb_bounds();
+        for id in world.query_bounds(bounds) {
+            if id == collider {
+                continue;
+            }
+            let Some(c) = world.get(id) else { continue };
+            if !c.ladder || c.layer & self.solid_layer == 0 {
+                continue;
+            }
+            if intersect(body.shape(), c.shape).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 斜坡吸附：把角色底边对齐到其水平跨度内最高的斜坡表面。
+    ///
+    /// 只处理位于 `solid_layer`、非传感器且带 [`Collider::slope`] 的 AABB 碰撞体。
+    /// 从上方落下时按「移动前底边在坡面之上」判定吸附；已贴地行走时允许按水平位移与
+    /// 坡度比抬升/下降，保证上下坡连续；从下方或侧面进入不吸附（单向斜坡）。
+    fn resolve_slopes(
+        &self,
+        body: &mut PlatformBody,
+        world: &CollisionWorld,
+        collider: ColliderId,
+        was_grounded: bool,
+        move_dx: f32,
+        previous_bottom: f32,
+    ) {
+        if body.velocity[1] < 0.0 {
+            return;
+        }
+        let hx = body.half_extents[0];
+        let hy = body.half_extents[1];
+        let bottom = body.position[1] + hy;
+        let probe = self.ground_probe.max(0.0);
+        let mut bounds = body.shape().aabb_bounds();
+        bounds[1] -= probe;
+        bounds[3] += probe;
+        let mut best: Option<(f32, ColliderId)> = None;
+        for id in world.query_bounds(bounds) {
+            if id == collider {
+                continue;
+            }
+            let Some(c) = world.get(id) else { continue };
+            if c.sensor || c.ladder || c.layer & self.solid_layer == 0 {
+                continue;
+            }
+            let Some(direction) = c.slope else {
+                continue;
+            };
+            let Shape::Aabb {
+                center,
+                half_extents,
+            } = c.shape
+            else {
+                continue;
+            };
+            let (x0, x1) = (center[0] - half_extents[0], center[0] + half_extents[0]);
+            let (y0, y1) = (center[1] - half_extents[1], center[1] + half_extents[1]);
+            if x1 <= x0 {
+                continue;
+            }
+            let left = (body.position[0] - hx).max(x0);
+            let right = (body.position[0] + hx).min(x1);
+            if left >= right {
+                continue;
+            }
+            let surface_y = direction
+                .surface_y(x0, x1, y0, y1, left)
+                .min(direction.surface_y(x0, x1, y0, y1, right));
+            let penetration = bottom - surface_y;
+            let climb = move_dx.abs() * direction.ratio(x0, x1, y0, y1);
+            let allowed = if penetration > 0.0 {
+                previous_bottom <= surface_y + SLOPE_TOLERANCE
+                    || (was_grounded && penetration <= climb + SLOPE_TOLERANCE)
+            } else {
+                let reach = probe + if was_grounded { climb } else { 0.0 };
+                -penetration <= reach
+            };
+            if !allowed {
+                continue;
+            }
+            match best {
+                Some((best_y, _)) if best_y <= surface_y => {}
+                _ => best = Some((surface_y, id)),
+            }
+        }
+        if let Some((surface_y, id)) = best {
+            body.position[1] = surface_y - hy;
+            body.velocity[1] = body.velocity[1].min(0.0);
+            body.on_ground = true;
+            body.on_ceiling = false;
+            body.ground = Some(id);
+        }
     }
 
     /// 按轴取最大分离量解算角色与静态非传感器碰撞体的重叠。
@@ -189,7 +345,7 @@ impl PlatformPhysics {
             }
             let other = if a == collider { b } else { a };
             let Some(c) = world.get(other) else { continue };
-            if c.sensor || c.layer & self.solid_layer == 0 {
+            if c.sensor || c.ladder || c.slope.is_some() || c.layer & self.solid_layer == 0 {
                 continue;
             }
             // 法线由 a 指向 b；沿角色移动方向取符号，得到需要施加到角色的位移。
@@ -242,6 +398,46 @@ impl PlatformPhysics {
 
 /// 单向平台判定容差（像素）：贴地静止时底边与顶面几乎重合，留少量浮点余量。
 const ONE_WAY_TOLERANCE: f32 = 0.1;
+
+/// 斜坡吸附容差（像素）。
+const SLOPE_TOLERANCE: f32 = 0.1;
+
+/// 斜坡方向：低端在左（向右上升）或低端在右（向左上升）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlopeDirection {
+    /// 低端在左，向右上升（坡面从 AABB 左下角升到右上角）。
+    RisingRight,
+    /// 低端在右，向左上升（坡面从 AABB 左上角降到右下角）。
+    RisingLeft,
+}
+
+impl SlopeDirection {
+    /// 在斜坡矩形 `[x0, x1] × [y0, y1]` 上求 `x` 处的坡面 y 坐标（钳制到矩形范围）。
+    pub fn surface_y(self, x0: f32, x1: f32, y0: f32, y1: f32, x: f32) -> f32 {
+        let width = (x1 - x0).max(f32::EPSILON);
+        let t = ((x - x0) / width).clamp(0.0, 1.0);
+        match self {
+            Self::RisingRight => y1 + (y0 - y1) * t,
+            Self::RisingLeft => y0 + (y1 - y0) * t,
+        }
+    }
+
+    /// 坡度比（高差 / 水平跨度，非负）。
+    pub fn ratio(self, x0: f32, x1: f32, y0: f32, y1: f32) -> f32 {
+        ((y1 - y0).abs() / (x1 - x0).max(f32::EPSILON)).max(0.0)
+    }
+}
+
+/// 平台角色的移动模式（显式状态机）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Locomotion {
+    /// 常规运动：受重力与碰撞约束，站立/腾空由 [`PlatformBody::on_ground`] 区分。
+    #[default]
+    Normal,
+    /// 攀爬梯子：不受重力，垂直速度由 [`PlatformInput::move_y`] 驱动并钳制到
+    /// [`PlatformPhysics::climb_speed`]。
+    Climbing,
+}
 
 /// 接触解算所处的轴阶段。
 #[derive(Clone, Copy, Debug)]
@@ -300,9 +496,13 @@ pub struct PlatformBody {
     pub on_ground: bool,
     /// 本步是否顶到天花板。
     pub on_ceiling: bool,
-    /// 本步站立的碰撞体（贴地接触或射线探测命中；腾空时为 `None`），
+    /// 本步站立的碰撞体（贴地接触、斜坡吸附或射线探测命中；腾空时为 `None`），
     /// 供 [`MovingPlatform::carry`] 判断是否载人。
     pub ground: Option<ColliderId>,
+    /// 当前移动模式（常规 / 攀爬梯子）。
+    pub mode: Locomotion,
+    /// 本步角色是否与梯子区域相交（不论是否处于攀爬模式）。
+    pub on_ladder: bool,
 }
 
 impl PlatformBody {
@@ -315,6 +515,8 @@ impl PlatformBody {
             on_ground: false,
             on_ceiling: false,
             ground: None,
+            mode: Locomotion::Normal,
+            on_ladder: false,
         }
     }
 
@@ -334,6 +536,8 @@ impl PlatformBody {
 pub struct PlatformInput {
     /// 期望水平速度（像素/秒）。
     pub move_x: f32,
+    /// 期望垂直速度（像素/秒，向上为负；仅攀爬梯子时生效，钳制到 `climb_speed`）。
+    pub move_y: f32,
     /// 本步是否请求跳跃（调用方负责边沿触发）。
     pub jump: bool,
 }
@@ -561,6 +765,7 @@ mod tests {
             &mut body,
             PlatformInput {
                 move_x: 0.0,
+                move_y: 0.0,
                 jump: true,
             },
             &mut world,
@@ -582,6 +787,7 @@ mod tests {
             &mut body,
             PlatformInput {
                 move_x: 0.0,
+                move_y: 0.0,
                 jump: true,
             },
             &mut world,
@@ -628,6 +834,7 @@ mod tests {
             &mut body,
             PlatformInput {
                 move_x: 200.0,
+                move_y: 0.0,
                 jump: false,
             },
             &mut world,
@@ -646,6 +853,7 @@ mod tests {
             &mut body,
             PlatformInput {
                 move_x: 200.0,
+                move_y: 0.0,
                 jump: false,
             },
             &mut world,
@@ -677,6 +885,7 @@ mod tests {
             for tick in 0..120 {
                 let input = PlatformInput {
                     move_x: 100.0,
+                    move_y: 0.0,
                     jump: tick == 30,
                 };
                 physics.step(1.0 / 120.0, &mut body, input, &mut world, id);
@@ -751,6 +960,7 @@ mod tests {
             &mut side,
             PlatformInput {
                 move_x: 300.0,
+                move_y: 0.0,
                 jump: false,
             },
             &mut world,
@@ -825,5 +1035,309 @@ mod tests {
             world.get(platform.collider()).unwrap().shape,
             Shape::aabb(platform.position(), [16.0, 4.0])
         );
+    }
+
+    #[test]
+    fn slope_grounds_walks_and_is_one_way() {
+        let physics = PlatformPhysics::default();
+        let mut world = CollisionWorld::new(32.0);
+        // 斜坡占 x∈[0,32]、y∈[100,116]，向右上升：surface(x) = 116 - 0.5x。
+        world.insert(
+            Collider::new(
+                Shape::aabb([16.0, 108.0], [16.0, 8.0]),
+                physics.solid_layer,
+                u32::MAX,
+            )
+            .slope(SlopeDirection::RisingRight),
+        );
+        let dt = 1.0 / 120.0;
+        let half = [6.0, 10.0];
+        let surface_y = |x: f32| 116.0 - 0.5 * x.clamp(0.0, 32.0);
+        let expected_bottom = |body: &PlatformBody| {
+            let left = (body.position[0] - half[0]).clamp(0.0, 32.0);
+            let right = (body.position[0] + half[0]).clamp(0.0, 32.0);
+            surface_y(left).min(surface_y(right))
+        };
+
+        // 从斜坡上方落到坡面：应被吸附并记录斜坡碰撞体为地面。
+        let mut body = PlatformBody::new([6.0, 100.0], half);
+        let id = world.insert(body.collider(physics.body_layer, physics.body_mask));
+        let outcome = physics.step(dt, &mut body, PlatformInput::default(), &mut world, id);
+        assert!(outcome.landed || body.on_ground);
+        assert!(body.on_ground);
+        assert!(body.ground.is_some());
+        assert!((body.position[1] + half[1] - 110.0).abs() < 1e-2);
+
+        // 沿坡向右上行：不撞墙，每步底边贴住坡面。
+        for _ in 0..10 {
+            let outcome = physics.step(
+                dt,
+                &mut body,
+                PlatformInput {
+                    move_x: 120.0,
+                    move_y: 0.0,
+                    jump: false,
+                },
+                &mut world,
+                id,
+            );
+            assert!(!outcome.hit_wall, "斜坡不应作为侧墙阻挡");
+            assert!(body.on_ground, "上坡应保持贴地");
+            assert_eq!(body.mode, Locomotion::Normal);
+            let bottom = body.position[1] + half[1];
+            let expected = expected_bottom(&body);
+            assert!(
+                (bottom - expected).abs() < 0.2,
+                "上坡底边应贴住坡面: bottom={bottom} expected={expected} x={}",
+                body.position[0]
+            );
+        }
+        assert!(
+            body.position[0] > 15.0,
+            "应沿坡向右移动: {}",
+            body.position[0]
+        );
+
+        // 沿坡向左下行：同样保持贴地，不腾空抖动。
+        for _ in 0..8 {
+            physics.step(
+                dt,
+                &mut body,
+                PlatformInput {
+                    move_x: -120.0,
+                    move_y: 0.0,
+                    jump: false,
+                },
+                &mut world,
+                id,
+            );
+            assert!(body.on_ground, "下坡应保持贴地");
+            let bottom = body.position[1] + half[1];
+            let expected = expected_bottom(&body);
+            assert!(
+                (bottom - expected).abs() < 0.2,
+                "下坡底边应贴住坡面: bottom={bottom} expected={expected} x={}",
+                body.position[0]
+            );
+        }
+
+        // 斜坡上可正常起跳。
+        let jump = physics.step(
+            dt,
+            &mut body,
+            PlatformInput {
+                move_x: 0.0,
+                move_y: 0.0,
+                jump: true,
+            },
+            &mut world,
+            id,
+        );
+        assert!(jump.jumped);
+        assert_eq!(body.velocity[1], -physics.jump_speed);
+        assert!(!body.on_ground);
+
+        // 从下方上升穿过斜坡：不吸附、不当作天花板阻挡（单向斜坡）。
+        let mut rising = PlatformBody::new([16.0, 130.0], half);
+        rising.velocity = [0.0, -300.0];
+        let rising_id = world.insert(rising.collider(physics.body_layer, physics.body_mask));
+        let outcome = physics.step(
+            1.0 / 30.0,
+            &mut rising,
+            PlatformInput::default(),
+            &mut world,
+            rising_id,
+        );
+        assert!(!outcome.hit_ceiling, "从下方穿过斜坡不应顶到天花板");
+        assert!(!rising.on_ground, "从下方穿过斜坡不应被吸附为地面");
+        assert!(
+            rising.position[1] < 130.0,
+            "应继续上升: {}",
+            rising.position[1]
+        );
+    }
+
+    #[test]
+    fn ladder_climbs_ignores_gravity_and_exits_cleanly() {
+        let physics = PlatformPhysics::default();
+        let mut world = CollisionWorld::new(32.0);
+        // 地面顶部 y=140，梯子占 x∈[42,58]、y∈[70,130]。
+        world.insert(Collider::new(
+            Shape::aabb([50.0, 148.0], [40.0, 8.0]),
+            physics.solid_layer,
+            u32::MAX,
+        ));
+        let ladder_id = world.insert(
+            Collider::new(
+                Shape::aabb([50.0, 100.0], [8.0, 30.0]),
+                physics.solid_layer,
+                u32::MAX,
+            )
+            .ladder(true),
+        );
+        let dt = 1.0 / 120.0;
+        let mut body = PlatformBody::new([50.0, 129.0], [7.0, 11.0]);
+        let id = world.insert(body.collider(physics.body_layer, physics.body_mask));
+
+        // 站稳在地面且与梯子重叠：默认保持 Normal。
+        physics.step(dt, &mut body, PlatformInput::default(), &mut world, id);
+        assert!(body.on_ground);
+        assert!(body.on_ladder);
+        assert_eq!(body.mode, Locomotion::Normal);
+
+        // 站在地面按下不进入攀爬。
+        physics.step(
+            dt,
+            &mut body,
+            PlatformInput {
+                move_x: 0.0,
+                move_y: 100.0,
+                jump: false,
+            },
+            &mut world,
+            id,
+        );
+        assert_eq!(body.mode, Locomotion::Normal);
+        assert!((body.position[1] - 129.0).abs() < 1e-3);
+
+        // 按上进入攀爬：不受重力，垂直速度等于 move_y。
+        physics.step(
+            dt,
+            &mut body,
+            PlatformInput {
+                move_x: 0.0,
+                move_y: -120.0,
+                jump: false,
+            },
+            &mut world,
+            id,
+        );
+        assert_eq!(body.mode, Locomotion::Climbing);
+        assert_eq!(body.velocity[1], -120.0);
+        assert!(!body.on_ground);
+        assert!((body.position[1] - 128.0).abs() < 1e-3);
+
+        // 继续上爬 30 步：每步上移 1px，仍留在梯子上。
+        for _ in 0..30 {
+            physics.step(
+                dt,
+                &mut body,
+                PlatformInput {
+                    move_x: 0.0,
+                    move_y: -120.0,
+                    jump: false,
+                },
+                &mut world,
+                id,
+            );
+        }
+        assert_eq!(body.mode, Locomotion::Climbing);
+        assert!((body.position[1] - 98.0).abs() < 1e-3);
+
+        // 松开方向键：悬停在梯子上，不下落。
+        physics.step(dt, &mut body, PlatformInput::default(), &mut world, id);
+        assert_eq!(body.mode, Locomotion::Climbing);
+        assert!((body.position[1] - 98.0).abs() < 1e-3);
+        assert_eq!(body.velocity[1], 0.0);
+
+        // 水平移出梯子：恢复 Normal 并重新受重力下落。
+        for _ in 0..20 {
+            physics.step(
+                dt,
+                &mut body,
+                PlatformInput {
+                    move_x: 120.0,
+                    move_y: 0.0,
+                    jump: false,
+                },
+                &mut world,
+                id,
+            );
+        }
+        assert_eq!(body.mode, Locomotion::Normal);
+        assert!(!body.on_ladder);
+        assert!(
+            body.position[1] > 98.0,
+            "离开梯子应开始下落: {}",
+            body.position[1]
+        );
+
+        // 在梯子上跳跃：直接起跳并退出攀爬状态。
+        let mut jumper = PlatformBody::new([50.0, 100.0], [7.0, 11.0]);
+        let jumper_id = world.insert(jumper.collider(physics.body_layer, physics.body_mask));
+        physics.step(
+            dt,
+            &mut jumper,
+            PlatformInput {
+                move_x: 0.0,
+                move_y: -120.0,
+                jump: false,
+            },
+            &mut world,
+            jumper_id,
+        );
+        assert_eq!(jumper.mode, Locomotion::Climbing);
+        let jump = physics.step(
+            dt,
+            &mut jumper,
+            PlatformInput {
+                move_x: 0.0,
+                move_y: -120.0,
+                jump: true,
+            },
+            &mut world,
+            jumper_id,
+        );
+        assert!(jump.jumped);
+        assert_eq!(jumper.mode, Locomotion::Normal);
+        assert_eq!(jumper.velocity[1], -physics.jump_speed);
+        assert!(!jumper.on_ground);
+
+        // 沿梯子下爬落到地面：自动退出攀爬并停在地面。
+        let mut climber = PlatformBody::new([50.0, 100.0], [7.0, 11.0]);
+        let climber_id = world.insert(climber.collider(physics.body_layer, physics.body_mask));
+        for _ in 0..200 {
+            physics.step(
+                dt,
+                &mut climber,
+                PlatformInput {
+                    move_x: 0.0,
+                    move_y: 120.0,
+                    jump: false,
+                },
+                &mut world,
+                climber_id,
+            );
+            if climber.mode == Locomotion::Normal && climber.on_ground {
+                break;
+            }
+        }
+        assert_eq!(climber.mode, Locomotion::Normal);
+        assert!(climber.on_ground);
+        assert!((climber.position[1] - 129.0).abs() < 0.1);
+        assert_eq!(climber.velocity[1], 0.0);
+
+        // 梯子不阻挡水平通行。
+        let mut walker = PlatformBody::new([30.0, 129.0], [7.0, 11.0]);
+        let walker_id = world.insert(walker.collider(physics.body_layer, physics.body_mask));
+        let mut hit_wall = false;
+        for _ in 0..20 {
+            let outcome = physics.step(
+                dt,
+                &mut walker,
+                PlatformInput {
+                    move_x: 120.0,
+                    move_y: 0.0,
+                    jump: false,
+                },
+                &mut world,
+                walker_id,
+            );
+            hit_wall |= outcome.hit_wall;
+        }
+        assert!(!hit_wall, "梯子不应阻挡水平移动");
+        assert!(walker.position[0] > 48.0);
+        // 梯子碰撞体仍然存在，供上层查询。
+        assert!(world.get(ladder_id).unwrap().ladder);
     }
 }

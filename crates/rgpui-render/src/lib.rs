@@ -56,14 +56,14 @@ pub use play::{
     ActionError, ActionId, ActionMap, ActionPhase, CameraController, Collider, ColliderId,
     CollisionWorld, ComponentTable, ComponentWorld, FileBackend, FrameStats, GID_FLAGS, GID_FLIP_D,
     GID_FLIP_H, GID_FLIP_V, GameLoop, GameLoopConfig, GameLoopError, GidInfo, InputEvent, InputKey,
-    InputKind, InputRecorder, InputReplay, Layer, LoopTick, Manifold, MapObject, MemoryBackend,
-    Migration, MovingPlatform, Node, NodeId, ObjectLayer, ObjectShape, PlatformBody, PlatformInput,
-    PlatformOutcome, PlatformPhysics, Ray, RayHit, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend,
-    SaveError, SaveManager, Scene, SceneError, SceneStack, SceneTransition, Shape, SlideDirection,
-    SpatialGrid, Telemetry, TelemetryConfig, TileAnimationFrame, TileChunk, TileDef, TileLayerData,
-    TileMap, TileMapError, TileOrientation, TileProperty, Tileset, Time, TouchControls,
-    TouchOutcome, Transform2D, TransitionFrame, TransitionKind, TransitionPhase, VirtualButton,
-    VirtualStick, checksum, intersect, raycast, validate_slot,
+    InputKind, InputRecorder, InputReplay, Layer, Locomotion, LoopTick, Manifold, MapObject,
+    MemoryBackend, Migration, MovingPlatform, Node, NodeId, ObjectLayer, ObjectShape, PlatformBody,
+    PlatformInput, PlatformOutcome, PlatformPhysics, Ray, RayHit, SAVE_EXTENSION, SAVE_MAGIC,
+    SaveBackend, SaveError, SaveManager, Scene, SceneError, SceneStack, SceneTransition, Shape,
+    SlideDirection, SlopeDirection, SpatialGrid, Telemetry, TelemetryConfig, TileAnimationFrame,
+    TileChunk, TileDef, TileLayerData, TileMap, TileMapError, TileOrientation, TileProperty,
+    Tileset, Time, TouchControls, TouchOutcome, Transform2D, TransitionFrame, TransitionKind,
+    TransitionPhase, VirtualButton, VirtualStick, checksum, intersect, raycast, validate_slot,
 };
 pub use rng::DeterministicRng;
 #[cfg(feature = "gpu")]

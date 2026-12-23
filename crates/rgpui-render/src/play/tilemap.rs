@@ -25,7 +25,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde_json::{Map, Value};
 
-use crate::play::{Collider, ColliderId, CollisionWorld, Shape};
+use crate::play::{Collider, ColliderId, CollisionWorld, Shape, SlopeDirection};
 use crate::sprite::{AtlasRegion, Camera2D, Sprite};
 
 /// 水平翻转标志（Tiled GID 高位）。
@@ -2114,10 +2114,11 @@ impl TileMap {
         self.add_object_colliders(world, layer, mask, |_| true)
     }
 
-    /// 把 tileset 中带 `collision = true` 属性的瓦片导出成碰撞体。
+    /// 把 tileset 中带 `collision = true`、`slope` 或 `ladder` 属性的瓦片导出成碰撞体。
     ///
     /// 正交瓦片为 `tile_width × tile_height` 的 AABB；等距瓦片按菱形外接 AABB
-    /// （`tile_width × tile_height`）近似导出。
+    /// （`tile_width × tile_height`）近似导出。`slope` 字符串属性（`rising_right` /
+    /// `rising_left`，也接受 `right` / `left`）标记单向斜坡，`ladder = true` 标记梯子区域。
     pub fn add_tile_colliders(
         &self,
         world: &mut CollisionWorld,
@@ -2138,11 +2139,21 @@ impl TileMap {
                     return;
                 };
                 let tileset = &self.tilesets[info.tileset_index];
-                let solid = tileset
-                    .tile(info.tile_id)
-                    .and_then(|def| def.properties.get("collision"))
+                let def = tileset.tile(info.tile_id);
+                let solid = def
+                    .and_then(|tile| tile.properties.get("collision"))
                     .is_some_and(TileProperty::as_bool);
-                if !solid {
+                let slope =
+                    def.and_then(|tile| tile.properties.get("slope"))
+                        .and_then(|property| match property.as_str() {
+                            "rising_right" | "right" => Some(SlopeDirection::RisingRight),
+                            "rising_left" | "left" => Some(SlopeDirection::RisingLeft),
+                            _ => None,
+                        });
+                let ladder = def
+                    .and_then(|tile| tile.properties.get("ladder"))
+                    .is_some_and(TileProperty::as_bool);
+                if !solid && slope.is_none() && !ladder {
                     return;
                 }
                 let [mut cx, mut cy] = self.tile_to_world(col, row);
@@ -2151,9 +2162,14 @@ impl TileMap {
                 let center = [cx, cy];
                 let half = [self.tile_width as f32 * 0.5, self.tile_height as f32 * 0.5];
                 let mut collider = Collider::new(Shape::aabb(center, half), layer, mask);
-                if tileset
-                    .tile(info.tile_id)
-                    .and_then(|def| def.properties.get("sensor"))
+                if let Some(direction) = slope {
+                    collider = collider.slope(direction);
+                }
+                if ladder {
+                    collider = collider.ladder(true);
+                }
+                if def
+                    .and_then(|tile| tile.properties.get("sensor"))
                     .is_some_and(TileProperty::as_bool)
                 {
                     collider = collider.sensor(true);
@@ -2342,6 +2358,33 @@ mod tests {
             world.get(tile_ids[0]).unwrap().shape,
             Shape::aabb([8.0, 8.0], [8.0, 8.0])
         );
+    }
+
+    #[test]
+    fn exports_slope_and_ladder_tile_colliders() {
+        let json = r#"{
+          "orientation":"orthogonal","width":3,"height":1,"tilewidth":16,"tileheight":16,
+          "tilesets":[{"firstgid":1,"name":"t","tilewidth":16,"tileheight":16,
+            "columns":4,"tilecount":4,"image":"t.png","imagewidth":64,"imageheight":16,
+            "tiles":[
+              {"id":0,"properties":[{"name":"slope","type":"string","value":"rising_right"}]},
+              {"id":1,"properties":[{"name":"ladder","type":"bool","value":true}]},
+              {"id":2,"properties":[{"name":"slope","type":"string","value":"left"}]}
+            ]}],
+          "layers":[{"type":"tilelayer","name":"ground","width":3,"height":1,"data":[1,2,3]}]
+        }"#;
+        let map = TileMap::from_json(json).unwrap();
+        let mut world = CollisionWorld::new(16.0);
+        let ids = map.add_tile_colliders(&mut world, 1, 2, Some("ground"));
+        assert_eq!(ids.len(), 3);
+        let first = world.get(ids[0]).unwrap();
+        assert_eq!(first.slope, Some(SlopeDirection::RisingRight));
+        assert!(!first.ladder);
+        let second = world.get(ids[1]).unwrap();
+        assert!(second.ladder);
+        assert_eq!(second.slope, None);
+        let third = world.get(ids[2]).unwrap();
+        assert_eq!(third.slope, Some(SlopeDirection::RisingLeft));
     }
 
     #[test]

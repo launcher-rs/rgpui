@@ -536,6 +536,7 @@ impl ExplorerWorld {
             &mut self.body,
             PlatformInput {
                 move_x: axis * MOVE_SPEED,
+                move_y: 0.0,
                 jump: self.actions.just_pressed(JUMP),
             },
             &mut self.collision,

@@ -534,6 +534,12 @@ pub struct Collider {
     /// 单向平台标记：仅 [`super::physics::PlatformPhysics`] 消费，只从上方阻挡下落角色，
     /// 角色可从下方跳穿或从侧面穿过；仅对 AABB 碰撞体生效，其它形状忽略该标记。
     pub one_way: bool,
+    /// 斜坡标记：仅 [`super::physics::PlatformPhysics`] 消费，把 AABB 顶面解释为线性斜坡，
+    /// 角色可从上方站立并沿坡面行走；`None` 表示普通碰撞体。
+    pub slope: Option<super::physics::SlopeDirection>,
+    /// 梯子标记：仅 [`super::physics::PlatformPhysics`] 消费，作为可攀爬区域，
+    /// 不参与实心碰撞分离（无论是否同时标记 `sensor`）。
+    pub ladder: bool,
 }
 
 impl Collider {
@@ -545,6 +551,8 @@ impl Collider {
             mask,
             sensor: false,
             one_way: false,
+            slope: None,
+            ladder: false,
         }
     }
 
@@ -557,6 +565,18 @@ impl Collider {
     /// 标记为单向平台（只从上方阻挡下落角色）。
     pub fn one_way(mut self, one_way: bool) -> Self {
         self.one_way = one_way;
+        self
+    }
+
+    /// 标记为斜坡（AABB 顶面为线性坡面，方向由 `direction` 指定）。
+    pub fn slope(mut self, direction: super::physics::SlopeDirection) -> Self {
+        self.slope = Some(direction);
+        self
+    }
+
+    /// 标记为梯子（可攀爬区域，不参与实心碰撞分离）。
+    pub fn ladder(mut self, ladder: bool) -> Self {
+        self.ladder = ladder;
         self
     }
 
@@ -715,9 +735,14 @@ impl CollisionWorld {
         Some(removed)
     }
 
-    /// 查询碰撞体。
+    /// 查询碰撞体 ID。
     pub fn get(&self, id: ColliderId) -> Option<&Collider> {
         self.colliders.get(id.0 as usize).and_then(Option::as_ref)
+    }
+
+    /// 按包围盒粗筛可能相交的碰撞体 ID（宽相候选，按 ID 升序，不做窄相与掩码判断）。
+    pub fn query_bounds(&self, bounds: [f32; 4]) -> Vec<ColliderId> {
+        self.grid.candidates(bounds)
     }
 
     /// 存活碰撞体数。

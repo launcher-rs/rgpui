@@ -44,7 +44,10 @@ pub use collision::{
 };
 pub use components::{ComponentTable, ComponentWorld};
 pub use game_loop::{GameLoop, GameLoopConfig, GameLoopError, LoopTick, Time};
-pub use physics::{MovingPlatform, PlatformBody, PlatformInput, PlatformOutcome, PlatformPhysics};
+pub use physics::{
+    Locomotion, MovingPlatform, PlatformBody, PlatformInput, PlatformOutcome, PlatformPhysics,
+    SlopeDirection,
+};
 pub use save::{
     FileBackend, MemoryBackend, Migration, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend, SaveError,
     SaveManager, checksum, validate_slot,
