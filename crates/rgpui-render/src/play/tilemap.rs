@@ -12,7 +12,9 @@
 //! 支持无限地图分块（Tiled `chunks` / `<chunk>`，含负坐标），[`TileLayerData::tile_at`] /
 //! [`TileLayerData::set_tile_at`] 按分块定位，视口剔除与碰撞导出只遍历可见分块。
 //! base64 瓦片数据支持无压缩、zlib 与 gzip（TMJ 图层 / 分块字符串与 TMX `<data>` / `<chunk>`）。
-//! 当前不支持：等距/六边形地图、WANG/地形集、图像层与组层、其他压缩算法（如 zstd）
+//! 支持正交与等距（`isometric`）网格：等距地图由 [`TileMap::tile_to_world`] /
+//! [`TileMap::world_to_tile`] 做菱形坐标换算，视口剔除按菱形外接 AABB 精确裁剪。
+//! 当前不支持：六边形/交错地图、WANG/地形集、图像层与组层、其他压缩算法（如 zstd）
 //! 与图像集合 tileset；遇到这些结构返回明确错误或跳过，不会 panic。
 
 use std::collections::HashMap;
@@ -44,7 +46,7 @@ pub enum TileMapError {
     InvalidXml(String),
     /// 必填字段缺失或格式非法。
     InvalidField(String),
-    /// 仅支持正交地图。
+    /// 仅支持正交或等距地图。
     UnsupportedOrientation(String),
     /// 使用了当前不支持的地图/图层结构。
     UnsupportedFeature(String),
@@ -63,7 +65,7 @@ impl fmt::Display for TileMapError {
             Self::InvalidXml(message) => write!(f, "瓦片地图 XML 非法：{message}"),
             Self::InvalidField(field) => write!(f, "瓦片地图字段非法或缺失：{field}"),
             Self::UnsupportedOrientation(orientation) => {
-                write!(f, "仅支持正交地图，实际为 {orientation}")
+                write!(f, "仅支持正交或等距地图，实际为 {orientation}")
             }
             Self::UnsupportedFeature(feature) => write!(f, "暂不支持的瓦片地图结构：{feature}"),
             Self::MissingTileset(source) => write!(f, "缺少外部 tileset 内容：{source}"),
@@ -573,9 +575,20 @@ pub struct GidInfo {
     pub flip_d: bool,
 }
 
-/// 正交 Tiled 瓦片地图。
+/// 瓦片地图网格朝向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileOrientation {
+    /// 正交网格：矩形瓦片按行列平铺。
+    Orthogonal,
+    /// 等距网格：菱形瓦片，列向右下、行向左下铺开。
+    Isometric,
+}
+
+/// Tiled 瓦片地图（正交或等距）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TileMap {
+    /// 网格朝向。
+    pub orientation: TileOrientation,
     /// 地图列数。
     pub width: u32,
     /// 地图行数。
@@ -1571,10 +1584,13 @@ impl TileMap {
         root: Value,
         mut external: impl FnMut(&str) -> Result<Value, TileMapError>,
     ) -> Result<Self, TileMapError> {
-        let orientation = field_str(&root, "orientation", "orthogonal");
-        if orientation != "orthogonal" {
-            return Err(TileMapError::UnsupportedOrientation(orientation.to_owned()));
-        }
+        let orientation = match field_str(&root, "orientation", "orthogonal") {
+            "orthogonal" => TileOrientation::Orthogonal,
+            "isometric" => TileOrientation::Isometric,
+            other => {
+                return Err(TileMapError::UnsupportedOrientation(other.to_owned()));
+            }
+        };
         let width = field_u32(&root, "width", 0)?;
         let height = field_u32(&root, "height", 0)?;
         let tile_width = field_u32(&root, "tilewidth", 0)?;
@@ -1616,6 +1632,7 @@ impl TileMap {
             layers.push(parse_layer(layer, index)?);
         }
         Ok(Self {
+            orientation,
             width,
             height,
             tile_width,
@@ -1627,18 +1644,118 @@ impl TileMap {
         })
     }
 
+    /// 单块瓦片在等距网格下的半宽与半高（即菱形横向/纵向半径）。
+    fn iso_half_extents(&self) -> (f32, f32) {
+        (self.tile_width as f32 * 0.5, self.tile_height as f32 * 0.5)
+    }
+
+    /// 等距地图的横向原点偏移：把有限地图的菱形网格平移到世界坐标非负区域。
+    ///
+    /// 无限地图（`height == 0`）不做偏移，直接以网格坐标原点为中心。
+    fn iso_shift_x(&self) -> f32 {
+        self.height as f32 * self.iso_half_extents().0
+    }
+
+    /// 等距地图的纵向原点偏移（半块瓦片高）。
+    fn iso_shift_y(&self) -> f32 {
+        self.iso_half_extents().1
+    }
+
+    /// 瓦片中心在未叠加图层偏移时的世界坐标。
+    ///
+    /// 正交地图为 `((col + 0.5) * tile_width, (row + 0.5) * tile_height)`；
+    /// 等距地图为 `((col - row) * half_w + height * half_w, (col + row) * half_h + half_h)`，
+    /// 有限地图因此整体落在 `[0, (width + height) * half_w] × [0, (width + height) * half_h]`。
+    pub fn tile_to_world(&self, col: i32, row: i32) -> [f32; 2] {
+        match self.orientation {
+            TileOrientation::Orthogonal => [
+                (col as f32 + 0.5) * self.tile_width as f32,
+                (row as f32 + 0.5) * self.tile_height as f32,
+            ],
+            TileOrientation::Isometric => {
+                let (half_w, half_h) = self.iso_half_extents();
+                [
+                    (col - row) as f32 * half_w + self.iso_shift_x(),
+                    (col + row) as f32 * half_h + self.iso_shift_y(),
+                ]
+            }
+        }
+    }
+
+    /// 世界坐标（未叠加图层偏移）所在的瓦片格，不做地图边界检查。
+    ///
+    /// 等距地图中菱形瓦片对应瓦片坐标空间里以 `(col, row)` 为中心的单位正方形，
+    /// 因此取最近的瓦片坐标。
+    pub fn world_to_tile(&self, x: f32, y: f32) -> (i32, i32) {
+        match self.orientation {
+            TileOrientation::Orthogonal => (
+                (x / self.tile_width as f32).floor() as i32,
+                (y / self.tile_height as f32).floor() as i32,
+            ),
+            TileOrientation::Isometric => {
+                let (half_w, half_h) = self.iso_half_extents();
+                let du = (x - self.iso_shift_x()) / half_w;
+                let dv = (y - self.iso_shift_y()) / half_h;
+                (
+                    ((du + dv) * 0.5 + 0.5).floor() as i32,
+                    ((dv - du) * 0.5 + 0.5).floor() as i32,
+                )
+            }
+        }
+    }
+
+    /// 网格矩形 `[min_col, min_row, max_col, max_row)` 的世界包围盒（含图层偏移）。
+    fn grid_rect_world_bounds(
+        &self,
+        offset: [f32; 2],
+        min_col: i32,
+        min_row: i32,
+        max_col: i32,
+        max_row: i32,
+    ) -> [f32; 4] {
+        match self.orientation {
+            TileOrientation::Orthogonal => [
+                offset[0] + min_col as f32 * self.tile_width as f32,
+                offset[1] + min_row as f32 * self.tile_height as f32,
+                offset[0] + max_col as f32 * self.tile_width as f32,
+                offset[1] + max_row as f32 * self.tile_height as f32,
+            ],
+            TileOrientation::Isometric => {
+                let (half_w, half_h) = self.iso_half_extents();
+                let shift_x = self.iso_shift_x();
+                let shift_y = self.iso_shift_y();
+                [
+                    offset[0] + (min_col - max_row) as f32 * half_w + shift_x,
+                    offset[1] + (min_col + min_row) as f32 * half_h + shift_y - half_h,
+                    offset[0] + (max_col - min_row) as f32 * half_w + shift_x,
+                    offset[1] + (max_col + max_row) as f32 * half_h + shift_y - half_h,
+                ]
+            }
+        }
+    }
+
     /// 地图在世界空间中的包围盒 `[min_x, min_y, max_x, max_y]`。
+    ///
+    /// 有限地图按行列尺寸计算（等距地图为菱形网格的整体外接矩形）；
+    /// 无限地图合并各瓦片层的分块网格范围（可能含负坐标），空地图返回零矩形。
     pub fn world_bounds(&self) -> [f32; 4] {
         let has_chunks = self.layers.iter().any(
             |layer| matches!(layer, Layer::Tiles(tile_layer) if !tile_layer.chunks.is_empty()),
         );
         if self.width > 0 && self.height > 0 && !has_chunks {
-            return [
-                0.0,
-                0.0,
-                self.width as f32 * self.tile_width as f32,
-                self.height as f32 * self.tile_height as f32,
-            ];
+            return match self.orientation {
+                TileOrientation::Orthogonal => [
+                    0.0,
+                    0.0,
+                    self.width as f32 * self.tile_width as f32,
+                    self.height as f32 * self.tile_height as f32,
+                ],
+                TileOrientation::Isometric => {
+                    let (half_w, half_h) = self.iso_half_extents();
+                    let extent = (self.width + self.height) as f32;
+                    [0.0, 0.0, extent * half_w, extent * half_h]
+                }
+            };
         }
         // 无限地图：合并各瓦片层的分块网格范围（可能含负坐标），空地图返回零矩形。
         let mut bounds = [0.0f32; 4];
@@ -1650,12 +1767,8 @@ impl TileMap {
             let Some([min_col, min_row, max_col, max_row]) = tile_layer.grid_bounds() else {
                 continue;
             };
-            let rect = [
-                tile_layer.offset[0] + min_col as f32 * self.tile_width as f32,
-                tile_layer.offset[1] + min_row as f32 * self.tile_height as f32,
-                tile_layer.offset[0] + max_col as f32 * self.tile_width as f32,
-                tile_layer.offset[1] + max_row as f32 * self.tile_height as f32,
-            ];
+            let rect =
+                self.grid_rect_world_bounds(tile_layer.offset, min_col, min_row, max_col, max_row);
             if first {
                 bounds = rect;
                 first = false;
@@ -1812,14 +1925,12 @@ impl TileMap {
             let Some([min_col, min_row, max_col, max_row]) = layer.grid_bounds() else {
                 continue;
             };
-            let layer_max_x = layer.offset[0] + max_col as f32 * self.tile_width as f32;
-            let layer_max_y = layer.offset[1] + max_row as f32 * self.tile_height as f32;
-            let layer_min_x = layer.offset[0] + min_col as f32 * self.tile_width as f32;
-            let layer_min_y = layer.offset[1] + min_row as f32 * self.tile_height as f32;
-            if layer_min_x > max_x
-                || layer_min_y > max_y
-                || layer_max_x < min_x
-                || layer_max_y < min_y
+            let layer_rect =
+                self.grid_rect_world_bounds(layer.offset, min_col, min_row, max_col, max_row);
+            if layer_rect[0] > max_x
+                || layer_rect[1] > max_y
+                || layer_rect[2] < min_x
+                || layer_rect[3] < min_y
             {
                 continue;
             }
@@ -1827,12 +1938,12 @@ impl TileMap {
             let local_min_y = min_y - layer.offset[1];
             let local_max_x = max_x - layer.offset[0];
             let local_max_y = max_y - layer.offset[1];
-            let col_start = (local_min_x / self.tile_width as f32).floor() as i32;
-            let row_start = (local_min_y / self.tile_height as f32).floor() as i32;
-            let col_end = (local_max_x / self.tile_width as f32).ceil() as i32;
-            let row_end = (local_max_y / self.tile_height as f32).ceil() as i32;
             let alpha = (layer.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
-            layer.for_each_tile_in_rect(col_start, row_start, col_end, row_end, |col, row, raw| {
+            let tile_w = self.tile_width as f32;
+            let tile_h = self.tile_height as f32;
+            let layer_offset = layer.offset;
+            let layer_z = layer.z;
+            let mut emit = |col: i32, row: i32, raw: u32| {
                 if raw & !GID_FLAGS == 0 {
                     return;
                 }
@@ -1840,18 +1951,71 @@ impl TileMap {
                 let Some(region) = region_for_gid(animated) else {
                     return;
                 };
+                let [cx, cy] = self.tile_to_world(col, row);
                 sprites.push(
                     Sprite::new(region)
-                        .position(
-                            (col as f32 + 0.5) * self.tile_width as f32 + layer.offset[0],
-                            (row as f32 + 0.5) * self.tile_height as f32 + layer.offset[1],
-                        )
-                        .size(self.tile_width as f32, self.tile_height as f32)
+                        .position(cx + layer_offset[0], cy + layer_offset[1])
+                        .size(tile_w, tile_h)
                         .tint([255, 255, 255, alpha])
-                        .z(layer.z)
+                        .z(layer_z)
                         .flip(raw & GID_FLIP_H != 0, raw & GID_FLIP_V != 0),
                 );
-            });
+            };
+            match self.orientation {
+                TileOrientation::Orthogonal => {
+                    let col_start = (local_min_x / tile_w).floor() as i32;
+                    let row_start = (local_min_y / tile_h).floor() as i32;
+                    let col_end = (local_max_x / tile_w).ceil() as i32;
+                    let row_end = (local_max_y / tile_h).ceil() as i32;
+                    layer.for_each_tile_in_rect(col_start, row_start, col_end, row_end, &mut emit);
+                }
+                TileOrientation::Isometric => {
+                    let (half_w, half_h) = self.iso_half_extents();
+                    let shift_x = self.iso_shift_x();
+                    let shift_y = self.iso_shift_y();
+                    let mut min_u = f32::INFINITY;
+                    let mut min_v = f32::INFINITY;
+                    let mut max_u = f32::NEG_INFINITY;
+                    let mut max_v = f32::NEG_INFINITY;
+                    for (wx, wy) in [
+                        (local_min_x, local_min_y),
+                        (local_max_x, local_min_y),
+                        (local_max_x, local_max_y),
+                        (local_min_x, local_max_y),
+                    ] {
+                        let du = (wx - shift_x) / half_w;
+                        let dv = (wy - shift_y) / half_h;
+                        let u = (du + dv) * 0.5;
+                        let v = (dv - du) * 0.5;
+                        min_u = min_u.min(u);
+                        min_v = min_v.min(v);
+                        max_u = max_u.max(u);
+                        max_v = max_v.max(v);
+                    }
+                    let col_start = min_u.floor() as i32 - 1;
+                    let row_start = min_v.floor() as i32 - 1;
+                    let col_end = max_u.ceil() as i32 + 2;
+                    let row_end = max_v.ceil() as i32 + 2;
+                    layer.for_each_tile_in_rect(
+                        col_start,
+                        row_start,
+                        col_end,
+                        row_end,
+                        |col, row, raw| {
+                            let [cx, cy] = self.tile_to_world(col, row);
+                            // 菱形瓦片的外接 AABB 与（已外扩一块瓦片的）可见矩形相交才输出。
+                            if cx + half_w < local_min_x
+                                || cx - half_w > local_max_x
+                                || cy + half_h < local_min_y
+                                || cy - half_h > local_max_y
+                            {
+                                return;
+                            }
+                            emit(col, row, raw);
+                        },
+                    );
+                }
+            }
         }
         sprites
     }
@@ -1950,7 +2114,10 @@ impl TileMap {
         self.add_object_colliders(world, layer, mask, |_| true)
     }
 
-    /// 把 tileset 中带 `collision = true` 属性的瓦片导出成 AABB 碰撞体。
+    /// 把 tileset 中带 `collision = true` 属性的瓦片导出成碰撞体。
+    ///
+    /// 正交瓦片为 `tile_width × tile_height` 的 AABB；等距瓦片按菱形外接 AABB
+    /// （`tile_width × tile_height`）近似导出。
     pub fn add_tile_colliders(
         &self,
         world: &mut CollisionWorld,
@@ -1978,10 +2145,10 @@ impl TileMap {
                 if !solid {
                     return;
                 }
-                let center = [
-                    tile_layer.offset[0] + (col as f32 + 0.5) * self.tile_width as f32,
-                    tile_layer.offset[1] + (row as f32 + 0.5) * self.tile_height as f32,
-                ];
+                let [mut cx, mut cy] = self.tile_to_world(col, row);
+                cx += tile_layer.offset[0];
+                cy += tile_layer.offset[1];
+                let center = [cx, cy];
                 let half = [self.tile_width as f32 * 0.5, self.tile_height as f32 * 0.5];
                 let mut collider = Collider::new(Shape::aabb(center, half), layer, mask);
                 if tileset
@@ -2338,15 +2505,114 @@ mod tests {
     }
 
     #[test]
+    fn isometric_map_positions_tiles_and_picks_coordinates() {
+        let json = r#"{
+          "orientation":"isometric","width":2,"height":2,"tilewidth":16,"tileheight":8,
+          "tilesets":[{
+            "firstgid":1,"name":"t","tilewidth":16,"tileheight":8,
+            "columns":1,"tilecount":2,"image":"t.png","imagewidth":16,"imageheight":16,
+            "tiles":[{"id":0,"properties":[{"name":"collision","type":"bool","value":true}]}]
+          }],
+          "layers":[{"type":"tilelayer","name":"ground","width":2,"height":2,"data":[1,2,0,0]}]
+        }"#;
+        let map = TileMap::from_json(json).unwrap();
+        assert_eq!(map.orientation, TileOrientation::Isometric);
+        assert_eq!(map.world_bounds(), [0.0, 0.0, 32.0, 16.0]);
+        assert_eq!(map.tile_to_world(0, 0), [16.0, 4.0]);
+        assert_eq!(map.tile_to_world(1, 0), [24.0, 8.0]);
+        assert_eq!(map.tile_to_world(0, 1), [8.0, 8.0]);
+        assert_eq!(map.tile_to_world(1, 1), [16.0, 12.0]);
+        assert_eq!(map.world_to_tile(16.0, 4.0), (0, 0));
+        assert_eq!(map.world_to_tile(24.0, 8.0), (1, 0));
+        assert_eq!(map.world_to_tile(8.0, 8.0), (0, 1));
+        assert_eq!(map.world_to_tile(16.0, 12.0), (1, 1));
+        // 菱形内部采样：上半菱形落在 (1,1)，靠近 (0,0) 中心落在 (0,0)。
+        assert_eq!(map.world_to_tile(16.0, 10.0), (1, 1));
+        assert_eq!(map.world_to_tile(17.0, 5.0), (0, 0));
+
+        let region = |_: u32| {
+            Some(AtlasRegion {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 8,
+            })
+        };
+        let sprites = map.visible_sprites(
+            Camera2D::new([16.0, 8.0], 1.0, 0.0),
+            [32.0, 16.0],
+            0,
+            region,
+        );
+        let mut positions: Vec<[f32; 2]> = sprites.iter().map(|sprite| sprite.position).collect();
+        positions.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(positions, vec![[16.0, 4.0], [24.0, 8.0]]);
+        assert!(sprites.iter().all(|sprite| sprite.size == [16.0, 8.0]));
+
+        // 等距瓦片碰撞按菱形外接 AABB 导出，中心为菱形中心。
+        let mut world = CollisionWorld::new(16.0);
+        let ids = map.add_tile_colliders(&mut world, 1, 2, Some("ground"));
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            world.get(ids[0]).unwrap().shape,
+            Shape::aabb([16.0, 4.0], [8.0, 4.0])
+        );
+
+        // 4×4 等距地图：相机只覆盖上方区域，按菱形外接 AABB 精确剔除。
+        let tiles = vec!["1"; 16].join(",");
+        let big = format!(
+            r#"{{
+              "orientation":"isometric","width":4,"height":4,"tilewidth":16,"tileheight":8,
+              "tilesets":[{{"firstgid":1,"name":"t","tilewidth":16,"tileheight":8,
+                "columns":1,"tilecount":1,"image":"t.png","imagewidth":16,"imageheight":8}}],
+              "layers":[{{"type":"tilelayer","name":"ground","width":4,"height":4,
+                "data":[{tiles}]}}]
+            }}"#
+        );
+        let big = TileMap::from_json(&big).unwrap();
+        assert_eq!(big.world_bounds(), [0.0, 0.0, 64.0, 32.0]);
+        let visible = big.visible_sprites(
+            Camera2D::new([32.0, 4.0], 1.0, 0.0),
+            [32.0, 16.0],
+            0,
+            |_| {
+                Some(AtlasRegion {
+                    x: 0,
+                    y: 0,
+                    width: 16,
+                    height: 8,
+                })
+            },
+        );
+        // 仅最下方的 (3,3)（中心 y=28）落在可见矩形外，其余 15 块可见。
+        assert_eq!(visible.len(), 15);
+        assert!(visible.iter().all(|sprite| sprite.position != [32.0, 28.0]));
+
+        // 无限等距地图的分块包围盒同样按菱形外接矩形计算。
+        let chunked = r#"{
+          "orientation":"isometric","infinite":true,"width":0,"height":0,
+          "tilewidth":16,"tileheight":8,
+          "layers":[{"type":"tilelayer","name":"ground","width":0,"height":0,
+            "chunks":[{"x":-1,"y":0,"width":1,"height":1,"data":[1]}]}]
+        }"#;
+        let chunked = TileMap::from_json(chunked).unwrap();
+        assert_eq!(chunked.tile_to_world(-1, 0), [-8.0, 0.0]);
+        assert_eq!(chunked.world_bounds(), [-16.0, -4.0, 0.0, 4.0]);
+    }
+
+    #[test]
     fn reports_unsupported_and_invalid_inputs() {
         assert!(matches!(
             TileMap::from_json("not json"),
             Err(TileMapError::InvalidJson(_))
         ));
         let iso = r#"{"orientation":"isometric","width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[]}"#;
+        let iso_map = TileMap::from_json(iso).unwrap();
+        assert_eq!(iso_map.orientation, TileOrientation::Isometric);
+        let hex = r#"{"orientation":"hexagonal","width":1,"height":1,"tilewidth":8,"tileheight":8,"layers":[]}"#;
         assert_eq!(
-            TileMap::from_json(iso).unwrap_err(),
-            TileMapError::UnsupportedOrientation("isometric".to_owned())
+            TileMap::from_json(hex).unwrap_err(),
+            TileMapError::UnsupportedOrientation("hexagonal".to_owned())
         );
         // 无限地图（尚无分块）现在允许解析，空地图包围盒为零矩形。
         let infinite = r#"{"orientation":"orthogonal","infinite":true,"width":0,"height":0,"tilewidth":8,"tileheight":8,"layers":[]}"#;
@@ -2599,8 +2865,14 @@ mod tests {
         let iso =
             r#"<map orientation="isometric" width="1" height="1" tilewidth="8" tileheight="8"/>"#;
         assert_eq!(
-            TileMap::from_tmx(iso).unwrap_err(),
-            TileMapError::UnsupportedOrientation("isometric".to_owned())
+            TileMap::from_tmx(iso).unwrap().orientation,
+            TileOrientation::Isometric
+        );
+        let hex =
+            r#"<map orientation="hexagonal" width="1" height="1" tilewidth="8" tileheight="8"/>"#;
+        assert_eq!(
+            TileMap::from_tmx(hex).unwrap_err(),
+            TileMapError::UnsupportedOrientation("hexagonal".to_owned())
         );
     }
 

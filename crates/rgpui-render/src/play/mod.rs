@@ -54,7 +54,7 @@ pub use telemetry::{FrameStats, Telemetry, TelemetryConfig};
 pub use tilemap::{
     GID_FLAGS, GID_FLIP_D, GID_FLIP_H, GID_FLIP_V, GidInfo, Layer, MapObject, ObjectLayer,
     ObjectShape, TileAnimationFrame, TileChunk, TileDef, TileLayerData, TileMap, TileMapError,
-    TileProperty, Tileset,
+    TileOrientation, TileProperty, Tileset,
 };
 pub use touch::{TouchControls, TouchOutcome, VirtualButton, VirtualStick};
 pub use transition::{

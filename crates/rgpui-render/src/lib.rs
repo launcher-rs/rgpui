@@ -61,9 +61,9 @@ pub use play::{
     PlatformOutcome, PlatformPhysics, Ray, RayHit, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend,
     SaveError, SaveManager, Scene, SceneError, SceneStack, SceneTransition, Shape, SlideDirection,
     SpatialGrid, Telemetry, TelemetryConfig, TileAnimationFrame, TileChunk, TileDef, TileLayerData,
-    TileMap, TileMapError, TileProperty, Tileset, Time, TouchControls, TouchOutcome, Transform2D,
-    TransitionFrame, TransitionKind, TransitionPhase, VirtualButton, VirtualStick, checksum,
-    intersect, raycast, validate_slot,
+    TileMap, TileMapError, TileOrientation, TileProperty, Tileset, Time, TouchControls,
+    TouchOutcome, Transform2D, TransitionFrame, TransitionKind, TransitionPhase, VirtualButton,
+    VirtualStick, checksum, intersect, raycast, validate_slot,
 };
 pub use rng::DeterministicRng;
 #[cfg(feature = "gpu")]
