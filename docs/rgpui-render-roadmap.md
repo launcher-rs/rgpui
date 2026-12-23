@@ -166,7 +166,7 @@ rgpui（界面/布局/事件/主题/基础图元）
 - [x] **`SpriteBatch`**：`Atlas` / `SpriteSheet` 图集与网格切帧、`Sprite` 平移/旋转/缩放/tint/UV 翻转、`Camera2D` 正交变换、z 序与裁剪剔除、`SpriteQuad` 烘焙与 RGBA8 光栅化、`SpriteSurface` 经 `GpuContext` 单次上传呈现（示例 `examples/sprite_batch.rs` 实机截图确认；**`sprite::packer` 图集打包与 JSON 清单已落地（`pack_atlas` / `AtlasManifest` / `Atlas::from_manifest`，示例 `atlas_packer` 实机确认）；可选 `atlas-cli` feature 的 `atlas-pack` 命令行工具已落地，支持 PNG 文件/目录、padding、2 的幂、透明边裁剪与清单往返自检；D3D11 / wgpu GPU 实例化四边形绘制与核心 `rgpui` CLI 统一 `assets pack` 子命令仍待补**）。
 - [x] **粒子系统（CPU 确定性模拟 + GPU 批呈现）**：`EmitterShape`（点/圆盘/圆环/矩形/线段）、`Force`（重力/阻尼/径向/涡旋）、`WorldBounds` 反弹、`ColorRamp` 与尺寸曲线、1/120s 固定步长与确定性 RNG、统一 `ParticleInstance` 与 `ParticleSurface::render_all` 多发射器合批单次上传；示例 `examples/particle_system.rs` 实机截图确认（371→376 粒子动态变化）；与核心轻量 `particle_emitter` 的边界已写明。**GPU 实例化四边形 shader 与 compute 粒子迁移仍待补**（与 `SpriteBatch` 共用后续实例化管线）。
 - [x] **`anim` 时间轴模块**：关键帧轨道（位置/缩放/旋转/颜色/路径参数）、缓动曲线（复用核心 easing/Spring）、时间轴事件、Tween/序列/并行动画；驱动任意 `SvgPath`/`AnimatedSvg` 属性与普通 `IntoElement`（`TimelinePlayer` / `TimelineBind`，配合 `SvgPath::transform`；示例 `examples/anim_timeline.rs` 实机截图确认。不做 path 命令 morph，留给 P3 Lottie）。
-- [ ] **Shader 效果槽研究稿**：WGSL 标准 + `naga` 交叉编译 HLSL/MSL 的可行性验证（至少一个模糊/噪点 shader 在三端出图或给出明确阻塞）。
+- [x] **Shader 效果槽研究稿**：WGSL 唯一源码 + `naga 31` 交叉编译可行性已实测（`shader-lab` feature；`blur.wgsl` / `dissolve.wgsl` 在 `Capabilities::empty()` 下通过并产出 HLSL SM5.1 / MSL 2.0 / SPIR-V 1.0，59 项测试全绿），明确三端阻塞与接入路径见 [`docs/shader-effects-research.md`](shader-effects-research.md)；**三端原生着色器编译与管线接入（D3D11 DXBC、Metal MTLLibrary、wgpu WGSL 效果槽）仍待落地**。
 - [ ] **文本渲染增强**：MSDF/SDF 字形图集用于游戏内大字号缩放文本（先用 `cosmic-text` 排版与 `image` 字形生成验证）；与核心文本系统边界清晰。
 - [ ] 示例：`examples/effects_showcase`（辉光卡片、扫光按钮、溶解转场、粒子烟花），实机截图回归。
 

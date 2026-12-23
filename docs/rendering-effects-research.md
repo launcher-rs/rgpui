@@ -179,7 +179,7 @@
   5. ~~`SpriteBatch` 精灵批与 `particle` 粒子系统~~（已完成：图集/相机/z 排序/裁剪 + 确定性固定步长模拟/力场/边界反弹/生命周期渐变，经同设备纹理单次上传呈现；示例 `examples/sprite_batch.rs` 与 `examples/particle_system.rs` 实机截图）；完整激进路线（GPU 实例化批/粒子、`rgpui-play` 小游戏运行时、音频、瓦片地图、Lottie 等）见 [`rgpui-render-roadmap.md`](rgpui-render-roadmap.md)。
 - **P2（中期）**：
   1. RTT + 模糊后的 Glow / Blur 视觉层；
-  2. 自定义 Shader 效果槽；
+  2. 自定义 Shader 效果槽（WGSL + `naga` 三端交叉编译可行性已验证，详见 [`shader-effects-research.md`](shader-effects-research.md)；原生编译与管线接入仍待落地）；
   3. 粒子与精灵的 GPU 实例化四边形 shader / compute 迁移（当前 CPU 模拟与光栅化 + 单次上传已落地）；
   4. Lottie 子集渲染器（形状 / 描边 / 渐变 / 修剪路径 / 关键帧），放在 `rgpui-render` 内复用自身的 `SvgPath` 路径管线。
 - **P3（远期）**：完整 Lottie / Rive / Spine 接入评估；轻量 2D 小游戏精灵批处理与固定步长循环。

@@ -18,6 +18,8 @@ bench-internals = []
 gpu = ["dep:anyhow", "dep:rgpui-windows", "dep:rgpui-wgpu", "dep:windows"]
 # 图集打包命令行工具 `atlas-pack`：仅工具链需要图像编解码器，默认不引入。
 atlas-cli = ["dep:image", "dep:png"]
+# WGSL 效果槽交叉编译可行性验证（naga：WGSL → HLSL / MSL / SPIR-V）。
+shader-lab = ["dep:naga"]
 
 [lints]
 workspace = true
@@ -29,6 +31,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
+naga = { version = "31.0.1", optional = true, features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rgpui-windows = { workspace = true, optional = true }
@@ -74,6 +77,11 @@ required-features = ["gpu"]
 name = "atlas_packer"
 path = "examples/atlas_packer.rs"
 required-features = ["gpu"]
+
+[[example]]
+name = "shader_cross_compile"
+path = "examples/shader_cross_compile.rs"
+required-features = ["shader-lab"]
 
 [[bin]]
 name = "atlas-pack"

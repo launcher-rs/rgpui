@@ -7197,6 +7197,7 @@ dependencies = [
  "anyhow",
  "criterion",
  "image",
+ "naga 31.0.1",
  "png",
  "rgpui",
  "rgpui-platform",

@@ -27,6 +27,9 @@ pub mod effects;
 pub mod gpu;
 /// 2D 粒子系统：确定性固定步长模拟、力场、生命周期渐变与统一实例数据。
 pub mod particle;
+/// WGSL 效果槽可行性验证：经 `naga` 交叉编译到 HLSL / MSL / SPIR-V（feature `shader-lab`）。
+#[cfg(feature = "shader-lab")]
+pub mod shader;
 /// 2D 精灵批渲染：图集、精灵表、正交相机、四边形批处理与光栅化。
 pub mod sprite;
 
