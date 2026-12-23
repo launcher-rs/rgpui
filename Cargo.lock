@@ -7197,6 +7197,7 @@ version = "1.9.0"
 dependencies = [
  "anyhow",
  "criterion",
+ "flate2",
  "image",
  "naga 31.0.1",
  "png",

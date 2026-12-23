@@ -11,7 +11,8 @@
 //!
 //! 支持无限地图分块（Tiled `chunks` / `<chunk>`，含负坐标），[`TileLayerData::tile_at`] /
 //! [`TileLayerData::set_tile_at`] 按分块定位，视口剔除与碰撞导出只遍历可见分块。
-//! 当前不支持：等距/六边形地图、WANG/地形集、图像层与组层、压缩的 base64 瓦片数据
+//! base64 瓦片数据支持无压缩、zlib 与 gzip（TMJ 图层 / 分块字符串与 TMX `<data>` / `<chunk>`）。
+//! 当前不支持：等距/六边形地图、WANG/地形集、图像层与组层、其他压缩算法（如 zstd）
 //! 与图像集合 tileset；遇到这些结构返回明确错误或跳过，不会 panic。
 
 use std::collections::HashMap;
@@ -740,6 +741,30 @@ fn parse_points(points: &[Value]) -> Result<Vec<[f32; 2]>, TileMapError> {
         .collect()
 }
 
+/// 从 JSON 图层的 `data` 字段读取 GID：数组按原样解析，字符串按 base64（可压缩）解码。
+fn layer_gids_from_value(
+    raw: &Value,
+    compression: Option<&str>,
+    expected: usize,
+    field: &str,
+) -> Result<Vec<u32>, TileMapError> {
+    let (gids, actual) = match raw {
+        Value::Array(entries) => (parse_gids(entries, &format!("{field} GID"))?, entries.len()),
+        Value::String(encoded) => {
+            let gids = decode_base64_gids(encoded, compression, field)?;
+            let actual = gids.len();
+            (gids, actual)
+        }
+        _ => return Err(TileMapError::InvalidField(field.to_owned())),
+    };
+    if actual != expected {
+        return Err(TileMapError::InvalidField(format!(
+            "{field} 长度：期望 {expected}，实际 {actual}"
+        )));
+    }
+    Ok(gids)
+}
+
 fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
     let name = field_str(value, "name", "").to_owned();
     let offset = [
@@ -759,6 +784,7 @@ fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
             let height = field_u32(value, "height", 0)?;
             if let Some(Value::Array(raw_chunks)) = value.get("chunks") {
                 let mut chunks = Vec::with_capacity(raw_chunks.len());
+                let layer_compression = value.get("compression").and_then(Value::as_str);
                 for raw_chunk in raw_chunks {
                     let x = field_i32(raw_chunk, "x", 0)?;
                     let y = field_i32(raw_chunk, "y", 0)?;
@@ -767,24 +793,24 @@ fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
                     if chunk_width == 0 || chunk_height == 0 {
                         return Err(TileMapError::InvalidSize);
                     }
-                    let Some(Value::Array(raw)) = raw_chunk.get("data") else {
+                    let Some(raw) = raw_chunk.get("data") else {
                         return Err(TileMapError::InvalidField(
                             "tilelayer.chunks.data".to_owned(),
                         ));
                     };
                     let expected = (chunk_width as usize).saturating_mul(chunk_height as usize);
-                    if raw.len() != expected {
-                        return Err(TileMapError::InvalidField(format!(
-                            "tilelayer.chunks.data 长度：期望 {expected}，实际 {}",
-                            raw.len()
-                        )));
-                    }
+                    let compression = raw_chunk
+                        .get("compression")
+                        .and_then(Value::as_str)
+                        .or(layer_compression);
+                    let gids =
+                        layer_gids_from_value(raw, compression, expected, "tilelayer.chunks.data")?;
                     chunks.push(TileChunk {
                         x,
                         y,
                         width: chunk_width,
                         height: chunk_height,
-                        gids: parse_gids(raw, "tilelayer.chunks.data GID")?,
+                        gids,
                     });
                 }
                 return Ok(Layer::Tiles(TileLayerData {
@@ -803,16 +829,16 @@ fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
             if width == 0 || height == 0 {
                 return Err(TileMapError::InvalidSize);
             }
-            let Some(Value::Array(raw)) = value.get("data") else {
+            let Some(raw) = value.get("data") else {
                 return Err(TileMapError::InvalidField("tilelayer.data".to_owned()));
             };
             let expected = (width as usize).saturating_mul(height as usize);
-            if raw.len() != expected {
-                return Err(TileMapError::InvalidField(format!(
-                    "tilelayer.data 长度：期望 {expected}，实际 {}",
-                    raw.len()
-                )));
-            }
+            let gids = layer_gids_from_value(
+                raw,
+                value.get("compression").and_then(Value::as_str),
+                expected,
+                "tilelayer.data",
+            )?;
             Ok(Layer::Tiles(TileLayerData {
                 name,
                 width,
@@ -821,7 +847,7 @@ fn parse_layer(value: &Value, index: usize) -> Result<Layer, TileMapError> {
                 opacity,
                 visible,
                 z,
-                gids: parse_gids(raw, "tilelayer.data GID")?,
+                gids,
                 chunks: Vec::new(),
                 properties,
             }))
@@ -1154,7 +1180,7 @@ fn tileset_to_value(node: &XmlNode) -> Result<Value, TileMapError> {
     Ok(Value::Object(object))
 }
 
-/// 解码无压缩的 base64 瓦片数据（Tiled `encoding="base64"` 的默认无压缩形式）。
+/// 解码 base64 瓦片数据为原始字节（不处理压缩）。
 fn decode_base64(raw: &str) -> Result<Vec<u8>, TileMapError> {
     let mut out = Vec::new();
     let mut buffer = 0u32;
@@ -1184,42 +1210,82 @@ fn decode_base64(raw: &str) -> Result<Vec<u8>, TileMapError> {
     Ok(out)
 }
 
-/// 把 `<data>` 节点转成 GID 数组（支持 CSV、XML `<tile gid>` 与无压缩 base64）。
+/// 按 Tiled `compression` 字段解压瓦片数据（`None` / 空串表示无压缩）。
+fn decompress_tile_bytes(
+    bytes: Vec<u8>,
+    compression: Option<&str>,
+) -> Result<Vec<u8>, TileMapError> {
+    use std::io::Read;
+    match compression.unwrap_or("") {
+        "" => Ok(bytes),
+        "zlib" => {
+            let mut out = Vec::new();
+            flate2::read::ZlibDecoder::new(bytes.as_slice())
+                .read_to_end(&mut out)
+                .map_err(|error| {
+                    TileMapError::InvalidField(format!("tilelayer.data zlib 解压失败：{error}"))
+                })?;
+            Ok(out)
+        }
+        "gzip" => {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(bytes.as_slice())
+                .read_to_end(&mut out)
+                .map_err(|error| {
+                    TileMapError::InvalidField(format!("tilelayer.data gzip 解压失败：{error}"))
+                })?;
+            Ok(out)
+        }
+        other => Err(TileMapError::UnsupportedFeature(format!(
+            "base64 压缩数据 ({other})"
+        ))),
+    }
+}
+
+/// 解码 base64（可带 zlib / gzip 压缩）GID 数据为小端 u32 列表。
+fn decode_base64_gids(
+    raw: &str,
+    compression: Option<&str>,
+    field: &str,
+) -> Result<Vec<u32>, TileMapError> {
+    let bytes = decompress_tile_bytes(decode_base64(raw.trim())?, compression)?;
+    if !bytes.len().is_multiple_of(4) {
+        return Err(TileMapError::InvalidField(format!(
+            "{field} base64 字节数不是 4 的倍数"
+        )));
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect())
+}
+
+/// 解析逗号分隔的 CSV GID 文本。
+fn parse_csv_gids(raw: &str, field: &str) -> Result<Vec<u32>, TileMapError> {
+    let mut gids = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let gid = entry
+            .parse::<u32>()
+            .map_err(|_| TileMapError::InvalidField(format!("{field} GID")))?;
+        gids.push(gid);
+    }
+    Ok(gids)
+}
+
+/// 把 `<data>` 节点转成 GID 数组（支持 CSV、XML `<tile gid>` 与 base64（含 zlib/gzip））。
 fn tile_data_to_value(data: &XmlNode) -> Result<Value, TileMapError> {
     match data.attr("encoding").unwrap_or("xml") {
         "csv" => {
-            let mut gids = Vec::new();
-            for entry in data.text.split(',') {
-                let entry = entry.trim();
-                if entry.is_empty() {
-                    continue;
-                }
-                let gid = entry
-                    .parse::<u32>()
-                    .map_err(|_| TileMapError::InvalidField("tilelayer.data GID".to_owned()))?;
-                gids.push(Value::from(gid));
-            }
-            Ok(Value::Array(gids))
+            let gids = parse_csv_gids(&data.text, "tilelayer.data")?;
+            Ok(Value::Array(gids.into_iter().map(Value::from).collect()))
         }
         "base64" => {
-            if let Some(compression) = data.attr("compression") {
-                return Err(TileMapError::UnsupportedFeature(format!(
-                    "base64 压缩数据 ({compression})"
-                )));
-            }
-            let bytes = decode_base64(data.text.trim())?;
-            if !bytes.len().is_multiple_of(4) {
-                return Err(TileMapError::InvalidField(
-                    "tilelayer.data base64".to_owned(),
-                ));
-            }
-            let gids = bytes
-                .chunks_exact(4)
-                .map(|chunk| {
-                    Value::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                })
-                .collect();
-            Ok(Value::Array(gids))
+            let gids = decode_base64_gids(&data.text, data.attr("compression"), "tilelayer.data")?;
+            Ok(Value::Array(gids.into_iter().map(Value::from).collect()))
         }
         "xml" | "" => {
             let mut gids = Vec::new();
@@ -1300,7 +1366,12 @@ fn object_to_value(node: &XmlNode) -> Result<Value, TileMapError> {
 }
 
 /// 把 `<data>` 中的 `<chunk>` 节点转成 TMJ 的 `chunks` 数组（无限地图）。
+///
+/// 分块内容随 `<data>` 的 `encoding` / `compression` 取 `<tile gid>` 子节点、
+/// base64（可带 zlib/gzip 压缩）或 CSV 文本。
 fn chunks_to_value(data: &XmlNode) -> Result<Value, TileMapError> {
+    let encoding = data.attr("encoding").unwrap_or("xml");
+    let compression = data.attr("compression");
     let mut chunks = Vec::new();
     for chunk in data.children_named("chunk") {
         let mut entry = Map::new();
@@ -1309,18 +1380,33 @@ fn chunks_to_value(data: &XmlNode) -> Result<Value, TileMapError> {
                 entry.insert(key.to_owned(), xml_number(raw, key)?);
             }
         }
-        let mut gids = Vec::new();
-        for tile in chunk.children_named("tile") {
-            let gid = match tile.attr("gid") {
-                Some(raw) => raw
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| TileMapError::InvalidField("chunk.tile.gid".to_owned()))?,
-                None => 0,
-            };
-            gids.push(Value::from(gid));
-        }
-        entry.insert("data".to_owned(), Value::Array(gids));
+        let gids = match encoding {
+            "base64" => decode_base64_gids(&chunk.text, compression, "tilelayer.chunks.data")?,
+            "csv" => parse_csv_gids(&chunk.text, "tilelayer.chunks.data")?,
+            "xml" | "" => {
+                let mut gids = Vec::new();
+                for tile in chunk.children_named("tile") {
+                    let gid = match tile.attr("gid") {
+                        Some(raw) => raw
+                            .trim()
+                            .parse::<u32>()
+                            .map_err(|_| TileMapError::InvalidField("chunk.tile.gid".to_owned()))?,
+                        None => 0,
+                    };
+                    gids.push(gid);
+                }
+                gids
+            }
+            other => {
+                return Err(TileMapError::UnsupportedFeature(format!(
+                    "瓦片数据编码 {other}"
+                )));
+            }
+        };
+        entry.insert(
+            "data".to_owned(),
+            Value::Array(gids.into_iter().map(Value::from).collect()),
+        );
         chunks.push(Value::Object(entry));
     }
     Ok(Value::Array(chunks))
@@ -2204,6 +2290,54 @@ mod tests {
     }
 
     #[test]
+    fn decodes_compressed_base64_tile_data_and_chunks() {
+        // TMJ：有限图层 base64 + zlib；分块图层 base64 + gzip。
+        let json = r#"{
+          "orientation":"orthogonal","width":2,"height":2,"tilewidth":8,"tileheight":8,
+          "layers":[
+            {"type":"tilelayer","name":"finite","width":2,"height":2,
+             "encoding":"base64","compression":"zlib",
+             "data":"eJxjZGBgYAJiZiBmAWIAAGAACw=="},
+            {"type":"tilelayer","name":"chunks","width":0,"height":0,
+             "encoding":"base64","compression":"gzip",
+             "chunks":[{"x":-1,"y":2,"width":2,"height":2,
+                        "data":"H4sIAO5uK2sC/2NkYGBgAmJmBggAALhDZyAQAAAA"}]}
+          ]
+        }"#;
+        let map = TileMap::from_json(json).unwrap();
+        assert_eq!(map.tile_layer("finite").unwrap().gids, vec![1, 2, 3, 4]);
+        let chunks = map.tile_layer("chunks").unwrap();
+        assert_eq!(chunks.chunks[0].gids, vec![1, 2, 3, 0]);
+        assert_eq!(chunks.tile_at(-1, 2), Some(1));
+        assert_eq!(chunks.tile_at(-1, 3), Some(3));
+        assert_eq!(chunks.tile_at(0, 3), Some(0));
+
+        // 解码后的 GID 数量与图层尺寸不符仍报 InvalidField。
+        let wrong_len = r#"{"orientation":"orthogonal","width":2,"height":2,
+          "tilewidth":8,"tileheight":8,"layers":[{"type":"tilelayer","name":"l",
+          "width":2,"height":2,"encoding":"base64","compression":"zlib",
+          "data":"eJxjZWBgYANiAABIAAw="}]}"#;
+        assert!(matches!(
+            TileMap::from_json(wrong_len),
+            Err(TileMapError::InvalidField(_))
+        ));
+
+        // TMX：base64 + zlib 压缩的 <chunk> 文本。
+        let xml = r#"<map orientation="orthogonal" infinite="1" width="0" height="0"
+            tilewidth="8" tileheight="8">
+            <layer name="l" width="0" height="0">
+                <data encoding="base64" compression="zlib"><chunk x="-1" y="2"
+                    width="2" height="2">eJxjZGBgYAJiZgYIAAAAUAAH</chunk></data>
+            </layer></map>"#;
+        let map = TileMap::from_tmx(xml).unwrap();
+        let layer = map.tile_layer("l").unwrap();
+        assert_eq!(layer.chunks.len(), 1);
+        assert_eq!(layer.chunks[0].gids, vec![1, 2, 3, 0]);
+        assert_eq!(layer.tile_at(-1, 2), Some(1));
+        assert_eq!(layer.tile_at(-1, 3), Some(3));
+    }
+
+    #[test]
     fn reports_unsupported_and_invalid_inputs() {
         assert!(matches!(
             TileMap::from_json("not json"),
@@ -2419,14 +2553,35 @@ mod tests {
         assert_eq!(layer.tile_at(-2, -1), Some(0));
         assert_eq!(layer.tile_at(0, 0), None);
         assert_eq!(layer.tile_at(-3, -1), None);
-        let compressed = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
+        // zlib / gzip 压缩的 base64 瓦片数据现在受支持。
+        let compressed = r#"<map orientation="orthogonal" width="2" height="2" tilewidth="8" tileheight="8">
+            <layer name="l" width="2" height="2">
+                <data encoding="base64" compression="zlib">eJxjZGBgYAJiZiBmAWIAAGAACw==</data>
+            </layer></map>"#;
+        let map = TileMap::from_tmx(compressed).unwrap();
+        assert_eq!(map.tile_layer("l").unwrap().gids, vec![1, 2, 3, 4]);
+        let gzipped = r#"<map orientation="orthogonal" width="2" height="2" tilewidth="8" tileheight="8">
+            <layer name="l" width="2" height="2">
+                <data encoding="base64" compression="gzip">H4sIAMxuK2sC/2NkYGBgAmJmIGYBYgDv1AWvEAAAAA==</data>
+            </layer></map>"#;
+        let map = TileMap::from_tmx(gzipped).unwrap();
+        assert_eq!(map.tile_layer("l").unwrap().gids, vec![1, 2, 3, 4]);
+        let zstd = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
             <layer name="l" width="1" height="1">
-                <data encoding="base64" compression="zlib">eJxjYAAAAAIAAQ==</data>
+                <data encoding="base64" compression="zstd">AAAA</data>
             </layer></map>"#;
         assert_eq!(
-            TileMap::from_tmx(compressed).unwrap_err(),
-            TileMapError::UnsupportedFeature("base64 压缩数据 (zlib)".to_owned())
+            TileMap::from_tmx(zstd).unwrap_err(),
+            TileMapError::UnsupportedFeature("base64 压缩数据 (zstd)".to_owned())
         );
+        let corrupt = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
+            <layer name="l" width="1" height="1">
+                <data encoding="base64" compression="zlib">AAAA</data>
+            </layer></map>"#;
+        assert!(matches!(
+            TileMap::from_tmx(corrupt),
+            Err(TileMapError::InvalidField(_))
+        ));
         let image_collection = r#"<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="8">
             <tileset firstgid="1" name="t" tilewidth="8" tileheight="8">
                 <tile id="0"><image source="a.png" width="8" height="8"/></tile>

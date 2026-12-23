@@ -126,6 +126,8 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 serde_json_lenient = { version = "0.2.4", features = ["preserve_order"] }
 # XML 解析（Tiled TMX/TSX 瓦片地图）
 quick-xml = "0.41"
+# zlib / gzip 解压（Tiled 压缩 base64 瓦片数据）
+flate2 = "1.1"
 # URL 编码序列化
 serde_urlencoded = "0.7.1"
 # 保持插入顺序的哈希表
