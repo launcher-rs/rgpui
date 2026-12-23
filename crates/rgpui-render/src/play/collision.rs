@@ -531,6 +531,9 @@ pub struct Collider {
     pub mask: u32,
     /// 触发器只报告接触，不参与物理响应。
     pub sensor: bool,
+    /// 单向平台标记：仅 [`super::physics::PlatformPhysics`] 消费，只从上方阻挡下落角色，
+    /// 角色可从下方跳穿或从侧面穿过；仅对 AABB 碰撞体生效，其它形状忽略该标记。
+    pub one_way: bool,
 }
 
 impl Collider {
@@ -541,12 +544,19 @@ impl Collider {
             layer,
             mask,
             sensor: false,
+            one_way: false,
         }
     }
 
     /// 标记为触发器。
     pub fn sensor(mut self, sensor: bool) -> Self {
         self.sensor = sensor;
+        self
+    }
+
+    /// 标记为单向平台（只从上方阻挡下落角色）。
+    pub fn one_way(mut self, one_way: bool) -> Self {
+        self.one_way = one_way;
         self
     }
 

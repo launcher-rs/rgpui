@@ -39,7 +39,7 @@ pub use collision::{
     raycast,
 };
 pub use game_loop::{GameLoop, GameLoopConfig, GameLoopError, LoopTick, Time};
-pub use physics::{PlatformBody, PlatformInput, PlatformOutcome, PlatformPhysics};
+pub use physics::{MovingPlatform, PlatformBody, PlatformInput, PlatformOutcome, PlatformPhysics};
 pub use save::{
     FileBackend, MemoryBackend, Migration, SAVE_EXTENSION, SAVE_MAGIC, SaveBackend, SaveError,
     SaveManager, checksum, validate_slot,

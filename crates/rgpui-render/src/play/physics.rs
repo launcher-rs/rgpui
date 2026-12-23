@@ -5,8 +5,9 @@
 //! 2. 恰好贴地时 AABB 重叠为 0，用向下短射线补一次贴地探测，稳定 `on_ground`；
 //! 3. 水平/垂直分轴解算与固定的更新顺序，保证同一输入序列逐 bit 可复现。
 //!
-//! 这里只做运动学角色与静态碰撞体解算，不含动力学刚体、斜坡与移动平台；
-//! 需要完整物理时可在外部接入 `rapier2d` 等后端。
+//! 这里只做运动学角色与静态/移动碰撞体解算：支持单向平台（[`Collider::one_way`]，
+//! 只从上方阻挡下落角色）与往返移动平台（[`MovingPlatform`]，确定性推进并携带站立
+//! 角色）；不含动力学刚体与斜坡，需要完整物理时可在外部接入 `rapier2d` 等后端。
 
 use crate::play::collision::{Collider, ColliderId, CollisionWorld, Ray, Shape};
 
@@ -78,23 +79,34 @@ impl PlatformPhysics {
         let hx = body.half_extents[0];
         let hy = body.half_extents[1];
 
-        // 水平分轴移动并按轴分离，避免斜向接触把角色卡进墙角。
+        // 水平分轴移动并按轴分离，避免斜向接触把角色卡进墙角；单向平台不参与水平阻挡。
         // 网格宽相只在 `world.update` 时刷新，因此每次取接触前先同步当前位置。
         body.position[0] += input.move_x * dt;
         world.update(collider, body.collider(self.body_layer, self.body_mask));
-        let horizontal = self.resolve_contacts(body, world, collider);
+        let horizontal = self.resolve_contacts(body, world, collider, ContactPass::Horizontal);
         outcome.hit_wall = horizontal.wall;
         body.velocity[0] = if horizontal.wall { 0.0 } else { input.move_x };
 
-        // 垂直分轴移动：重力先积分再位移，接触后清零对应方向速度。
+        // 垂直分轴移动：记录移动前底边供单向平台判定「是否从上方落下」，
+        // 重力先积分再位移，接触后清零对应方向速度。
+        let previous_bottom = body.position[1] + hy;
         body.velocity[1] = (body.velocity[1] + self.gravity * dt).min(self.max_fall_speed);
         body.position[1] += body.velocity[1] * dt;
         body.on_ground = false;
         body.on_ceiling = false;
         world.update(collider, body.collider(self.body_layer, self.body_mask));
-        let vertical = self.resolve_contacts(body, world, collider);
+        let vertical = self.resolve_contacts(
+            body,
+            world,
+            collider,
+            ContactPass::Vertical {
+                previous_bottom,
+                moving_up: body.velocity[1] < 0.0,
+            },
+        );
         body.on_ground = vertical.grounded;
         body.on_ceiling = vertical.ceiling;
+        body.ground = vertical.ground;
         outcome.hit_ceiling = vertical.ceiling;
         if body.on_ground {
             body.velocity[1] = body.velocity[1].min(0.0);
@@ -102,22 +114,27 @@ impl PlatformPhysics {
             body.velocity[1] = body.velocity[1].max(0.0);
         }
 
-        // 恰好贴地时 AABB 重叠深度为 0，用向下短射线补探测，避免跳跃键偶发失效。
+        // 恰好贴地时 AABB 重叠深度为 0，用向下短射线补探测，避免跳跃键偶发失效；
+        // 单向平台只有在其顶面位于射线起点下方时才算地面，避免从下方穿过时被误判贴地。
         if !body.on_ground && self.ground_probe > 0.0 {
-            if let Some(ray) = Ray::new(
-                [body.position[0], body.position[1] + hy - 0.5],
-                [0.0, 1.0],
-                self.ground_probe,
-            ) {
-                body.on_ground = world
-                    .raycast_all(ray, self.solid_layer)
-                    .iter()
-                    .any(|(id, _)| {
-                        *id != collider
-                            && world
-                                .get(*id)
-                                .is_some_and(|c| c.layer & self.solid_layer != 0 && !c.sensor)
-                    });
+            let origin_y = body.position[1] + hy - 0.5;
+            if let Some(ray) = Ray::new([body.position[0], origin_y], [0.0, 1.0], self.ground_probe)
+            {
+                for (id, _) in world.raycast_all(ray, self.solid_layer) {
+                    if id == collider {
+                        continue;
+                    }
+                    let Some(c) = world.get(id) else { continue };
+                    if c.sensor || c.layer & self.solid_layer == 0 {
+                        continue;
+                    }
+                    if c.one_way && !one_way_allows_ground(c, origin_y, body.velocity[1]) {
+                        continue;
+                    }
+                    body.on_ground = true;
+                    body.ground = Some(id);
+                    break;
+                }
             }
         }
 
@@ -140,6 +157,7 @@ impl PlatformPhysics {
                 body.position[1] = hi_y;
                 body.velocity[1] = body.velocity[1].min(0.0);
                 body.on_ground = true;
+                body.ground = None;
             }
         }
 
@@ -147,6 +165,7 @@ impl PlatformPhysics {
         if input.jump && body.on_ground {
             body.velocity[1] = -self.jump_speed;
             body.on_ground = false;
+            body.ground = None;
             outcome.jumped = true;
         }
 
@@ -160,6 +179,7 @@ impl PlatformPhysics {
         body: &mut PlatformBody,
         world: &CollisionWorld,
         collider: ColliderId,
+        pass: ContactPass,
     ) -> ContactAxes {
         let mut axes = ContactAxes::default();
         let mut separation = [0.0f32; 2];
@@ -174,20 +194,43 @@ impl PlatformPhysics {
             }
             // 法线由 a 指向 b；沿角色移动方向取符号，得到需要施加到角色的位移。
             let sign = if a == collider { -1.0 } else { 1.0 };
-            let dx = manifold.normal[0] * manifold.depth * sign;
-            let dy = manifold.normal[1] * manifold.depth * sign;
+            let nx = manifold.normal[0] * sign;
+            let ny = manifold.normal[1] * sign;
+            // 单向平台（仅 AABB）：水平阶段忽略；垂直阶段仅在角色未上升、从上方落下
+            // 且接触面为顶面时阻挡，其余情况穿透。
+            if c.one_way
+                && let Some(top) = aabb_top(c.shape)
+            {
+                match pass {
+                    ContactPass::Horizontal => continue,
+                    ContactPass::Vertical {
+                        previous_bottom,
+                        moving_up,
+                    } => {
+                        if moving_up || ny >= -0.5 || previous_bottom > top + ONE_WAY_TOLERANCE {
+                            continue;
+                        }
+                    }
+                }
+            }
+            let dx = nx * manifold.depth;
+            let dy = ny * manifold.depth;
             if dx.abs() > separation[0].abs() {
                 separation[0] = dx;
             }
             if dy.abs() > separation[1].abs() {
                 separation[1] = dy;
             }
-            let ny = manifold.normal[1] * sign;
             if ny < -0.5 {
                 axes.grounded = true;
+                let depth = dy.abs();
+                if axes.ground.is_none() || depth > axes.ground_depth {
+                    axes.ground = Some(other);
+                    axes.ground_depth = depth;
+                }
             } else if ny > 0.5 {
                 axes.ceiling = true;
-            } else if manifold.normal[0].abs() > 0.5 {
+            } else if nx.abs() > 0.5 {
                 axes.wall = true;
             }
         }
@@ -197,12 +240,51 @@ impl PlatformPhysics {
     }
 }
 
+/// 单向平台判定容差（像素）：贴地静止时底边与顶面几乎重合，留少量浮点余量。
+const ONE_WAY_TOLERANCE: f32 = 0.1;
+
+/// 接触解算所处的轴阶段。
+#[derive(Clone, Copy, Debug)]
+enum ContactPass {
+    /// 水平分轴：单向平台不阻挡。
+    Horizontal,
+    /// 垂直分轴：记录移动前底边与是否上升，用于判定单向平台是否阻挡。
+    Vertical {
+        previous_bottom: f32,
+        moving_up: bool,
+    },
+}
+
+/// 取 AABB 顶面 y；非 AABB 返回 `None`（单向平台标记只对 AABB 生效）。
+fn aabb_top(shape: Shape) -> Option<f32> {
+    match shape {
+        Shape::Aabb {
+            center,
+            half_extents,
+        } => Some(center[1] - half_extents[1]),
+        _ => None,
+    }
+}
+
+/// 贴地探测时判断单向平台能否算作地面：角色不在上升，且射线起点不低于平台顶面。
+fn one_way_allows_ground(collider: &Collider, origin_y: f32, velocity_y: f32) -> bool {
+    if velocity_y < 0.0 {
+        return false;
+    }
+    match aabb_top(collider.shape) {
+        Some(top) => origin_y <= top + ONE_WAY_TOLERANCE,
+        None => true,
+    }
+}
+
 /// 单步解算后各轴接触情况（内部）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct ContactAxes {
     grounded: bool,
     ceiling: bool,
     wall: bool,
+    ground: Option<ColliderId>,
+    ground_depth: f32,
 }
 
 /// 平台角色刚体：轴对齐包围盒，以中心坐标表示位置。
@@ -218,6 +300,9 @@ pub struct PlatformBody {
     pub on_ground: bool,
     /// 本步是否顶到天花板。
     pub on_ceiling: bool,
+    /// 本步站立的碰撞体（贴地接触或射线探测命中；腾空时为 `None`），
+    /// 供 [`MovingPlatform::carry`] 判断是否载人。
+    pub ground: Option<ColliderId>,
 }
 
 impl PlatformBody {
@@ -229,6 +314,7 @@ impl PlatformBody {
             velocity: [0.0, 0.0],
             on_ground: false,
             on_ceiling: false,
+            ground: None,
         }
     }
 
@@ -263,6 +349,147 @@ pub struct PlatformOutcome {
     pub hit_ceiling: bool,
     /// 本步是否撞到侧墙或世界边界。
     pub hit_wall: bool,
+}
+
+/// 往返移动平台：在 `from` 与 `to` 两个端点之间以恒定速度往返，确定性推进并携带站立角色。
+///
+/// 典型调用顺序（每个固定步）：先 [`MovingPlatform::step`] 推进平台并同步碰撞体，
+/// 再 [`MovingPlatform::carry`] 把站在平台上的角色带走，最后 [`PlatformPhysics::step`]
+/// 解算重力、单向平台与其它接触。越界按镜像反射折返，同一输入序列逐 bit 可复现。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovingPlatform {
+    collider: ColliderId,
+    from: [f32; 2],
+    to: [f32; 2],
+    half_extents: [f32; 2],
+    speed: f32,
+    layer: u32,
+    mask: u32,
+    progress: f32,
+    direction: f32,
+    delta: [f32; 2],
+}
+
+impl MovingPlatform {
+    /// 创建平台并把碰撞体注册到 `world`，初始位置在 `from` 端。
+    pub fn spawn(
+        world: &mut CollisionWorld,
+        from: [f32; 2],
+        to: [f32; 2],
+        half_extents: [f32; 2],
+        speed: f32,
+        layer: u32,
+        mask: u32,
+    ) -> Self {
+        let collider = world.insert(Collider::new(Shape::aabb(from, half_extents), layer, mask));
+        Self {
+            collider,
+            from,
+            to,
+            half_extents,
+            speed: speed.max(0.0),
+            layer,
+            mask,
+            progress: 0.0,
+            direction: 1.0,
+            delta: [0.0, 0.0],
+        }
+    }
+
+    /// 设置初始相位（`0..=1`，沿 `from → to` 的路径比例）并立即同步碰撞体位置。
+    pub fn with_phase(mut self, phase: f32, world: &mut CollisionWorld) -> Self {
+        self.progress = phase.clamp(0.0, 1.0) * self.path_length();
+        self.direction = 1.0;
+        self.sync_collider(world);
+        self
+    }
+
+    /// 平台碰撞体 ID。
+    pub fn collider(&self) -> ColliderId {
+        self.collider
+    }
+
+    /// 平台当前中心位置。
+    pub fn position(&self) -> [f32; 2] {
+        self.lerp()
+    }
+
+    /// 平台上一步位移（像素）。
+    pub fn delta(&self) -> [f32; 2] {
+        self.delta
+    }
+
+    /// 两端点之间的路径长度。
+    pub fn path_length(&self) -> f32 {
+        (self.to[0] - self.from[0]).hypot(self.to[1] - self.from[1])
+    }
+
+    /// 推进一个固定步：沿路径往返（越界镜像反射折返），同步碰撞体并记录位移。
+    pub fn step(&mut self, dt: f32, world: &mut CollisionWorld) {
+        let previous = self.lerp();
+        let distance = self.path_length();
+        if distance <= f32::EPSILON || self.speed <= 0.0 || !dt.is_finite() || dt <= 0.0 {
+            self.delta = [0.0, 0.0];
+            return;
+        }
+        let period = distance * 2.0;
+        // 把当前位置映射到 [0, 2d) 的往返周期坐标：前进段为 progress，回程段为 2d - progress。
+        let cycle = if self.direction >= 0.0 {
+            self.progress
+        } else {
+            period - self.progress
+        };
+        let mut next = (cycle + self.speed * dt) % period;
+        if next < 0.0 {
+            next += period;
+        }
+        let (progress, direction) = if next <= distance {
+            (next, 1.0)
+        } else {
+            (period - next, -1.0)
+        };
+        self.progress = progress;
+        self.direction = direction;
+        let current = self.lerp();
+        self.delta = [current[0] - previous[0], current[1] - previous[1]];
+        self.sync_collider(world);
+    }
+
+    /// 若角色本步正站在本平台上，把平台位移施加给角色并返回 `true`。
+    pub fn carry(&self, body: &mut PlatformBody) -> bool {
+        if body.on_ground && body.ground == Some(self.collider) {
+            body.position[0] += self.delta[0];
+            body.position[1] += self.delta[1];
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 按当前路径进度求中心位置。
+    fn lerp(&self) -> [f32; 2] {
+        let distance = self.path_length();
+        if distance <= f32::EPSILON {
+            return self.from;
+        }
+        let t = (self.progress / distance).clamp(0.0, 1.0);
+        [
+            self.from[0] + (self.to[0] - self.from[0]) * t,
+            self.from[1] + (self.to[1] - self.from[1]) * t,
+        ]
+    }
+
+    /// 把当前中心位置同步到碰撞体。
+    fn sync_collider(&self, world: &mut CollisionWorld) {
+        world.update(
+            self.collider,
+            Collider::new(
+                Shape::aabb(self.lerp(), self.half_extents),
+                self.layer,
+                self.mask,
+            ),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -458,5 +685,145 @@ mod tests {
             positions
         };
         assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn one_way_platform_blocks_from_above_and_passes_from_below() {
+        let physics = PlatformPhysics::default();
+        let mut world = CollisionWorld::new(32.0);
+        // 单向平台占 x∈[-16,16]、y∈[100,116]。
+        world.insert(
+            Collider::new(
+                Shape::aabb([0.0, 108.0], [16.0, 8.0]),
+                physics.solid_layer,
+                u32::MAX,
+            )
+            .one_way(true),
+        );
+        let dt = 1.0 / 120.0;
+
+        // 从上方下落：应站在顶面（中心 y = 100 - 11 = 89）并记录地面碰撞体。
+        let mut body = PlatformBody::new([0.0, 60.0], [7.0, 11.0]);
+        let id = world.insert(body.collider(physics.body_layer, physics.body_mask));
+        let mut landed = false;
+        for _ in 0..240 {
+            let outcome = physics.step(dt, &mut body, PlatformInput::default(), &mut world, id);
+            landed |= outcome.landed;
+            if body.on_ground {
+                break;
+            }
+        }
+        assert!(body.on_ground && landed);
+        assert!(
+            (body.position[1] - 89.0).abs() < 0.2,
+            "应停在平台顶面: {}",
+            body.position[1]
+        );
+        assert!(body.ground.is_some());
+
+        // 从下方上升：穿过平台，不应被当作天花板挡住。
+        let mut rising = PlatformBody::new([0.0, 140.0], [7.0, 11.0]);
+        rising.velocity = [0.0, -400.0];
+        let rising_id = world.insert(rising.collider(physics.body_layer, physics.body_mask));
+        let mut saw_ceiling = false;
+        for _ in 0..60 {
+            let outcome = physics.step(
+                dt,
+                &mut rising,
+                PlatformInput::default(),
+                &mut world,
+                rising_id,
+            );
+            saw_ceiling |= outcome.hit_ceiling || rising.on_ceiling;
+        }
+        assert!(!saw_ceiling, "从下方穿过单向平台不应顶到天花板");
+        assert!(
+            rising.position[1] < 80.0,
+            "应升到平台上方: {}",
+            rising.position[1]
+        );
+
+        // 水平穿过平台侧面：不被墙阻挡。
+        let mut side = PlatformBody::new([0.0, 105.0], [7.0, 11.0]);
+        let side_id = world.insert(side.collider(physics.body_layer, physics.body_mask));
+        let outcome = physics.step(
+            dt,
+            &mut side,
+            PlatformInput {
+                move_x: 300.0,
+                jump: false,
+            },
+            &mut world,
+            side_id,
+        );
+        assert!(!outcome.hit_wall, "单向平台不应在水平阶段阻挡");
+        assert!(side.position[0] > 2.0);
+    }
+
+    #[test]
+    fn moving_platform_ping_pongs_and_carries_standing_body() {
+        let physics = PlatformPhysics::default();
+        let mut world = CollisionWorld::new(32.0);
+        // 平台顶部 y = 96（中心 100、半高 4），从 x=0 往返 x=40，速度 20px/s。
+        let mut platform = MovingPlatform::spawn(
+            &mut world,
+            [0.0, 100.0],
+            [40.0, 100.0],
+            [16.0, 4.0],
+            20.0,
+            physics.solid_layer,
+            u32::MAX,
+        );
+        let mut body = PlatformBody::new([0.0, 85.0], [7.0, 11.0]);
+        let id = world.insert(body.collider(physics.body_layer, physics.body_mask));
+        let dt = 1.0 / 120.0;
+
+        // 先落稳到平台上。
+        for _ in 0..30 {
+            platform.step(dt, &mut world);
+            platform.carry(&mut body);
+            physics.step(dt, &mut body, PlatformInput::default(), &mut world, id);
+        }
+        assert!(body.on_ground);
+        assert_eq!(body.ground, Some(platform.collider()));
+        let offset = body.position[0] - platform.position()[0];
+
+        // 再推进 1 秒：累计 1.25 秒，平台到 x≈25，角色保持相对偏移并站在顶面。
+        for _ in 0..120 {
+            platform.step(dt, &mut world);
+            platform.carry(&mut body);
+            physics.step(dt, &mut body, PlatformInput::default(), &mut world, id);
+        }
+        assert!(
+            (platform.position()[0] - 25.0).abs() < 0.5,
+            "平台应走到中点: {}",
+            platform.position()[0]
+        );
+        assert!(body.on_ground);
+        assert!(
+            (body.position[0] - platform.position()[0] - offset).abs() < 1.5,
+            "角色应随平台移动: body={} platform={}",
+            body.position[0],
+            platform.position()[0]
+        );
+        assert!(
+            (body.position[1] - 85.0).abs() < 0.3,
+            "角色应站在平台顶面: {}",
+            body.position[1]
+        );
+
+        // 继续推进：到端点后折返，不越界，碰撞体与位置同步。
+        for _ in 0..180 {
+            platform.step(dt, &mut world);
+            platform.carry(&mut body);
+            physics.step(dt, &mut body, PlatformInput::default(), &mut world, id);
+        }
+        let x = platform.position()[0];
+        assert!((0.0..=40.0).contains(&x), "往返不应越界: {x}");
+        assert!(body.on_ground);
+        assert_eq!(
+            world.get(platform.collider()).unwrap().shape,
+            Shape::aabb(platform.position(), [16.0, 4.0])
+        );
     }
 }
