@@ -285,11 +285,11 @@ pub fn command() -> Command {
                     Arg::new("format")
                         .long("format")
                         .value_name("NAME")
-                        .help("目标编码格式（默认 rgba8）：rgba8、rgba8-srgb、bgra8、bgra8-srgb、\n\
-                               bc1-rgb、bc1-rgb-srgb、bc1-rgba、bc1-rgba-srgb、bc3、bc3-srgb、\n\
-                               bc4、bc5、etc2-rgb、etc2-rgb-a1、etc2-rgba8、eac-r11、eac-r11g11、\n\
-                               bc7、astc-4x4/5x4/5x5/6x5/6x6/8x5/8x6/8x8/10x5/10x6/10x8/10x10/12x10/12x12\n\
-                               （均支持 -srgb 变体）"),
+                        .help("目标编码格式（默认 rgba8）：r8、r8g8、rgb8、bgr8、rgba8、bgra8、\n\
+                               bc1-rgb、bc1-rgba、bc2、bc3、bc4、bc5、etc2-rgb、etc2-rgb-a1、\n\
+                               etc2-rgba8、eac-r11、eac-r11g11、bc7、\n\
+                               astc-4x4/5x4/5x5/6x5/6x6/8x5/8x6/8x8/10x5/10x6/10x8/10x10/12x10/12x12\n\
+                               （未压缩/BC1/BC2/BC3/BC7/ETC2/ASTC 支持 -srgb 变体）"),
                 )
                 .arg(
                     Arg::new("transcode")
@@ -1684,6 +1684,23 @@ mod tests {
         assert_eq!(
             Ktx2Reader::open(&astc66).unwrap().format(),
             Ktx2EncodeFormat::Astc6x6Srgb.format()
+        );
+        let bc2 = root.join("bc2.ktx2");
+        let to_bc2 = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--format",
+                "bc2-srgb",
+                "--out",
+                bc2.to_str().unwrap(),
+                base.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&to_bc2).unwrap();
+        assert_eq!(
+            Ktx2Reader::open(&bc2).unwrap().format(),
+            Ktx2EncodeFormat::Bc2Srgb.format()
         );
 
         let _ = std::fs::remove_dir_all(&root);

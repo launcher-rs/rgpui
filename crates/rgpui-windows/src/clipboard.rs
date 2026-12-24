@@ -459,13 +459,23 @@ struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open() -> Option<Self> {
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => Some(Self),
-            Err(e) => {
-                log::error!("Failed to open clipboard: {e}");
-                None
+        // 共享桌面下剪贴板可能被其他进程短暂占用（ERROR_BUSY / 拒绝访问），
+        // 短暂重试可避免读写在窗口切换瞬间静默失败。
+        const ATTEMPTS: u32 = 10;
+        let mut last_error = None;
+        for _ in 0..ATTEMPTS {
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Some(Self),
+                Err(e) => {
+                    last_error = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
             }
         }
+        if let Some(e) = last_error {
+            log::error!("Failed to open clipboard: {e}");
+        }
+        None
     }
 }
 

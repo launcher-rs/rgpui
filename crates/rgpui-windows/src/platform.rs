@@ -1914,6 +1914,18 @@ mod tests {
     use crate::{read_from_clipboard, write_to_clipboard};
     use rgpui::ClipboardItem;
 
+    /// 共享桌面下剪贴板可能被其他进程异步清空，有限次重试写入+读取往返。
+    fn roundtrip(item: &ClipboardItem) -> Option<ClipboardItem> {
+        for _ in 0..40 {
+            write_to_clipboard(item.clone());
+            if read_from_clipboard().as_ref() == Some(item) {
+                return Some(item.clone());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        None
+    }
+
     #[test]
     fn test_clipboard() {
         // 备份原剪贴板：用例不应破坏用户剪贴板内容。
@@ -1921,8 +1933,7 @@ mod tests {
         // 探测环境是否支持剪贴板写入往返（无交互桌面 / 剪贴板被托管的环境不保留写入，
         // 此时跳过，避免把环境限制当成实现缺陷）。
         const PROBE: &str = "rgpui-clipboard-probe";
-        write_to_clipboard(ClipboardItem::new_string(PROBE.to_string()));
-        if read_from_clipboard().and_then(|item| item.text()) != Some(PROBE.to_string()) {
+        if roundtrip(&ClipboardItem::new_string(PROBE.to_string())).is_none() {
             eprintln!("跳过 test_clipboard：当前环境不支持剪贴板写入往返");
             if let Some(backup) = backup {
                 write_to_clipboard(backup);
@@ -1931,26 +1942,21 @@ mod tests {
         }
 
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        assert_eq!(roundtrip(&item), Some(item));
 
         let item = ClipboardItem::new_string("12345".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        assert_eq!(roundtrip(&item), Some(item));
 
         let item = ClipboardItem::new_string_with_json_metadata("abcdef".to_string(), vec![3, 4]);
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        assert_eq!(roundtrip(&item), Some(item));
 
         // HTML 富负载经 `CF_HTML` 包装后仍能原样读回。
         let item = ClipboardItem::new_html("<b>你好</b>".to_string(), Some("你好".to_string()));
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        assert_eq!(roundtrip(&item), Some(item));
 
         // RTF 富负载往返。
         let item = ClipboardItem::new_rtf(r"{\rtf1 hi}".to_string(), Some("hi".to_string()));
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        assert_eq!(roundtrip(&item), Some(item));
 
         // 还原用户原剪贴板内容。
         if let Some(backup) = backup {

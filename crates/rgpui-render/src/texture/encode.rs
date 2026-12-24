@@ -14,6 +14,22 @@ use super::ktx2::{
 /// 可编码的目标格式（CPU 侧只生成这些格式，其余格式仍可由 [`Ktx2Writer`] 写入预编码块）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ktx2EncodeFormat {
+    /// VK_FORMAT_R8_UNORM (9)（仅 R 通道）。
+    R8,
+    /// VK_FORMAT_R8_SRGB (10)（仅 R 通道）。
+    R8Srgb,
+    /// VK_FORMAT_R8G8_UNORM (16)（仅 R/G 通道）。
+    R8G8,
+    /// VK_FORMAT_R8G8_SRGB (17)（仅 R/G 通道）。
+    R8G8Srgb,
+    /// VK_FORMAT_R8G8B8_UNORM (23)（丢弃 Alpha）。
+    R8G8B8,
+    /// VK_FORMAT_R8G8B8_SRGB (24)（丢弃 Alpha）。
+    R8G8B8Srgb,
+    /// VK_FORMAT_B8G8R8_UNORM (30)（丢弃 Alpha）。
+    B8G8R8,
+    /// VK_FORMAT_B8G8R8_SRGB (31)（丢弃 Alpha）。
+    B8G8R8Srgb,
     /// VK_FORMAT_R8G8B8A8_UNORM (37)。
     Rgba8,
     /// VK_FORMAT_R8G8B8A8_SRGB (43)。
@@ -30,6 +46,10 @@ pub enum Ktx2EncodeFormat {
     Bc1Rgba,
     /// VK_FORMAT_BC1_RGBA_SRGB_BLOCK (134)（1 位透明）。
     Bc1RgbaSrgb,
+    /// VK_FORMAT_BC2_UNORM_BLOCK (135)（BC1 色块 + 4 位 Alpha）。
+    Bc2,
+    /// VK_FORMAT_BC2_SRGB_BLOCK (136)（BC1 色块 + 4 位 Alpha）。
+    Bc2Srgb,
     /// VK_FORMAT_BC3_UNORM_BLOCK (137)。
     Bc3,
     /// VK_FORMAT_BC3_SRGB_BLOCK (138)。
@@ -120,6 +140,14 @@ impl Ktx2EncodeFormat {
     /// 对应的 KTX2 vkFormat 枚举。
     pub fn format(self) -> Ktx2Format {
         match self {
+            Self::R8 => Ktx2Format::R8Unorm,
+            Self::R8Srgb => Ktx2Format::R8Srgb,
+            Self::R8G8 => Ktx2Format::R8G8Unorm,
+            Self::R8G8Srgb => Ktx2Format::R8G8Srgb,
+            Self::R8G8B8 => Ktx2Format::R8G8B8Unorm,
+            Self::R8G8B8Srgb => Ktx2Format::R8G8B8Srgb,
+            Self::B8G8R8 => Ktx2Format::B8G8R8Unorm,
+            Self::B8G8R8Srgb => Ktx2Format::B8G8R8Srgb,
             Self::Rgba8 => Ktx2Format::R8G8B8A8Unorm,
             Self::Rgba8Srgb => Ktx2Format::R8G8B8A8Srgb,
             Self::Bgra8 => Ktx2Format::B8G8R8A8Unorm,
@@ -128,6 +156,8 @@ impl Ktx2EncodeFormat {
             Self::Bc1RgbSrgb => Ktx2Format::Bc1RgbSrgb,
             Self::Bc1Rgba => Ktx2Format::Bc1RgbaUnorm,
             Self::Bc1RgbaSrgb => Ktx2Format::Bc1RgbaSrgb,
+            Self::Bc2 => Ktx2Format::Bc2Unorm,
+            Self::Bc2Srgb => Ktx2Format::Bc2Srgb,
             Self::Bc3 => Ktx2Format::Bc3Unorm,
             Self::Bc3Srgb => Ktx2Format::Bc3Srgb,
             Self::Bc4 => Ktx2Format::Bc4Unorm,
@@ -176,6 +206,14 @@ impl Ktx2EncodeFormat {
     /// 展示名（用于 CLI 参数与摘要）。
     pub fn label(self) -> &'static str {
         match self {
+            Self::R8 => "R8",
+            Self::R8Srgb => "R8 sRGB",
+            Self::R8G8 => "R8G8",
+            Self::R8G8Srgb => "R8G8 sRGB",
+            Self::R8G8B8 => "RGB8",
+            Self::R8G8B8Srgb => "RGB8 sRGB",
+            Self::B8G8R8 => "BGR8",
+            Self::B8G8R8Srgb => "BGR8 sRGB",
             Self::Rgba8 => "RGBA8",
             Self::Rgba8Srgb => "RGBA8 sRGB",
             Self::Bgra8 => "BGRA8",
@@ -184,6 +222,8 @@ impl Ktx2EncodeFormat {
             Self::Bc1RgbSrgb => "BC1 RGB sRGB",
             Self::Bc1Rgba => "BC1 RGBA",
             Self::Bc1RgbaSrgb => "BC1 RGBA sRGB",
+            Self::Bc2 => "BC2",
+            Self::Bc2Srgb => "BC2 sRGB",
             Self::Bc3 => "BC3",
             Self::Bc3Srgb => "BC3 sRGB",
             Self::Bc4 => "BC4",
@@ -232,6 +272,14 @@ impl Ktx2EncodeFormat {
     /// 按稳定名称解析编码格式（CLI 与配置文件共用）。
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
+            "r8" => Some(Self::R8),
+            "r8-srgb" => Some(Self::R8Srgb),
+            "r8g8" => Some(Self::R8G8),
+            "r8g8-srgb" => Some(Self::R8G8Srgb),
+            "rgb8" => Some(Self::R8G8B8),
+            "rgb8-srgb" => Some(Self::R8G8B8Srgb),
+            "bgr8" => Some(Self::B8G8R8),
+            "bgr8-srgb" => Some(Self::B8G8R8Srgb),
             "rgba8" => Some(Self::Rgba8),
             "rgba8-srgb" => Some(Self::Rgba8Srgb),
             "bgra8" => Some(Self::Bgra8),
@@ -240,6 +288,8 @@ impl Ktx2EncodeFormat {
             "bc1-rgb-srgb" => Some(Self::Bc1RgbSrgb),
             "bc1-rgba" => Some(Self::Bc1Rgba),
             "bc1-rgba-srgb" => Some(Self::Bc1RgbaSrgb),
+            "bc2" => Some(Self::Bc2),
+            "bc2-srgb" => Some(Self::Bc2Srgb),
             "bc3" => Some(Self::Bc3),
             "bc3-srgb" => Some(Self::Bc3Srgb),
             "bc4" => Some(Self::Bc4),
@@ -439,20 +489,21 @@ fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
     let mut out = vec![0u8; columns * rows * target.block_bytes()];
 
     if bw == 1 && bh == 1 {
+        let order: &[usize] = match format {
+            Ktx2EncodeFormat::R8 | Ktx2EncodeFormat::R8Srgb => &[0],
+            Ktx2EncodeFormat::R8G8 | Ktx2EncodeFormat::R8G8Srgb => &[0, 1],
+            Ktx2EncodeFormat::R8G8B8 | Ktx2EncodeFormat::R8G8B8Srgb => &[0, 1, 2],
+            Ktx2EncodeFormat::B8G8R8 | Ktx2EncodeFormat::B8G8R8Srgb => &[2, 1, 0],
+            Ktx2EncodeFormat::Bgra8 | Ktx2EncodeFormat::Bgra8Srgb => &[2, 1, 0, 3],
+            _ => &[0, 1, 2, 3],
+        };
+        let stride = target.block_bytes();
         for y in 0..image.height as usize {
             for x in 0..image.width as usize {
                 let src = (y * image.width as usize + x) * 4;
-                let dst = (y * columns + x) * 4;
-                match format {
-                    Ktx2EncodeFormat::Bgra8 | Ktx2EncodeFormat::Bgra8Srgb => {
-                        out[dst..dst + 4].copy_from_slice(&[
-                            image.rgba[src + 2],
-                            image.rgba[src + 1],
-                            image.rgba[src],
-                            image.rgba[src + 3],
-                        ]);
-                    }
-                    _ => out[dst..dst + 4].copy_from_slice(&image.rgba[src..src + 4]),
+                let dst = (y * columns + x) * stride;
+                for (i, &c) in order.iter().enumerate() {
+                    out[dst + i] = image.rgba[src + c];
                 }
             }
         }
@@ -479,6 +530,9 @@ fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
                 }
                 Ktx2EncodeFormat::Bc1Rgba | Ktx2EncodeFormat::Bc1RgbaSrgb => {
                     encode_bc1_block(&pixels, true).to_vec()
+                }
+                Ktx2EncodeFormat::Bc2 | Ktx2EncodeFormat::Bc2Srgb => {
+                    encode_bc2_block(&pixels).to_vec()
                 }
                 Ktx2EncodeFormat::Bc3 | Ktx2EncodeFormat::Bc3Srgb => {
                     encode_bc3_block(&pixels).to_vec()
@@ -706,6 +760,18 @@ fn bc4_candidates(values: &[u8; 16]) -> Vec<(u8, u8)> {
     ];
     candidates.dedup();
     candidates
+}
+
+/// 编码 BC2 块（16 字节）：低 8 字节为 16 个 4 位显式 Alpha，高 8 字节为 BC1 不透明色块。
+fn encode_bc2_block(pixels: &[[u8; 4]; 16]) -> [u8; 16] {
+    let mut block = [0u8; 16];
+    block[8..16].copy_from_slice(&encode_bc1_block(pixels, false));
+    for i in 0..8 {
+        let lo = ((pixels[2 * i][3] as u32 * 15 + 127) / 255) as u8;
+        let hi = ((pixels[2 * i + 1][3] as u32 * 15 + 127) / 255) as u8;
+        block[i] = lo | (hi << 4);
+    }
+    block
 }
 
 /// 编码 BC4 单通道块（8 字节）；`six_level` 对应 BC3 的 6 级 + 0/255 模式。
@@ -962,15 +1028,82 @@ mod tests {
     #[test]
     fn encode_uncompressed_formats_roundtrip_exact() {
         let src = gradient(5, 3, true);
-        for format in [
-            Ktx2EncodeFormat::Rgba8,
-            Ktx2EncodeFormat::Rgba8Srgb,
-            Ktx2EncodeFormat::Bgra8,
-            Ktx2EncodeFormat::Bgra8Srgb,
-        ] {
+        let cases = [
+            (Ktx2EncodeFormat::R8, 1),
+            (Ktx2EncodeFormat::R8Srgb, 1),
+            (Ktx2EncodeFormat::R8G8, 2),
+            (Ktx2EncodeFormat::R8G8Srgb, 2),
+            (Ktx2EncodeFormat::R8G8B8, 3),
+            (Ktx2EncodeFormat::R8G8B8Srgb, 3),
+            (Ktx2EncodeFormat::B8G8R8, 3),
+            (Ktx2EncodeFormat::B8G8R8Srgb, 3),
+            (Ktx2EncodeFormat::Rgba8, 4),
+            (Ktx2EncodeFormat::Rgba8Srgb, 4),
+            (Ktx2EncodeFormat::Bgra8, 4),
+            (Ktx2EncodeFormat::Bgra8Srgb, 4),
+        ];
+        for (format, channels) in cases {
             let bytes = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
             let decoded = decode_image(bytes);
-            assert_eq!(decoded, src, "格式 {} 往返应逐像素一致", format.label());
+            for i in 0..15 {
+                for c in 0..4 {
+                    let expected = if c == 3 && channels < 4 {
+                        255
+                    } else if c >= channels {
+                        0
+                    } else {
+                        src.rgba[i * 4 + c]
+                    };
+                    assert_eq!(
+                        decoded.rgba[i * 4 + c],
+                        expected,
+                        "格式 {} 像素 {i} 通道 {c} 应逐通道一致",
+                        format.label()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_bc2_formats_roundtrip() {
+        let mut rgba = Vec::new();
+        for y in 0..8 {
+            for x in 0..8 {
+                rgba.extend_from_slice(&[
+                    (20 + x * 28) as u8,
+                    (230 - y * 26) as u8,
+                    (40 + (x + y) * 12) as u8,
+                    ((x * 4 + y) * 16) as u8,
+                ]);
+            }
+        }
+        let src = Ktx2Image {
+            width: 8,
+            height: 8,
+            rgba,
+        };
+        for format in [Ktx2EncodeFormat::Bc2, Ktx2EncodeFormat::Bc2Srgb] {
+            let a = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            let b = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            assert_eq!(a, b, "{} 编码应逐字节一致", format.label());
+            let decoded = decode_image(a);
+            let mut rgb_total = 0u64;
+            for i in 0..64 {
+                assert!(
+                    src.rgba[i * 4 + 3].abs_diff(decoded.rgba[i * 4 + 3]) <= 8,
+                    "{} 4 位 Alpha 量化误差应 <= 8",
+                    format.label()
+                );
+                for c in 0..3 {
+                    rgb_total += src.rgba[i * 4 + c].abs_diff(decoded.rgba[i * 4 + c]) as u64;
+                }
+            }
+            assert!(
+                rgb_total as f64 / 192.0 < 20.0,
+                "{} RGB 平均通道误差应可控",
+                format.label()
+            );
         }
     }
 
