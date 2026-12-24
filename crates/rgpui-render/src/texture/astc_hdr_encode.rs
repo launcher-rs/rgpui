@@ -1,16 +1,21 @@
-//! RGBA8 → ASTC 2D HDR（SFLOAT）确定性 CPU 块编码（全 14 种块尺寸、格式 14）。
+//! RGBA8 → ASTC 2D HDR（SFLOAT）确定性 CPU 块编码（全 14 种块尺寸、双端点域）。
 //!
 //! 与 [`super::astc`] 的 HDR 解码器严格对称，零新依赖：
 //! * 纯色块写为规范 F16 常量色块（`0x7fc` + void-extent 全 1 + 4 个 binary16 端点），
 //!   由 `U8_TO_HALF` 精确可逆表保证逐像素无损；
-//! * 非纯色块采用 1 分区单平面、HDR 颜色格式 14（RGB 12 位 LNS + 8 位 Alpha），
-//!   复用 ASTC 的 11 位块模式、BISE 权重量化与 ISE 流布局，端点位域由
-//!   [`super::astc::hdr_rgb_unpack`] 的解析逆映射确定性求解，权重与端点在
-//!   LNS 域最小二乘初始化后按精确 HDR 解码路径交替优化。
+//! * 非纯色块采用 1 分区单平面，在两种合法 HDR profile 端点格式中按精确解码 SSE 择优：
+//!   - HDR 格式 14（RGB 12 位 LNS + 8 位 Alpha），端点位域由
+//!     [`super::astc::hdr_rgb_unpack`] 的解析逆映射确定性求解，适合动态范围跨度大的块；
+//!   - 线性 LDR 格式 12（RGBA 8 位直接端点），HDR profile 下按 `*257` 展开为 UNORM16
+//!     再经 `unorm16_to_sf16` 转换，适合 RGBA8 线性渐变与精确 Alpha 插值。
+//!
+//! 两者复用 ASTC 的 11 位块模式、BISE 权重量化与 ISE 流布局；先用均匀权重低成本
+//! 筛选端点域，再按精确 HDR 解码路径交替优化权重与端点。
 
 use super::astc::{
     BTQ_QUINTS, BTQ_TRITS, QUANT_MODE_TABLE, decimate_weights, decode_astc_block,
-    decode_block_mode_2d, hdr_rgb_unpack, ise_bitcount, lns_to_sf16, unorm16_to_sf16,
+    decode_block_mode_2d, endpoints_for_profile, hdr_rgb_unpack, ise_bitcount, lns_to_sf16,
+    unorm16_to_sf16,
 };
 use super::astc_encode::{encode_ise, expected_ise_bits, weight_table, write_bits};
 use super::bc6h::half_to_u8;
@@ -53,8 +58,26 @@ const U8_TO_LNS12: [u16; 256] = [
     0x77a, 0x77b, 0x77c, 0x77d, 0x77d, 0x77e, 0x77f, 0x780,
 ];
 
-/// 候选块模式（均满足 1 分区 + 颜色格式 14 的 64 位颜色流预算）。
-#[derive(Clone, Copy)]
+/// HDR profile 下的端点格式：LNS 宽动态范围与线性 RGBA8 直读。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EpFormat {
+    HdrRgbAlpha,
+    LdrRgba,
+}
+
+impl EpFormat {
+    fn id(self) -> u32 {
+        match self {
+            Self::HdrRgbAlpha => 14,
+            Self::LdrRgba => 12,
+        }
+    }
+}
+
+const EP_FORMATS: [EpFormat; 2] = [EpFormat::HdrRgbAlpha, EpFormat::LdrRgba];
+
+/// 候选块模式（均满足 1 分区 + 8 字节颜色流的 64 位颜色预算）。
+#[derive(Clone, Copy, Debug)]
 struct ModeCfg {
     block_mode: u32,
     weights_x: u32,
@@ -85,7 +108,7 @@ fn candidate_modes(block_x: u32, block_y: u32) -> Vec<ModeCfg> {
         if !(0..=127).contains(&color_bits) {
             continue;
         }
-        // 8 个 8 位颜色整数（格式 14）+ 权重流必须落在 128 位块内。
+        // 8 个 8 位颜色整数（格式 14 / 12）+ 权重流必须落在 128 位块内。
         if QUANT_MODE_TABLE[4 * 128 + color_bits as usize] != 20 || 81 + weight_bits > 128 {
             continue;
         }
@@ -102,8 +125,15 @@ fn candidate_modes(block_x: u32, block_y: u32) -> Vec<ModeCfg> {
             weight_bits,
         });
     }
-    out.sort_by_key(|c| (c.weight_bits, c.quant_mode, c.weights_x, c.weights_y));
-    out.truncate(6);
+    // 优先保留权重分辨率高的配置（高密度网格 + 高位数量化），避免小网格 1 位权重挤出全分辨率模式。
+    out.sort_by_key(|c| {
+        (
+            std::cmp::Reverse(c.weight_bits),
+            std::cmp::Reverse(c.weights_x * c.weights_y),
+            std::cmp::Reverse(c.quant_mode),
+        )
+    });
+    out.truncate(8);
     out
 }
 
@@ -301,26 +331,25 @@ fn lerp_int(e0: i32, e1: i32, w: i32) -> i32 {
     e0 + (((e1 - e0) * w + 32) >> 6)
 }
 
+#[derive(Clone)]
 struct Endpoints {
-    /// 格式 14 的 8 字节颜色值（前 6 字节 RGB 位域 + 2 字节 8 位 Alpha 端点）。
+    /// 8 字节颜色流：HDR 格式 14 为 6 字节 RGB 位域 + 2 字节 Alpha；LDR 格式 12 为 4 对 8 位 RGBA 端点。
     color: [u8; 8],
-    /// 解码后的 16 位 LNS 与 UNORM16 端点。
+    /// 解码后的 16 位 LNS / UNORM16 端点。
     e0: [i32; 4],
     e1: [i32; 4],
     /// 各通道是否走 LNS 解码。
     lns: [bool; 4],
 }
 
-fn endpoints_from_color(color: [u8; 8]) -> Endpoints {
-    let (a, b) = hdr_rgb_unpack(&color[..6]);
-    // `hdr_rgb_unpack` 已返回 16 位 LNS（`clamp12` 左移 4 位后的值）。
-    let e0 = [a[0] as i32, a[1] as i32, a[2] as i32, color[6] as i32 * 257];
-    let e1 = [b[0] as i32, b[1] as i32, b[2] as i32, color[7] as i32 * 257];
+fn endpoints_from_color(color: [u8; 8], format: EpFormat) -> Endpoints {
+    let (e0, e1, lns) =
+        endpoints_for_profile(format.id(), &color, true).expect("HDR profile 端点格式合法");
     Endpoints {
         color,
-        e0,
-        e1,
-        lns: [true, true, true, false],
+        e0: e0.map(i32::from),
+        e1: e1.map(i32::from),
+        lns,
     }
 }
 
@@ -337,107 +366,183 @@ fn pixel_sse(ep: &Endpoints, weights: &[u8], pixels: &[[u8; 4]]) -> u64 {
     total
 }
 
-/// 按纹素权重对 12 位 LNS 与 8 位 Alpha 端点做最小二乘拟合，再确定性打包。
-fn fit_endpoints(weights: &[u8], pixels: &[[u8; 4]]) -> Endpoints {
+/// 按纹素权重做 4 通道最小二乘线性拟合；`lns` 时 RGB 以 12 位 LNS 为目标域。
+fn lsq_endpoints(weights: &[u8], pixels: &[[u8; 4]], lns: bool) -> ([f64; 4], [f64; 4]) {
     let n = pixels.len() as f64;
-    let mut sw = 0f64;
-    let mut sw2 = 0f64;
+    let (mut sw, mut sw2) = (0.0f64, 0.0f64);
     for &w in weights {
         let t = w as f64 / 64.0;
         sw += t;
         sw2 += t * t;
     }
     let det = n * sw2 - sw * sw;
-    let mut lns0 = [0i32; 3];
-    let mut lns1 = [0i32; 3];
-    for c in 0..3 {
-        let mut sx = 0f64;
-        let mut swx = 0f64;
+    let mut a = [0.0f64; 4];
+    let mut slope = [0.0f64; 4];
+    for c in 0..4 {
+        let mut sx = 0.0f64;
+        let mut swx = 0.0f64;
         for (i, px) in pixels.iter().enumerate() {
-            let x = U8_TO_LNS12[px[c] as usize] as f64;
+            let x = if lns && c < 3 {
+                U8_TO_LNS12[px[c] as usize] as f64
+            } else {
+                px[c] as f64
+            };
             let t = weights[i] as f64 / 64.0;
             sx += x;
             swx += x * t;
         }
-        let (a, b) = if det > 1e-6 {
-            ((sx * sw2 - sw * swx) / det, (n * swx - sw * sx) / det)
+        a[c] = if det > 1e-6 {
+            (sx * sw2 - sw * swx) / det
         } else {
-            (sx / n, 0.0)
+            sx / n
         };
-        lns0[c] = a.round().clamp(0.0, 4095.0) as i32;
-        lns1[c] = (a + b).round().clamp(0.0, 4095.0) as i32;
+        slope[c] = if det > 1e-6 {
+            (n * swx - sw * sx) / det
+        } else {
+            0.0
+        };
     }
-    let (alpha0, alpha1) = {
-        let mut sx = 0f64;
-        let mut swx = 0f64;
-        for (i, px) in pixels.iter().enumerate() {
-            let x = px[3] as f64;
-            let t = weights[i] as f64 / 64.0;
-            sx += x;
-            swx += x * t;
-        }
-        let (a, b) = if det > 1e-6 {
-            ((sx * sw2 - sw * swx) / det, (n * swx - sw * sx) / det)
-        } else {
-            (sx / n, 0.0)
-        };
-        (
-            a.round().clamp(0.0, 255.0) as i32,
-            (a + b).round().clamp(0.0, 255.0) as i32,
-        )
-    };
+    let b = std::array::from_fn(|c| a[c] + slope[c]);
+    (a, b)
+}
+
+/// 将端点参数打包为 8 字节颜色流，并返回可复用的 HDR RGB 布局。
+fn pack_color(
+    format: EpFormat,
+    lns0: [i32; 3],
+    lns1: [i32; 3],
+    ldr0: [i32; 3],
+    ldr1: [i32; 3],
+    alpha0: i32,
+    alpha1: i32,
+    layout: Option<RgbLayout>,
+) -> ([u8; 8], Option<RgbLayout>) {
     let mut color = [0u8; 8];
-    let (initial_rgb, layout) = pack_hdr_rgb_layout(lns0, lns1, None);
-    color[..6].copy_from_slice(&initial_rgb);
-    color[6] = alpha0 as u8;
-    color[7] = alpha1 as u8;
-    let mut ep = endpoints_from_color(color);
+    match format {
+        EpFormat::HdrRgbAlpha => {
+            let (rgb, l) = pack_hdr_rgb_layout(lns0, lns1, layout);
+            color[..6].copy_from_slice(&rgb);
+            color[6] = alpha0.clamp(0, 255) as u8;
+            color[7] = alpha1.clamp(0, 255) as u8;
+            (color, Some(l))
+        }
+        EpFormat::LdrRgba => {
+            // 直接 RGBA 端点要求 e0 的 RGB 和 <= e1，否则解码端会蓝色反收缩并交换。
+            let (mut c0, mut c1) = (ldr0, ldr1);
+            if c0.iter().sum::<i32>() > c1.iter().sum::<i32>() {
+                std::mem::swap(&mut c0, &mut c1);
+            }
+            color[0] = c0[0].clamp(0, 255) as u8;
+            color[1] = c1[0].clamp(0, 255) as u8;
+            color[2] = c0[1].clamp(0, 255) as u8;
+            color[3] = c1[1].clamp(0, 255) as u8;
+            color[4] = c0[2].clamp(0, 255) as u8;
+            color[5] = c1[2].clamp(0, 255) as u8;
+            color[6] = alpha0.clamp(0, 255) as u8;
+            color[7] = alpha1.clamp(0, 255) as u8;
+            (color, layout)
+        }
+    }
+}
+
+/// 按纹素权重对端点做最小二乘拟合，再按精确解码路径做整数坐标下降。
+fn fit_endpoints(weights: &[u8], pixels: &[[u8; 4]], format: EpFormat) -> Endpoints {
+    let lns = format == EpFormat::HdrRgbAlpha;
+    let (mut a, mut b) = lsq_endpoints(weights, pixels, lns);
+    if format == EpFormat::LdrRgba && a[..3].iter().sum::<f64>() > b[..3].iter().sum::<f64>() {
+        // RGB 和升序是 LDR 直接端点的规范序；翻转权重方向即可保持拟合语义。
+        let inv: Vec<u8> = weights.iter().map(|&w| 64 - w).collect();
+        (a, b) = lsq_endpoints(&inv, pixels, false);
+    }
+    let quant = |v: f64, max: f64| v.round().clamp(0.0, max) as i32;
+    let max_rgb = if lns { 4095.0 } else { 255.0 };
+    let a0: [i32; 4] = std::array::from_fn(|c| quant(a[c], if c < 3 { max_rgb } else { 255.0 }));
+    let b0: [i32; 4] = std::array::from_fn(|c| quant(b[c], if c < 3 { max_rgb } else { 255.0 }));
+    let (mut lns0, mut lns1, mut ldr0, mut ldr1) = ([0i32; 3], [0i32; 3], [0i32; 3], [0i32; 3]);
+    for c in 0..3 {
+        if lns {
+            lns0[c] = a0[c];
+            lns1[c] = b0[c];
+        } else {
+            ldr0[c] = a0[c];
+            ldr1[c] = b0[c];
+        }
+    }
+    let (mut color, mut layout) = pack_color(format, lns0, lns1, ldr0, ldr1, a0[3], b0[3], None);
+    let mut ep = endpoints_from_color(color, format);
     let mut best = pixel_sse(&ep, weights, pixels);
 
-    // 在打包后的端点上做整数坐标下降，补偿 LNS 量化与逆解误差。
+    // 在打包后的端点上做整数坐标下降，补偿位域量化与逆解误差。
     for _ in 0..2 {
         let mut improved = false;
-        for c in 0..3 {
-            for step in [64, 16, 4, 1] {
-                for (idx, sign) in [(0, -1), (0, 1), (1, -1), (1, 1)] {
-                    let mut l0 = lns0;
-                    let mut l1 = lns1;
-                    let target = if idx == 0 { &mut l0[c] } else { &mut l1[c] };
-                    let next = *target + sign * step;
-                    if !(0..=4095).contains(&next) {
+        match format {
+            EpFormat::HdrRgbAlpha => {
+                for c in 0..3 {
+                    for step in [64, 16, 4, 1] {
+                        for (idx, sign) in [(0, -1), (0, 1), (1, -1), (1, 1)] {
+                            let mut l0 = lns0;
+                            let mut l1 = lns1;
+                            let target = if idx == 0 { &mut l0[c] } else { &mut l1[c] };
+                            let next = *target + sign * step;
+                            if !(0..=4095).contains(&next) {
+                                continue;
+                            }
+                            *target = next;
+                            let (rgb, l) = pack_hdr_rgb_layout(l0, l1, layout);
+                            let mut trial = color;
+                            trial[..6].copy_from_slice(&rgb);
+                            let cand = endpoints_from_color(trial, format);
+                            let sse = pixel_sse(&cand, weights, pixels);
+                            if sse < best {
+                                best = sse;
+                                ep = cand;
+                                color = trial;
+                                layout = Some(l);
+                                lns0 = l0;
+                                lns1 = l1;
+                                improved = true;
+                            }
+                        }
+                    }
+                }
+                for (idx, sign) in [(6, -1), (6, 1), (7, -1), (7, 1)] {
+                    let mut trial = color;
+                    let next = trial[idx] as i32 + sign;
+                    if !(0..=255).contains(&next) {
                         continue;
                     }
-                    *target = next;
-                    let mut trial = color;
-                    let (rgb, _) = pack_hdr_rgb_layout(l0, l1, Some(layout));
-                    trial[..6].copy_from_slice(&rgb);
-                    let cand = endpoints_from_color(trial);
+                    trial[idx] = next as u8;
+                    let cand = endpoints_from_color(trial, format);
                     let sse = pixel_sse(&cand, weights, pixels);
                     if sse < best {
                         best = sse;
                         ep = cand;
                         color = trial;
-                        lns0 = l0;
-                        lns1 = l1;
                         improved = true;
                     }
                 }
             }
-        }
-        for (idx, sign) in [(6, -1), (6, 1), (7, -1), (7, 1)] {
-            let mut trial = color;
-            let next = trial[idx] as i32 + sign;
-            if !(0..=255).contains(&next) {
-                continue;
-            }
-            trial[idx] = next as u8;
-            let cand = endpoints_from_color(trial);
-            let sse = pixel_sse(&cand, weights, pixels);
-            if sse < best {
-                best = sse;
-                ep = cand;
-                color = trial;
-                improved = true;
+            EpFormat::LdrRgba => {
+                for idx in 0..8 {
+                    for step in [32, 8, 2, 1] {
+                        for sign in [-1, 1] {
+                            let mut trial = color;
+                            let next = trial[idx] as i32 + sign * step;
+                            if !(0..=255).contains(&next) {
+                                continue;
+                            }
+                            trial[idx] = next as u8;
+                            let cand = endpoints_from_color(trial, format);
+                            let sse = pixel_sse(&cand, weights, pixels);
+                            if sse < best {
+                                best = sse;
+                                ep = cand;
+                                color = trial;
+                                improved = true;
+                            }
+                        }
+                    }
+                }
             }
         }
         if !improved {
@@ -473,17 +578,17 @@ fn weight_coeffs(block_x: u32, block_y: u32, cfg: &ModeCfg) -> Vec<Vec<u8>> {
 
 fn texel_weights(coeffs: &[Vec<u8>], grid: &[u8]) -> Vec<u8> {
     let texels = coeffs[0].len();
-    let mut out = vec![0u8; texels];
+    let mut acc = vec![0u32; texels];
     for j in 0..grid.len() {
         let g = grid[j] as u32;
         if g == 0 {
             continue;
         }
         for t in 0..texels {
-            out[t] = ((out[t] as u32 + g * coeffs[j][t] as u32 + 8) >> 4) as u8;
+            acc[t] += g * coeffs[j][t] as u32;
         }
     }
-    out
+    acc.into_iter().map(|v| ((v + 8) >> 4) as u8).collect()
 }
 
 /// 将当前权重网格按 BISE 量化为 ISE 字符索引。
@@ -503,11 +608,16 @@ fn quantize_grid(grid: &[u8], quant_mode: usize) -> Vec<u8> {
         .collect()
 }
 
-fn pack_hdr_block(cfg: &ModeCfg, color: [u8; 8], grid_indices: &[u8]) -> [u8; 16] {
+fn pack_hdr_block(
+    cfg: &ModeCfg,
+    color: [u8; 8],
+    grid_indices: &[u8],
+    format: EpFormat,
+) -> [u8; 16] {
     let mut pcb = [0u8; 16];
     write_bits(&mut pcb, 0, 11, cfg.block_mode as u128);
     write_bits(&mut pcb, 11, 2, 0);
-    write_bits(&mut pcb, 13, 4, 14);
+    write_bits(&mut pcb, 13, 4, format.id() as u128);
     let (color_stream, color_bits) = encode_ise(&color, 20);
     debug_assert_eq!(color_bits, expected_ise_bits(8, 20));
     write_bits(&mut pcb, 17, color_bits, color_stream);
@@ -552,28 +662,61 @@ pub(super) fn encode_astc_hdr_block(pixels: &[[u8; 4]], block_x: u32, block_y: u
     for cfg in candidate_modes(block_x, block_y) {
         let coeffs = weight_coeffs(block_x, block_y, &cfg);
         let table = weight_table(cfg.quant_mode);
-        let mut grid = vec![table[table.len() / 2]; coeffs.len()];
-        let mut ep = fit_endpoints(&texel_weights(&coeffs, &grid), pixels);
-        for _round in 0..2 {
-            // 按网格坐标下降量化权重。
-            for j in 0..grid.len() {
-                let mut best_w = (u64::MAX, grid[j]);
-                for &w in table {
-                    grid[j] = w;
-                    let sse = pixel_sse(&ep, &texel_weights(&coeffs, &grid), pixels);
-                    if sse < best_w.0 {
-                        best_w = (sse, w);
+        // 权重网格以 x 方向线性斜坡初始化：全中点初值会让端点拟合退化为均值色而无法跳出。
+        let start_grid: Vec<u8> = (0..coeffs.len())
+            .map(|j| {
+                let x = (j as u32) % cfg.weights_x;
+                let target = if cfg.weights_x > 1 {
+                    ((x * 64 + cfg.weights_x / 2) / (cfg.weights_x - 1)).min(64) as u8
+                } else {
+                    32
+                };
+                *table
+                    .iter()
+                    .min_by_key(|&&w| (w as i32 - target as i32).unsigned_abs())
+                    .unwrap()
+            })
+            .collect();
+        let start_weights = texel_weights(&coeffs, &start_grid);
+        // 均匀权重下预筛两种端点域，再分别完成权重/端点交替优化。
+        let mut ranked: Vec<(u64, EpFormat, Endpoints)> = EP_FORMATS
+            .iter()
+            .map(|&format| {
+                let ep = fit_endpoints(&start_weights, pixels, format);
+                (pixel_sse(&ep, &start_weights, pixels), format, ep)
+            })
+            .collect();
+        ranked.sort_by_key(|(sse, _, _)| *sse);
+        for &format in &[ranked[0].1, ranked[1].1] {
+            let initial = ranked
+                .iter()
+                .find(|(_, f, _)| *f == format)
+                .expect("端点域已预筛")
+                .2
+                .clone();
+            let mut ep = initial;
+            let mut grid = start_grid.clone();
+            for _round in 0..2 {
+                // 按网格坐标下降量化权重。
+                for j in 0..grid.len() {
+                    let mut best_w = (u64::MAX, grid[j]);
+                    for &w in table {
+                        grid[j] = w;
+                        let sse = pixel_sse(&ep, &texel_weights(&coeffs, &grid), pixels);
+                        if sse < best_w.0 {
+                            best_w = (sse, w);
+                        }
                     }
+                    grid[j] = best_w.1;
                 }
-                grid[j] = best_w.1;
+                ep = fit_endpoints(&texel_weights(&coeffs, &grid), pixels, format);
             }
-            ep = fit_endpoints(&texel_weights(&coeffs, &grid), pixels);
-        }
-        let indices = quantize_grid(&grid, cfg.quant_mode);
-        let block = pack_hdr_block(&cfg, ep.color, &indices);
-        let sse = exact_sse(&block, pixels, block_x, block_y);
-        if best.as_ref().is_none_or(|(prev, _)| sse < *prev) {
-            best = Some((sse, block));
+            let indices = quantize_grid(&grid, cfg.quant_mode);
+            let block = pack_hdr_block(&cfg, ep.color, &indices, format);
+            let sse = exact_sse(&block, pixels, block_x, block_y);
+            if best.as_ref().is_none_or(|(prev, _)| sse < *prev) {
+                best = Some((sse, block));
+            }
         }
     }
     // 无合法非纯色配置时退化为均值 F16 常量色块。
@@ -620,10 +763,66 @@ mod tests {
         ] {
             let (v, _) = pack_hdr_rgb_layout(e0, e1, None);
             let (a, b) = hdr_rgb_unpack(&v);
-            let got0 = [a[0] >> 4, a[1] >> 4, a[2] >> 4];
-            let got1 = [b[0] >> 4, b[1] >> 4, b[2] >> 4];
-            eprintln!("PACK want {e0:?} {e1:?} got {got0:?} {got1:?} bytes {v:?}");
+            let loss = swap_loss(
+                &[
+                    a[0] as i32,
+                    a[1] as i32,
+                    a[2] as i32,
+                    b[0] as i32,
+                    b[1] as i32,
+                    b[2] as i32,
+                ],
+                &[e0[0], e0[1], e0[2], e1[0], e1[1], e1[2]],
+                0,
+            );
+            assert!(loss < 200_000, "LNS 端点逆解误差过大：{loss}");
         }
+    }
+
+    /// 权重反采样分子必须一次累加后统一四舍五入，避免逐节点右移截断。
+    #[test]
+    fn astc_hdr_texel_weights_accumulate_bilinear_coefficients() {
+        let cfg = candidate_modes(4, 4)
+            .into_iter()
+            .find(|c| c.weights_x == 4 && c.weights_y == 4 && c.quant_mode == 2)
+            .expect("4×4 全分辨率 2 位权重模式存在");
+        let coeffs = weight_coeffs(4, 4, &cfg);
+        let grid = [0u8, 21, 43, 64, 0, 21, 43, 64, 0, 21, 43, 64, 0, 21, 43, 64];
+        assert_eq!(texel_weights(&coeffs, &grid), grid);
+
+        // 4×2 权重网格向 4×4 块做纵向插值时，每行由两个网格节点共同贡献。
+        let cfg2 = (1..2048u32)
+            .find_map(|bm| {
+                let m = decode_block_mode_2d(bm)?;
+                (m.weights_x == 4 && m.weights_y == 2 && m.quant_mode == 2).then_some(ModeCfg {
+                    block_mode: bm,
+                    weights_x: m.weights_x,
+                    weights_y: m.weights_y,
+                    quant_mode: m.quant_mode,
+                    weight_bits: ise_bitcount(m.weights_x * m.weights_y, m.quant_mode),
+                })
+            })
+            .expect("ASTC 存在 4×2 的 2 位权重模式");
+        let coeffs2 = weight_coeffs(4, 4, &cfg2);
+        let w = texel_weights(&coeffs2, &[0, 21, 43, 64, 0, 21, 43, 64]);
+        assert_eq!(&w[..4], &[0, 21, 43, 64]);
+        assert_eq!(&w[12..16], &[0, 21, 43, 64]);
+    }
+
+    /// 两种端点格式在 HDR profile 下均按规范解包端点。
+    #[test]
+    fn astc_hdr_endpoint_formats_unpack_canonically() {
+        let ldr = [20u8, 200, 230, 50, 40, 130, 255, 128];
+        let (e0, e1, lns) = endpoints_for_profile(12, &ldr, true).unwrap();
+        assert_eq!(lns, [false; 4]);
+        assert_eq!(e0, [20 * 257, 230 * 257, 40 * 257, 255 * 257]);
+        assert_eq!(e1, [200 * 257, 50 * 257, 130 * 257, 128 * 257]);
+
+        let hdr = [0xaa, 0x55, 0x33, 0x77, 0x11, 0x22, 40, 200];
+        let (e0, e1, lns) = endpoints_for_profile(14, &hdr, true).unwrap();
+        assert_eq!(lns, [true, true, true, false]);
+        assert_eq!(e0[3], 40 * 257);
+        assert_eq!(e1[3], 200 * 257);
     }
 
     #[test]
@@ -670,7 +869,7 @@ mod tests {
                 })
                 .collect();
             let err = mean_error(&pixels, bx, by);
-            assert!(err < 14.0, "窄范围渐变 {bx}×{by} 平均通道误差 {err:.2}");
+            assert!(err < 3.0, "窄范围渐变 {bx}×{by} 平均通道误差 {err:.2}");
         }
     }
 
@@ -707,7 +906,23 @@ mod tests {
                 "{bx}×{by} 确定性"
             );
             let err = mean_error(&pixels, bx, by);
-            assert!(err < 40.0, "宽范围渐变 {bx}×{by} 平均通道误差 {err:.2}");
+            assert!(err < 14.0, "宽范围渐变 {bx}×{by} 平均通道误差 {err:.2}");
+        }
+    }
+
+    #[test]
+    fn astc_hdr_alpha_gradient_blocks_are_accurate() {
+        for (bx, by) in [(4, 4), (6, 6), (8, 8), (12, 12)] {
+            let pixels: Vec<[u8; 4]> = (0..by)
+                .flat_map(|y| {
+                    (0..bx).map(move |x| {
+                        let a = ((y * bx + x) as f64 / (bx * by - 1) as f64 * 255.0) as u8;
+                        [60 + (x as u8) * 4, 120 + (y as u8) * 4, 200, a]
+                    })
+                })
+                .collect();
+            let err = mean_error(&pixels, bx, by);
+            assert!(err < 12.0, "Alpha 渐变 {bx}×{by} 平均通道误差 {err:.2}");
         }
     }
 }

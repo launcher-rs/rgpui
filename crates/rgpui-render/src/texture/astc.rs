@@ -963,7 +963,7 @@ fn unpack_color_endpoints_hdr(format: u32, values: &[u8]) -> Option<HdrEndpoints
 }
 
 /// LDR 与 HDR 共用的端点解包：返回 16 位端点与 LNS 通道掩码。
-fn endpoints_for_profile(format: u32, values: &[u8], hdr: bool) -> Option<HdrEndpoints> {
+pub(super) fn endpoints_for_profile(format: u32, values: &[u8], hdr: bool) -> Option<HdrEndpoints> {
     if hdr {
         if let Some(ep) = unpack_color_endpoints_hdr(format, values) {
             return Some(ep);
