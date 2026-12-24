@@ -15,15 +15,12 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
               · 无参数 = 交互控制台（需要终端）；带参数 = 行式 CLI（脚本 / CI / agent）\n  \
               · 交互控制台：`rgpui tui` 显式进入；android dev 面板支持 r 热更新 / R 重启 / q 返回\n  \
               · 公共命令：doctor（全平台环境检查）/ new / config / assets pack|pak|zip|subset|ktx2|preview（图集/资源包/字体子集/KTX2 纹理/预览）\n  \
-              · 平台命令：android / ios / windows / linux / macos / web / term（终端渲染后端；doctor / build / run 等）\n  \
+              · 平台命令：android / ios / windows / linux / macos / web；TUI 应用用 `tui dev|run|build`，`term` 作为兼容入口\n  \
               · 热更新：dev serve / patch / symbols ...\n  \
               · 无头自检：scene（转发到应用的场景工具，出 PNG / 元素树 / 时间线）",
         )
         // 交互控制台：无参数进入的同一入口，显式写成子命令便于发现与写进脚本/文档。
-        .subcommand(
-            Command::new("tui")
-                .about("进入交互控制台（无参数运行 rgpui 时的默认入口，需要交互终端）"),
-        )
+        .subcommand(tui_command(platforms))
         .subcommand(
             Command::new("doctor")
                 .about("检查所有平台的环境")
@@ -141,6 +138,26 @@ pub fn build(platforms: &[Box<dyn Platform>]) -> Command {
     localize(cmd)
 }
 
+/// TUI 命令组：无子命令进入交互控制台；带子命令时操作终端渲染后端。
+fn tui_command(platforms: &[Box<dyn Platform>]) -> Command {
+    let mut cmd = Command::new("tui")
+        .about("进入交互控制台，或运行 / 热更新开发 TUI 应用")
+        .long_about(
+            "不带子命令时进入交互控制台。`rgpui tui dev` 启动 TUI 热更新开发服务；\n\
+             `tui run` / `tui build` 分别普通运行与构建，命令参数与 `term` 平台一致。",
+        )
+        .subcommand(build_command("dev", "term").about("启动 TUI 热更新开发服务"))
+        .subcommand(build_command("run", "term").about("运行 TUI 后端应用（cargo run）"))
+        .subcommand(build_command("build", "term").about("构建 TUI 后端应用（cargo build）"))
+        .subcommand(Command::new("doctor").about("检查终端渲染环境"));
+    if let Some(term) = platforms.iter().find(|platform| platform.name() == "term") {
+        for extra in term.extra_commands() {
+            cmd = cmd.subcommand(extra);
+        }
+    }
+    cmd
+}
+
 /// 将 clap 命令树的内置帮助文案本地化为中文。
 ///
 /// clap 没有内置 i18n：`Usage:` / `Commands:` / `Arguments:` / `Options:`、
@@ -218,19 +235,21 @@ fn localize_built(mut cmd: Command) -> Command {
 
 /// build / run 共用的参数（release / target / bin / no-strip）。
 fn build_command(name: &'static str, platform: &str) -> Command {
-    let mut cmd = Command::new(name)
-        .about(format!("{name}（{platform} 平台）"))
-        .arg(
+    let mut cmd = Command::new(name).about(format!("{name}（{platform} 平台）"));
+    if platform != "term" || name != "dev" {
+        cmd = cmd.arg(
             Arg::new("release")
                 .long("release")
                 .help("release 模式")
                 .action(ArgAction::SetTrue),
-        )
+        );
+    }
+    cmd = cmd
         .arg(
-            Arg::new("target")
-                .long("target")
-                .value_name("T")
-                .help("目标 triple / ABI"),
+            Arg::new("profile")
+                .long("profile")
+                .value_name("NAME")
+                .help("cargo profile 名（如 dev / release / 自定义档）；优先于 --release"),
         )
         .arg(
             Arg::new("bin")
@@ -243,13 +262,25 @@ fn build_command(name: &'static str, platform: &str) -> Command {
                 .long("features")
                 .value_name("FEAT")
                 .help("cargo features，多个用逗号分隔（如 hot-reload）"),
-        )
-        .arg(
+        );
+
+    if platform != "term" || name != "dev" {
+        cmd = cmd.arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("T")
+                .help("目标 triple / ABI"),
+        );
+    }
+
+    if platform != "term" || name != "dev" {
+        cmd = cmd.arg(
             Arg::new("no-default-features")
                 .long("no-default-features")
                 .help("禁用 cargo 默认 features")
                 .action(ArgAction::SetTrue),
         );
+    }
 
     // TUI 不是交叉编译目标，build/run 直接转发给 cargo，因此支持 --package / --example；
     // run 还支持把 TUI 环境变量做成命令行开关，避免用户手写一长串前缀。
@@ -262,17 +293,19 @@ fn build_command(name: &'static str, platform: &str) -> Command {
                     .help("指定 cargo 包（工作区多包，如 rgpui-tui）"),
             )
             .arg(
-                Arg::new("example")
-                    .long("example")
-                    .value_name("NAME")
-                    .help("指定 cargo 示例名（如 showcase / hello）"),
-            )
-            .arg(
                 Arg::new("target-dir")
                     .long("target-dir")
                     .value_name("DIR")
                     .help("cargo target 目录（默认 target/tui，避免覆盖桌面构建产物；传 target 复用默认目录）"),
             );
+        if name != "dev" {
+            cmd = cmd.arg(
+                Arg::new("example")
+                    .long("example")
+                    .value_name("NAME")
+                    .help("指定 cargo 示例名（如 showcase / hello）"),
+            );
+        }
         if name == "run" {
             cmd = cmd
                 .arg(
@@ -308,12 +341,6 @@ fn build_command(name: &'static str, platform: &str) -> Command {
                 );
         }
     } else {
-        if platform == "android" {
-            cmd =
-                cmd.arg(Arg::new("profile").long("profile").value_name("NAME").help(
-                    "cargo profile 名（任意自定义档，如 size；优先于 --release 与 rgpui.toml）",
-                ));
-        }
         cmd = cmd.arg(
             Arg::new("no-strip")
                 .long("no-strip")
@@ -328,13 +355,23 @@ fn build_command(name: &'static str, platform: &str) -> Command {
 fn opts_from(matches: &ArgMatches) -> BuildOpts {
     let opt_str = |id: &str| matches.try_get_one::<String>(id).ok().flatten().cloned();
     BuildOpts {
-        release: matches.get_flag("release"),
+        release: matches
+            .try_get_one::<bool>("release")
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or(false),
         target: opt_str("target"),
         bin: opt_str("bin"),
         package: opt_str("package"),
         example: opt_str("example"),
         features: opt_str("features"),
-        no_default_features: matches.get_flag("no-default-features"),
+        no_default_features: matches
+            .try_get_one::<bool>("no-default-features")
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or(false),
         profile: opt_str("profile"),
         no_strip: matches
             .try_get_one::<bool>("no-strip")
@@ -425,7 +462,63 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
                 .unwrap_or_default();
             crate::dev::run(args)
         }
-        Some(("tui", _)) => crate::tui::run(),
+        Some(("tui", m)) => match m.subcommand() {
+            None => crate::tui::run(),
+            Some(("run", sub)) => {
+                let mut opts = opts_from(sub);
+                if opts.package.is_none()
+                    && opts.example.is_none()
+                    && !crate::platforms::tui_feature_available()
+                {
+                    anyhow::bail!(
+                        "当前 crate 未声明 `tui` feature；请在 Cargo.toml 中配置Tui后端后再运行 `rgpui tui run`，避免误启桌面版"
+                    );
+                }
+                if opts.package.is_none() && opts.example.is_none() {
+                    crate::platforms::enable_tui_feature(&mut opts);
+                }
+                let term = platforms
+                    .iter()
+                    .find(|platform| platform.name() == "term")
+                    .ok_or_else(|| anyhow::anyhow!("TUI 后端平台未注册"))?;
+                term.run(&opts)
+            }
+            Some(("dev", sub)) => {
+                let opts = opts_from(sub);
+                if !crate::platforms::tui_feature_available() {
+                    anyhow::bail!("当前 crate 未声明 `tui` feature，无法构建 TUI 热更新版");
+                }
+                let setup = crate::dev::auto_configure_hot_reload(std::path::Path::new("."))?;
+                for path in &setup.modified {
+                    println!("已为 TUI 热更新配置：{}", path.display());
+                }
+                if let Some(notice) = setup.notices.first() {
+                    anyhow::bail!("TUI 热更新入口未能自动接入：{notice}");
+                }
+                crate::dev::run(tui_dev_args(&opts))
+            }
+            Some(("build", sub)) => {
+                let term = platforms
+                    .iter()
+                    .find(|platform| platform.name() == "term")
+                    .ok_or_else(|| anyhow::anyhow!("TUI 后端平台未注册"))?;
+                term.build(&opts_from(sub))
+            }
+            Some(("doctor", _)) => {
+                let term = platforms
+                    .iter()
+                    .find(|platform| platform.name() == "term")
+                    .ok_or_else(|| anyhow::anyhow!("TUI 后端平台未注册"))?;
+                crate::render::doctor_one(term.as_ref())
+            }
+            Some((extra, sub)) => {
+                let term = platforms
+                    .iter()
+                    .find(|platform| platform.name() == "term")
+                    .ok_or_else(|| anyhow::anyhow!("TUI 后端平台未注册"))?;
+                term.handle_extra(extra, sub)
+            }
+        },
         Some(("scene", m)) => {
             let args: Vec<String> = m
                 .get_many::<String>("args")
@@ -456,9 +549,39 @@ pub fn dispatch(matches: &ArgMatches, platforms: &[Box<dyn Platform>]) -> anyhow
     }
 }
 
+/// 构造 `tui dev` 的热更新 serve 参数，并合并用户的 TUI 构建 feature。
+fn tui_dev_args(opts: &BuildOpts) -> Vec<String> {
+    let mut args = vec!["serve".to_string()];
+    if let Some(package) = &opts.package {
+        args.extend(["--package".to_string(), package.clone()]);
+    }
+    if let Some(bin) = &opts.bin {
+        args.extend(["--bin".to_string(), bin.clone()]);
+    }
+    args.extend([
+        "--profile".to_string(),
+        opts.profile.clone().unwrap_or_else(|| "dev".to_string()),
+    ]);
+    let mut features = vec!["tui", "hot-reload"];
+    if let Some(extra) = &opts.features {
+        for feature in extra.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+            if !features.contains(&feature) {
+                features.push(feature);
+            }
+        }
+    }
+    args.push("--features".into());
+    args.push(features.join(","));
+    if let Some(target_dir) = &opts.tui.target_dir {
+        args.extend(["--target-dir".to_string(), target_dir.clone()]);
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{build, build_command, opts_from};
+    use super::{build, build_command, opts_from, tui_dev_args};
+    use crate::platform::BuildOpts;
 
     /// 锁住 `--features` 到 BuildOpts 的透传：热更新 APK 依赖它把
     /// `hot-reload` 传给 cargo（CLI 之前不支持，导致无法构建可热补丁的包）。
@@ -484,12 +607,58 @@ mod tests {
     }
 
     #[test]
-    fn profile_flag_is_android_only() {
-        let cmd = build_command("build", "linux");
+    fn profile_flag_is_available_on_every_platform() {
+        for platform in ["android", "windows", "linux", "macos", "web", "term"] {
+            let cmd = build_command("build", platform);
+            let matches = cmd
+                .try_get_matches_from(["build", "--profile", "size"])
+                .expect("所有平台都接受任意 cargo profile");
+            assert_eq!(opts_from(&matches).profile.as_deref(), Some("size"));
+        }
+    }
+
+    /// `rgpui tui` 保留控制台入口，同时 `tui dev` / `tui run` 成为Tui后端命令。
+    #[test]
+    fn tui_command_keeps_console_and_parses_app_commands() {
+        let cmd = build(&[]);
+        let console = cmd
+            .clone()
+            .try_get_matches_from(["rgpui", "tui"])
+            .expect("无子命令的 tui 仍可进入控制台");
+        let Some(("tui", tui)) = console.subcommand() else {
+            panic!("应有 tui 命令");
+        };
+        assert!(tui.subcommand().is_none());
+
+        let app = cmd
+            .try_get_matches_from(["rgpui", "tui", "dev", "--profile", "dev", "--bin", "demo"])
+            .expect("tui dev 应接受 profile 与 bin");
+        let Some(("tui", tui)) = app.subcommand() else {
+            panic!("应有 tui 命令");
+        };
+        let Some(("dev", dev)) = tui.subcommand() else {
+            panic!("应有 tui dev 命令");
+        };
+        let opts = opts_from(dev);
+        assert_eq!(opts.profile.as_deref(), Some("dev"));
+        assert_eq!(opts.bin.as_deref(), Some("demo"));
+    }
+
+    /// TUI 热更新开发固定启用 tui + hot-reload，并默认使用 dev profile。
+    #[test]
+    fn tui_dev_uses_hot_reload_features_and_debug_profile() {
+        let args = tui_dev_args(&BuildOpts {
+            features: Some("custom,tui".into()),
+            ..Default::default()
+        });
+        assert_eq!(args[0], "serve");
         assert!(
-            cmd.try_get_matches_from(["build", "--profile", "size"])
-                .is_err(),
-            "非 Android 平台不应暴露 --profile"
+            args.windows(2)
+                .any(|pair| pair[0] == "--profile" && pair[1] == "dev")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair[0] == "--features" && pair[1] == "tui,hot-reload,custom" })
         );
     }
 
@@ -626,8 +795,7 @@ mod tests {
         }
     }
 
-    /// 入口规则：`tui` 是交互控制台子命令，`term` 是终端渲染后端；
-    /// 旧的 `rgpui tui doctor/...` 平台形态不再存在（`tui` 不接受子命令）。
+    /// `tui` 是交互控制台入口，同时承载 `dev/run/build/doctor` 子命令；`term` 是终端渲染后端平台。
     #[test]
     fn tui_is_console_and_term_is_backend() {
         let cmd = build(&crate::platforms::registry());
@@ -638,11 +806,10 @@ mod tests {
             "term 应有 example"
         );
         let tui = cmd.find_subcommand("tui").expect("应有 tui 控制台命令");
-        assert!(!tui.has_subcommands(), "tui 是控制台入口，不挂平台子命令");
-        assert!(
-            cmd.find_subcommand("tui")
-                .is_some_and(|c| c.get_name() == "tui")
-        );
+        assert!(tui.find_subcommand("dev").is_some(), "tui 应有 dev");
+        assert!(tui.find_subcommand("run").is_some(), "tui 应有 run");
+        assert!(tui.find_subcommand("build").is_some(), "tui 应有 build");
+        assert!(tui.find_subcommand("doctor").is_some(), "tui 应有 doctor");
     }
 
     /// 只有「无参数 + stdin/stdout 都是终端」才进控制台；管道/CI 退回帮助。

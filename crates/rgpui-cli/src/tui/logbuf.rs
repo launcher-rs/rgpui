@@ -4,6 +4,7 @@
 //! 滚动语义：`scroll_back` 是距底部的行数，0 表示跟随最新，向上翻旧日志 = 增大。
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::output::LogLevel;
 
@@ -21,7 +22,8 @@ pub(super) enum LineKind {
 #[derive(Clone, Debug)]
 pub(super) struct LogLine {
     pub(super) kind: LineKind,
-    pub(super) text: String,
+    /// 用 Arc<str> 共享：渲染可见行时克隆只增引用计数，避免按帧复制日志文本。
+    pub(super) text: Arc<str>,
 }
 
 /// 可滚动日志缓冲。
@@ -41,7 +43,7 @@ impl LogBuffer {
             }
             self.lines.push_back(LogLine {
                 kind,
-                text: line.trim_end_matches('\r').to_string(),
+                text: Arc::from(line.trim_end_matches('\r')),
             });
         }
     }
@@ -113,8 +115,8 @@ mod tests {
         logs.push_level(LogLevel::Ok, "第一行\r\n第二行");
         logs.push(LineKind::Child, "Compiling foo");
         assert_eq!(logs.lines().len(), 3);
-        assert_eq!(logs.lines()[0].text, "第一行");
-        assert_eq!(logs.lines()[1].text, "第二行");
+        assert_eq!(&*logs.lines()[0].text, "第一行");
+        assert_eq!(&*logs.lines()[1].text, "第二行");
         assert_eq!(logs.lines()[1].kind, LineKind::Level(LogLevel::Ok));
         assert_eq!(logs.lines()[2].kind, LineKind::Child);
     }
@@ -127,9 +129,9 @@ mod tests {
             logs.push_level(LogLevel::Info, &format!("line {index}"));
         }
         assert_eq!(logs.lines().len(), MAX_LOG_LINES);
-        assert_eq!(logs.lines()[0].text, "line 5");
+        assert_eq!(&*logs.lines()[0].text, "line 5");
         assert_eq!(
-            logs.lines().back().expect("非空").text,
+            &*logs.lines().back().expect("非空").text,
             format!("line {}", MAX_LOG_LINES + 4)
         );
     }

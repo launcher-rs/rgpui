@@ -28,7 +28,7 @@ cargo install --path crates/rgpui-cli
 
 | 命令 | 作用 |
 |------|------|
-| `rgpui`（无参数，TTY） / `rgpui tui` | 进入 TUI 交互控制台：首页 + Android / 桌面热更新面板（`r` 立即热更新 / `shift+r` 两段确认重启 / 字符格级框选日志（中文/emoji 按 2 格，窗口坐标精确换算）`c`/`Ctrl+C` 复制并右上角 toast / 右键菜单复制所选·此行·全选·全部（菜单底色不透明盖住下层日志，文本模式也不透字） / `q` 返回保留会话 / `x` 退出释放端口）+ 构建 Android APK 任务面板（后台 `android build`，`r` 重跑 / `t` 切换 Debug·Release）+ Android 工程维护面板（`sync` / `init` / `install` / `keystore` 动作菜单，↑↓ 选择 / Enter 运行 / `r` 重跑）+ 场景自检面板（编辑 `rgpui scene` 参数后 Enter 后台运行、`e` 改参数 / `r` 重跑 / `q` 返回，输出逐行回显）+ doctor 环境检查面板（后台检查、可滚动结果、`r` 重新检查）+ 配置屏（生效配置查看、`i` 生成默认 rgpui.toml）+ 新建项目向导（输入名称后台创建、回显日志），首页先选平台（Android / 桌面 / Web / TUI）再开发、桌面平台含 `cargo run` / `cargo build` 任务与热更新开发（未开启 `[features] hot-reload` 时询问是否自动配置热更新，不自动降级）、Web 平台含 trunk 构建/预览、TUI 平台含 cargo build 与示例列表、新建项目按所选平台裁剪骨架（Android 含 android/，桌面/TUI 只 Rust 工程，Web 含 trunk 入口），热更新面板连上目标应用后底栏显示**目标应用**的 CPU/内存（Android 因 app 空闲 CPU 恒为 0 只显示内存，`F2` 切换、`RGPUI_TUI_PERF=0` 默认隐藏），日志区支持字符格级鼠标框选与右键菜单复制（`Ctrl+C` 一律复制不退出，热更新 / 构建任务 / 工程维护 / 场景自检面板通用，布局全部对齐字符格边界，选中底色精确贴合选中字符不溢到相邻格/行；首页「当前项目」路径同样可拖选、`c`/`Ctrl+C` 复制），支持鼠标点击/滚轮；多目标 workspace 未选具体 crate 时隐藏热更新/构建并引导先选目标（目标面板列出全部成员，未含 Android 工程的可选中后再进工程维护添加）、进入目标后隐藏「新建项目」、workspace 根新建项目自动登记 members；Android 平台含「Android 环境 / 设备」面板（SDK/NDK/设备检查、`c` 快捷配置 `ANDROID_HOME`）；交互式 `Ctrl+C` 一律复制不退出（退出走 `q`/`x`），外部 SIGINT/SIGTERM 仍走正常退出码 0 |
+| `rgpui`（无参数，TTY） / `rgpui tui` | 进入 TUI 交互控制台：首页 + Android 热更新 / 普通运行面板与桌面热更新面板（`r` 立即热更新 / `shift+r` 两段确认重启 / 字符格级框选日志（中文/emoji 按 2 格，窗口坐标精确换算）`c`/`Ctrl+C` 复制并右上角 toast / 右键菜单复制所选·此行·全选·全部（菜单底色不透明盖住下层日志，文本模式也不透字） / `q` 返回保留会话 / `x` 退出释放端口）+ 构建 Android APK 任务面板（后台 `android build`，`r` 重跑 / `t` 切换 Debug·Release）+ Android 工程维护面板（`sync` / `init` / `install` / `keystore` 动作菜单，↑↓ 选择 / Enter 运行 / `r` 重跑）+ 场景自检面板（编辑 `rgpui scene` 参数后 Enter 后台运行、`e` 改参数 / `r` 重跑 / `q` 返回，输出逐行回显）+ doctor 环境检查面板（后台检查、可滚动结果、`r` 重新检查）+ 配置屏（生效配置查看、`i` 生成默认 rgpui.toml）+ 新建项目向导（输入名称后台创建、回显日志），首页先选平台（Android / 桌面 / Web / TUI）再开发、桌面平台含 `cargo run` / `cargo build` 任务与热更新开发（未开启 `[features] hot-reload` 时询问是否自动配置热更新，不自动降级）、Web 平台含 trunk 构建/预览、Android 含普通运行（构建/安装/启动/日志），TUI 控制台提供应用构建；交互运行用 shell 命令 `rgpui tui run`、新建项目按所选平台裁剪骨架（Android 含 android/，桌面/TUI 只 Rust 工程，Web 含 trunk 入口），热更新面板连上目标应用后底栏显示**目标应用**的 CPU/内存（Android 因 app 空闲 CPU 恒为 0 只显示内存，`F2` 切换、`RGPUI_TUI_PERF=0` 默认隐藏），日志区支持字符格级鼠标框选与右键菜单复制（`Ctrl+C` 一律复制不退出，热更新 / 构建任务 / 工程维护 / 场景自检面板通用，布局全部对齐字符格边界，选中底色精确贴合选中字符不溢到相邻格/行；首页「当前项目」路径同样可拖选、`c`/`Ctrl+C` 复制），支持鼠标点击/滚轮；多目标 workspace 未选具体 crate 时隐藏热更新/构建并引导先选目标（目标面板列出全部成员，未含 Android 工程的可选中后再进工程维护添加）、进入目标后隐藏「新建项目」、workspace 根新建项目自动登记 members；Android 平台含「Android 环境 / 设备」面板（SDK/NDK/设备检查、`c` 快捷配置 `ANDROID_HOME`）；交互式 `Ctrl+C` 一律复制不退出（退出走 `q`/`x`），外部 SIGINT/SIGTERM 仍走正常退出码 0 |
 | `rgpui doctor [PLATFORM]` | 检查全部或指定平台环境 |
 | `rgpui new <name>` | 生成新的 rgpui 项目骨架（Cargo.toml + src + android/ + rgpui.toml） |
 | `rgpui config show` / `config init` | 显示合并后的生效配置 / 在当前目录生成 `rgpui.toml` |
@@ -46,9 +46,10 @@ cargo install --path crates/rgpui-cli
 | `rgpui android sync [--dry-run] [--migrate-package] [--fix-manifest]` | 同步框架胶水 Java 并检查 Manifest/Gradle |
 | `rgpui android dev [选项]` | Android 真机热更新下发 |
 | `rgpui dev <build/symbols/link-probe/link-dll/patch/jump/serve/watch>` | 桌面热更新补丁服务与底层诊断 |
-| `rgpui term doctor` / `term mode` | 检查终端能力 / 打印探测到的输出模式与原因 |
-| `rgpui term examples` / `term example <name>` | 列出 / 运行 rgpui-tui 自带的 11 个示例 |
-| `rgpui term build` / `term run` | 转发 cargo 构建 / 运行（`run` 注入 `RGPUI_BACKEND=tui` 与 `RGPUI_TUI_*`，支持 `--package` / `--example` / `--mode` / `--cell`） |
+| `rgpui tui dev` / `tui run` / `tui build` | 启动 TUI 热更新开发服务 / 普通运行 / 构建 TUI 应用；`run` 自动选择项目声明的 `tui` feature |
+| `rgpui tui doctor` / `tui mode` | 检查终端能力 / 打印探测到的输出模式与原因 |
+| `rgpui tui examples` / `tui example <name>` | 列出 / 运行 rgpui-tui 自带的 11 个示例 |
+| `rgpui term ...` | TUI 后端的兼容命令入口，参数与 `rgpui tui ...` 对应 |
 | `rgpui scene [选项] [--] [参数...]` | 转发给应用的场景工具做无头自检（PNG / 元素树 / 时间线） |
 
 ## 典型流程

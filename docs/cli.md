@@ -71,15 +71,15 @@ rgpui                                无参数（交互终端）= 进入 TUI 控
     └── term 额外提供 examples / example / mode，run 支持终端渲染输出开关
 ```
 
-> 命名说明：`tui` 是交互控制台（`rgpui` 无参数的显式入口）；`term` 是**终端渲染后端**
-> （`rgpui-tui`：能力检查、示例与运行）。早期版本的 `rgpui tui doctor/run/...` 平台命令已改名为 `rgpui term ...`。
+> 命名说明：`rgpui tui` 无子命令时进入交互控制台；`rgpui tui dev/run/build` 操作终端渲染后端。
+> `rgpui term ...` 继续作为兼容入口，适合显式使用平台命令的脚本。
 
 `build` / `run` 的通用参数：
 
 | 参数 | 含义 |
 |------|------|
 | `--release` | release 模式（桌面透传 `cargo build --release`；Android 走 `assembleRelease`；Web 透传 `trunk build --release`） |
-| `--profile <NAME>` | 任意 Cargo profile 名（桌面透传 `cargo build --profile`；Android 透传 `cargo ndk --profile`；Web 透传 `trunk build --cargo-profile`）。优先于 `--release` 与 `[android] profile` |
+| `--profile <NAME>` | 任意 Cargo profile 名（桌面 / TUI 透传 `cargo --profile`；Android 透传 `cargo ndk --profile`；Web 透传 `trunk build --cargo-profile`）。优先于 `--release` 与 Android 配置的 profile |
 | `--target <T>` | 桌面为目标 triple；Android 解释为 ABI（覆盖 `rgpui.toml` 的 `android.abis`） |
 | `--bin <BIN>` | 指定二进制名（桌面多 bin 时用；Android 当前忽略） |
 | `--no-strip` | Android 跳过 `llvm-strip`；其它平台忽略 |
@@ -135,14 +135,14 @@ etc2-rgba8 / eac-r11 / eac-r11g11 / bc7 / bc6h-uf16 / bc6h-sf16 / astc-4x4-hdr /
   `Web`（浏览器 / WASM）、`TUI`（终端渲染后端）。`←` / `→` 或鼠标点击切换平台（切换后选中项归零），
   `↑↓` / `j k` / 滚轮在动作间选择，`Enter` 执行，`q` / `Esc` 退出；
   鼠标点击动作项直接执行，底栏的「q 退出」也可点击退出（与键盘 `q` 等价）。
-  - Android 平台动作：热更新开发 / 构建 APK / Android 工程维护 / Android 环境 / 设备（查看 SDK / NDK / 设备，快捷配置 `ANDROID_HOME`）；
+  - Android 平台动作：热更新开发 / 普通运行（构建、安装、启动并查看日志）/ 构建 APK / Android 工程维护 / Android 环境与设备；
   - 桌面平台动作：热更新开发（dev serve）/ 运行桌面程序（cargo run）/ 构建可执行文件（cargo build）。
     项目未开启 `[features] hot-reload`（未转发给 `rgpui/hot-reload`）时，选择「热更新开发」会询问是否自动配置热更新
     （`y`/`Enter` 确认写入 `Cargo.toml` 的 feature 转发与常见模板入口的 `rgpui::hot_reload::connect()`；
     `n`/`Esc` 取消并留在首页，可改用 `cargo run`），不自动降级也不报 cargo 原生 feature 错误。
     桌面热更新跑的是**当前 OS**，补丁链路 Windows 走 MSVC thin dll、Linux 走 ELF .so，其它平台给出提示（不假装有支持）；
   - Web 平台动作：构建 WASM（trunk build）/ 本地预览（trunk serve，返回首页时自动停掉）；
-  - TUI 平台动作：构建 TUI（cargo build，产物隔离到 target/tui）/ 列出 rgpui-tui 自带示例；
+  - TUI 平台动作：构建 TUI 应用（产物隔离到 `target/tui`）；要运行交互式 TUI 应用，先退出控制台再从 shell 执行 `rgpui tui run`，让应用直接接管终端；
   - 四个平台共有的通用动作：场景自检（scene）/ 环境检查（doctor）/ 配置 / 新建项目 / 退出控制台。
   - **新建项目按平台裁剪骨架**：Android 生成完整 `android/` 工程（Gradle / Manifest / Java 胶水 / trunk 入口），
     桌面 / TUI 只生成 Rust 工程（`Cargo.toml` / `src` / `rgpui.toml`），Web 额外生成 `index.html` + `trunk.toml`。
@@ -225,7 +225,8 @@ etc2-rgba8 / eac-r11 / eac-r11g11 / bc7 / bc6h-uf16 / bc6h-sf16 / astc-4x4-hdr /
   日志区实时回显构建步骤与子进程输出（含 `BUILD SUCCESSFUL` / `构建成功！APK` 等），日志行支持字符级框选与
   `c`/`Ctrl+C`/右键菜单复制；状态条显示 `运行中 / 成功 / 失败`。`r` 重新构建（清空旧日志重跑），
   `t` 切换 Debug / Release 档位并重新开始构建（运行中不可切换，只提示），`q` / `Esc` 返回首页。
-  返回后若构建仍在后台进行，首页底部提示「后台会话仍在运行」，完成前不能开启新的热更新 / 构建会话。
+  任务面板按 `q` / `Esc` 返回首页并让长驻任务继续运行；首页显示任务名称，按 `b` 恢复日志面板，按 `x` 停止长驻任务并返回首页。
+  构建等短任务完成前不能开启新的热更新 / 构建会话。任务面板底栏按钮与快捷键一一对应，不重复显示操作提示。
 - **Android 工程维护面板**：把四个常用维护动作放进同一屏，`↑↓` / `j k` 或点击高亮动作，
   `Enter`（或点击动作行 / 「运行选中」按钮）在后台线程执行并把日志逐行回显到日志区，状态条显示
   `待运行 / 运行中 / 成功 / 失败`；日志行同样支持字符级框选与 `c`/`Ctrl+C`/右键菜单复制；
@@ -284,11 +285,12 @@ etc2-rgba8 / eac-r11 / eac-r11g11 / bc7 / bc6h-uf16 / bc6h-sf16 / astc-4x4-hdr /
 ```bash
 rgpui doctor windows                # 或 rgpui windows doctor / rgpui windows
 cd examples/hello
-rgpui windows build --release --bin hello
+rgpui windows build --profile dev --bin hello
+rgpui windows run --profile release --bin hello
 rgpui windows run --bin hello       # cargo build 后直接执行产物，阻塞到应用退出
 ```
 
-`windows` / `linux` / `macos` 的 `build` 就是本机原生 `cargo build`（可带 `--release` / `--bin` / `--target`）；
+`windows` / `linux` / `macos` 的 `build` 就是本机原生 `cargo build`（可带 `--release` 或 `--profile <NAME>` / `--bin` / `--target`）；
 `run` 先构建，再用 `cargo metadata` 解析 bin 名并执行 `target/<profile>/<bin>`（尊重 `CARGO_TARGET_DIR`），
 不会把额外参数透传给应用。
 
@@ -346,17 +348,19 @@ CLI 不直接调 `cargo build`。若 `[package].name` 与 `[lib].name`（或 bin
 ### 终端（TUI）后端
 
 ```bash
-rgpui term doctor                    # 检查终端 TTY、TERM、输出模式、字符格与字体
-rgpui term mode                      # 只打印探测到的输出模式与原因
-rgpui term examples                  # 列出 rgpui-tui 自带的 11 个示例
-rgpui term example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
-rgpui term run --package rgpui-tui --example hello   # 等价于 cargo run -p rgpui-tui --example hello
-rgpui term run --bin my_tui_app      # 运行当前项目，注入 RGPUI_BACKEND=tui
+rgpui tui doctor                    # 检查终端 TTY、TERM、输出模式、字符格与字体
+rgpui tui mode                      # 只打印探测到的输出模式与原因
+rgpui tui examples                  # 列出 rgpui-tui 自带的 11 个示例
+rgpui tui example showcase --mode hybrid --cell 10x20 --auto-quit-ms 1200
+rgpui tui dev --bin my_tui_app      # TUI 后端热更新开发（默认 dev profile）
+rgpui tui run --package rgpui-tui --example hello
 ```
 
-`term` 不是交叉编译目标：`build` / `run` 直接转发给 `cargo`，`run` 额外注入 `RGPUI_BACKEND=tui`
+`tui dev` 启动 TUI 后端的热更新开发服务；CLI 会确保项目启用 `tui` 与 `hot-reload` feature，并尝试在常见应用入口接入 `connect()`。`tui run` 是不启动热更新服务的普通运行命令，应从 shell 直接运行，不能嵌在控制台任务面板里。
+如果当前 crate 声明了 `tui` Cargo feature，CLI 会自动加上 `--no-default-features --features tui`，避免默认 GUI feature 把应用编译成桌面版。
+`tui build` 直接转发给 `cargo build`。兼容命令 `term` 不是交叉编译目标：`build` / `run` 直接转发给 `cargo`，`run` 额外注入 `RGPUI_BACKEND=tui`
 以及 `--mode` / `--cell` / `--alternate` / `--font` / `--auto-quit-ms` 对应的 `RGPUI_TUI_*` 环境变量。
-应用本身需使用 `rgpui-platform` 的 `tui` feature 并选择 `tui_application()` / `tui_platform()`（或像
+CLI 在当前 crate 声明 `tui` feature 时会自动禁用默认 GUI features 并启用该 feature；应用本身需选择 `tui_application()` / `tui_platform()`（或像
 `platform_switch` 那样读取 `RGPUI_BACKEND`）；CLI 不会把普通 GUI 应用自动变成 TUI 应用。
 
 ### 无头自检与热更新
@@ -645,21 +649,25 @@ Web 后端限制（剪贴板、文件对话框、原生菜单、tree-sitter 等�
 ### 4.5 终端渲染后端：`term`（原 `tui`）
 
 ```bash
-rgpui term doctor
-rgpui term build [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
+rgpui tui doctor
+rgpui tui dev   [--profile <NAME>] [--package <pkg>] [--bin <bin>]
+rgpui tui build [--release | --profile <NAME>] [--package <pkg>] [--example <name>] [--bin <bin>]
                 [--features <feat>] [--no-default-features] [--target-dir <dir>]
-rgpui term run   [--release] [--package <pkg>] [--example <name>] [--bin <bin>]
+rgpui tui run   [--release | --profile <NAME>] [--package <pkg>] [--example <name>] [--bin <bin>]
                 [--features <feat>] [--no-default-features] [--target-dir <dir>]
                 [--mode kitty|hybrid|iterm2|sixel|text|ansi] [--cell WxH]
                 [--alternate] [--font <ttf>] [--auto-quit-ms <ms>]
-rgpui term examples
-rgpui term example <name> [--release] [--mode ...] [--cell WxH] [--alternate] [--font <ttf>] [--auto-quit-ms <ms>] [--target-dir <dir>]
-rgpui term mode
+rgpui tui examples
+rgpui tui example <name> [--release] [--mode ...] [--cell WxH] [--alternate] [--font <ttf>] [--auto-quit-ms <ms>] [--target-dir <dir>]
+rgpui tui mode
 ```
 
+- **`dev`**：启动热更新开发服务，默认使用 dev profile，并启用 `tui,hot-reload`；必要时会修改 `Cargo.toml` 和常见的 `src/main.rs` 入口以接入热更新。
+- **`run`**：通过 `cargo run` 普通运行当前 TUI 应用，注入 `RGPUI_BACKEND=tui`。当前 crate 需要声明 `tui` feature，CLI 会关闭默认 GUI features 后启用它，避免启动桌面版。
+  `term run` 保持兼容。`--package` / `--example` 运行工作区包或示例，`--bin` 指定二进制，`--profile` 可指定 Cargo 档位。
 - **`doctor`**：检查终端能力并给出探测到的输出模式；管道 / 重定向 / CI 下 stdout 不是 TTY 会标为失败项，
   但不影响在非 TTY 环境运行（后端会跳过 raw mode 并照常输出画面）。
-- **`run`**：`cargo run` 转发；`--package` / `--example` 直接运行工作区包或示例，`--bin` 指定二进制，
+- **`run`**：`cargo run` 转发；`--package` / `--example` 直接运行工作区包或示例，`--bin` 指定二进制，`--profile` 可指定任意 Cargo 档位（优先于 `--release`），
   `--features` 透传给 cargo；`--no-default-features` 用于构建不拉 GUI 默认特性的纯终端版。
   默认把 cargo target 目录隔离到 `target/tui`（与桌面 `target/debug`
   分开，避免互相覆盖产物和 feature 切换触发整轮重编）；可用 `--target-dir <dir>` 显式指定，或预先

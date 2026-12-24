@@ -896,11 +896,14 @@ fn ensure_hot_reload_feature(text: &str) -> Option<String> {
     Some(result)
 }
 
-/// 在常见 `application().run(|cx| {` 模板入口插入 `rgpui::hot_reload::connect()`。
+/// 在常见 `.run(... |cx...| {` 应用入口插入 `rgpui::hot_reload::connect()`。
 fn insert_connect_call(text: &str) -> Option<String> {
-    const HOOK: &str = ".run(|cx| {";
-    let at = text.find(HOOK)?;
-    let insert_at = at + HOOK.len();
+    let run_at = text.find(".run(")?;
+    let closure_at = text[run_at..].find("|cx")? + run_at;
+    let insert_at = text[closure_at..].find('{')?.checked_add(closure_at)? + 1;
+    if insert_at.saturating_sub(run_at) > 512 {
+        return None;
+    }
     let mut out = String::with_capacity(text.len() + 64);
     out.push_str(&text[..insert_at]);
     out.push_str("\n        rgpui::hot_reload::connect();");
@@ -979,7 +982,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("src/main.rs"),
-            "fn main() {\n    rgpui_platform::application().run(|cx| {\n        open(cx);\n    });\n}\n",
+            "fn main() {\n    let app = rgpui_platform::application();\n    app.run(move |cx: &mut App| {\n        open(cx);\n    });\n}\n",
         )
         .unwrap();
         let setup = auto_configure_hot_reload(&root).unwrap();

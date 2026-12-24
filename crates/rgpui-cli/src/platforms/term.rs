@@ -62,7 +62,14 @@ impl Platform for Term {
         println!(
             "{} 构建 TUI 后端{} ...",
             style("🔨").cyan(),
-            if opts.release { " (release)" } else { "" }
+            opts.profile
+                .as_deref()
+                .map(|p| format!(" (profile={p})"))
+                .unwrap_or_else(|| if opts.release {
+                    " (release)".into()
+                } else {
+                    String::new()
+                })
         );
         let status = cmd.status().context("cargo build 启动失败")?;
         if !status.success() {
@@ -89,7 +96,14 @@ impl Platform for Term {
             "{} 运行 TUI {}{} ...",
             style("🚀").cyan(),
             style(target).bold(),
-            if opts.release { " (release)" } else { "" }
+            opts.profile
+                .as_deref()
+                .map(|p| format!(" (profile={p})"))
+                .unwrap_or_else(|| if opts.release {
+                    " (release)".into()
+                } else {
+                    String::new()
+                })
         );
         let status = cmd.status().context("cargo run 启动失败")?;
         if !status.success() {
@@ -202,9 +216,11 @@ fn opt_string(matches: &ArgMatches, id: &str) -> Option<String> {
 const DEFAULT_TUI_TARGET_DIR: &str = "target/tui";
 
 /// 把通用 build/run 参数转成 cargo 参数。
-fn target_args(opts: &BuildOpts) -> Vec<String> {
+pub(crate) fn target_args(opts: &BuildOpts) -> Vec<String> {
     let mut args = Vec::new();
-    if opts.release {
+    if let Some(profile) = &opts.profile {
+        args.extend(["--profile".to_string(), profile.clone()]);
+    } else if opts.release {
         args.push("--release".to_string());
     }
     if let Some(package) = &opts.package {
@@ -216,16 +232,52 @@ fn target_args(opts: &BuildOpts) -> Vec<String> {
     if let Some(bin) = &opts.bin {
         args.extend(["--bin".to_string(), bin.clone()]);
     }
-    if opts.no_default_features {
+    let add_tui_feature =
+        opts.package.is_none() && opts.example.is_none() && manifest_has_feature("tui");
+    if opts.no_default_features || add_tui_feature {
         args.push("--no-default-features".to_string());
     }
-    if let Some(features) = &opts.features {
-        args.extend(["--features".to_string(), features.clone()]);
+    let features = resolved_features(opts.features.as_deref(), add_tui_feature);
+    if let Some(features) = features {
+        args.extend(["--features".to_string(), features]);
     }
     if let Some(target) = &opts.target {
         args.extend(["--target".to_string(), target.clone()]);
     }
     args
+}
+
+/// 需要 TUI feature 时追加它，同时保留用户显式指定的其它 features。
+fn resolved_features(features: Option<&str>, add_tui: bool) -> Option<String> {
+    if !add_tui {
+        return features.map(str::to_string);
+    }
+    Some(match features {
+        Some(features) if !features.split(',').any(|feature| feature.trim() == "tui") => {
+            format!("{features},tui")
+        }
+        Some(features) => features.to_string(),
+        None => "tui".to_string(),
+    })
+}
+
+/// 当前 Cargo manifest 是否声明了 `tui` feature。
+pub(crate) fn manifest_has_feature(name: &str) -> bool {
+    manifest_has_feature_at(std::path::Path::new("."), name)
+}
+
+/// 指定项目目录是否声明 Cargo feature。
+pub(crate) fn manifest_has_feature_at(root: &std::path::Path, name: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+        return false;
+    };
+    let Ok(manifest) = toml::from_str::<toml::Value>(&text) else {
+        return false;
+    };
+    manifest
+        .get("features")
+        .and_then(|features| features.get(name))
+        .is_some()
 }
 
 /// 解析最终使用的 target 目录：显式 `--target-dir` > 外部 `CARGO_TARGET_DIR` > 默认隔离目录。
@@ -521,7 +573,9 @@ fn iterm2_supports_kgp() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXAMPLES, normalize_mode, parse_cell, target_args, target_dir_env};
+    use super::{
+        EXAMPLES, normalize_mode, parse_cell, resolved_features, target_args, target_dir_env,
+    };
     use crate::platform::BuildOpts;
 
     /// `--features` / `--bin` / `--release` 等参数必须真正转发给 cargo。
@@ -539,6 +593,35 @@ mod tests {
         );
     }
 
+    /// 任意 cargo profile 优先于 release，并完整转发给 TUI cargo 命令。
+    #[test]
+    fn target_args_forwards_profile() {
+        let opts = BuildOpts {
+            release: true,
+            profile: Some("bench-dev".into()),
+            ..Default::default()
+        };
+        assert_eq!(target_args(&opts), vec!["--profile", "bench-dev"]);
+    }
+
+    /// TUI 工程自动启用 tui feature，保留用户 features 且避免重复追加。
+    #[test]
+    fn tui_feature_is_added_without_dropping_requested_features() {
+        assert_eq!(resolved_features(None, true).as_deref(), Some("tui"));
+        assert_eq!(
+            resolved_features(Some("export-pdf,custom"), true).as_deref(),
+            Some("export-pdf,custom,tui")
+        );
+        assert_eq!(
+            resolved_features(Some("custom,tui"), true).as_deref(),
+            Some("custom,tui")
+        );
+        assert_eq!(
+            resolved_features(Some("custom"), false).as_deref(),
+            Some("custom")
+        );
+    }
+
     /// `--no-default-features` 必须透传，纯 TUI 构建靠它裁掉 GUI 依赖。
     #[test]
     fn target_args_forwards_no_default_features() {
@@ -550,6 +633,24 @@ mod tests {
         assert_eq!(
             target_args(&opts),
             vec!["--no-default-features", "--features", "tui"]
+        );
+    }
+
+    /// TUI 运行入口显式屏蔽默认 GUI feature，并保留用户指定的 feature。
+    #[test]
+    fn enabling_tui_feature_removes_gui_defaults_and_keeps_custom_features() {
+        let mut opts = BuildOpts {
+            features: Some("custom".into()),
+            ..Default::default()
+        };
+        crate::platforms::enable_tui_feature(&mut opts);
+        assert!(opts.no_default_features);
+        assert_eq!(opts.features.as_deref(), Some("custom,tui"));
+        let args = target_args(&opts);
+        assert!(args.iter().any(|arg| arg == "--no-default-features"));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--features" && pair[1] == "custom,tui")
         );
     }
 

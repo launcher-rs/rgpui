@@ -15,13 +15,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PlatformInput, Render, Rgba, ScrollDelta,
-    ScrollWheelEvent, SharedString, Styled, TouchPhase, Window, div, point, px,
+    ScrollWheelEvent, SharedString, Styled, TitlebarOptions, TouchPhase, Window, WindowOptions,
+    div, point, px,
 };
 use rgpui_tui::application;
 use unicode_segmentation::UnicodeSegmentation;
@@ -198,6 +199,8 @@ impl HomePlatform {
 enum HomeAction {
     /// Android 热更新开发。
     AndroidDev,
+    /// 普通构建、安装并启动 Android 应用。
+    AndroidRun,
     /// 构建 Android APK。
     AndroidBuild,
     /// Android 工程维护。
@@ -216,8 +219,8 @@ enum HomeAction {
     WebPreview,
     /// 构建 TUI 应用（cargo build，隔离 target/tui）。
     TuiBuild,
-    /// 列出 rgpui-tui 自带示例。
-    TuiExamples,
+    /// 构建后在独立终端窗口运行 TUI 应用。
+    TuiRun,
     /// 场景自检。
     Scene,
     /// 选择 workspace 里的目标 crate（切换工作目录）。
@@ -239,6 +242,7 @@ impl HomeAction {
         matches!(
             self,
             Self::AndroidDev
+                | Self::AndroidRun
                 | Self::AndroidBuild
                 | Self::AndroidTools
                 | Self::DesktopDev
@@ -247,6 +251,7 @@ impl HomeAction {
                 | Self::WebBuild
                 | Self::WebPreview
                 | Self::TuiBuild
+                | Self::TuiRun
                 | Self::Scene
         )
     }
@@ -261,6 +266,7 @@ impl HomeAction {
         matches!(
             self,
             Self::AndroidDev
+                | Self::AndroidRun
                 | Self::AndroidBuild
                 | Self::AndroidTools
                 | Self::DesktopDev
@@ -278,6 +284,10 @@ impl HomeAction {
             Self::AndroidDev => (
                 "热更新开发",
                 "构建并安装 debug APK → 启动应用 → 监看源码并热更新",
+            ),
+            Self::AndroidRun => (
+                "运行 Android 应用",
+                "普通构建 APK → 安装到设备 → 启动应用并查看日志",
             ),
             Self::AndroidBuild => ("构建 APK", "后台跑 rgpui android build（需项目根目录）"),
             Self::AndroidTools => (
@@ -303,7 +313,7 @@ impl HomeAction {
                 "后台启动 trunk serve，浏览器打开 127.0.0.1:8080 预览",
             ),
             Self::TuiBuild => ("构建 TUI", "后台跑 cargo build（产物隔离到 target/tui）"),
-            Self::TuiExamples => ("终端示例列表", "列出 rgpui-tui 自带示例及运行命令"),
+            Self::TuiRun => ("运行 TUI", "先构建 TUI，再在独立终端窗口启动可执行文件"),
             Self::Scene => (
                 "场景自检（scene）",
                 "输入参数（默认 --list 列出场景）后台跑 rgpui scene 自检",
@@ -357,6 +367,7 @@ fn actions_for(
     let mut platform_actions = match platform {
         HomePlatform::Android => vec![
             HomeAction::AndroidDev,
+            HomeAction::AndroidRun,
             HomeAction::AndroidBuild,
             HomeAction::AndroidTools,
             HomeAction::AndroidEnv,
@@ -367,7 +378,7 @@ fn actions_for(
             HomeAction::DesktopBuild,
         ],
         HomePlatform::Web => vec![HomeAction::WebBuild, HomeAction::WebPreview],
-        HomePlatform::Tui => vec![HomeAction::TuiBuild, HomeAction::TuiExamples],
+        HomePlatform::Tui => vec![HomeAction::TuiBuild, HomeAction::TuiRun],
     };
     platform_actions.retain(|action| {
         (has_project || !action.needs_project()) && (target_ready || !action.needs_target())
@@ -416,7 +427,14 @@ pub fn run() -> Result<()> {
     install_signal_handlers();
     let app = application();
     app.run(|cx: &mut App| {
-        if let Err(error) = cx.open_window(Default::default(), |window, cx| {
+        let window_options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from("rgpui 控制台")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if let Err(error) = cx.open_window(window_options, |window, cx| {
             let view = cx.new(Console::new);
             // 显式聚焦根视图：TUI 窗口不会自动把键盘事件送给根 `track_focus` 节点。
             let focus = view.read(cx).focus.clone();
@@ -706,6 +724,166 @@ fn current_dir_name() -> String {
         .and_then(|path| path.file_name())
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string())
+}
+
+/// 从 Cargo.toml 读 TUI 可执行文件名：`default-run` > 首个 `[[bin]].name` > `[package].name`。
+///
+/// `cargo build` 默认产出的可执行文件名取决于这三个字段的优先级，这里复刻同样的
+/// 选择逻辑以精确定位 `target/tui/<profile>/<name>` 路径。
+fn read_tui_bin_name(project_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(project_dir.join("Cargo.toml")).ok()?;
+    let manifest: toml::Value = toml::from_str(&text).ok()?;
+    // 1. [package].default-run
+    if let Some(name) = manifest
+        .get("package")
+        .and_then(|p| p.get("default-run"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
+        return Some(name);
+    }
+    // 2. 首个 [[bin]].name
+    if let Some(bins) = manifest.get("bin").and_then(|v| v.as_array()) {
+        for entry in bins {
+            if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    // 3. [package].name
+    manifest
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// 定位 TUI 构建产物可执行文件路径：`target/tui/<profile>/<bin_name>{.exe}`。
+///
+/// `profile` 传入 cargo profile 名（如 `debug` / `release` / `size`）；
+/// Windows 自动补 `.exe` 后缀。路径相对于 `project_dir`（cargo 在该目录执行）。
+fn locate_tui_exe(project_dir: &Path, profile: &str, bin_name: &str) -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        format!("{bin_name}.exe")
+    } else {
+        bin_name.to_string()
+    };
+    project_dir
+        .join("target")
+        .join("tui")
+        .join(profile)
+        .join(exe_name)
+}
+
+/// 在独立终端窗口启动 TUI 可执行文件（跨平台）。
+///
+/// TUI 程序是终端全屏应用，不能在当前控制台终端里直接运行（会和控制台自身抢
+/// raw mode），必须新开一个终端窗口。Windows 用 `cmd /c start`、Linux 尝试
+/// 常见终端模拟器（`x-terminal-emulator` / `gnome-terminal` / `konsole` / `xterm`）、
+/// macOS 用 `open -a Terminal`。工作目录设为 `project_dir`，让应用读到项目文件。
+fn spawn_in_terminal(exe: &Path, project_dir: &Path, out: &Arc<dyn Output>) -> Result<()> {
+    let exe_str = exe.to_string_lossy();
+    let dir_str = project_dir.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        // `cmd /c start "" /D "工作目录" "exe"`：start 的第一个引号参数是窗口标题。
+        // 必须显式传空标题 `""`（带引号），否则 /D 或 exe 路径可能被误当成标题。
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/c", "start", "", "/D", &dir_str, &exe_str]);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        let status = cmd.status().context("启动独立终端失败（cmd /c start）")?;
+        if !status.success() {
+            anyhow::bail!("cmd /c start 退出码：{status}");
+        }
+        out.log("", LogLevel::Info, "已在独立终端窗口启动 TUI 应用");
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS：`open -a Terminal --args <exe>`，工作目录无法直接指定，
+        // Terminal.app 会用用户的 home；这里用 sh -c 先 cd 再跑。
+        let mut cmd = std::process::Command::new("open");
+        cmd.args(["-a", "Terminal", "--args", &exe_str]);
+        cmd.current_dir(project_dir);
+        let status = cmd.status().context("启动 Terminal.app 失败")?;
+        if !status.success() {
+            anyhow::bail!("open -a Terminal 退出码：{status}");
+        }
+        out.log("", LogLevel::Info, "已在 Terminal.app 启动 TUI 应用");
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Linux / *BSD：尝试常见终端模拟器，第一个可用的胜出。
+        // x-terminal-emulator（Debian 系 alternatives）优先；其次 GNOME / KDE / 通用。
+        let candidates: &[&str] = &[
+            "x-terminal-emulator",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "alacritty",
+            "kitty",
+            "xterm",
+        ];
+        let terminal = candidates
+            .iter()
+            .find(|name| which_terminal(name).is_some())
+            .copied()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "未找到可用的终端模拟器（尝试了 {}）；请手动在终端中运行：{}",
+                    candidates.join(" / "),
+                    exe_str
+                )
+            })?;
+        // 多数终端用 `-e` 执行命令；gnome-terminal 用 `--` 分隔。
+        let mut cmd = std::process::Command::new(terminal);
+        cmd.current_dir(project_dir);
+        if terminal == "gnome-terminal" {
+            cmd.args([
+                "--",
+                "sh",
+                "-c",
+                &format!("cd '{dir_str}' && exec '{exe_str}'"),
+            ]);
+        } else {
+            cmd.args([
+                "-e",
+                "sh",
+                "-c",
+                &format!("cd '{dir_str}' && exec '{exe_str}'"),
+            ]);
+        }
+        cmd.stdin(std::process::Stdio::null());
+        let status = cmd.status().context(format!("启动 {terminal} 失败"))?;
+        if !status.success() {
+            anyhow::bail!("{terminal} 退出码：{status}");
+        }
+        out.log(
+            "",
+            LogLevel::Info,
+            &format!("已在 {terminal} 启动 TUI 应用"),
+        );
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        let _ = (exe_str, dir_str);
+        anyhow::bail!("当前平台不支持在独立终端启动 TUI 应用");
+    }
+}
+
+/// 在 PATH 中查找终端模拟器可执行文件（Linux 用）。
+#[cfg(all(unix, not(target_os = "macos")))]
+fn which_terminal(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|dir| {
+            let full = dir.join(name);
+            if full.is_file() { Some(full) } else { None }
+        })
+    })
 }
 
 /// 从 `dir` 起向上查找 Cargo.toml：当前目录有即项目根；祖先有且声明了
@@ -1275,6 +1453,8 @@ struct Console {
     screen: Screen,
     /// 上一会话的工作线程是否仍在收尾（避免同时跑两个内核抢设备/状态目录）。
     last_busy: Option<Arc<AtomicBool>>,
+    /// 从任务面板返回首页后保留任务状态，按 `b` 可重新打开日志与任务操作。
+    parked_task: Option<TaskScreen>,
     /// Android APK 构建任务当前档位：`false` = Debug，`true` = Release（面板里 `t` 切换）。
     build_release: bool,
     /// 状态栏运行指标（CPU / 内存 / 绘制耗时），`F2` 切换显示。
@@ -1352,6 +1532,7 @@ impl Console {
             pending_hot_reload_setup: false,
             screen: Screen::Home,
             last_busy: None,
+            parked_task: None,
             build_release: false,
             runtime: RuntimeMonitor::new(),
             preview_cancel: None,
@@ -1450,14 +1631,14 @@ impl Console {
                 dev.logs
                     .lines()
                     .iter()
-                    .map(|line| line.text.as_str())
+                    .map(|line| line.text.as_ref())
                     .collect(),
             ),
             Screen::Task(task) => Some(
                 task.logs()
                     .lines()
                     .iter()
-                    .map(|line| line.text.as_str())
+                    .map(|line| line.text.as_ref())
                     .collect(),
             ),
             Screen::AndroidTools(tools) => Some(
@@ -1466,7 +1647,7 @@ impl Console {
                     .logs()
                     .lines()
                     .iter()
-                    .map(|line| line.text.as_str())
+                    .map(|line| line.text.as_ref())
                     .collect(),
             ),
             Screen::Scene(scene) => Some(
@@ -1475,7 +1656,7 @@ impl Console {
                     .logs()
                     .lines()
                     .iter()
-                    .map(|line| line.text.as_str())
+                    .map(|line| line.text.as_ref())
                     .collect(),
             ),
             Screen::Home => Some(vec![self.project.dir_path.as_str()]),
@@ -1609,7 +1790,7 @@ impl Console {
     fn styled_log_row_chars(
         &mut self,
         kind: LineKind,
-        text: &str,
+        text: std::sync::Arc<str>,
         line_idx: usize,
         selection: Option<LogSelection>,
         cx: &mut Context<Self>,
@@ -1622,12 +1803,13 @@ impl Console {
             LineKind::Child => (" ", muted_fg()),
         };
         let cell_w = tui_cell_size().0;
-        let highlight = selection_byte_range(text, line_idx, selection)
-            .and_then(|range| selection_highlight_span(text, range, cell_w));
-        // listener 闭包需要 'static，按行克隆文本（日志行通常几十字节）供坐标换算。
-        let text_for_down = text.to_string();
-        let text_for_move = text.to_string();
-        let text_for_right = text.to_string();
+        let text_ref = text.as_ref();
+        let highlight = selection_byte_range(text_ref, line_idx, selection)
+            .and_then(|range| selection_highlight_span(text_ref, range, cell_w));
+        // listener 闭包需要 'static：直接克隆 Arc<str>（仅增引用计数），避免按帧复制日志文本。
+        let text_for_down = text.clone();
+        let text_for_move = text.clone();
+        let text_for_right = text.clone();
         div()
             .relative()
             .w_full()
@@ -1721,7 +1903,7 @@ impl Console {
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_ellipsis()
-                    .child(rgpui::StyledText::new(text.to_string())),
+                    .child(rgpui::StyledText::new(text.as_ref().to_owned())),
             )
             .into_any_element()
     }
@@ -1752,9 +1934,10 @@ impl Console {
             Screen::NewProject(form) => form.drain(),
             Screen::Config(_) | Screen::Home | Screen::Target(_) => false,
         };
+        let parked_changed = self.parked_task.as_mut().is_some_and(TaskScreen::drain);
         // 目标应用采样在后台线程进行，结果经 DevEvent::TargetStats 由 drain 消费；
         // 这里不再轮询控制台自身进程。
-        if changed {
+        if changed || parked_changed {
             cx.notify();
         }
     }
@@ -1901,6 +2084,17 @@ impl Console {
             }
             return;
         }
+        if key == "b" {
+            if let Some(task) = self.parked_task.take() {
+                self.screen = Screen::Task(task);
+                self.home_note = None;
+                cx.notify();
+            } else {
+                self.home_note = Some("目前没有可恢复的后台任务".into());
+                cx.notify();
+            }
+            return;
+        }
         let len = self.home_actions().len();
         match key {
             "j" | "down" => {
@@ -1962,6 +2156,7 @@ impl Console {
         self.clear_log_selection();
         match action {
             HomeAction::AndroidDev => self.try_start_dev(cx),
+            HomeAction::AndroidRun => self.try_start_android_run(cx),
             HomeAction::AndroidBuild => self.try_start_build(cx),
             HomeAction::AndroidTools => self.try_start_android_tools(cx),
             HomeAction::AndroidEnv => self.try_start_android_env(cx),
@@ -1971,7 +2166,7 @@ impl Console {
             HomeAction::WebBuild => self.try_start_web_build(cx),
             HomeAction::WebPreview => self.try_start_web_preview(cx),
             HomeAction::TuiBuild => self.try_start_tui_build(cx),
-            HomeAction::TuiExamples => self.try_start_tui_examples(cx),
+            HomeAction::TuiRun => self.try_start_tui_run(cx),
             HomeAction::Scene => self.try_start_scene(cx),
             HomeAction::SelectTarget => self.try_start_target(cx),
             HomeAction::Doctor => self.try_start_doctor(cx),
@@ -1991,10 +2186,18 @@ impl Console {
         if let Some(busy) = &self.last_busy
             && busy.load(Ordering::SeqCst)
         {
-            self.home_note = Some("后台会话仍在运行（构建或热更新进行中），完成后再试".into());
+            let title = self
+                .parked_task
+                .as_ref()
+                .map(TaskScreen::title)
+                .unwrap_or("后台会话");
+            self.home_note = Some(format!(
+                "后台任务仍在运行：{title}。按 b 查看日志，按 x 停止"
+            ));
             cx.notify();
             return false;
         }
+        self.parked_task = None;
         if !self.project.has_project() {
             self.home_note = Some(
                 "启动目录未检测到 Cargo.toml / workspace：cd 到项目目录后重启，或选「新建项目」"
@@ -2176,6 +2379,37 @@ impl Console {
         self.start_build_task(cfg, cx);
     }
 
+    /// 普通运行 Android 应用：复用 CLI run 流程构建、安装、启动并显示 logcat，不启动热更新服务。
+    fn try_start_android_run(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rgpui"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let recipe: TaskRecipe = Arc::new(move |out| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["android", "run"]);
+            match crate::output::run_command_cancellable(&mut cmd, out, &worker_cancel)? {
+                Some(status) if !status.success() => {
+                    anyhow::bail!("rgpui android run 退出码：{status}");
+                }
+                Some(_) => {}
+                None => out.log("", LogLevel::Info, "Android 应用运行会话已停止"),
+            }
+            Ok(())
+        });
+        let busy = Arc::new(AtomicBool::new(false));
+        let title = format!("运行 Android 应用（普通模式） · {}", current_dir_name());
+        let task = TaskScreen::start(title, recipe, busy.clone());
+        self.last_busy = Some(busy);
+        self.preview_cancel = Some(cancel);
+        self.task_profile = false;
+        self.screen = Screen::Task(task);
+        self.home_note = None;
+        cx.notify();
+    }
+
     /// 用当前 [`Console::build_release`] 档位起构建任务（替换当前屏，日志从新开始）。
     fn start_build_task(&mut self, cfg: Config, cx: &mut Context<Self>) {
         let release = self.build_release;
@@ -2284,10 +2518,28 @@ impl Console {
         if !self.can_start_dev(cx) {
             return;
         }
-        let recipe: TaskRecipe = Arc::new(|out| {
+        let project_dir = std::path::PathBuf::from(&self.project.dir_path);
+        if !crate::platforms::tui_feature_available_at(&project_dir) {
+            self.home_note = Some(format!(
+                "项目 {} 未声明 tui feature，无法构建Tui后端",
+                project_dir.display()
+            ));
+            cx.notify();
+            return;
+        }
+        let mut build_opts = crate::platform::BuildOpts::default();
+        crate::platforms::enable_tui_feature(&mut build_opts);
+        let recipe: TaskRecipe = Arc::new(move |out| {
             let mut cmd = std::process::Command::new("cargo");
+            cmd.current_dir(&project_dir);
             cmd.args(["build", "--color", "never"]);
+            cmd.args(crate::platforms::tui_target_args(&build_opts));
             cmd.env("CARGO_TARGET_DIR", "target/tui");
+            out.log(
+                "",
+                LogLevel::Info,
+                "明确启用 TUI 后端：--no-default-features --features tui",
+            );
             let status = crate::output::run_command(&mut cmd, out)?;
             if !status.success() {
                 anyhow::bail!("cargo build（TUI）退出码：{status}");
@@ -2304,20 +2556,79 @@ impl Console {
         cx.notify();
     }
 
-    /// 列出 rgpui-tui 自带示例：后台跑 `rgpui term examples`，输出回显到日志区。
-    fn try_start_tui_examples(&mut self, cx: &mut Context<Self>) {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rgpui"));
+    /// 进入「运行 TUI」任务面板：先构建（产物隔离到 target/tui），成功后在独立终端窗口启动。
+    ///
+    /// TUI 程序本身是终端全屏应用，不能在当前控制台终端里直接运行（会和控制台
+    /// 自身抢终端 raw mode），必须新开一个终端窗口。构建参数与 [`try_start_tui_build`]
+    /// 完全一致，构建成功后按 manifest 的 `default-run` / 首个 `[[bin]]` / 包名定位
+    /// 可执行文件，再跨平台启动独立终端执行它。
+    fn try_start_tui_run(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_dev(cx) {
+            return;
+        }
+        let project_dir = std::path::PathBuf::from(&self.project.dir_path);
+        if !crate::platforms::tui_feature_available_at(&project_dir) {
+            self.home_note = Some(format!(
+                "项目 {} 未声明 tui feature，无法构建Tui后端",
+                project_dir.display()
+            ));
+            cx.notify();
+            return;
+        }
+        let mut build_opts = crate::platform::BuildOpts::default();
+        crate::platforms::enable_tui_feature(&mut build_opts);
+        // 读 bin 名（独立终端启动可执行文件需要精确路径）。
+        let bin_name = match read_tui_bin_name(&project_dir) {
+            Some(name) => name,
+            None => {
+                self.home_note = Some(format!(
+                    "无法从 {} 解析 bin 名：缺 [package].name 或 [[bin]]",
+                    project_dir.join("Cargo.toml").display()
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let profile = build_opts
+            .profile
+            .clone()
+            .unwrap_or_else(|| "debug".to_string());
         let recipe: TaskRecipe = Arc::new(move |out| {
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.args(["term", "examples"]);
+            // —— 构建 ——
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.current_dir(&project_dir);
+            cmd.args(["build", "--color", "never"]);
+            cmd.args(crate::platforms::tui_target_args(&build_opts));
+            cmd.env("CARGO_TARGET_DIR", "target/tui");
+            out.log(
+                "",
+                LogLevel::Info,
+                "明确启用 TUI 后端：--no-default-features --features tui",
+            );
             let status = crate::output::run_command(&mut cmd, out)?;
             if !status.success() {
-                anyhow::bail!("rgpui term examples 退出码：{status}");
+                anyhow::bail!("cargo build（TUI）退出码：{status}");
             }
+            // —— 定位可执行文件 ——
+            let exe_path = locate_tui_exe(&project_dir, &profile, &bin_name);
+            if !exe_path.is_file() {
+                anyhow::bail!(
+                    "构建成功但找不到可执行文件：{}（期望 bin={}）",
+                    exe_path.display(),
+                    bin_name
+                );
+            }
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!("构建成功，启动独立终端：{}", exe_path.display()),
+            );
+            // —— 在独立终端窗口启动 ——
+            spawn_in_terminal(&exe_path, &project_dir, out)?;
             Ok(())
         });
         let busy = Arc::new(AtomicBool::new(false));
-        let title = "终端示例列表（rgpui-tui）".to_string();
+        let title = format!("运行 TUI · {}", current_dir_name());
         let task = TaskScreen::start(title, recipe, busy.clone());
         self.last_busy = Some(busy);
         self.task_profile = false;
@@ -2742,7 +3053,7 @@ impl Console {
         false
     }
 
-    /// 任务面板按键：`r` 重跑、`t` 切换 Android 构建档位、`q`/Esc 返回，滚动同日志面板。
+    /// 任务面板按键：`r` 重跑、`t` 切档位、`q` 返回、`x` 停止任务并返回控制台。
     fn task_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let rows = view_rows(window);
         match key {
@@ -2756,6 +3067,7 @@ impl Console {
                 self.show_toast(note, cx);
             }
             "q" | "escape" => self.task_leave(cx),
+            "x" => self.task_stop(cx),
             "up" | "k" => self.log_scroll(1, cx),
             "down" | "j" => self.log_scroll(-1, cx),
             "pageup" => self.log_scroll(rows.saturating_sub(1).max(1) as isize, cx),
@@ -2764,6 +3076,21 @@ impl Console {
             "G" | "end" => self.log_scroll_bottom(cx),
             _ => {}
         }
+    }
+
+    /// 停止可取消的长驻应用并返回控制台；短任务提示用户等待完成。
+    fn task_stop(&mut self, cx: &mut Context<Self>) {
+        if self.preview_cancel.is_none() {
+            if let Screen::Task(task) = &mut self.screen {
+                task.push_notice(LogLevel::Warn, "当前任务不能中断；完成后按 q 返回控制台");
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(cancel) = self.preview_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.task_leave(cx);
     }
 
     /// 任务面板 `r`：重跑同一任务（清空旧日志）；运行中只记一条提示。
@@ -2804,16 +3131,25 @@ impl Console {
         }
     }
 
-    /// 任务面板 `q` / Esc：返回首页；预览这类长驻任务置取消标志停掉子进程，
-    /// busy 标记保留到后台线程真正结束后才清。
+    /// 任务面板 `q` / Esc：返回首页并保留任务；`x` 才会停止可取消的长驻进程。
     fn task_leave(&mut self, cx: &mut Context<Self>) {
         if matches!(self.screen, Screen::Task(_)) {
             self.clear_log_selection();
-            if let Some(cancel) = self.preview_cancel.take() {
-                cancel.store(true, Ordering::SeqCst);
+            let screen = std::mem::replace(&mut self.screen, Screen::Home);
+            if let Screen::Task(task) = screen {
+                let running = task.running();
+                self.parked_task = Some(task);
+                let title = self
+                    .parked_task
+                    .as_ref()
+                    .map(TaskScreen::title)
+                    .unwrap_or("后台任务");
+                self.home_note = Some(if running {
+                    format!("后台任务仍在运行：{title}。按 b 查看任务日志，按 x 停止")
+                } else {
+                    format!("任务已结束：{title}。按 b 查看任务结果")
+                });
             }
-            self.screen = Screen::Home;
-            self.home_note = None;
             cx.notify();
         }
     }
@@ -3285,7 +3621,12 @@ impl Console {
             .last_busy
             .as_ref()
             .filter(|busy| busy.load(Ordering::SeqCst))
-            .map(|_| "后台会话仍在运行…");
+            .map(|_| {
+                self.parked_task
+                    .as_ref()
+                    .map(|task| format!("后台任务仍在运行：{}（b 查看 · x 停止）", task.title()))
+                    .unwrap_or_else(|| "后台维护会话仍在运行，完成后可继续操作".into())
+            });
         // 未选具体 crate 时常驻引导：workspace 根是 virtual manifest，必须先选目标。
         let target_hint = if !self.target_ready() {
             Some(
@@ -3295,7 +3636,7 @@ impl Console {
         } else {
             None
         };
-        let footer_msg = note.or(busy_hint.map(str::to_string)).or(target_hint);
+        let footer_msg = note.or(busy_hint).or(target_hint);
         let cell_w = tui_cell_size().0;
         let path_row = self.home_project_row(cx, cell_w);
 
@@ -3304,7 +3645,7 @@ impl Console {
             .flex()
             .flex_col()
             .child(widgets::header(
-                "rgpui 控制台",
+                format!("rgpui 控制台 · {}", self.work_dir_name()),
                 div().h(px(20.0)).flex().items_center().child(
                     div()
                         .text_xs()
@@ -3792,7 +4133,7 @@ impl Console {
         let (start, end) = dev.logs.visible_range(rows);
         let selection = self.log_selection;
         // 先克隆可见行（含绝对行号），释放对 self.screen 的借用后再建字符级元素。
-        let visible: Vec<(usize, LineKind, String)> = dev
+        let visible: Vec<(usize, LineKind, std::sync::Arc<str>)> = dev
             .logs
             .lines()
             .iter()
@@ -3811,7 +4152,7 @@ impl Console {
         // dev 借用已结束，这里可以安全地用 &mut self 建字符级选区元素。
         let log_rows: Vec<AnyElement> = visible
             .into_iter()
-            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, &text, idx, selection, cx))
+            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, text, idx, selection, cx))
             .collect();
 
         let stage_text = stage.label();
@@ -3932,7 +4273,7 @@ impl Console {
                 return div().size_full().into_any_element();
             };
             let (start, end) = task.logs().visible_range(rows);
-            let visible: Vec<(usize, LineKind, String)> = task
+            let visible: Vec<(usize, LineKind, std::sync::Arc<str>)> = task
                 .logs()
                 .lines()
                 .iter()
@@ -3951,9 +4292,9 @@ impl Console {
         let selection = self.log_selection;
         let log_rows: Vec<AnyElement> = visible
             .into_iter()
-            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, &text, idx, selection, cx))
+            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, text, idx, selection, cx))
             .collect();
-        let (status_text, status_color) = match state {
+        let (status_text, status_color) = match &state {
             TaskState::Running => ("运行中…", accent_fg()),
             TaskState::Succeeded => ("成功", green_fg()),
             TaskState::Failed(_) => ("失败", red_fg()),
@@ -3964,13 +4305,15 @@ impl Console {
         } else {
             "切到 Release"
         };
-        // 只有 APK 构建任务支持切档位；Web/TUI 任务底栏不显示 t 按钮。
-        let hints = if self.task_profile {
-            "r 重新构建 · t 切档位 · c/Ctrl+C 复制 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页"
+        // 只有 APK 构建任务支持切档位；操作按钮统一放在底栏右侧，提示区只放导航与复制。
+        let hints = "c/Ctrl+C 复制 · ↑↓ / j k 滚动 · PgUp PgDn 翻页 · g/G 首尾";
+        let rerun_label = if title.starts_with("构建") {
+            "重新构建"
         } else {
-            "r 重新运行 · c/Ctrl+C 复制 · q 返回 · ↑↓ / j k 滚动 · PgUp PgDn 翻页"
+            "重新运行"
         };
         let profile = self.task_profile;
+        let can_stop = self.preview_cancel.is_some() && matches!(state, TaskState::Running);
 
         div()
             .size_full()
@@ -4011,7 +4354,7 @@ impl Console {
                     .gap(px(6.0))
                     .child(widgets::button(
                         "r",
-                        "重新构建",
+                        rerun_label,
                         ButtonKind::Primary,
                         cx.listener(|this, _, _, cx| this.task_rerun(cx)),
                     ))
@@ -4021,6 +4364,14 @@ impl Console {
                             toggle_label,
                             ButtonKind::Secondary,
                             cx.listener(|this, _, _, cx| this.task_toggle_profile(cx)),
+                        ))
+                    })
+                    .when(can_stop, |el| {
+                        el.child(widgets::button(
+                            "x",
+                            "停止",
+                            ButtonKind::Warn,
+                            cx.listener(|this, _, _, cx| this.task_stop(cx)),
                         ))
                     })
                     .child(widgets::button(
@@ -4046,7 +4397,7 @@ impl Console {
                 Some(task) => task.logs().visible_range(rows),
                 None => (0, 0),
             };
-            let visible: Vec<(usize, LineKind, String)> = match tools.task() {
+            let visible: Vec<(usize, LineKind, std::sync::Arc<str>)> = match tools.task() {
                 Some(task) => task
                     .logs()
                     .lines()
@@ -4070,7 +4421,7 @@ impl Console {
         let selection = self.log_selection;
         let log_rows: Vec<AnyElement> = visible
             .into_iter()
-            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, &text, idx, selection, cx))
+            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, text, idx, selection, cx))
             .collect();
         let (status_text, status_color) = match &state {
             None => ("待运行", accent_fg()),
@@ -4236,7 +4587,7 @@ impl Console {
             let Screen::Scene(scene) = &self.screen else {
                 return div().size_full().into_any_element();
             };
-            let visible: Vec<(usize, LineKind, String)> = match scene.task() {
+            let visible: Vec<(usize, LineKind, std::sync::Arc<str>)> = match scene.task() {
                 Some(task) => {
                     let (start, end) = task.logs().visible_range(rows);
                     task.logs()
@@ -4261,7 +4612,7 @@ impl Console {
         let selection = self.log_selection;
         let log_rows: Vec<AnyElement> = visible
             .into_iter()
-            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, &text, idx, selection, cx))
+            .map(|(idx, kind, text)| self.styled_log_row_chars(kind, text, idx, selection, cx))
             .collect();
         let (status_text, status_color) = if editing {
             ("编辑参数", accent_fg())
@@ -4684,11 +5035,7 @@ impl Console {
         } else {
             ("创建失败", red_fg())
         };
-        let input_display = if editing {
-            format!("{input}▏")
-        } else {
-            input
-        };
+        let input_display = if editing { format!("{input}_") } else { input };
         let hint = if editing {
             "输入字母/数字/-/_（大写自动转小写） · Backspace 删除 · Enter 创建 · Esc 取消"
         } else if running {
@@ -4910,7 +5257,7 @@ fn args_display(editing: bool, args: &str) -> String {
         args.to_string()
     };
     if editing {
-        shown.push('▏');
+        shown.push('_');
     }
     shown
 }
@@ -5190,7 +5537,7 @@ mod tests {
             screen.logs.lines()[1].kind,
             LineKind::Level(LogLevel::Ok)
         ));
-        assert_eq!(screen.logs.lines()[1].text, "第二行");
+        assert_eq!(&*screen.logs.lines()[1].text, "第二行");
 
         screen.apply(DevEvent::Output("Compiling foo".into()));
         assert!(matches!(screen.logs.lines()[2].kind, LineKind::Child));
@@ -5300,7 +5647,11 @@ mod tests {
         }
         assert_eq!(screen.stage, Stage::Stopped);
         assert!(
-            screen.logs.lines().iter().any(|line| line.text == "已接上"),
+            screen
+                .logs
+                .lines()
+                .iter()
+                .any(|line| line.text.as_ref() == "已接上"),
             "内核日志应进入日志区：{:?}",
             screen.logs.lines()
         );
@@ -5601,7 +5952,9 @@ mod tests {
             "桌面端应同时提供热更新 / cargo run / cargo build 三个入口"
         );
         assert!(web.contains(&HomeAction::WebBuild) && web.contains(&HomeAction::WebPreview));
-        assert!(tui.contains(&HomeAction::TuiBuild) && tui.contains(&HomeAction::TuiExamples));
+        assert!(tui.contains(&HomeAction::TuiBuild));
+        assert!(!tui.iter().any(|action| action.text().0.contains("示例")));
+        assert!(android.contains(&HomeAction::AndroidRun));
         for list in [&android, &desktop, &web, &tui] {
             assert!(list.contains(&HomeAction::NewProject));
             assert!(list.contains(&HomeAction::Quit));
@@ -5624,12 +5977,12 @@ mod tests {
     /// 场景参数过长时输入态只保留末尾（带省略号与光标），非输入态原样返回。
     #[test]
     fn args_display_keeps_tail_and_cursor_while_editing() {
-        assert_eq!(super::args_display(true, "--list"), "--list▏");
+        assert_eq!(super::args_display(true, "--list"), "--list_");
         assert_eq!(super::args_display(false, "--list"), "--list");
         let long = format!("--scene hello {}", "x".repeat(60));
         let shown = super::args_display(true, &long);
         assert!(shown.starts_with('…'), "过长应加省略号：{shown}");
-        assert!(shown.ends_with("▏"), "输入态应带光标：{shown}");
+        assert!(shown.ends_with("_"), "输入态应带光标：{shown}");
         assert_eq!(shown.chars().count(), 49, "省略号 + 47 字符 + 光标");
         assert!(shown.contains("xxxx"), "应保留参数末尾");
     }
@@ -5649,15 +6002,15 @@ mod tests {
             assert!(list.contains(&HomeAction::NewProject));
             assert!(list.contains(&HomeAction::Quit));
         }
-        // 依赖工程的动作分类：dev / build / tools / scene 都在内，tui 示例不在。
+        // 依赖工程的动作分类：dev / run / build / tools / scene 都在内。
         assert!(HomeAction::AndroidDev.needs_project());
+        assert!(HomeAction::AndroidRun.needs_project());
         assert!(HomeAction::AndroidBuild.needs_project());
         assert!(HomeAction::DesktopDev.needs_project());
         assert!(HomeAction::DesktopRun.needs_project());
         assert!(HomeAction::WebBuild.needs_project());
         assert!(HomeAction::TuiBuild.needs_project());
         assert!(HomeAction::Scene.needs_project());
-        assert!(!HomeAction::TuiExamples.needs_project());
         assert!(!HomeAction::Doctor.needs_project());
     }
 
@@ -5681,8 +6034,7 @@ mod tests {
             // 选中目标后 dev/build 恢复，选择目标退居其后。
             let ready = actions_for(platform, true, true, true, true);
             assert!(
-                ready.iter().any(|action| action.needs_target())
-                    || platform == HomePlatform::Tui && ready.contains(&HomeAction::TuiExamples),
+                ready.iter().any(|action| action.needs_target()),
                 "{platform:?} 选目标后应恢复平台动作：{ready:?}"
             );
             assert!(
@@ -5694,6 +6046,7 @@ mod tests {
         // needs_target 分类：dev / build / tools 在内，示例 / 通用动作不在。
         for action in [
             HomeAction::AndroidDev,
+            HomeAction::AndroidRun,
             HomeAction::AndroidBuild,
             HomeAction::AndroidTools,
             HomeAction::DesktopDev,
@@ -5707,7 +6060,6 @@ mod tests {
         }
         for action in [
             HomeAction::Scene,
-            HomeAction::TuiExamples,
             HomeAction::SelectTarget,
             HomeAction::AndroidEnv,
             HomeAction::Doctor,

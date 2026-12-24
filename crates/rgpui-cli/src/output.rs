@@ -322,6 +322,11 @@ pub fn run_command_cancellable(
     out: &Arc<dyn Output>,
     cancel: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<ExitStatus>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     cmd.stdin(Stdio::null());
     if out.capture_child() {
         cmd.stdout(Stdio::piped());
@@ -346,7 +351,7 @@ pub fn run_command_cancellable(
     };
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
+            terminate_process_tree(&mut child);
             let _ = child.wait();
             break None;
         }
@@ -362,6 +367,27 @@ pub fn run_command_cancellable(
         let _ = handle.join();
     }
     Ok(status)
+}
+
+/// 停止长驻命令及其后代进程，避免只杀掉 cargo/trunk 而留下实际应用。
+fn terminate_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: `run_command_cancellable` places the child in a new process group;
+        // a negative pid targets only that group and SIGKILL carries no pointer arguments.
+        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
 }
 
 /// 每根管道一个线程按行读完（只读一根会在另一根写满时互锁）。
