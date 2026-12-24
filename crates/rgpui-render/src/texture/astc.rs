@@ -217,7 +217,7 @@ pub(super) const QUANT_MODE_TABLE: [i8; 1280] = [
 ];
 
 /// 从 16 字节小端位流的任意偏移读取最多 8 位。
-fn read_bits(pcb: &[u8], bitcount: u32, bitoffset: u32) -> u32 {
+pub(super) fn read_bits(pcb: &[u8], bitcount: u32, bitoffset: u32) -> u32 {
     let byte = bitoffset / 8;
     let shift = bitoffset % 8;
     let lo = pcb.get(byte as usize).copied().unwrap_or(0) as u32;
@@ -308,15 +308,15 @@ pub(super) fn decode_ise(
 
 /// 11 位块模式解析后的权重网格与量化参数。
 #[derive(Clone, Copy)]
-struct BlockMode {
-    weights_x: u32,
-    weights_y: u32,
-    is_dual_plane: bool,
-    quant_mode: usize,
+pub(super) struct BlockMode {
+    pub(super) weights_x: u32,
+    pub(super) weights_y: u32,
+    pub(super) is_dual_plane: bool,
+    pub(super) quant_mode: usize,
 }
 
 /// 解析 2D 的 11 位块模式，与 ASTC 规范附录 C.2.4 一致。
-fn decode_block_mode_2d(block_mode: u32) -> Option<BlockMode> {
+pub(super) fn decode_block_mode_2d(block_mode: u32) -> Option<BlockMode> {
     let mut base_quant_mode = (block_mode >> 4) & 1;
     let mut h = (block_mode >> 9) & 1;
     let mut d = (block_mode >> 10) & 1;
@@ -418,7 +418,13 @@ fn hash52(mut inp: u32) -> u32 {
 }
 
 /// 计算纹素 (x, y) 所属的分区（小尺寸块坐标加倍以获得更好分布）。
-fn select_partition(seed: u32, x: u32, y: u32, partition_count: u32, small_block: bool) -> u32 {
+pub(super) fn select_partition(
+    seed: u32,
+    x: u32,
+    y: u32,
+    partition_count: u32,
+    small_block: bool,
+) -> u32 {
     let (x, y) = if small_block {
         (x << 1, y << 1)
     } else {
@@ -477,7 +483,7 @@ fn select_partition(seed: u32, x: u32, y: u32, partition_count: u32, small_block
 }
 
 /// 纹素到权重网格的截尾双线性插值（对应规范中的 weight infill）。
-fn decimate_weights(
+pub(super) fn decimate_weights(
     texels_x: u32,
     texels_y: u32,
     weights_x: u32,

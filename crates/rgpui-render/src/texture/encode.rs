@@ -62,6 +62,58 @@ pub enum Ktx2EncodeFormat {
     Astc4x4,
     /// VK_FORMAT_ASTC_4x4_SRGB_BLOCK (158)。
     Astc4x4Srgb,
+    /// VK_FORMAT_ASTC_5x4_UNORM_BLOCK (159)。
+    Astc5x4,
+    /// VK_FORMAT_ASTC_5x4_SRGB_BLOCK (160)。
+    Astc5x4Srgb,
+    /// VK_FORMAT_ASTC_5x5_UNORM_BLOCK (161)。
+    Astc5x5,
+    /// VK_FORMAT_ASTC_5x5_SRGB_BLOCK (162)。
+    Astc5x5Srgb,
+    /// VK_FORMAT_ASTC_6x5_UNORM_BLOCK (163)。
+    Astc6x5,
+    /// VK_FORMAT_ASTC_6x5_SRGB_BLOCK (164)。
+    Astc6x5Srgb,
+    /// VK_FORMAT_ASTC_6x6_UNORM_BLOCK (165)。
+    Astc6x6,
+    /// VK_FORMAT_ASTC_6x6_SRGB_BLOCK (166)。
+    Astc6x6Srgb,
+    /// VK_FORMAT_ASTC_8x5_UNORM_BLOCK (167)。
+    Astc8x5,
+    /// VK_FORMAT_ASTC_8x5_SRGB_BLOCK (168)。
+    Astc8x5Srgb,
+    /// VK_FORMAT_ASTC_8x6_UNORM_BLOCK (169)。
+    Astc8x6,
+    /// VK_FORMAT_ASTC_8x6_SRGB_BLOCK (170)。
+    Astc8x6Srgb,
+    /// VK_FORMAT_ASTC_8x8_UNORM_BLOCK (171)。
+    Astc8x8,
+    /// VK_FORMAT_ASTC_8x8_SRGB_BLOCK (172)。
+    Astc8x8Srgb,
+    /// VK_FORMAT_ASTC_10x5_UNORM_BLOCK (173)。
+    Astc10x5,
+    /// VK_FORMAT_ASTC_10x5_SRGB_BLOCK (174)。
+    Astc10x5Srgb,
+    /// VK_FORMAT_ASTC_10x6_UNORM_BLOCK (175)。
+    Astc10x6,
+    /// VK_FORMAT_ASTC_10x6_SRGB_BLOCK (176)。
+    Astc10x6Srgb,
+    /// VK_FORMAT_ASTC_10x8_UNORM_BLOCK (177)。
+    Astc10x8,
+    /// VK_FORMAT_ASTC_10x8_SRGB_BLOCK (178)。
+    Astc10x8Srgb,
+    /// VK_FORMAT_ASTC_10x10_UNORM_BLOCK (179)。
+    Astc10x10,
+    /// VK_FORMAT_ASTC_10x10_SRGB_BLOCK (180)。
+    Astc10x10Srgb,
+    /// VK_FORMAT_ASTC_12x10_UNORM_BLOCK (181)。
+    Astc12x10,
+    /// VK_FORMAT_ASTC_12x10_SRGB_BLOCK (182)。
+    Astc12x10Srgb,
+    /// VK_FORMAT_ASTC_12x12_UNORM_BLOCK (183)。
+    Astc12x12,
+    /// VK_FORMAT_ASTC_12x12_SRGB_BLOCK (184)。
+    Astc12x12Srgb,
 }
 
 impl Ktx2EncodeFormat {
@@ -92,6 +144,32 @@ impl Ktx2EncodeFormat {
             Self::Bc7Srgb => Ktx2Format::Bc7Srgb,
             Self::Astc4x4 => Ktx2Format::Astc4x4Unorm,
             Self::Astc4x4Srgb => Ktx2Format::Astc4x4Srgb,
+            Self::Astc5x4 => Ktx2Format::Astc5x4Unorm,
+            Self::Astc5x4Srgb => Ktx2Format::Astc5x4Srgb,
+            Self::Astc5x5 => Ktx2Format::Astc5x5Unorm,
+            Self::Astc5x5Srgb => Ktx2Format::Astc5x5Srgb,
+            Self::Astc6x5 => Ktx2Format::Astc6x5Unorm,
+            Self::Astc6x5Srgb => Ktx2Format::Astc6x5Srgb,
+            Self::Astc6x6 => Ktx2Format::Astc6x6Unorm,
+            Self::Astc6x6Srgb => Ktx2Format::Astc6x6Srgb,
+            Self::Astc8x5 => Ktx2Format::Astc8x5Unorm,
+            Self::Astc8x5Srgb => Ktx2Format::Astc8x5Srgb,
+            Self::Astc8x6 => Ktx2Format::Astc8x6Unorm,
+            Self::Astc8x6Srgb => Ktx2Format::Astc8x6Srgb,
+            Self::Astc8x8 => Ktx2Format::Astc8x8Unorm,
+            Self::Astc8x8Srgb => Ktx2Format::Astc8x8Srgb,
+            Self::Astc10x5 => Ktx2Format::Astc10x5Unorm,
+            Self::Astc10x5Srgb => Ktx2Format::Astc10x5Srgb,
+            Self::Astc10x6 => Ktx2Format::Astc10x6Unorm,
+            Self::Astc10x6Srgb => Ktx2Format::Astc10x6Srgb,
+            Self::Astc10x8 => Ktx2Format::Astc10x8Unorm,
+            Self::Astc10x8Srgb => Ktx2Format::Astc10x8Srgb,
+            Self::Astc10x10 => Ktx2Format::Astc10x10Unorm,
+            Self::Astc10x10Srgb => Ktx2Format::Astc10x10Srgb,
+            Self::Astc12x10 => Ktx2Format::Astc12x10Unorm,
+            Self::Astc12x10Srgb => Ktx2Format::Astc12x10Srgb,
+            Self::Astc12x12 => Ktx2Format::Astc12x12Unorm,
+            Self::Astc12x12Srgb => Ktx2Format::Astc12x12Srgb,
         }
     }
 
@@ -122,6 +200,32 @@ impl Ktx2EncodeFormat {
             Self::Bc7Srgb => "BC7 sRGB",
             Self::Astc4x4 => "ASTC 4×4",
             Self::Astc4x4Srgb => "ASTC 4×4 sRGB",
+            Self::Astc5x4 => "ASTC 5×4",
+            Self::Astc5x4Srgb => "ASTC 5×4 sRGB",
+            Self::Astc5x5 => "ASTC 5×5",
+            Self::Astc5x5Srgb => "ASTC 5×5 sRGB",
+            Self::Astc6x5 => "ASTC 6×5",
+            Self::Astc6x5Srgb => "ASTC 6×5 sRGB",
+            Self::Astc6x6 => "ASTC 6×6",
+            Self::Astc6x6Srgb => "ASTC 6×6 sRGB",
+            Self::Astc8x5 => "ASTC 8×5",
+            Self::Astc8x5Srgb => "ASTC 8×5 sRGB",
+            Self::Astc8x6 => "ASTC 8×6",
+            Self::Astc8x6Srgb => "ASTC 8×6 sRGB",
+            Self::Astc8x8 => "ASTC 8×8",
+            Self::Astc8x8Srgb => "ASTC 8×8 sRGB",
+            Self::Astc10x5 => "ASTC 10×5",
+            Self::Astc10x5Srgb => "ASTC 10×5 sRGB",
+            Self::Astc10x6 => "ASTC 10×6",
+            Self::Astc10x6Srgb => "ASTC 10×6 sRGB",
+            Self::Astc10x8 => "ASTC 10×8",
+            Self::Astc10x8Srgb => "ASTC 10×8 sRGB",
+            Self::Astc10x10 => "ASTC 10×10",
+            Self::Astc10x10Srgb => "ASTC 10×10 sRGB",
+            Self::Astc12x10 => "ASTC 12×10",
+            Self::Astc12x10Srgb => "ASTC 12×10 sRGB",
+            Self::Astc12x12 => "ASTC 12×12",
+            Self::Astc12x12Srgb => "ASTC 12×12 sRGB",
         }
     }
 
@@ -152,8 +256,39 @@ impl Ktx2EncodeFormat {
             "bc7-srgb" => Some(Self::Bc7Srgb),
             "astc-4x4" => Some(Self::Astc4x4),
             "astc-4x4-srgb" => Some(Self::Astc4x4Srgb),
+            "astc-5x4" => Some(Self::Astc5x4),
+            "astc-5x4-srgb" => Some(Self::Astc5x4Srgb),
+            "astc-5x5" => Some(Self::Astc5x5),
+            "astc-5x5-srgb" => Some(Self::Astc5x5Srgb),
+            "astc-6x5" => Some(Self::Astc6x5),
+            "astc-6x5-srgb" => Some(Self::Astc6x5Srgb),
+            "astc-6x6" => Some(Self::Astc6x6),
+            "astc-6x6-srgb" => Some(Self::Astc6x6Srgb),
+            "astc-8x5" => Some(Self::Astc8x5),
+            "astc-8x5-srgb" => Some(Self::Astc8x5Srgb),
+            "astc-8x6" => Some(Self::Astc8x6),
+            "astc-8x6-srgb" => Some(Self::Astc8x6Srgb),
+            "astc-8x8" => Some(Self::Astc8x8),
+            "astc-8x8-srgb" => Some(Self::Astc8x8Srgb),
+            "astc-10x5" => Some(Self::Astc10x5),
+            "astc-10x5-srgb" => Some(Self::Astc10x5Srgb),
+            "astc-10x6" => Some(Self::Astc10x6),
+            "astc-10x6-srgb" => Some(Self::Astc10x6Srgb),
+            "astc-10x8" => Some(Self::Astc10x8),
+            "astc-10x8-srgb" => Some(Self::Astc10x8Srgb),
+            "astc-10x10" => Some(Self::Astc10x10),
+            "astc-10x10-srgb" => Some(Self::Astc10x10Srgb),
+            "astc-12x10" => Some(Self::Astc12x10),
+            "astc-12x10-srgb" => Some(Self::Astc12x10Srgb),
+            "astc-12x12" => Some(Self::Astc12x12),
+            "astc-12x12-srgb" => Some(Self::Astc12x12Srgb),
             _ => None,
         }
+    }
+
+    /// 是否为 ASTC 2D LDR 格式（vkFormat 157..=184）。
+    pub fn is_astc(self) -> bool {
+        (157..=184).contains(&self.format().vk_format())
     }
 }
 
@@ -388,8 +523,37 @@ fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
                 Ktx2EncodeFormat::Bc7 | Ktx2EncodeFormat::Bc7Srgb => {
                     super::bc7_encode::encode_bc7_block(&pixels).to_vec()
                 }
-                Ktx2EncodeFormat::Astc4x4 | Ktx2EncodeFormat::Astc4x4Srgb => {
-                    super::astc_encode::encode_astc_4x4_block(&pixels).to_vec()
+                fmt if fmt.is_astc() => {
+                    // ASTC 块尺寸可大于 4×4，按块实际宽高收集行优先纹素；
+                    // 越界纹素用块内有效像素均值填充，避免把边界端点拉向黑色。
+                    let mut astc_pixels = vec![[0u8; 4]; (bw * bh) as usize];
+                    let mut sum = [0u64; 4];
+                    let mut count = 0u64;
+                    for i in 0..astc_pixels.len() {
+                        let x = bx * bw as usize + (i % bw as usize);
+                        let y = by * bh as usize + (i / bw as usize);
+                        if x < image.width as usize && y < image.height as usize {
+                            let src = (y * image.width as usize + x) * 4;
+                            astc_pixels[i].copy_from_slice(&image.rgba[src..src + 4]);
+                            for c in 0..4 {
+                                sum[c] += image.rgba[src + c] as u64;
+                            }
+                            count += 1;
+                        }
+                    }
+                    let mean = if count > 0 {
+                        std::array::from_fn(|c| (sum[c] / count) as u8)
+                    } else {
+                        [0; 4]
+                    };
+                    for i in 0..astc_pixels.len() {
+                        let x = bx * bw as usize + (i % bw as usize);
+                        let y = by * bh as usize + (i / bw as usize);
+                        if x >= image.width as usize || y >= image.height as usize {
+                            astc_pixels[i] = mean;
+                        }
+                    }
+                    super::astc_encode::encode_astc_block(&astc_pixels, bw, bh).to_vec()
                 }
                 _ => unreachable!("未压缩格式已在上方处理"),
             };
@@ -1021,39 +1185,78 @@ mod tests {
     }
 
     #[test]
-    fn encode_astc_4x4_formats_roundtrip() {
+    fn encode_astc_all_block_sizes_roundtrip() {
+        let (width, height) = (12u32, 12u32);
         let mut rgba = Vec::new();
-        for y in 0..8 {
-            for x in 0..8 {
-                let w = 4 * x + y;
+        for y in 0..height {
+            for x in 0..width {
+                let t = (x + y) as f64 / ((width + height - 2) as f64);
                 rgba.extend_from_slice(&[
-                    (20 + w * 9) as u8,
-                    (230 - w * 8) as u8,
-                    (40 + w * 6) as u8,
-                    (90 + w * 8) as u8,
+                    (20.0 + 180.0 * t) as u8,
+                    (230.0 - 170.0 * t) as u8,
+                    (40.0 + 120.0 * t) as u8,
+                    (90.0 + 150.0 * t) as u8,
                 ]);
             }
         }
         let src = Ktx2Image {
-            width: 8,
-            height: 8,
+            width,
+            height,
             rgba,
         };
-        for format in [Ktx2EncodeFormat::Astc4x4, Ktx2EncodeFormat::Astc4x4Srgb] {
+        let names = [
+            "astc-4x4",
+            "astc-4x4-srgb",
+            "astc-5x4",
+            "astc-5x4-srgb",
+            "astc-5x5",
+            "astc-5x5-srgb",
+            "astc-6x5",
+            "astc-6x5-srgb",
+            "astc-6x6",
+            "astc-6x6-srgb",
+            "astc-8x5",
+            "astc-8x5-srgb",
+            "astc-8x6",
+            "astc-8x6-srgb",
+            "astc-8x8",
+            "astc-8x8-srgb",
+            "astc-10x5",
+            "astc-10x5-srgb",
+            "astc-10x6",
+            "astc-10x6-srgb",
+            "astc-10x8",
+            "astc-10x8-srgb",
+            "astc-10x10",
+            "astc-10x10-srgb",
+            "astc-12x10",
+            "astc-12x10-srgb",
+            "astc-12x12",
+            "astc-12x12-srgb",
+        ];
+        for name in names {
+            let format = Ktx2EncodeFormat::from_name(name).expect("ASTC 名称应可解析");
+            assert!(format.is_astc(), "{name} 应识别为 ASTC 格式");
             let a = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
             let b = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
             assert_eq!(a, b, "{} 编码应逐字节一致", format.label());
-            let decoded = decode_image(a);
-            let total: u64 = (0..64)
+            let reader = Ktx2Reader::from_bytes(a).unwrap();
+            assert_eq!(
+                reader.info().format,
+                Some(format.format()),
+                "{name} vkFormat 一致"
+            );
+            let decoded = reader.rgba8_preview().unwrap();
+            let total: u64 = (0..144)
                 .map(|i| {
                     (0..4)
                         .map(|c| src.rgba[i * 4 + c].abs_diff(decoded.rgba[i * 4 + c]) as u64)
                         .sum::<u64>()
                 })
                 .sum();
-            let mean = total as f64 / 256.0;
+            let mean = total as f64 / 576.0;
             assert!(
-                mean < 20.0,
+                mean < 12.0,
                 "{} 平均通道误差应可控，实际 {mean:.2}",
                 format.label()
             );

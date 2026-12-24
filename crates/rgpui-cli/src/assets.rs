@@ -288,7 +288,8 @@ pub fn command() -> Command {
                         .help("目标编码格式（默认 rgba8）：rgba8、rgba8-srgb、bgra8、bgra8-srgb、\n\
                                bc1-rgb、bc1-rgb-srgb、bc1-rgba、bc1-rgba-srgb、bc3、bc3-srgb、\n\
                                bc4、bc5、etc2-rgb、etc2-rgb-a1、etc2-rgba8、eac-r11、eac-r11g11、\n\
-                               bc7、astc-4x4（均支持 -srgb 变体）"),
+                               bc7、astc-4x4/5x4/5x5/6x5/6x6/8x5/8x6/8x8/10x5/10x6/10x8/10x10/12x10/12x12\n\
+                               （均支持 -srgb 变体）"),
                 )
                 .arg(
                     Arg::new("transcode")
@@ -1666,6 +1667,23 @@ mod tests {
         assert_eq!(
             Ktx2Reader::open(&astc).unwrap().format(),
             Ktx2EncodeFormat::Astc4x4.format()
+        );
+        let astc66 = root.join("astc66.ktx2");
+        let to_astc66 = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--format",
+                "astc-6x6-srgb",
+                "--out",
+                astc66.to_str().unwrap(),
+                base.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&to_astc66).unwrap();
+        assert_eq!(
+            Ktx2Reader::open(&astc66).unwrap().format(),
+            Ktx2EncodeFormat::Astc6x6Srgb.format()
         );
 
         let _ = std::fs::remove_dir_all(&root);
