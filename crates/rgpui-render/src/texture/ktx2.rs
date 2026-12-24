@@ -4,7 +4,8 @@
 //!   维度与 level 长度一致性检查。
 //! - 超压缩：支持 None / ZLIB / Zstandard（复用已在 lock 的 `flate2` / `zstd`），
 //!   BasisLZ 与其它方案给出明确诊断；解压受 `Ktx2Options` 上限约束。
-//! - 解码：支持 RGBA8/BGRA8/RGB8/RG8/R8 与 BC1–BC5、ETC2 RGB/A1/A8、EAC，
+//! - 解码：支持 RGBA8/BGRA8/RGB8/RG8/R8、BC1–BC5、BC7（BPTC 全 8 模式）、
+//!   ETC2 RGB/A1/A8 与 EAC，
 //!   输出预乘无关、行优先的 RGBA8 缓冲；sRGB 格式保留编码值供 GPU 采样或
 //!   PNG 输出，不在此处做线性化。
 
@@ -165,6 +166,10 @@ pub enum Ktx2Format {
     Bc4Unorm,
     /// VK_FORMAT_BC5_UNORM_BLOCK (141)。
     Bc5Unorm,
+    /// VK_FORMAT_BC7_UNORM_BLOCK (145)。
+    Bc7Unorm,
+    /// VK_FORMAT_BC7_SRGB_BLOCK (146)。
+    Bc7Srgb,
     /// VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK (147)。
     Etc2RgbUnorm,
     /// VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK (148)。
@@ -210,6 +215,8 @@ impl Ktx2Format {
             Format::BC3_SRGB_BLOCK => Self::Bc3Srgb,
             Format::BC4_UNORM_BLOCK => Self::Bc4Unorm,
             Format::BC5_UNORM_BLOCK => Self::Bc5Unorm,
+            Format::BC7_UNORM_BLOCK => Self::Bc7Unorm,
+            Format::BC7_SRGB_BLOCK => Self::Bc7Srgb,
             Format::ETC2_R8G8B8_UNORM_BLOCK => Self::Etc2RgbUnorm,
             Format::ETC2_R8G8B8_SRGB_BLOCK => Self::Etc2RgbSrgb,
             Format::ETC2_R8G8B8A1_UNORM_BLOCK => Self::Etc2RgbA1Unorm,
@@ -247,6 +254,8 @@ impl Ktx2Format {
             Self::Bc3Srgb => Format::BC3_SRGB_BLOCK,
             Self::Bc4Unorm => Format::BC4_UNORM_BLOCK,
             Self::Bc5Unorm => Format::BC5_UNORM_BLOCK,
+            Self::Bc7Unorm => Format::BC7_UNORM_BLOCK,
+            Self::Bc7Srgb => Format::BC7_SRGB_BLOCK,
             Self::Etc2RgbUnorm => Format::ETC2_R8G8B8_UNORM_BLOCK,
             Self::Etc2RgbSrgb => Format::ETC2_R8G8B8_SRGB_BLOCK,
             Self::Etc2RgbA1Unorm => Format::ETC2_R8G8B8A1_UNORM_BLOCK,
@@ -284,6 +293,8 @@ impl Ktx2Format {
             Self::Bc3Srgb => "BC3 sRGB",
             Self::Bc4Unorm => "BC4",
             Self::Bc5Unorm => "BC5",
+            Self::Bc7Unorm => "BC7",
+            Self::Bc7Srgb => "BC7 sRGB",
             Self::Etc2RgbUnorm => "ETC2 RGB",
             Self::Etc2RgbSrgb => "ETC2 RGB sRGB",
             Self::Etc2RgbA1Unorm => "ETC2 RGB+A1",
@@ -343,6 +354,8 @@ impl Ktx2Format {
             | Self::Bc3Unorm
             | Self::Bc3Srgb
             | Self::Bc5Unorm
+            | Self::Bc7Unorm
+            | Self::Bc7Srgb
             | Self::Etc2RgbA8Unorm
             | Self::Etc2RgbA8Srgb
             | Self::EacR11G11Unorm => 16,
@@ -363,6 +376,7 @@ impl Ktx2Format {
                 | Self::Bc1RgbaSrgb
                 | Self::Bc2Srgb
                 | Self::Bc3Srgb
+                | Self::Bc7Srgb
                 | Self::Etc2RgbSrgb
                 | Self::Etc2RgbA1Srgb
                 | Self::Etc2RgbA8Srgb
@@ -852,6 +866,7 @@ fn decode_block(format: Ktx2Format, block: &[u8], out: &mut [u8; 64]) {
             out,
             !matches!(format, Ktx2Format::Bc1RgbUnorm | Ktx2Format::Bc1RgbSrgb),
         ),
+        Ktx2Format::Bc7Unorm | Ktx2Format::Bc7Srgb => super::bc7::decode_bc7_block(block, out),
         Ktx2Format::Bc2Unorm | Ktx2Format::Bc2Srgb => decode_bc2(block, out),
         Ktx2Format::Bc3Unorm | Ktx2Format::Bc3Srgb => decode_bc3(block, out),
         Ktx2Format::Bc4Unorm => {
@@ -1443,6 +1458,15 @@ pub(crate) mod tests {
             .finish()
     }
 
+    /// 构造 4×4 BC7 mode 6 纯白单块 KTX2，供跨模块预览测试复用。
+    pub(crate) fn bc7_white_ktx2(format: Ktx2Format) -> Vec<u8> {
+        // 位 6..=64 全 1（mode 标志、7 位端点 127×8、两个 P 位），索引全 0。
+        let bits = ((1u128 << 65) - 1) ^ ((1u128 << 6) - 1);
+        TestKtx2::new(format, 4, 4)
+            .with_levels(vec![bits.to_le_bytes().to_vec()])
+            .finish()
+    }
+
     fn zlib_compress(bytes: &[u8]) -> Vec<u8> {
         use std::io::Write;
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -1600,6 +1624,26 @@ pub(crate) mod tests {
         bc5[9] = 128;
         let img = decode_single(Ktx2Format::Bc5Unorm, &bc5);
         assert_eq!(img.rgba[0..4], [255, 128, 0, 255]);
+    }
+
+    #[test]
+    fn bc7_container_end_to_end_and_srgb_metadata() {
+        assert_eq!(Ktx2Format::Bc7Unorm.vk_format(), 145);
+        assert_eq!(Ktx2Format::Bc7Srgb.vk_format(), 146);
+        assert_eq!(Ktx2Format::from_vk_format(145), Some(Ktx2Format::Bc7Unorm));
+        assert_eq!(Ktx2Format::from_vk_format(146), Some(Ktx2Format::Bc7Srgb));
+        assert_eq!(Ktx2Format::Bc7Unorm.block_bytes(), 16);
+        assert!(!Ktx2Format::Bc7Unorm.is_srgb());
+        assert!(Ktx2Format::Bc7Srgb.is_srgb());
+        assert_eq!(Ktx2Format::Bc7Srgb.label(), "BC7 sRGB");
+
+        for format in [Ktx2Format::Bc7Unorm, Ktx2Format::Bc7Srgb] {
+            let bytes = bc7_white_ktx2(format);
+            let reader = Ktx2Reader::from_bytes(bytes).unwrap();
+            assert_eq!(reader.info().format, Some(format));
+            assert_eq!(reader.info().vk_format, format.vk_format());
+            assert_eq!(reader.rgba8_preview().unwrap().rgba, vec![255u8; 64]);
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 三种 KTX2 容器
+//! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 / BC7 四种 KTX2 容器
 //! （含 ZLIB 与 Zstandard 超压缩）→ 解码为 RGBA8 → 转为 `Atlas` → `SpriteBatch`
 //! → 核心 GPU 实例化管线；同时用 SDF 文本显示格式、尺寸、超压缩与校验摘要。
 //!
@@ -58,10 +58,13 @@ impl Sample {
     ) -> Self {
         let ktx2 = build_ktx2(format, 8, 8, scheme, block);
         let tex = Ktx2Reader::from_bytes(ktx2.clone()).expect("解析内置 KTX2");
+        let actual = tex.rgba8_preview().expect("解码内置 KTX2").rgba;
+        let first_diff = actual.iter().zip(expected.iter()).position(|(a, b)| a != b);
         assert_eq!(
-            tex.rgba8_preview().expect("解码内置 KTX2").rgba,
+            actual,
             expected,
-            "样本 {name} 解码结果应与期望一致"
+            "样本 {name} 解码结果应与期望一致（首个差异字节 {first_diff:?}，像素 {:?}）",
+            first_diff.map(|p| p / 4)
         );
         Self {
             name,
@@ -276,7 +279,72 @@ fn etc2_expected_rgba() -> Vec<u8> {
     rgba
 }
 
-/// 内置三款纹理样本。
+/// 构造 BC7 mode 6 的红蓝棋盘块（4×4，16 字节）。
+fn bc7_checker_block(blue_first: bool) -> [u8; 16] {
+    let mut value = 0u128;
+    let mut pos = 0u32;
+    let mut put = |bits_value: u32, width: u32| {
+        let mask = (1u32 << width) - 1;
+        value |= ((bits_value & mask) as u128) << pos;
+        pos += width;
+    };
+    put(1 << 6, 7); // mode 6（低 6 位为 0，第 7 位为 1）
+    let (first, second): ([u32; 4], [u32; 4]) = if blue_first {
+        ([0, 0, 127, 127], [127, 0, 0, 127])
+    } else {
+        ([127, 0, 0, 127], [0, 0, 127, 127])
+    };
+    for c in 0..4 {
+        put(first[c], 7);
+        put(second[c], 7);
+    }
+    put(1, 1); // 端点 0 的 P 位
+    put(1, 1); // 端点 1 的 P 位
+    for y in 0..4 {
+        for x in 0..4 {
+            let i = y * 4 + x;
+            let index = if (x + y) % 2 == 1 { 15 } else { 0 };
+            put(index, if i == 0 { 3 } else { 4 });
+        }
+    }
+    assert_eq!(pos, 128);
+    value.to_le_bytes()
+}
+
+/// 8×8 的 BC7 块序列（4 个块按棋盘交替）。
+fn bc7_checker_blocks() -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    for by in 0..2 {
+        for bx in 0..2 {
+            out.extend_from_slice(&bc7_checker_block((bx + by) % 2 != 0));
+        }
+    }
+    out
+}
+
+/// 按 BC7 mode 6 端点与索引独立计算期望 RGBA8。
+fn bc7_expected_rgba() -> Vec<u8> {
+    let blue = [1u8, 1, 255, 255];
+    let red = [255u8, 1, 1, 255];
+    let mut rgba = Vec::new();
+    // 行优先扫描 8×8：块 (bx,by) 的 blue_first = (bx+by)%2 != 0，
+    // 块内 (x+y)%2==0 取端点 0、为 1 取端点 1，合并后为红当且仅当 (bx+by)%2 == (x+y)%2。
+    for gy in 0..8 {
+        for gx in 0..8 {
+            let (bx, by) = (gx / 4, gy / 4);
+            let (x, y) = (gx % 4, gy % 4);
+            let color = if (bx + by) % 2 == (x + y) % 2 {
+                red
+            } else {
+                blue
+            };
+            rgba.extend_from_slice(&color);
+        }
+    }
+    rgba
+}
+
+/// 内置四款纹理样本。
 fn samples() -> Vec<Sample> {
     let rgba = checkerboard_rgba();
     vec![
@@ -300,6 +368,13 @@ fn samples() -> Vec<Sample> {
             Ktx2Supercompression::None,
             &etc2_rgba8_block(),
             etc2_expected_rgba(),
+        ),
+        Sample::new(
+            "BC7 / ZLIB",
+            Ktx2Format::Bc7Unorm,
+            Ktx2Supercompression::Zlib,
+            &bc7_checker_blocks(),
+            bc7_expected_rgba(),
         ),
     ]
 }
@@ -488,7 +563,7 @@ impl Render for Ktx2Demo {
             )
             .child(
                 div().text_xs().text_color(rgb(0x6d7a9c)).child(
-                    "←/→ 切换纹理 · 空格 暂停 · R 重置 | KTX2 容器 → ZLIB/ZSTD 解压 → BC1/ETC2 解码 → GPU 实例化",
+                    "←/→ 切换纹理 · 空格 暂停 · R 重置 | KTX2 容器 → ZLIB/ZSTD 解压 → BC1/BC7/ETC2 解码 → GPU 实例化",
                 ),
             )
     }
@@ -643,7 +718,7 @@ mod tests {
     fn builtin_samples_decode_deterministically() {
         let a = DemoState::new();
         let b = DemoState::new();
-        assert_eq!(a.samples.len(), 3);
+        assert_eq!(a.samples.len(), 4);
         assert_eq!(a.last_rgba, b.last_rgba);
         assert_eq!(a.last_rgba.len(), 8 * 8 * 4);
         for sample in &a.samples {
@@ -665,5 +740,9 @@ mod tests {
         assert_eq!(state.last_rgba[3], 128); // ETC2 RGBA8 / EAC alpha
         assert_eq!(&state.last_rgba[0..4], &[255, 2, 2, 128]);
         assert_eq!(&state.last_rgba[2 * 4..2 * 4 + 4], &[2, 255, 2, 128]);
+        state.select(3);
+        assert_eq!(state.last_rgba[3], 255); // BC7 / ZLIB
+        assert_eq!(&state.last_rgba[0..4], &[255, 1, 1, 255]);
+        assert_eq!(&state.last_rgba[4..8], &[1, 1, 255, 255]);
     }
 }

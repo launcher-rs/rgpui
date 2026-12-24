@@ -363,6 +363,25 @@ mod tests {
     }
 
     #[test]
+    fn bc7_ktx2_decodes_through_asset_server() {
+        let bytes =
+            crate::texture::ktx2::tests::bc7_white_ktx2(crate::texture::Ktx2Format::Bc7Srgb);
+        let reader = MemoryReader::new();
+        reader.insert("bc7.ktx2", bytes);
+        let mut server = AssetServer::new(Arc::new(reader));
+        let key = AssetKey::new("bc7.ktx2");
+        let _ = server.load(key.clone(), None).unwrap();
+        assert_eq!(server.poll().len(), 1);
+        let (value, summary) = preview_entry(&key, server.get(&key).unwrap()).unwrap();
+        assert_eq!(summary.kind, AssetKind::Ktx2);
+        assert!(summary.lines.iter().any(|line| line.contains("BC7 sRGB")));
+        let AssetValue::Ktx2(tex) = value else {
+            panic!("应解析为 KTX2 纹理");
+        };
+        assert_eq!(tex.rgba8_preview().unwrap().rgba, vec![255u8; 64]);
+    }
+
+    #[test]
     fn invalid_json_reports_parse_error() {
         assert!(matches!(
             parse_asset(&AssetKey::new("bad.lottie"), b"{broken"),

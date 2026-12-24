@@ -2,9 +2,11 @@
 //!
 //! 容器层复用已在 `Cargo.lock` 中的 `ktx2`（RFC KTX2 头、mip 索引、DFD、KVD），
 //! 本模块补齐超压缩解压（None / ZLIB / Zstandard）与常见 GPU 块格式解码为
-//! RGBA8，供资源预览、缩略图与无 GPU 环境降级使用。BasisLZ / ASTC / BC7 等
-//! 需要外部转码器的格式返回明确的不支持诊断，不静默输出错误像素。
+//! RGBA8（含 BC7/BPTC 全 8 模式），供资源预览、缩略图与无 GPU 环境降级使用。
+//! BasisLZ / ASTC / BC6H 等仍返回明确的不支持诊断，不静默输出错误像素。
 
+/// BC7 / BPTC 块解码（内部实现）。
+mod bc7;
 /// KTX2 容器解析、超压缩解压与块格式解码。
 pub mod ktx2;
 
