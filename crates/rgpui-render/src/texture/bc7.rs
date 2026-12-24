@@ -87,7 +87,7 @@ pub(super) const WEIGHTS4: [u32; 16] =
     [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 /// 按索引位宽取插值权重表。
-fn weights(bits: u32) -> &'static [u32] {
+pub(super) fn weights(bits: u32) -> &'static [u32] {
     match bits {
         2 => &WEIGHTS2,
         3 => &WEIGHTS3,
@@ -97,24 +97,24 @@ fn weights(bits: u32) -> &'static [u32] {
 
 /// 单个 BC7 模式的字段布局。
 #[derive(Clone, Copy, Debug)]
-struct Mode {
-    subsets: u32,
-    partition_bits: u32,
-    rotation_bits: u32,
-    index_select_bits: u32,
-    colour_bits: u32,
-    alpha_bits: u32,
+pub(super) struct Mode {
+    pub(super) subsets: u32,
+    pub(super) partition_bits: u32,
+    pub(super) rotation_bits: u32,
+    pub(super) index_select_bits: u32,
+    pub(super) colour_bits: u32,
+    pub(super) alpha_bits: u32,
     /// 每个端点各有独立 P 位。
-    endpoint_pbits: bool,
+    pub(super) endpoint_pbits: bool,
     /// 每个子集的两个端点共享一个 P 位。
-    shared_pbits: bool,
-    index_bits: u32,
+    pub(super) shared_pbits: bool,
+    pub(super) index_bits: u32,
     /// 模式 4/5 的第二个索引集合（颜色与 Alpha 分别索引）。
-    index2_bits: u32,
+    pub(super) index2_bits: u32,
 }
 
 #[rustfmt::skip]
-const MODES: [Mode; 8] = [
+pub(super) const MODES: [Mode; 8] = [
     Mode { subsets: 3, partition_bits: 4, rotation_bits: 0, index_select_bits: 0, colour_bits: 4, alpha_bits: 0, endpoint_pbits: true,  shared_pbits: false, index_bits: 3, index2_bits: 0 },
     Mode { subsets: 2, partition_bits: 6, rotation_bits: 0, index_select_bits: 0, colour_bits: 6, alpha_bits: 0, endpoint_pbits: false, shared_pbits: true,  index_bits: 3, index2_bits: 0 },
     Mode { subsets: 3, partition_bits: 6, rotation_bits: 0, index_select_bits: 0, colour_bits: 5, alpha_bits: 0, endpoint_pbits: false, shared_pbits: false, index_bits: 2, index2_bits: 0 },
@@ -126,7 +126,7 @@ const MODES: [Mode; 8] = [
 ];
 
 /// 纹素 `i` 在 `n` 子集分区 `p` 中所属的子集编号。
-fn subset(n: u32, p: usize, i: usize) -> usize {
+pub(super) fn subset(n: u32, p: usize, i: usize) -> usize {
     match n {
         1 => 0,
         2 => ((PARTITION2[p] >> i) & 1) as usize,
@@ -135,7 +135,7 @@ fn subset(n: u32, p: usize, i: usize) -> usize {
 }
 
 /// 纹素 `i` 是否为锚点（锚点索引少存 1 位，高位补 0）。
-fn is_anchor(n: u32, p: usize, i: usize) -> bool {
+pub(super) fn is_anchor(n: u32, p: usize, i: usize) -> bool {
     i == 0
         || match n {
             2 => i == ANCHOR2[p] as usize,
@@ -145,7 +145,7 @@ fn is_anchor(n: u32, p: usize, i: usize) -> bool {
 }
 
 /// 将 `bits` 位端点值左对齐到 8 位，并用高位复制填充低位（BC7 端点展开规则）。
-fn expand_endpoint(value: u32, bits: u32) -> u32 {
+pub(super) fn expand_endpoint(value: u32, bits: u32) -> u32 {
     if bits >= 8 {
         value & 0xff
     } else {
@@ -154,7 +154,7 @@ fn expand_endpoint(value: u32, bits: u32) -> u32 {
 }
 
 /// 按 0..=64 权重对两个 8 位端点做精确整数插值并四舍五入。
-fn interpolate(e0: u32, e1: u32, weight: u32) -> u8 {
+pub(super) fn interpolate(e0: u32, e1: u32, weight: u32) -> u8 {
     (((64 - weight) * e0 + weight * e1 + 32) >> 6) as u8
 }
 

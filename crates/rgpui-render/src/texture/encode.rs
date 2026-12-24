@@ -1,4 +1,4 @@
-//! RGBA8 → KTX2 确定性 CPU 编码：通道重排、BC1/BC3/BC4/BC5 与 ETC2/EAC 块编码、mipmap 生成。
+//! RGBA8 → KTX2 确定性 CPU 编码：通道重排、BC1/BC3/BC4/BC5、ETC2/EAC 与 BC7 块编码、mipmap 生成。
 //!
 //! 与 [`super::ktx2`] 的解码器共用 RGB565、BC 插值、BC4 调色板与 ETC/EAC 修饰表公式，
 //! 保证「RGBA8 → 编码 → KTX2 → 解码 → RGBA8」闭环无系统时钟、逐字节可复现。
@@ -54,6 +54,10 @@ pub enum Ktx2EncodeFormat {
     EacR11,
     /// VK_FORMAT_EAC_R11G11_UNORM_BLOCK (155)（仅 R/G 通道）。
     EacR11G11,
+    /// VK_FORMAT_BC7_UNORM_BLOCK (145)。
+    Bc7,
+    /// VK_FORMAT_BC7_SRGB_BLOCK (146)。
+    Bc7Srgb,
 }
 
 impl Ktx2EncodeFormat {
@@ -80,6 +84,8 @@ impl Ktx2EncodeFormat {
             Self::Etc2RgbA8Srgb => Ktx2Format::Etc2RgbA8Srgb,
             Self::EacR11 => Ktx2Format::EacR11Unorm,
             Self::EacR11G11 => Ktx2Format::EacR11G11Unorm,
+            Self::Bc7 => Ktx2Format::Bc7Unorm,
+            Self::Bc7Srgb => Ktx2Format::Bc7Srgb,
         }
     }
 
@@ -106,6 +112,8 @@ impl Ktx2EncodeFormat {
             Self::Etc2RgbA8Srgb => "ETC2 RGBA8 sRGB",
             Self::EacR11 => "EAC R11",
             Self::EacR11G11 => "EAC R11G11",
+            Self::Bc7 => "BC7",
+            Self::Bc7Srgb => "BC7 sRGB",
         }
     }
 
@@ -132,6 +140,8 @@ impl Ktx2EncodeFormat {
             "etc2-rgba8-srgb" => Some(Self::Etc2RgbA8Srgb),
             "eac-r11" => Some(Self::EacR11),
             "eac-r11g11" => Some(Self::EacR11G11),
+            "bc7" => Some(Self::Bc7),
+            "bc7-srgb" => Some(Self::Bc7Srgb),
             _ => None,
         }
     }
@@ -364,6 +374,9 @@ fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
                     block[..8].copy_from_slice(&encode_eac_block(&r));
                     block[8..].copy_from_slice(&encode_eac_block(&g));
                     block.to_vec()
+                }
+                Ktx2EncodeFormat::Bc7 | Ktx2EncodeFormat::Bc7Srgb => {
+                    super::bc7_encode::encode_bc7_block(&pixels).to_vec()
                 }
                 _ => unreachable!("未压缩格式已在上方处理"),
             };
@@ -968,6 +981,30 @@ mod tests {
             alpha_mean < 24.0,
             "EAC alpha 平均误差应可控，实际 {alpha_mean:.2}"
         );
+    }
+
+    #[test]
+    fn encode_bc7_formats_roundtrip() {
+        let src = gradient(8, 8, true);
+        for format in [Ktx2EncodeFormat::Bc7, Ktx2EncodeFormat::Bc7Srgb] {
+            let a = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            let b = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            assert_eq!(a, b, "{} 编码应逐字节一致", format.label());
+            let decoded = decode_image(a);
+            let total: u64 = (0..64)
+                .map(|i| {
+                    (0..4)
+                        .map(|c| src.rgba[i * 4 + c].abs_diff(decoded.rgba[i * 4 + c]) as u64)
+                        .sum::<u64>()
+                })
+                .sum();
+            let mean = total as f64 / 256.0;
+            assert!(
+                mean < 24.0,
+                "{} 平均通道误差应可控，实际 {mean:.2}",
+                format.label()
+            );
+        }
     }
 
     #[test]

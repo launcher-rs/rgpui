@@ -1,5 +1,5 @@
 //! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 / BC7 / BC6H / ASTC / ASTC HDR
-//! 及现场 `encode_rgba8` 编码的 BC3 共八种 KTX2 容器（含 ZLIB 与 Zstandard 超压缩）
+//! 及现场 `encode_rgba8` 编码的 BC3 / BC7 共九种 KTX2 容器（含 ZLIB 与 Zstandard 超压缩）
 //! → 解码为 RGBA8 → 转为 `Atlas` → `SpriteBatch` → 核心 GPU 实例化管线；
 //! 同时用 SDF 文本显示格式、尺寸、超压缩与校验摘要。
 //!
@@ -372,7 +372,7 @@ fn astc_hdr_reference_rgba() -> Vec<u8> {
     rgba
 }
 
-/// 内置八款纹理样本（末款由 `encode_rgba8` 现场编码）。
+/// 内置九款纹理样本（末两款由 `encode_rgba8` 现场编码）。
 fn samples() -> Vec<Sample> {
     let rgba = checkerboard_rgba();
     let mut out = vec![
@@ -454,6 +454,33 @@ fn samples() -> Vec<Sample> {
         format: Ktx2EncodeFormat::Bc3.label(),
         supercompression: Ktx2Supercompression::Zstandard.label(),
         ktx2: encoded,
+    });
+
+    // 现场编码 BC7：RGBA8 → BC7 + ZLIB → KTX2 → 解码校验（棋盘两色均应精确重建）。
+    let bc7 = encode_rgba8(
+        &Ktx2Image {
+            width: 8,
+            height: 8,
+            rgba: rgba.clone(),
+        },
+        Ktx2EncodeFormat::Bc7,
+        Ktx2EncodeOptions::default().supercompression(Ktx2Supercompression::Zlib),
+    )
+    .expect("编码 BC7");
+    let bc7_decoded = Ktx2Reader::from_bytes(bc7.clone())
+        .expect("解析 BC7 KTX2")
+        .rgba8_preview()
+        .expect("解码 BC7 KTX2");
+    for (a, b) in bc7_decoded.rgba.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+        for c in 0..4 {
+            assert!(a[c].abs_diff(b[c]) <= 2, "BC7 色差应可控");
+        }
+    }
+    out.push(Sample {
+        name: "Encode→BC7 / ZLIB",
+        format: Ktx2EncodeFormat::Bc7.label(),
+        supercompression: Ktx2Supercompression::Zlib.label(),
+        ktx2: bc7,
     });
     out
 }
@@ -797,7 +824,7 @@ mod tests {
     fn builtin_samples_decode_deterministically() {
         let a = DemoState::new();
         let b = DemoState::new();
-        assert_eq!(a.samples.len(), 8);
+        assert_eq!(a.samples.len(), 9);
         assert_eq!(a.last_rgba, b.last_rgba);
         assert_eq!(a.last_rgba.len(), 8 * 8 * 4);
         for sample in &a.samples {
@@ -840,5 +867,10 @@ mod tests {
         assert!(state.last_rgba[0].abs_diff(40) <= 12);
         assert!(state.last_rgba[1].abs_diff(210) <= 12);
         assert!(state.last_rgba[2].abs_diff(240) <= 12);
+        state.select(8);
+        assert!(state.last_rgba[3] >= 254); // Encode→BC7 / ZLIB（P 位共享导致 1/255 权衡）
+        assert!(state.last_rgba[0].abs_diff(40) <= 2);
+        assert!(state.last_rgba[1].abs_diff(210) <= 2);
+        assert!(state.last_rgba[2].abs_diff(240) <= 2);
     }
 }
