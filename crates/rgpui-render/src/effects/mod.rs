@@ -1,5 +1,6 @@
-//! 离屏渲染（RTT）后处理链：对 RGBA8 帧执行模糊、Bloom、色差、调色、噪点与溶解，
-//! 再经 [`gpu::GpuContext`] 上传到同设备离屏纹理、通过 `surface()` 贴回窗口。
+//! 离屏渲染（RTT）后处理链：对 RGBA8 帧执行模糊、Bloom、色差、调色、色调映射、
+//! W3C 混合模式叠加、锐化、噪点与溶解，再经 [`gpu::GpuContext`] 上传到同设备离屏纹理、
+//! 通过 `surface()` 贴回窗口。
 //!
 //! 这一层是 [`gpu`] 之上的纯像素管线，不引入新依赖，也不修改 `rgpui` 核心渲染管线：
 //! - 无 `gpu` feature 时仍可使用 [`EffectChain`] 处理任意 RGBA8 缓冲（含无头测试）；
@@ -37,6 +38,9 @@
 use std::error::Error;
 use std::fmt;
 
+pub use crate::lottie::LottieBlendMode as BlendMode;
+use crate::lottie::{composite_premultiplied, premultiply};
+
 #[cfg(feature = "gpu")]
 use crate::gpu::{GpuContext, GpuTexture};
 #[cfg(feature = "gpu")]
@@ -68,6 +72,18 @@ impl BlurQuality {
             Self::High => 3,
         }
     }
+}
+
+/// 色调映射曲线：把曝光后的线性场景亮度压缩到 `0.0..=1.0` 显示范围。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneMapCurve {
+    /// Reinhard：`x / (1 + x)`，温和压缩、无肩部过曝突变。
+    #[default]
+    Reinhard,
+    /// Jim Hejl / Richard Burgess-Dawson 电影曲线：暗部对比更扎实。
+    Filmic,
+    /// Narkowicz ACES 拟合：高光过渡自然，适合 Bloom 之后使用。
+    Aces,
 }
 
 /// 单个后处理效果。
@@ -105,6 +121,27 @@ pub enum Effect {
         contrast: f32,
         /// 饱和度倍率（1.0 为中性，0.0 为灰度，内部钳制到 `0.0..=3.0`）。
         saturation: f32,
+    },
+    /// 色调映射：输入 RGBA8 视为线性场景亮度，经曝光与曲线压缩后以 sRGB 输出（Alpha 不变）。
+    ToneMap {
+        /// 曝光倍率（1.0 为中性，内部钳制到 `0.0..=8.0`）。
+        exposure: f32,
+        /// 压缩曲线。
+        curve: ToneMapCurve,
+    },
+    /// 以纯色层按 W3C 混合模式叠加到当前帧（复用 Lottie 的 16 种混合公式）。
+    BlendColor {
+        /// 叠加色（直通 RGBA8，Alpha 决定覆盖强度）。
+        color: [u8; 4],
+        /// 混合模式。
+        mode: BlendMode,
+        /// 叠加层整体不透明度（0.0..=1.0）。
+        opacity: f32,
+    },
+    /// 3×3 反锐化掩膜（在预乘 Alpha 空间提取高频并叠回），增强边缘清晰度。
+    Sharpen {
+        /// 锐化强度（0.0 为无效果，内部钳制到 `0.0..=2.0`）。
+        strength: f32,
     },
     /// 确定性逐像素噪点（同一 `seed` 输出稳定）。
     Noise {
@@ -308,6 +345,13 @@ impl EffectChain {
                 contrast,
                 saturation,
             } => color_grade(src, dst, exposure, contrast, saturation),
+            Effect::ToneMap { exposure, curve } => tone_map(src, dst, exposure, curve),
+            Effect::BlendColor {
+                color,
+                mode,
+                opacity,
+            } => blend_color(src, dst, color, mode, opacity),
+            Effect::Sharpen { strength } => sharpen_rgba(src, dst, width, height, strength),
             Effect::Noise { strength, seed } => noise_rgba(src, dst, width, height, strength, seed),
             Effect::Dissolve {
                 progress,
@@ -623,6 +667,89 @@ fn color_grade(src: &[u8], dst: &mut [u8], exposure: f32, contrast: f32, saturat
     }
 }
 
+/// 色调映射曲线单通道求值（输入为曝光后的线性场景亮度）。
+fn tone_map_channel(x: f32, curve: ToneMapCurve) -> f32 {
+    let x = x.max(0.0);
+    let y = match curve {
+        ToneMapCurve::Reinhard => x / (1.0 + x),
+        ToneMapCurve::Filmic => {
+            let v = (x - 0.004).max(0.0);
+            (v * (6.2 * v + 0.5)) / (v * (6.2 * v + 1.7) + 0.06)
+        }
+        ToneMapCurve::Aces => (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+    };
+    // 线性显示值编码到 sRGB，与 RGBA8 直通像素一致。
+    let y = y.clamp(0.0, 1.0);
+    if y <= 0.003_130_8 {
+        12.92 * y
+    } else {
+        1.055 * y.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// 曝光 + 色调映射（保持 Alpha 不变）。
+fn tone_map(src: &[u8], dst: &mut [u8], exposure: f32, curve: ToneMapCurve) {
+    let exposure = exposure.clamp(0.0, 8.0);
+    for (out, pixel) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        for c in 0..3 {
+            let x = pixel[c] as f32 / 255.0 * exposure;
+            out[c] = (tone_map_channel(x, curve) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        out[3] = pixel[3];
+    }
+}
+
+/// 以纯色按 W3C 混合模式叠加到整帧（预乘 Alpha 空间，复用 Lottie 混合公式）。
+fn blend_color(src: &[u8], dst: &mut [u8], color: [u8; 4], mode: BlendMode, opacity: f32) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    let alpha = color[3] as f32 / 255.0 * opacity;
+    if alpha <= 0.0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let top = premultiply([
+        color[0] as f32 / 255.0,
+        color[1] as f32 / 255.0,
+        color[2] as f32 / 255.0,
+        alpha,
+    ]);
+    let top_buf = top.repeat(src.len() / 4);
+    let mut base = src.to_vec();
+    to_premultiplied(&mut base);
+    composite_premultiplied(&mut base, &top_buf, mode);
+    from_premultiplied(&mut base);
+    dst.copy_from_slice(&base);
+}
+
+/// 3×3 反锐化掩膜：在预乘 Alpha 空间叠回高频细节，保持 Alpha 不变。
+fn sharpen_rgba(src: &[u8], dst: &mut [u8], width: usize, height: usize, strength: f32) {
+    let strength = strength.clamp(0.0, 2.0);
+    if strength <= 0.0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let mut pm = src.to_vec();
+    to_premultiplied(&mut pm);
+    let mut tmp = vec![0u8; pm.len()];
+    let mut blurred = vec![0u8; pm.len()];
+    box_blur_h(&pm, &mut tmp, width, height, 1);
+    box_blur_v(&tmp, &mut blurred, width, height, 1);
+    // 逐像素把原预乘值相对 3×3 盒式模糊的高频按强度叠回。
+    for (out, (orig, blur)) in dst
+        .chunks_exact_mut(4)
+        .zip(pm.chunks_exact(4).zip(blurred.chunks_exact(4)))
+    {
+        for c in 0..3 {
+            let v = orig[c] as f32 + strength * (orig[c] as f32 - blur[c] as f32);
+            out[c] = v.round().clamp(0.0, 255.0) as u8;
+        }
+        out[3] = orig[3];
+    }
+    from_premultiplied(dst);
+}
+
 /// 确定性整数哈希：把像素坐标与种子映射到 `0.0..1.0`。
 fn pixel_hash(x: usize, y: usize, seed: u32) -> f32 {
     let mut h = (x as u32)
@@ -919,6 +1046,130 @@ mod tests {
             empty.apply(&[], &[Effect::Vignette { strength: 0.5 }]),
             Err(EffectError::InvalidSize)
         );
+    }
+
+    #[test]
+    fn tone_map_compresses_highlights_monotonically_and_preserves_alpha() {
+        let mut chain = EffectChain::new(4, 4);
+        for curve in [
+            ToneMapCurve::Reinhard,
+            ToneMapCurve::Filmic,
+            ToneMapCurve::Aces,
+        ] {
+            let mut src = solid(4, 4, [0, 0, 0, 128]);
+            for x in 0..4 {
+                let v = (x as u8) * 80;
+                for y in 0..4 {
+                    let o = (y * 4 + x) * 4;
+                    src[o..o + 4].copy_from_slice(&[v, v, v, 128]);
+                }
+            }
+            let out = chain
+                .apply(
+                    &src,
+                    &[Effect::ToneMap {
+                        exposure: 1.0,
+                        curve,
+                    }],
+                )
+                .unwrap()
+                .to_vec();
+            let mut prev = 0u8;
+            for x in 0..4 {
+                let p = pixel_at(&out, 4, x, 0);
+                assert!(p[0] >= prev, "{curve:?} 单调");
+                assert_eq!(p[3], 128, "Alpha 不变");
+                prev = p[0];
+            }
+            assert!(prev > 180, "{curve:?} 高光应映射到接近显示白");
+        }
+        // 曝光为 0 时全黑，但 Alpha 保持。
+        let white = solid(4, 4, [255, 255, 255, 64]);
+        let out = chain
+            .apply(
+                &white,
+                &[Effect::ToneMap {
+                    exposure: 0.0,
+                    curve: ToneMapCurve::Aces,
+                }],
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(pixel_at(&out, 4, 1, 1), [0, 0, 0, 64]);
+    }
+
+    #[test]
+    fn blend_color_applies_w3c_modes_and_opacity() {
+        let mut chain = EffectChain::new(4, 4);
+        let base = solid(4, 4, [80, 120, 200, 255]);
+        // 正片叠底：[80,120,200] × [255,128,64] / 255 = [80,60,50]。
+        let multiply = chain
+            .apply(
+                &base,
+                &[Effect::BlendColor {
+                    color: [255, 128, 64, 255],
+                    mode: BlendMode::Multiply,
+                    opacity: 1.0,
+                }],
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(pixel_at(&multiply, 4, 2, 2), [80, 60, 50, 255]);
+
+        // 滤色在纯黑底上退化为叠加色本身；透明度 0 时保持原帧。
+        let black = solid(4, 4, [0, 0, 0, 255]);
+        let screen = chain
+            .apply(
+                &black,
+                &[Effect::BlendColor {
+                    color: [40, 90, 160, 255],
+                    mode: BlendMode::Screen,
+                    opacity: 0.5,
+                }],
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(pixel_at(&screen, 4, 1, 1), [20, 45, 80, 255]);
+        let unchanged = chain
+            .apply(
+                &base,
+                &[Effect::BlendColor {
+                    color: [255, 0, 0, 255],
+                    mode: BlendMode::Difference,
+                    opacity: 0.0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(unchanged, &base[..]);
+    }
+
+    #[test]
+    fn sharpen_enhances_step_edge_without_changing_alpha() {
+        let mut chain = EffectChain::new(8, 4);
+        let mut src = solid(8, 4, [40, 40, 40, 200]);
+        for y in 0..4 {
+            for x in 4..8 {
+                let o = (y * 8 + x) * 4;
+                src[o..o + 4].copy_from_slice(&[200, 200, 200, 200]);
+            }
+        }
+        let out = chain
+            .apply(&src, &[Effect::Sharpen { strength: 1.0 }])
+            .unwrap()
+            .to_vec();
+        // 阶跃两侧高频被拉大，Alpha 保持原值。
+        assert!(pixel_at(&out, 8, 3, 1)[0] < 40, "暗侧过冲");
+        assert!(pixel_at(&out, 8, 4, 1)[0] > 200, "亮侧过冲");
+        assert_eq!(pixel_at(&out, 8, 0, 1)[3], 200);
+        assert_eq!(pixel_at(&out, 8, 7, 1)[3], 200);
+        // 平坦区不变。
+        assert_eq!(pixel_at(&out, 8, 0, 1)[0], 40);
+        assert_eq!(pixel_at(&out, 8, 7, 1)[0], 200);
+        // 强度 0 直接透传。
+        let passthrough = chain
+            .apply(&src, &[Effect::Sharpen { strength: 0.0 }])
+            .unwrap();
+        assert_eq!(passthrough, &src[..]);
     }
 
     /// Windows WARP 设备上验证 `EffectSurface` 构造、后处理输出与 D3D11 上传链路。

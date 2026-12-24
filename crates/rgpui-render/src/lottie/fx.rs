@@ -26,10 +26,10 @@ pub fn unpremultiply(pixel: [u8; 4]) -> [f32; 4] {
 /// 把非预乘 RGBA（0..=1）转为预乘 RGBA8。
 pub fn premultiply(rgba: [f32; 4]) -> [u8; 4] {
     let a = rgba[3].clamp(0.0, 1.0);
-    std::array::from_fn(|i| {
-        let value = (rgba[i].clamp(0.0, 1.0) * a * 255.0).round() as u32;
-        value.min(255) as u8
-    })
+    let alpha = (a * 255.0).round().min(255.0) as u8;
+    // 仅 RGB 与 Alpha 相乘；Alpha 通道本身不重复乘 `a`。
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * a * 255.0).round().min(255.0) as u8;
+    [channel(rgba[0]), channel(rgba[1]), channel(rgba[2]), alpha]
 }
 
 /// 可分离混合通道函数 `B(Cb, Cs)`。
@@ -371,6 +371,21 @@ mod tests {
         assert!(pixels[center + 3] > 0);
         let after: u32 = pixels.chunks_exact(4).map(|p| p[3] as u32).sum();
         assert!((after as i32 - before as i32).abs() < 30);
+    }
+
+    /// 半透明预乘时 Alpha 通道不重复相乘，往返无损。
+    #[test]
+    fn premultiply_keeps_alpha_and_roundtrips() {
+        let rgba = [0.5f32, 0.25, 0.75, 0.5];
+        let pm = premultiply(rgba);
+        assert_eq!(pm[3], 128);
+        assert_eq!(pm[0], 64);
+        assert_eq!(pm[1], 32);
+        assert_eq!(pm[2], 96);
+        let back = unpremultiply(pm);
+        for c in 0..4 {
+            assert!((back[c] - rgba[c]).abs() < 0.01, "通道 {c} 往返误差");
+        }
     }
 
     /// 投影在指定方向产生非透明阴影，填充仅覆盖非透明像素。

@@ -1,5 +1,6 @@
 //! RTT 后处理链示例：在离屏 RGBA8 缓冲上实时绘制光球与渐变面板，
-//! 由 `anim::Timeline` 驱动 Bloom / 色差 / 溶解 / 噪点，再经 `EffectSurface` 贴回窗口。
+//! 由 `anim::Timeline` 驱动 Bloom / 色差 / 色调映射 / W3C 混合 / 锐化 / 溶解 / 噪点，
+//! 再经 `EffectSurface` 贴回窗口。
 //!
 //! 运行：
 //!
@@ -21,7 +22,7 @@ use rgpui::{
 };
 use rgpui::{ease_in_out_cubic, ease_out_cubic};
 use rgpui_render::anim;
-use rgpui_render::effects::{Effect, EffectSurface};
+use rgpui_render::effects::{BlendMode, Effect, EffectSurface, ToneMapCurve};
 
 /// 离屏纹理物理尺寸（按 2× 贴回窗口）。
 const TEX_WIDTH: u32 = 192;
@@ -227,6 +228,15 @@ impl Element for EffectCanvas {
                         intensity: frame.float(BLOOM, 0.8),
                         radius: 6.0,
                     },
+                    Effect::BlendColor {
+                        color: [0x3a, 0x10, 0x5c, 0xff],
+                        mode: BlendMode::Screen,
+                        opacity: frame.float(BLOOM, 0.8) * 0.22,
+                    },
+                    Effect::ToneMap {
+                        exposure: 1.25,
+                        curve: ToneMapCurve::Aces,
+                    },
                     Effect::ChromaticAberration {
                         offset: frame.float(ABERRATION, 1.0),
                     },
@@ -250,6 +260,7 @@ impl Element for EffectCanvas {
                         contrast: 1.1,
                         saturation: 1.2,
                     },
+                    Effect::Sharpen { strength: 0.45 },
                 ]
             }
         };
