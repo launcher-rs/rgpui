@@ -1,5 +1,5 @@
 //! 资产工具：`pack` 打包 PNG 图集、`pak` 打包/检视 RGPK 资源包、`zip` 打包/检视标准 ZIP、
-//! `preview` 预览资源摘要、`subset` 按字符集裁剪 TrueType 字体。
+//! `preview` 预览资源摘要、`subset` 按字符集裁剪 TrueType 字体、`ktx2` 编码/检视/解出 KTX2 纹理。
 //!
 //! 图集打包与 `rgpui-render` 的 `atlas-pack` 共用 [`rgpui_render::sprite::pack_png_files`]；
 //! 资源包与预览共用 `rgpui_render::asset`，与预览器/热重载保持同一套解析与校验规则。
@@ -12,6 +12,10 @@ use rgpui_render::asset::{
     ResourceReader, ZipCompression, ZipReader, ZipWriter, ZipWriterOptions, preview_entry,
 };
 use rgpui_render::sprite::{PackCliOptions, PackOptions, format_report, pack_png_files};
+use rgpui_render::texture::{
+    Ktx2EncodeFormat, Ktx2EncodeOptions, Ktx2Image, Ktx2MipLevels, Ktx2Reader,
+    Ktx2Supercompression, encode_rgba8,
+};
 use rgpui_render::{FontSubsetOptions, subset_font};
 
 /// 构建 `assets` 命令树。
@@ -261,6 +265,73 @@ pub fn command() -> Command {
                         .help("输入 TTF / TTC 字体文件"),
                 ),
         )
+        .subcommand(
+            Command::new("ktx2")
+                .about("编码 / 检视 / 解出 KTX2 纹理（PNG ↔ 压缩 KTX2 闭环）")
+                .long_about(
+                    "把 PNG 等位图编码为确定性 KTX2（RGBA8/BGRA8 与 BC1/BC3/BC4/BC5，\n\
+                     支持完整 mip 链与 ZLIB/Zstandard 超压缩），或配合 --list 检视容器、\n\
+                     --extract 把指定 mip 级解码为 RGBA8 PNG。\n\
+                     编码后即用 Ktx2Reader 自检，确保写出容器可被运行时读回。",
+                )
+                .arg(
+                    Arg::new("out")
+                        .short('o')
+                        .long("out")
+                        .value_name("FILE")
+                        .help("输出 KTX2 文件（默认与输入同目录同名 .ktx2）"),
+                )
+                .arg(
+                    Arg::new("format")
+                        .long("format")
+                        .value_name("NAME")
+                        .help("目标编码格式（默认 rgba8）：rgba8、rgba8-srgb、bgra8、bgra8-srgb、\n\
+                               bc1-rgb、bc1-rgb-srgb、bc1-rgba、bc1-rgba-srgb、bc3、bc3-srgb、bc4、bc5"),
+                )
+                .arg(
+                    Arg::new("mipmaps")
+                        .long("mipmaps")
+                        .help("从 0 级盒式缩小生成完整 mip 链直到 1×1")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("zlib")
+                        .long("zlib")
+                        .help("使用 ZLIB 超压缩各级 mip 数据")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("zstd")
+                        .long("zstd")
+                        .help("使用 Zstandard 超压缩各级 mip 数据")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("list")
+                        .long("list")
+                        .help("仅列出 KTX2 容器摘要与各级 mip 尺寸，不编码")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("extract")
+                        .long("extract")
+                        .value_name("DIR")
+                        .help("把指定 mip 级解码为 PNG 并写入该目录"),
+                )
+                .arg(
+                    Arg::new("mip")
+                        .long("mip")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u32))
+                        .help("配合 --extract 选择 mip 级（默认 0）"),
+                )
+                .arg(
+                    Arg::new("input")
+                        .required(true)
+                        .value_name("INPUT")
+                        .help("输入 PNG 等位图（编码）或 KTX2 文件（--list / --extract）"),
+                ),
+        )
 }
 
 /// 执行 `assets` 子命令。
@@ -275,6 +346,7 @@ pub fn run(matches: &ArgMatches) -> anyhow::Result<()> {
         Some(("zip", m)) => run_zip(m),
         Some(("preview", m)) => run_preview(m),
         Some(("subset", m)) => run_subset(m),
+        Some(("ktx2", m)) => run_ktx2(m),
         _ => unreachable!("subcommand_required"),
     }
 }
@@ -662,6 +734,137 @@ fn run_subset(m: &ArgMatches) -> anyhow::Result<()> {
         report.mapped_chars,
         report.missing_chars,
     );
+    Ok(())
+}
+
+/// 执行 `assets ktx2`（编码 / 检视 / 解出）。
+fn run_ktx2(m: &ArgMatches) -> anyhow::Result<()> {
+    let input = PathBuf::from(m.get_one::<String>("input").expect("required"));
+    let list = m.get_flag("list");
+    let extract = m.get_one::<String>("extract").map(PathBuf::from);
+
+    if list || extract.is_some() {
+        let bytes = std::fs::read(&input)
+            .map_err(|err| anyhow::anyhow!("读取 {} 失败：{err}", input.display()))?;
+        let reader = Ktx2Reader::from_bytes(bytes).map_err(|err| anyhow::anyhow!("{err}"))?;
+        if list {
+            for line in reader.summary_lines() {
+                println!("{line}");
+            }
+            for level in 0..reader.level_count() {
+                let (w, h) = reader
+                    .level_dimensions(level)
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                println!(
+                    "  mip {level}: {w}×{h} · {} B",
+                    reader
+                        .level_data(level)
+                        .map_err(|err| anyhow::anyhow!("{err}"))?
+                        .len()
+                );
+            }
+        }
+        if let Some(dir) = extract {
+            let mip = m.get_one::<u32>("mip").copied().unwrap_or(0);
+            let image = reader
+                .decode_rgba8(mip, 0, 0)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            std::fs::create_dir_all(&dir)?;
+            let stem = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("texture");
+            let out = dir.join(format!("{stem}_mip{mip}.png"));
+            write_png_rgba8(&out, &image)?;
+            println!(
+                "已解出 {} · {}×{} · {} B",
+                out.display(),
+                image.width,
+                image.height,
+                std::fs::metadata(&out)?.len()
+            );
+        }
+        return Ok(());
+    }
+
+    let zlib = m.get_flag("zlib");
+    let zstd = m.get_flag("zstd");
+    if zlib && zstd {
+        anyhow::bail!("--zlib 与 --zstd 不能同时使用");
+    }
+    let format_name = m
+        .get_one::<String>("format")
+        .map(String::as_str)
+        .unwrap_or("rgba8");
+    let format = Ktx2EncodeFormat::from_name(format_name)
+        .ok_or_else(|| anyhow::anyhow!("不支持的编码格式：{format_name}"))?;
+    let supercompression = if zlib {
+        Ktx2Supercompression::Zlib
+    } else if zstd {
+        Ktx2Supercompression::Zstandard
+    } else {
+        Ktx2Supercompression::None
+    };
+
+    let source = read_png_rgba8(&input)?;
+    let options = Ktx2EncodeOptions::default()
+        .levels(if m.get_flag("mipmaps") {
+            Ktx2MipLevels::Full
+        } else {
+            Ktx2MipLevels::Single
+        })
+        .supercompression(supercompression);
+    let bytes = encode_rgba8(&source, format, options).map_err(|err| anyhow::anyhow!("{err}"))?;
+    // 写出前自检：确保运行时 Ktx2Reader 能按容器头与 DFD 读回。
+    let reader = Ktx2Reader::from_bytes(bytes.clone())
+        .map_err(|err| anyhow::anyhow!("编码自检失败：{err}"))?;
+    let out = m
+        .get_one::<String>("out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| input.with_extension("ktx2"));
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&out, &bytes)?;
+    println!(
+        "已写出 {} · {}×{} · {} · {} mip · {} B → {} B",
+        out.display(),
+        source.width,
+        source.height,
+        format.label(),
+        reader.level_count(),
+        source.rgba.len(),
+        bytes.len()
+    );
+    for line in reader.summary_lines() {
+        println!("  {line}");
+    }
+    Ok(())
+}
+
+/// 读取 PNG 等位图为行优先 RGBA8。
+fn read_png_rgba8(path: &Path) -> anyhow::Result<Ktx2Image> {
+    let image = image::open(path)
+        .map_err(|err| anyhow::anyhow!("无法解码 {}：{err}", path.display()))?
+        .to_rgba8();
+    Ok(Ktx2Image {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    })
+}
+
+/// 将 RGBA8 图像写出为 8 位 PNG。
+fn write_png_rgba8(path: &Path, image: &Ktx2Image) -> anyhow::Result<()> {
+    use std::io::BufWriter;
+    let file = std::fs::File::create(path)?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&image.rgba)?;
     Ok(())
 }
 
@@ -1256,6 +1459,106 @@ mod tests {
             .try_get_matches_from(["assets", "zip", "--level", "10", "a.txt"])
             .unwrap();
         assert!(run(&bad_level).is_err());
+    }
+
+    #[test]
+    fn ktx2_cli_encodes_lists_and_extracts() {
+        let root =
+            std::env::temp_dir().join(format!("rgpui_cli_ktx2_encode_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let png = root.join("src.png");
+        let mut rgba = Vec::new();
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                if (x + y) % 3 == 0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba.extend_from_slice(&[32, 128, 200, 255]);
+                }
+            }
+        }
+        let source = Ktx2Image {
+            width: 8,
+            height: 8,
+            rgba,
+        };
+        write_png_rgba8(&png, &source).unwrap();
+
+        let ktx2 = root.join("out.ktx2");
+        let encode = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--format",
+                "rgba8",
+                "--mipmaps",
+                "--zstd",
+                "--out",
+                ktx2.to_str().unwrap(),
+                png.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&encode).unwrap();
+        let reader = Ktx2Reader::open(&ktx2).unwrap();
+        assert_eq!(reader.format(), Ktx2EncodeFormat::Rgba8.format());
+        assert_eq!(reader.level_count(), 4);
+        assert_eq!(reader.rgba8_preview().unwrap(), source);
+
+        let list = command()
+            .try_get_matches_from(["assets", "ktx2", "--list", ktx2.to_str().unwrap()])
+            .unwrap();
+        run(&list).unwrap();
+
+        let dir = root.join("out");
+        let extract = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--extract",
+                dir.to_str().unwrap(),
+                "--mip",
+                "1",
+                ktx2.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&extract).unwrap();
+        let decoded = read_png_rgba8(&dir.join("out_mip1.png")).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 4));
+
+        // 有损 BC3 + ZLIB：alpha 逐像素精确，RGB 有界误差。
+        let bc3 = root.join("bc3.ktx2");
+        let encode_bc3 = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--format",
+                "bc3",
+                "--zlib",
+                "--out",
+                bc3.to_str().unwrap(),
+                png.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&encode_bc3).unwrap();
+        let bc3_image = Ktx2Reader::open(&bc3).unwrap().rgba8_preview().unwrap();
+        for i in 0..64 {
+            assert_eq!(bc3_image.rgba[i * 4 + 3], source.rgba[i * 4 + 3]);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ktx2_cli_rejects_invalid_options() {
+        let bad_format = command()
+            .try_get_matches_from(["assets", "ktx2", "--format", "astc", "a.png"])
+            .unwrap();
+        assert!(run(&bad_format).is_err());
+
+        let conflict = command()
+            .try_get_matches_from(["assets", "ktx2", "--zlib", "--zstd", "a.png"])
+            .unwrap();
+        assert!(run(&conflict).is_err());
     }
 
     #[test]

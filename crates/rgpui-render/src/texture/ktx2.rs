@@ -803,6 +803,250 @@ impl Ktx2Info {
     }
 }
 
+/// KTX2 确定性容器写入器：把已编码的各 mip 级字节组装为标准 KTX2 文件。
+///
+/// 写出内容与输入顺序一一对应，不引入系统时钟或随机数；所有头部、DFD、KVD 与
+/// mip 数据段均按 KTX2 规范 4 字节对齐，可直接由 [`Ktx2Reader`] 读回。
+#[derive(Clone, Debug)]
+pub struct Ktx2Writer {
+    format: Ktx2Format,
+    width: u32,
+    height: u32,
+    layers: u32,
+    faces: u32,
+    supercompression: Ktx2Supercompression,
+    kvd: BTreeMap<String, Vec<u8>>,
+    levels: Vec<Vec<u8>>,
+    dfd_color_model: Option<u8>,
+}
+
+impl Ktx2Writer {
+    /// 创建指定格式与 0 级尺寸的写入器（默认单层、单面、无超压缩、单 mip）。
+    pub fn new(format: Ktx2Format, width: u32, height: u32) -> Self {
+        Self {
+            format,
+            width,
+            height,
+            layers: 1,
+            faces: 1,
+            supercompression: Ktx2Supercompression::None,
+            kvd: BTreeMap::new(),
+            levels: Vec::new(),
+            dfd_color_model: None,
+        }
+    }
+
+    /// 设置数组层数（至少 1）。
+    pub fn layers(mut self, layers: u32) -> Self {
+        self.layers = layers;
+        self
+    }
+
+    /// 设置面数（1 或 6）。
+    pub fn faces(mut self, faces: u32) -> Self {
+        self.faces = faces;
+        self
+    }
+
+    /// 设置超压缩方案（写入器不自动压缩，需由调用方压缩各级数据）。
+    pub fn supercompression(mut self, scheme: Ktx2Supercompression) -> Self {
+        self.supercompression = scheme;
+        self
+    }
+
+    /// 增加一项键值元数据（按 key 升序写出，保证确定性）。
+    pub fn add_kv(mut self, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
+        self.kvd.insert(key.into(), value.into());
+        self
+    }
+
+    /// 设置各 mip 级字节（从 0 级到最小级，长度须与格式和尺寸匹配）。
+    pub fn levels(mut self, levels: Vec<Vec<u8>>) -> Self {
+        self.levels = levels;
+        self
+    }
+
+    /// 覆盖 DFD 颜色模型编号（仅用于校验边界测试，常规使用由格式自动推导）。
+    #[cfg(test)]
+    pub(crate) fn dfd_color_model(mut self, model: u8) -> Self {
+        self.dfd_color_model = Some(model);
+        self
+    }
+
+    /// 生成规范对齐的 KTX2 字节，并校验每级长度与总大小上限。
+    pub fn finish(self) -> Result<Vec<u8>, Ktx2Error> {
+        let options = Ktx2Options::default();
+        if self.width == 0
+            || self.height == 0
+            || self.width > options.max_dimension
+            || self.height > options.max_dimension
+        {
+            return Err(Ktx2Error::LimitExceeded(format!(
+                "纹理尺寸 {}×{} 超出范围 1..={}",
+                self.width, self.height, options.max_dimension
+            )));
+        }
+        if self.layers == 0 {
+            return Err(Ktx2Error::Malformed("layerCount 至少为 1".into()));
+        }
+        if self.faces != 1 && self.faces != 6 {
+            return Err(Ktx2Error::Malformed(format!(
+                "faceCount 必须为 1 或 6，实际 {}",
+                self.faces
+            )));
+        }
+        if self.levels.is_empty() || self.levels.len() > 32 {
+            return Err(Ktx2Error::LimitExceeded(format!(
+                "mip 级数 {} 超出范围 1..=32",
+                self.levels.len()
+            )));
+        }
+
+        let level_count = self.levels.len() as u32;
+        let compressed = self.supercompression != Ktx2Supercompression::None;
+        let level_index_end = 80 + level_count as usize * 24;
+
+        // DFD：4 字节总长 + 8 字节 DfdHeader + 16 字节基础头 + 4×16 字节 sample。
+        let dfd_color_model = self.dfd_color_model.unwrap_or_else(|| {
+            if matches!(self.format, Ktx2Format::AstcHdr(_, _)) || self.format.is_astc() {
+                162
+            } else if self.format.dfd_color_model() == Some(ColorModel::ETC2) {
+                161
+            } else {
+                1
+            }
+        });
+        let mut dfd = Vec::new();
+        let block_size = 8 + 16 + 4 * 16;
+        dfd.extend_from_slice(&(4u32 + block_size).to_le_bytes());
+        dfd.extend_from_slice(&0u32.to_le_bytes()); // vendorId | descriptorType
+        dfd.extend_from_slice(&2u16.to_le_bytes()); // versionNumber
+        dfd.extend_from_slice(&(block_size as u16).to_le_bytes());
+        dfd.push(dfd_color_model);
+        dfd.push(1); // BT709
+        dfd.push(if self.format.is_srgb() { 2 } else { 1 });
+        dfd.push(0); // flags
+        dfd.push(self.format.block_width() as u8 - 1);
+        dfd.push(self.format.block_height() as u8 - 1);
+        dfd.push(0);
+        dfd.push(0);
+        dfd.extend_from_slice(&[self.format.block_bytes() as u8, 0, 0, 0, 0, 0, 0, 0]);
+        for i in 0..4u16 {
+            dfd.extend_from_slice(&(i * 8).to_le_bytes()); // bitOffset
+            dfd.push(7); // bitLength - 1
+            dfd.push(i as u8); // channelType R/G/B/A
+            dfd.extend_from_slice(&[0, 0, 0, 0]); // samplePositions
+            dfd.extend_from_slice(&0u32.to_le_bytes()); // lower
+            dfd.extend_from_slice(&255u32.to_le_bytes()); // upper
+        }
+        let dfd_offset = level_index_end as u32;
+        let dfd_length = dfd.len() as u32;
+
+        // KVD：每项 4 字节长度 + key\0 + value + 4 字节对齐。
+        let mut kvd = Vec::new();
+        for (key, value) in &self.kvd {
+            if key.is_empty() || key.contains('\0') {
+                return Err(Ktx2Error::Malformed(format!("非法 KVD 键名：{key:?}")));
+            }
+            let mut item = Vec::new();
+            item.extend_from_slice(key.as_bytes());
+            item.push(0);
+            item.extend_from_slice(value);
+            kvd.extend_from_slice(&(item.len() as u32).to_le_bytes());
+            kvd.extend_from_slice(&item);
+            while kvd.len() % 4 != 0 {
+                kvd.push(0);
+            }
+        }
+        let kvd_offset = dfd_offset + dfd_length;
+        let kvd_length = kvd.len() as u32;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&KTX2_MAGIC);
+        out.extend_from_slice(&self.format.vk_format().to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // typeSize
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // pixelDepth
+        out.extend_from_slice(&self.layers.to_le_bytes());
+        out.extend_from_slice(&self.faces.to_le_bytes());
+        out.extend_from_slice(&level_count.to_le_bytes());
+        out.extend_from_slice(
+            &match self.supercompression {
+                Ktx2Supercompression::None => 0u32,
+                Ktx2Supercompression::Zstandard => 2,
+                Ktx2Supercompression::Zlib => 3,
+            }
+            .to_le_bytes(),
+        );
+        out.extend_from_slice(&dfd_offset.to_le_bytes());
+        out.extend_from_slice(&dfd_length.to_le_bytes());
+        out.extend_from_slice(&kvd_offset.to_le_bytes());
+        out.extend_from_slice(&kvd_length.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteOffset
+        out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteLength
+        debug_assert_eq!(out.len(), 80);
+
+        let mut data_offset = (kvd_offset + kvd_length) as u64;
+        let first_data_offset = data_offset;
+        for level in 0..level_count {
+            let (w, h) = (
+                mip_dimension(self.width, level),
+                mip_dimension(self.height, level),
+            );
+            let expected = blocks(w, self.format.block_width())
+                * blocks(h, self.format.block_height())
+                * self.format.block_bytes()
+                * self.layers as usize
+                * self.faces as usize;
+            let payload = &self.levels[level as usize];
+            if !compressed && payload.len() != expected {
+                return Err(Ktx2Error::Malformed(format!(
+                    "mip {level} 数据长度 {} 与期望 {expected} 不符",
+                    payload.len()
+                )));
+            }
+            if payload.len() > options.max_uncompressed {
+                return Err(Ktx2Error::LimitExceeded(format!(
+                    "mip {level} 数据 {} B 超过上限",
+                    payload.len()
+                )));
+            }
+            let uncompressed = if compressed { expected as u64 } else { 0 };
+            out.extend_from_slice(&data_offset.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            out.extend_from_slice(&uncompressed.to_le_bytes());
+            data_offset += payload.len() as u64;
+            if !data_offset.is_multiple_of(4) {
+                data_offset += 4 - data_offset % 4;
+            }
+        }
+        debug_assert_eq!(out.len(), level_index_end);
+        out.extend_from_slice(&dfd);
+        out.extend_from_slice(&kvd);
+        let mut write_offset = first_data_offset;
+        for payload in &self.levels {
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            debug_assert_eq!(out.len() as u64, write_offset);
+            out.extend_from_slice(payload);
+            write_offset += payload.len() as u64;
+            if !write_offset.is_multiple_of(4) {
+                write_offset += 4 - write_offset % 4;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 生成并写出 KTX2 文件，返回文件字节数。
+    pub fn write_to(self, path: &Path) -> Result<usize, Ktx2Error> {
+        let bytes = self.finish()?;
+        fs::write(path, &bytes).map_err(|err| Ktx2Error::Io(err.to_string()))?;
+        Ok(bytes.len())
+    }
+}
+
 /// KTX2 纹理读取器：解析容器、按需解压与解码指定 mip/layer/face。
 pub struct Ktx2Reader {
     reader: ktx2::Reader<Vec<u8>>,
@@ -1126,12 +1370,12 @@ impl Ktx2Reader {
 }
 
 /// mip 级尺寸（每级减半，最小 1）。
-fn mip_dimension(base: u32, level: u32) -> u32 {
+pub(super) fn mip_dimension(base: u32, level: u32) -> u32 {
     base.saturating_div(1u32 << level.min(31)).max(1)
 }
 
 /// 按块大小向上取整的块数。
-fn blocks(dim: u32, block: u32) -> usize {
+pub(super) fn blocks(dim: u32, block: u32) -> usize {
     (dim.div_ceil(block)) as usize
 }
 
@@ -1280,17 +1524,17 @@ fn decode_block(format: Ktx2Format, block: &[u8], out: &mut [u8], bw: u32, bh: u
 }
 
 /// RGB565 转 RGB888 的 5 位分量扩展。
-fn expand5(v: u32) -> u8 {
+pub(super) fn expand5(v: u32) -> u8 {
     ((v * 255 + 15) / 31) as u8
 }
 
 /// RGB565 转 RGB888 的 6 位分量扩展。
-fn expand6(v: u32) -> u8 {
+pub(super) fn expand6(v: u32) -> u8 {
     ((v * 255 + 31) / 63) as u8
 }
 
 /// 解包 BC1 颜色端点（16 位小端 RGB565）。
-fn rgb565(word: u16) -> [u8; 3] {
+pub(super) fn rgb565(word: u16) -> [u8; 3] {
     [
         expand5(((word >> 11) & 0x1f) as u32),
         expand6(((word >> 5) & 0x3f) as u32),
@@ -1299,7 +1543,7 @@ fn rgb565(word: u16) -> [u8; 3] {
 }
 
 /// 三份插值得到的中间色（2/3 与 1/3）。
-fn bc_interpolate(a: [u8; 3], b: [u8; 3], wa: u32, wb: u32) -> [u8; 3] {
+pub(super) fn bc_interpolate(a: [u8; 3], b: [u8; 3], wa: u32, wb: u32) -> [u8; 3] {
     let sum = wa + wb;
     std::array::from_fn(|i| ((a[i] as u32 * wa + b[i] as u32 * wb + sum / 2) / sum) as u8)
 }
@@ -1362,7 +1606,7 @@ fn decode_bc2(block: &[u8], out: &mut [u8; 64]) {
 }
 
 /// BC3/BC4 的 8 级或 6 级 alpha 插值。
-fn bc4_palette(a0: u8, a1: u8, opaque: bool) -> [u8; 8] {
+pub(super) fn bc4_palette(a0: u8, a1: u8, opaque: bool) -> [u8; 8] {
     if a0 > a1 {
         std::array::from_fn(|i| ((a0 as u32 * (7 - i) as u32 + a1 as u32 * i as u32 + 3) / 7) as u8)
     } else if opaque {
@@ -1641,8 +1885,6 @@ pub(crate) mod tests {
         format: Ktx2Format,
         width: u32,
         height: u32,
-        layers: u32,
-        faces: u32,
         supercompression: Ktx2Supercompression,
         kvd: Vec<(String, Vec<u8>)>,
         levels: Vec<Vec<u8>>,
@@ -1655,8 +1897,6 @@ pub(crate) mod tests {
                 format,
                 width,
                 height,
-                layers: 1,
-                faces: 1,
                 supercompression: Ktx2Supercompression::None,
                 kvd: Vec::new(),
                 levels: Vec::new(),
@@ -1683,142 +1923,19 @@ pub(crate) mod tests {
             self.finish_with_layout(1, 1)
         }
 
-        fn finish_with_layout(mut self, layers: u32, faces: u32) -> Vec<u8> {
-            self.layers = layers;
-            self.faces = faces;
-            assert!(!self.levels.is_empty());
-            let level_count = self.levels.len() as u32;
-            let compressed = self.supercompression != Ktx2Supercompression::None;
-            let level_index_end = 80 + level_count as usize * 24;
-
-            // DFD：4 字节总长 + 8 字节 DfdHeader + 16 字节基础头 + 4×16 字节 sample。
-            let dfd_color_model = self.dfd_color_model.unwrap_or_else(|| {
-                if matches!(
-                    self.format,
-                    Ktx2Format::Etc2RgbUnorm
-                        | Ktx2Format::Etc2RgbSrgb
-                        | Ktx2Format::Etc2RgbA1Unorm
-                        | Ktx2Format::Etc2RgbA1Srgb
-                        | Ktx2Format::Etc2RgbA8Unorm
-                        | Ktx2Format::Etc2RgbA8Srgb
-                        | Ktx2Format::EacR11Unorm
-                        | Ktx2Format::EacR11G11Unorm
-                ) {
-                    161
-                } else if self.format.is_astc() {
-                    162
-                } else {
-                    1
-                }
-            });
-            let mut dfd = Vec::new();
-            let block_size = 8 + 16 + 4 * 16;
-            dfd.extend_from_slice(&(4u32 + block_size).to_le_bytes());
-            dfd.extend_from_slice(&0u32.to_le_bytes()); // vendorId | descriptorType
-            dfd.extend_from_slice(&2u16.to_le_bytes()); // versionNumber
-            dfd.extend_from_slice(&(block_size as u16).to_le_bytes());
-            dfd.push(dfd_color_model);
-            dfd.push(1); // BT709
-            dfd.push(if self.format.is_srgb() { 2 } else { 1 });
-            dfd.push(0); // flags
-            dfd.push(self.format.block_width() as u8 - 1);
-            dfd.push(self.format.block_height() as u8 - 1);
-            dfd.push(0);
-            dfd.push(0);
-            dfd.extend_from_slice(&[self.format.block_bytes() as u8, 0, 0, 0, 0, 0, 0, 0]);
-            for i in 0..4u16 {
-                dfd.extend_from_slice(&(i * 8).to_le_bytes()); // bitOffset
-                dfd.push(7); // bitLength - 1
-                dfd.push(i as u8); // channelType R/G/B/A
-                dfd.extend_from_slice(&[0, 0, 0, 0]); // samplePositions
-                dfd.extend_from_slice(&0u32.to_le_bytes()); // lower
-                dfd.extend_from_slice(&255u32.to_le_bytes()); // upper
+        fn finish_with_layout(self, layers: u32, faces: u32) -> Vec<u8> {
+            let mut writer = Ktx2Writer::new(self.format, self.width, self.height)
+                .layers(layers)
+                .faces(faces)
+                .supercompression(self.supercompression)
+                .levels(self.levels);
+            for (key, value) in self.kvd {
+                writer = writer.add_kv(key, value);
             }
-            let dfd_offset = level_index_end as u32;
-            let dfd_length = dfd.len() as u32;
-
-            // KVD：每项 4 字节长度 + key\0 + value + 4 字节对齐。
-            let mut kvd = Vec::new();
-            for (key, value) in &self.kvd {
-                let mut item = Vec::new();
-                item.extend_from_slice(key.as_bytes());
-                item.push(0);
-                item.extend_from_slice(value);
-                kvd.extend_from_slice(&(item.len() as u32).to_le_bytes());
-                kvd.extend_from_slice(&item);
-                while kvd.len() % 4 != 0 {
-                    kvd.push(0);
-                }
+            if let Some(model) = self.dfd_color_model {
+                writer = writer.dfd_color_model(model);
             }
-            let kvd_offset = dfd_offset + dfd_length;
-            let kvd_length = kvd.len() as u32;
-
-            let mut out = Vec::new();
-            out.extend_from_slice(&[
-                0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n',
-            ]);
-            out.extend_from_slice(&self.format.vk_format().to_le_bytes());
-            out.extend_from_slice(&1u32.to_le_bytes()); // typeSize
-            out.extend_from_slice(&self.width.to_le_bytes());
-            out.extend_from_slice(&self.height.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes()); // pixelDepth
-            out.extend_from_slice(&self.layers.to_le_bytes());
-            out.extend_from_slice(&self.faces.to_le_bytes());
-            out.extend_from_slice(&level_count.to_le_bytes());
-            out.extend_from_slice(
-                &match self.supercompression {
-                    Ktx2Supercompression::None => 0u32,
-                    Ktx2Supercompression::Zstandard => 2,
-                    Ktx2Supercompression::Zlib => 3,
-                }
-                .to_le_bytes(),
-            );
-            out.extend_from_slice(&dfd_offset.to_le_bytes());
-            out.extend_from_slice(&dfd_length.to_le_bytes());
-            out.extend_from_slice(&kvd_offset.to_le_bytes());
-            out.extend_from_slice(&kvd_length.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteOffset
-            out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteLength
-            assert_eq!(out.len(), 80);
-
-            let mut data_offset = (kvd_offset + kvd_length) as u64;
-            let first_data_offset = data_offset;
-            for level in 0..level_count {
-                let (w, h) = (
-                    mip_dimension(self.width, level),
-                    mip_dimension(self.height, level),
-                );
-                let expected = blocks(w, self.format.block_width())
-                    * blocks(h, self.format.block_height())
-                    * self.format.block_bytes()
-                    * self.layers as usize
-                    * self.faces as usize;
-                let payload = &self.levels[level as usize];
-                let uncompressed = if compressed { expected as u64 } else { 0 };
-                out.extend_from_slice(&data_offset.to_le_bytes());
-                out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-                out.extend_from_slice(&uncompressed.to_le_bytes());
-                data_offset += payload.len() as u64;
-                if !data_offset.is_multiple_of(4) {
-                    data_offset += 4 - data_offset % 4;
-                }
-            }
-            assert_eq!(out.len(), level_index_end);
-            out.extend_from_slice(&dfd);
-            out.extend_from_slice(&kvd);
-            let mut write_offset = first_data_offset;
-            for payload in &self.levels {
-                while out.len() % 4 != 0 {
-                    out.push(0);
-                }
-                assert_eq!(out.len() as u64, write_offset);
-                out.extend_from_slice(payload);
-                write_offset += payload.len() as u64;
-                if !write_offset.is_multiple_of(4) {
-                    write_offset += 4 - write_offset % 4;
-                }
-            }
-            out
+            writer.finish().unwrap()
         }
     }
 

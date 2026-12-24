@@ -122,6 +122,7 @@ pub use text::{
     TextLayout, TextSpan, layout_text, subset_font, tint_to_hsla,
 };
 pub use texture::{
-    KTX2_DEFAULT_MAX_DIMENSION, KTX2_DEFAULT_MAX_UNCOMPRESSED, Ktx2Error, Ktx2Format, Ktx2Image,
-    Ktx2Info, Ktx2Options, Ktx2Reader, Ktx2Supercompression,
+    KTX2_DEFAULT_MAX_DIMENSION, KTX2_DEFAULT_MAX_UNCOMPRESSED, Ktx2EncodeFormat, Ktx2EncodeOptions,
+    Ktx2Error, Ktx2Format, Ktx2Image, Ktx2Info, Ktx2MipLevels, Ktx2Options, Ktx2Reader,
+    Ktx2Supercompression, Ktx2Writer, encode_rgba8,
 };

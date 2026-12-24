@@ -1,6 +1,7 @@
-//! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 / BC7 / BC6H / ASTC / ASTC HDR 七种 KTX2 容器
-//! （含 ZLIB 与 Zstandard 超压缩）→ 解码为 RGBA8 → 转为 `Atlas` → `SpriteBatch`
-//! → 核心 GPU 实例化管线；同时用 SDF 文本显示格式、尺寸、超压缩与校验摘要。
+//! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 / BC7 / BC6H / ASTC / ASTC HDR
+//! 及现场 `encode_rgba8` 编码的 BC3 共八种 KTX2 容器（含 ZLIB 与 Zstandard 超压缩）
+//! → 解码为 RGBA8 → 转为 `Atlas` → `SpriteBatch` → 核心 GPU 实例化管线；
+//! 同时用 SDF 文本显示格式、尺寸、超压缩与校验摘要。
 //!
 //! 交互：←/→ 切换纹理，空格暂停/恢复呼吸缩放，R 重置。
 //!
@@ -23,8 +24,9 @@ use rgpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, rgba, size,
 };
 use rgpui_render::{
-    Atlas, AtlasRegion, Camera2D, ClipRect, Ktx2Format, Ktx2Reader, Ktx2Supercompression, SdfAtlas,
-    SdfFont, SdfText, Sprite, SpriteBatch, TextAlign, TextSpan, paint_batch,
+    Atlas, AtlasRegion, Camera2D, ClipRect, Ktx2EncodeFormat, Ktx2EncodeOptions, Ktx2Format,
+    Ktx2Image, Ktx2Reader, Ktx2Supercompression, Ktx2Writer, SdfAtlas, SdfFont, SdfText, Sprite,
+    SpriteBatch, TextAlign, TextSpan, encode_rgba8, paint_batch,
 };
 
 /// 画布宽度。
@@ -75,7 +77,7 @@ impl Sample {
     }
 }
 
-/// 构造单 mip、单 layer、单 face 的规范 KTX2 容器。
+/// 构造单 mip、单 layer、单 face 的规范 KTX2 容器（复用 `Ktx2Writer`）。
 fn build_ktx2(
     format: Ktx2Format,
     width: u32,
@@ -98,96 +100,11 @@ fn build_ktx2(
         }
         Ktx2Supercompression::Zstandard => zstd::stream::encode_all(block, 0).unwrap(),
     };
-
-    let level_index_end = 80 + 24;
-    // DFD：4 字节总长 + 8 字节 DfdHeader + 16 字节 BasicHeader + 4×16 字节 Sample。
-    let dfd_block_size = 8 + 16 + 4 * 16;
-    let dfd_len = 4 + dfd_block_size;
-    let dfd_offset = level_index_end as u32;
-    let kvd_offset = dfd_offset + dfd_len;
-    let data_offset = kvd_offset;
-    let color_model = if format.is_astc() {
-        162u8
-    } else if matches!(
-        format,
-        Ktx2Format::Etc2RgbUnorm
-            | Ktx2Format::Etc2RgbSrgb
-            | Ktx2Format::Etc2RgbA1Unorm
-            | Ktx2Format::Etc2RgbA1Srgb
-            | Ktx2Format::Etc2RgbA8Unorm
-            | Ktx2Format::Etc2RgbA8Srgb
-            | Ktx2Format::EacR11Unorm
-            | Ktx2Format::EacR11G11Unorm
-    ) {
-        161u8
-    } else {
-        1u8
-    };
-
-    let mut out = Vec::new();
-    out.extend_from_slice(&[
-        0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n',
-    ]);
-    out.extend_from_slice(&format.vk_format().to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes()); // typeSize
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // pixelDepth
-    out.extend_from_slice(&1u32.to_le_bytes()); // layerCount
-    out.extend_from_slice(&1u32.to_le_bytes()); // faceCount
-    out.extend_from_slice(&1u32.to_le_bytes()); // levelCount
-    out.extend_from_slice(
-        &match scheme {
-            Ktx2Supercompression::None => 0u32,
-            Ktx2Supercompression::Zstandard => 2,
-            Ktx2Supercompression::Zlib => 3,
-        }
-        .to_le_bytes(),
-    );
-    out.extend_from_slice(&dfd_offset.to_le_bytes());
-    out.extend_from_slice(&dfd_len.to_le_bytes());
-    out.extend_from_slice(&kvd_offset.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // kvdByteLength
-    out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteOffset
-    out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteLength
-    assert_eq!(out.len(), 80);
-    out.extend_from_slice(&(data_offset as u64).to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    out.extend_from_slice(
-        &if scheme == Ktx2Supercompression::None {
-            0u64
-        } else {
-            raw_len as u64
-        }
-        .to_le_bytes(),
-    );
-    assert_eq!(out.len(), level_index_end);
-
-    out.extend_from_slice(&dfd_len.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // vendorId | descriptorType
-    out.extend_from_slice(&2u16.to_le_bytes()); // versionNumber
-    out.extend_from_slice(&(dfd_block_size as u16).to_le_bytes());
-    out.push(color_model);
-    out.push(1); // colorPrimaries BT709
-    out.push(if format.is_srgb() { 2 } else { 1 });
-    out.push(0); // flags
-    out.push(format.block_width() as u8 - 1);
-    out.push(format.block_height() as u8 - 1);
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&[format.block_bytes() as u8, 0, 0, 0, 0, 0, 0, 0]);
-    for i in 0..4u16 {
-        out.extend_from_slice(&(i * 8).to_le_bytes());
-        out.push(7); // bitLength - 1
-        out.push(i as u8); // R/G/B/A
-        out.extend_from_slice(&[0, 0, 0, 0]);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&255u32.to_le_bytes());
-    }
-    while out.len() < data_offset as usize {
-        out.push(0);
-    }
-    out.extend_from_slice(&payload);
-    out
+    Ktx2Writer::new(format, width, height)
+        .supercompression(scheme)
+        .levels(vec![payload])
+        .finish()
+        .expect("构造内置 KTX2")
 }
 
 /// 构造 8×8 RGBA8 棋盘的原始像素与 BC1 块。
@@ -455,10 +372,10 @@ fn astc_hdr_reference_rgba() -> Vec<u8> {
     rgba
 }
 
-/// 内置七款纹理样本。
+/// 内置八款纹理样本（末款由 `encode_rgba8` 现场编码）。
 fn samples() -> Vec<Sample> {
     let rgba = checkerboard_rgba();
-    vec![
+    let mut out = vec![
         Sample::new(
             "RGBA8 / ZLIB",
             Ktx2Format::R8G8B8A8Unorm,
@@ -508,7 +425,37 @@ fn samples() -> Vec<Sample> {
             &astc_hdr_reference_block(),
             astc_hdr_reference_rgba(),
         ),
-    ]
+    ];
+
+    // 现场编码闭环：RGBA8 → BC3 + ZSTD → KTX2 → 解码校验后参与渲染。
+    let encoded = encode_rgba8(
+        &Ktx2Image {
+            width: 8,
+            height: 8,
+            rgba: rgba.clone(),
+        },
+        Ktx2EncodeFormat::Bc3,
+        Ktx2EncodeOptions::default().supercompression(Ktx2Supercompression::Zstandard),
+    )
+    .expect("编码内置 BC3 KTX2");
+    let decoded = Ktx2Reader::from_bytes(encoded.clone())
+        .expect("解析编码 KTX2")
+        .rgba8_preview()
+        .expect("解码编码 KTX2");
+    assert_eq!(decoded.rgba.len(), rgba.len());
+    for (a, b) in decoded.rgba.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+        assert_eq!(a[3], b[3], "BC3 alpha 应逐像素精确");
+        for c in 0..3 {
+            assert!(a[c].abs_diff(b[c]) <= 12, "BC3 色差应可控");
+        }
+    }
+    out.push(Sample {
+        name: "Encode→BC3 / ZSTD",
+        format: Ktx2EncodeFormat::Bc3.label(),
+        supercompression: Ktx2Supercompression::Zstandard.label(),
+        ktx2: encoded,
+    });
+    out
 }
 
 /// 示例共享状态。
@@ -695,7 +642,7 @@ impl Render for Ktx2Demo {
             )
             .child(
                 div().text_xs().text_color(rgb(0x6d7a9c)).child(
-                    "←/→ 切换纹理 · 空格 暂停 · R 重置 | KTX2 容器 → ZLIB/ZSTD 解压 → BC1/BC6H/BC7/ETC2/ASTC/ASTC HDR 解码 → GPU 实例化",
+                    "←/→ 切换纹理 · 空格 暂停 · R 重置 | RGBA8 编码 → KTX2 → ZLIB/ZSTD → BC1/BC3/BC6H/BC7/ETC2/ASTC/ASTC HDR 解码 → GPU 实例化",
                 ),
             )
     }
@@ -850,7 +797,7 @@ mod tests {
     fn builtin_samples_decode_deterministically() {
         let a = DemoState::new();
         let b = DemoState::new();
-        assert_eq!(a.samples.len(), 7);
+        assert_eq!(a.samples.len(), 8);
         assert_eq!(a.last_rgba, b.last_rgba);
         assert_eq!(a.last_rgba.len(), 8 * 8 * 4);
         for sample in &a.samples {
@@ -858,7 +805,7 @@ mod tests {
             assert_eq!(tex.info().width, 8);
             assert_eq!(tex.info().height, 8);
             assert_eq!(tex.rgba8_preview().unwrap().rgba.len(), 8 * 8 * 4);
-            assert_eq!(tex.summary_lines().len(), 2);
+            assert!(tex.summary_lines().len() >= 2);
         }
     }
 
@@ -888,5 +835,10 @@ mod tests {
         assert_eq!(state.last_rgba[3], 115); // ASTC HDR / ZSTD 官方参考块
         assert_eq!(&state.last_rgba[0..4], &[255, 255, 44, 115]);
         assert_eq!(&state.last_rgba[252..256], &[255, 255, 255, 113]);
+        state.select(7);
+        assert_eq!(state.last_rgba[3], 255); // Encode→BC3 / ZSTD
+        assert!(state.last_rgba[0].abs_diff(40) <= 12);
+        assert!(state.last_rgba[1].abs_diff(210) <= 12);
+        assert!(state.last_rgba[2].abs_diff(240) <= 12);
     }
 }

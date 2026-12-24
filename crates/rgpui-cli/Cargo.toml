@@ -23,6 +23,9 @@ rgpui = { workspace = true, features = ["charts"] }
 rgpui-tui.workspace = true
 # `rgpui assets pack` 复用扩展库的 PNG 图集打包核心（仅 atlas-cli，不带 GPU 依赖）
 rgpui-render = { workspace = true, features = ["atlas-cli"] }
+# `rgpui assets ktx2` 读写 PNG 像素（均已在 lock 中，零新版本依赖）
+image.workspace = true
+png.workspace = true
 # 生成 Android release keystore 时随机口令用
 rand.workspace = true
 # TUI 捕获 SIGINT/SIGTERM 走正常退出（退出码 0），不被信号粗暴终止

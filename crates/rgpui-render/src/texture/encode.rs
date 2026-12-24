@@ -1,0 +1,682 @@
+//! RGBA8 → KTX2 确定性 CPU 编码：通道重排、BC1/BC3/BC4/BC5 块编码与 mipmap 生成。
+//!
+//! 与 [`super::ktx2`] 的解码器共用 RGB565、BC 插值与 BC4 调色板公式，
+//! 保证「RGBA8 → 编码 → KTX2 → 解码 → RGBA8」闭环无系统时钟、逐字节可复现。
+//! 块编码采用精选候选端点 + 最近索引搜索，追求确定性而非有损压缩率最优。
+
+use std::io::Write;
+
+use super::ktx2::{
+    Ktx2Error, Ktx2Format, Ktx2Image, Ktx2Supercompression, Ktx2Writer, bc_interpolate,
+    bc4_palette, blocks, mip_dimension, rgb565,
+};
+
+/// 可编码的目标格式（CPU 侧只生成这些格式，其余格式仍可由 [`Ktx2Writer`] 写入预编码块）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ktx2EncodeFormat {
+    /// VK_FORMAT_R8G8B8A8_UNORM (37)。
+    Rgba8,
+    /// VK_FORMAT_R8G8B8A8_SRGB (43)。
+    Rgba8Srgb,
+    /// VK_FORMAT_B8G8R8A8_UNORM (44)。
+    Bgra8,
+    /// VK_FORMAT_B8G8R8A8_SRGB (50)。
+    Bgra8Srgb,
+    /// VK_FORMAT_BC1_RGB_UNORM_BLOCK (131)。
+    Bc1Rgb,
+    /// VK_FORMAT_BC1_RGB_SRGB_BLOCK (132)。
+    Bc1RgbSrgb,
+    /// VK_FORMAT_BC1_RGBA_UNORM_BLOCK (133)（1 位透明）。
+    Bc1Rgba,
+    /// VK_FORMAT_BC1_RGBA_SRGB_BLOCK (134)（1 位透明）。
+    Bc1RgbaSrgb,
+    /// VK_FORMAT_BC3_UNORM_BLOCK (137)。
+    Bc3,
+    /// VK_FORMAT_BC3_SRGB_BLOCK (138)。
+    Bc3Srgb,
+    /// VK_FORMAT_BC4_UNORM_BLOCK (139)（仅 R 通道）。
+    Bc4,
+    /// VK_FORMAT_BC5_UNORM_BLOCK (141)（仅 R/G 通道）。
+    Bc5,
+}
+
+impl Ktx2EncodeFormat {
+    /// 对应的 KTX2 vkFormat 枚举。
+    pub fn format(self) -> Ktx2Format {
+        match self {
+            Self::Rgba8 => Ktx2Format::R8G8B8A8Unorm,
+            Self::Rgba8Srgb => Ktx2Format::R8G8B8A8Srgb,
+            Self::Bgra8 => Ktx2Format::B8G8R8A8Unorm,
+            Self::Bgra8Srgb => Ktx2Format::B8G8R8A8Srgb,
+            Self::Bc1Rgb => Ktx2Format::Bc1RgbUnorm,
+            Self::Bc1RgbSrgb => Ktx2Format::Bc1RgbSrgb,
+            Self::Bc1Rgba => Ktx2Format::Bc1RgbaUnorm,
+            Self::Bc1RgbaSrgb => Ktx2Format::Bc1RgbaSrgb,
+            Self::Bc3 => Ktx2Format::Bc3Unorm,
+            Self::Bc3Srgb => Ktx2Format::Bc3Srgb,
+            Self::Bc4 => Ktx2Format::Bc4Unorm,
+            Self::Bc5 => Ktx2Format::Bc5Unorm,
+        }
+    }
+
+    /// 展示名（用于 CLI 参数与摘要）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "RGBA8",
+            Self::Rgba8Srgb => "RGBA8 sRGB",
+            Self::Bgra8 => "BGRA8",
+            Self::Bgra8Srgb => "BGRA8 sRGB",
+            Self::Bc1Rgb => "BC1 RGB",
+            Self::Bc1RgbSrgb => "BC1 RGB sRGB",
+            Self::Bc1Rgba => "BC1 RGBA",
+            Self::Bc1RgbaSrgb => "BC1 RGBA sRGB",
+            Self::Bc3 => "BC3",
+            Self::Bc3Srgb => "BC3 sRGB",
+            Self::Bc4 => "BC4",
+            Self::Bc5 => "BC5",
+        }
+    }
+
+    /// 按稳定名称解析编码格式（CLI 与配置文件共用）。
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "rgba8" => Some(Self::Rgba8),
+            "rgba8-srgb" => Some(Self::Rgba8Srgb),
+            "bgra8" => Some(Self::Bgra8),
+            "bgra8-srgb" => Some(Self::Bgra8Srgb),
+            "bc1-rgb" => Some(Self::Bc1Rgb),
+            "bc1-rgb-srgb" => Some(Self::Bc1RgbSrgb),
+            "bc1-rgba" => Some(Self::Bc1Rgba),
+            "bc1-rgba-srgb" => Some(Self::Bc1RgbaSrgb),
+            "bc3" => Some(Self::Bc3),
+            "bc3-srgb" => Some(Self::Bc3Srgb),
+            "bc4" => Some(Self::Bc4),
+            "bc5" => Some(Self::Bc5),
+            _ => None,
+        }
+    }
+}
+
+/// mip 级数策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ktx2MipLevels {
+    /// 仅编码 0 级。
+    Single,
+    /// 逐级 2×2 盒式缩小直到 1×1（最多 32 级）。
+    Full,
+}
+
+/// RGBA8 编码选项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ktx2EncodeOptions {
+    /// 是否生成完整 mip 链。
+    pub levels: Ktx2MipLevels,
+    /// 超压缩方案（None / Zlib / Zstandard）。
+    pub supercompression: Ktx2Supercompression,
+    /// 写入 `KTXwriter` 元数据的标识串。
+    pub writer: &'static str,
+}
+
+impl Default for Ktx2EncodeOptions {
+    fn default() -> Self {
+        Self {
+            levels: Ktx2MipLevels::Single,
+            supercompression: Ktx2Supercompression::None,
+            writer: "rgpui-render",
+        }
+    }
+}
+
+impl Ktx2EncodeOptions {
+    /// 设置 mip 级数策略。
+    pub fn levels(mut self, levels: Ktx2MipLevels) -> Self {
+        self.levels = levels;
+        self
+    }
+
+    /// 设置超压缩方案。
+    pub fn supercompression(mut self, scheme: Ktx2Supercompression) -> Self {
+        self.supercompression = scheme;
+        self
+    }
+}
+
+/// 将行优先 RGBA8 图像编码为确定性 KTX2 字节。
+pub fn encode_rgba8(
+    image: &Ktx2Image,
+    format: Ktx2EncodeFormat,
+    options: Ktx2EncodeOptions,
+) -> Result<Vec<u8>, Ktx2Error> {
+    if image.width == 0 || image.height == 0 {
+        return Err(Ktx2Error::Malformed("纹理宽高不能为 0".into()));
+    }
+    let expected = image.width as usize * image.height as usize * 4;
+    if image.rgba.len() != expected {
+        return Err(Ktx2Error::Malformed(format!(
+            "RGBA8 缓冲长度 {} 与 {}×{}×4 不符",
+            image.rgba.len(),
+            image.width,
+            image.height
+        )));
+    }
+    if image.width > super::ktx2::KTX2_DEFAULT_MAX_DIMENSION
+        || image.height > super::ktx2::KTX2_DEFAULT_MAX_DIMENSION
+    {
+        return Err(Ktx2Error::LimitExceeded("纹理尺寸超过上限".into()));
+    }
+
+    let mut mips = vec![image.clone()];
+    if options.levels == Ktx2MipLevels::Full {
+        while mips.len() < 32 {
+            let prev = mips.last().unwrap();
+            if prev.width == 1 && prev.height == 1 {
+                break;
+            }
+            mips.push(downsample_rgba8(prev));
+        }
+    }
+
+    let mut payloads = Vec::with_capacity(mips.len());
+    for mip in &mips {
+        let raw = encode_level(mip, format);
+        let payload = match options.supercompression {
+            Ktx2Supercompression::None => raw,
+            Ktx2Supercompression::Zlib => zlib_compress(&raw)?,
+            Ktx2Supercompression::Zstandard => zstd_compress(&raw)?,
+        };
+        payloads.push(payload);
+    }
+
+    Ktx2Writer::new(format.format(), image.width, image.height)
+        .supercompression(options.supercompression)
+        .add_kv("KTXwriter", options.writer)
+        .add_kv("KTXorientation", "rd")
+        .levels(payloads)
+        .finish()
+}
+
+/// 2×2 盒式滤波缩小一级（整数四舍五入，尺寸最小 1）。
+fn downsample_rgba8(image: &Ktx2Image) -> Ktx2Image {
+    let width = mip_dimension(image.width, 1);
+    let height = mip_dimension(image.height, 1);
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for dy in 0..2 {
+                let sy = y * 2 + dy;
+                if sy >= image.height as usize {
+                    continue;
+                }
+                for dx in 0..2 {
+                    let sx = x * 2 + dx;
+                    if sx >= image.width as usize {
+                        continue;
+                    }
+                    let src = (sy * image.width as usize + sx) * 4;
+                    for c in 0..4 {
+                        sum[c] += image.rgba[src + c] as u32;
+                    }
+                    count += 1;
+                }
+            }
+            let dst = (y * width as usize + x) * 4;
+            for c in 0..4 {
+                rgba[dst + c] = ((sum[c] + count / 2) / count) as u8;
+            }
+        }
+    }
+    Ktx2Image {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// 编码单个 mip 级（未压缩通道重排或 4×4 块编码）。
+fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
+    let target = format.format();
+    let bw = target.block_width();
+    let bh = target.block_height();
+    let columns = blocks(image.width, bw);
+    let rows = blocks(image.height, bh);
+    let mut out = vec![0u8; columns * rows * target.block_bytes()];
+
+    if bw == 1 && bh == 1 {
+        for y in 0..image.height as usize {
+            for x in 0..image.width as usize {
+                let src = (y * image.width as usize + x) * 4;
+                let dst = (y * columns + x) * 4;
+                match format {
+                    Ktx2EncodeFormat::Bgra8 | Ktx2EncodeFormat::Bgra8Srgb => {
+                        out[dst..dst + 4].copy_from_slice(&[
+                            image.rgba[src + 2],
+                            image.rgba[src + 1],
+                            image.rgba[src],
+                            image.rgba[src + 3],
+                        ]);
+                    }
+                    _ => out[dst..dst + 4].copy_from_slice(&image.rgba[src..src + 4]),
+                }
+            }
+        }
+        return out;
+    }
+
+    let mut pixels = [[0u8; 4]; 16];
+    for by in 0..rows {
+        for bx in 0..columns {
+            for i in 0..16 {
+                let x = bx * bw as usize + (i % 4);
+                let y = by * bh as usize + (i / 4);
+                if x < image.width as usize && y < image.height as usize {
+                    let src = (y * image.width as usize + x) * 4;
+                    pixels[i].copy_from_slice(&image.rgba[src..src + 4]);
+                } else {
+                    pixels[i] = [0, 0, 0, 0];
+                }
+            }
+            let off = (by * columns + bx) * target.block_bytes();
+            let block = match format {
+                Ktx2EncodeFormat::Bc1Rgb | Ktx2EncodeFormat::Bc1RgbSrgb => {
+                    encode_bc1_block(&pixels, false).to_vec()
+                }
+                Ktx2EncodeFormat::Bc1Rgba | Ktx2EncodeFormat::Bc1RgbaSrgb => {
+                    encode_bc1_block(&pixels, true).to_vec()
+                }
+                Ktx2EncodeFormat::Bc3 | Ktx2EncodeFormat::Bc3Srgb => {
+                    encode_bc3_block(&pixels).to_vec()
+                }
+                Ktx2EncodeFormat::Bc4 => {
+                    let values = std::array::from_fn(|i| pixels[i][0]);
+                    encode_bc4_block(&values, false).to_vec()
+                }
+                Ktx2EncodeFormat::Bc5 => {
+                    let r = std::array::from_fn(|i| pixels[i][0]);
+                    let g = std::array::from_fn(|i| pixels[i][1]);
+                    let mut block = [0u8; 16];
+                    block[..8].copy_from_slice(&encode_bc4_block(&r, false));
+                    block[8..].copy_from_slice(&encode_bc4_block(&g, false));
+                    block.to_vec()
+                }
+                _ => unreachable!("未压缩格式已在上方处理"),
+            };
+            out[off..off + block.len()].copy_from_slice(&block);
+        }
+    }
+    out
+}
+
+/// RGB888 量化为 RGB565 端点字。
+fn rgb565_word(rgb: [u8; 3]) -> u16 {
+    let r = (rgb[0] as u32 * 31 + 127) / 255;
+    let g = (rgb[1] as u32 * 63 + 127) / 255;
+    let b = (rgb[2] as u32 * 31 + 127) / 255;
+    ((r << 11) | (g << 5) | b) as u16
+}
+
+/// 计算两个 RGB888 像素的平方距离。
+fn rgb_dist2(a: [u8; 3], b: [u8; 3]) -> u32 {
+    let mut sum = 0;
+    for i in 0..3 {
+        let d = a[i] as i32 - b[i] as i32;
+        sum += (d * d) as u32;
+    }
+    sum
+}
+
+/// 在调色板中查找最近色，平局取最小索引。
+fn nearest_rgb(palette: &[[u8; 3]], target: [u8; 3]) -> (usize, u64) {
+    let mut best = (0usize, u64::MAX);
+    for (index, color) in palette.iter().enumerate() {
+        let err = rgb_dist2(*color, target) as u64;
+        if err < best.1 {
+            best = (index, err);
+        }
+    }
+    best
+}
+
+/// 生成 BC1 候选 RGB565 端点对：最远像素对、通道包围盒与亮度极值对。
+fn bc1_candidates(pixels: &[[u8; 3]]) -> Vec<(u16, u16)> {
+    if pixels.is_empty() {
+        return vec![(0, 0x1f << 11 | 0x3f << 5 | 0x1f)];
+    }
+    let mut candidates = Vec::new();
+    let mut push = |a: [u8; 3], b: [u8; 3]| {
+        let (wa, wb) = (rgb565_word(a), rgb565_word(b));
+        if !candidates.contains(&(wa, wb)) {
+            candidates.push((wa, wb));
+        }
+        if !candidates.contains(&(wb, wa)) {
+            candidates.push((wb, wa));
+        }
+    };
+
+    // 最远像素对：覆盖块内最大色差方向。
+    let mut best = (0usize, 0usize, 0u32);
+    for i in 0..pixels.len() {
+        for j in (i + 1)..pixels.len() {
+            let d = rgb_dist2(pixels[i], pixels[j]);
+            if d > best.2 {
+                best = (i, j, d);
+            }
+        }
+    }
+    push(pixels[best.0], pixels[best.1]);
+
+    // 通道包围盒端点。
+    let lo = std::array::from_fn(|c| pixels.iter().map(|p| p[c]).min().unwrap());
+    let hi = std::array::from_fn(|c| pixels.iter().map(|p| p[c]).max().unwrap());
+    push(lo, hi);
+
+    // 亮度极值像素（整数权重 77/150/29 ≈ 0.299/0.587/0.114）。
+    let luma = |p: [u8; 3]| p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29;
+    let min_i = (0..pixels.len()).min_by_key(|&i| luma(pixels[i])).unwrap();
+    let max_i = (0..pixels.len()).max_by_key(|&i| luma(pixels[i])).unwrap();
+    push(pixels[min_i], pixels[max_i]);
+    candidates
+}
+
+/// 编码 BC1 颜色块（8 字节）；`transparent_mode` 为 true 时启用 3 色 + 1 位透明。
+fn encode_bc1_block(pixels: &[[u8; 4]; 16], transparent_mode: bool) -> [u8; 8] {
+    let opaque: Vec<[u8; 3]> = pixels
+        .iter()
+        .filter(|p| p[3] >= 128)
+        .map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let has_transparent = transparent_mode && opaque.len() < 16;
+    let candidates = bc1_candidates(&opaque);
+
+    let mut best: (u64, u16, u16, u32) = (u64::MAX, 0, 0, 0);
+    for (a, b) in candidates {
+        // 规范与解码器一致：c0 <= c1 为 3 色 + 透明，c0 > c1 为不透明 4 色。
+        let (c0, c1) = if has_transparent {
+            if a <= b { (a, b) } else { (b, a) }
+        } else if a > b {
+            (a, b)
+        } else {
+            (a, b.saturating_sub(1))
+        };
+        let p0 = rgb565(c0);
+        let p1 = rgb565(c1);
+        let palette = if has_transparent {
+            [p0, p1, bc_interpolate(p0, p1, 1, 1), [0, 0, 0]]
+        } else {
+            [
+                p0,
+                p1,
+                bc_interpolate(p0, p1, 2, 1),
+                bc_interpolate(p0, p1, 1, 2),
+            ]
+        };
+        let mut indices = 0u32;
+        let mut err = 0u64;
+        for i in 0..16 {
+            if has_transparent && pixels[i][3] < 128 {
+                indices |= 3u32 << (2 * i);
+                continue;
+            }
+            let (idx, e) = nearest_rgb(
+                &palette[..if has_transparent { 3 } else { 4 }],
+                [pixels[i][0], pixels[i][1], pixels[i][2]],
+            );
+            indices |= (idx as u32) << (2 * i);
+            err += e;
+        }
+        if err < best.0 {
+            best = (err, c0, c1, indices);
+        }
+    }
+
+    let mut block = [0u8; 8];
+    block[..2].copy_from_slice(&best.1.to_le_bytes());
+    block[2..4].copy_from_slice(&best.2.to_le_bytes());
+    block[4..8].copy_from_slice(&best.3.to_le_bytes());
+    block
+}
+
+/// 生成 BC4 的候选端点对（min/max、0/255 与端点混合）。
+fn bc4_candidates(values: &[u8; 16]) -> Vec<(u8, u8)> {
+    let min = *values.iter().min().unwrap();
+    let max = *values.iter().max().unwrap();
+    let mut candidates = vec![
+        (min, max),
+        (max, min),
+        (0, 255),
+        (255, 0),
+        (min, 255),
+        (0, max),
+    ];
+    candidates.dedup();
+    candidates
+}
+
+/// 编码 BC4 单通道块（8 字节）；`six_level` 对应 BC3 的 6 级 + 0/255 模式。
+fn encode_bc4_block(values: &[u8; 16], six_level: bool) -> [u8; 8] {
+    let mut best: (u64, u8, u8, u64) = (u64::MAX, 0, 0, 0);
+    for (a0, a1) in bc4_candidates(values) {
+        let palette = bc4_palette(a0, a1, six_level);
+        let mut bits = 0u64;
+        let mut err = 0u64;
+        for i in 0..16 {
+            let mut chosen = 0usize;
+            let mut lowest = u64::MAX;
+            for (idx, &value) in palette.iter().enumerate() {
+                let d = (value as i32 - values[i] as i32).unsigned_abs() as u64;
+                if d < lowest {
+                    lowest = d;
+                    chosen = idx;
+                }
+            }
+            bits |= (chosen as u64) << (3 * i);
+            err += lowest * lowest;
+        }
+        if err < best.0 {
+            best = (err, a0, a1, bits);
+        }
+    }
+    let mut block = [0u8; 8];
+    block[0] = best.1;
+    block[1] = best.2;
+    for i in 0..6 {
+        block[2 + i] = (best.3 >> (8 * i)) as u8;
+    }
+    block
+}
+
+/// 编码 BC3 块（16 字节：BC3 alpha + BC1 不透明颜色）。
+fn encode_bc3_block(pixels: &[[u8; 4]; 16]) -> [u8; 16] {
+    let alpha = std::array::from_fn(|i| pixels[i][3]);
+    let mut block = [0u8; 16];
+    block[..8].copy_from_slice(&encode_bc4_block(&alpha, true));
+    block[8..].copy_from_slice(&encode_bc1_block(pixels, false));
+    block
+}
+
+/// 使用 ZLIB 压缩单个 mip 级。
+fn zlib_compress(bytes: &[u8]) -> Result<Vec<u8>, Ktx2Error> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+    encoder
+        .write_all(bytes)
+        .map_err(|err| Ktx2Error::Decompress(err.to_string()))?;
+    encoder
+        .finish()
+        .map_err(|err| Ktx2Error::Decompress(err.to_string()))
+}
+
+/// 使用 Zstandard 压缩单个 mip 级。
+fn zstd_compress(bytes: &[u8]) -> Result<Vec<u8>, Ktx2Error> {
+    zstd::stream::encode_all(bytes, 0).map_err(|err| Ktx2Error::Decompress(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::texture::ktx2::Ktx2Reader;
+
+    fn decode_image(bytes: Vec<u8>) -> Ktx2Image {
+        Ktx2Reader::from_bytes(bytes)
+            .unwrap()
+            .rgba8_preview()
+            .unwrap()
+    }
+
+    fn gradient(width: u32, height: u32, alpha: bool) -> Ktx2Image {
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.push(((x * 17 + y * 7) % 256) as u8);
+                rgba.push(((y * 23 + x * 3) % 256) as u8);
+                rgba.push(((x * 11 + y * 13) % 256) as u8);
+                rgba.push(if alpha {
+                    if (x + y) % 5 == 0 { 0 } else { 255 }
+                } else {
+                    255
+                });
+            }
+        }
+        Ktx2Image {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn encode_uncompressed_formats_roundtrip_exact() {
+        let src = gradient(5, 3, true);
+        for format in [
+            Ktx2EncodeFormat::Rgba8,
+            Ktx2EncodeFormat::Rgba8Srgb,
+            Ktx2EncodeFormat::Bgra8,
+            Ktx2EncodeFormat::Bgra8Srgb,
+        ] {
+            let bytes = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            let decoded = decode_image(bytes);
+            assert_eq!(decoded, src, "格式 {} 往返应逐像素一致", format.label());
+        }
+    }
+
+    #[test]
+    fn encode_mipmaps_and_supercompression_are_deterministic() {
+        let src = gradient(7, 5, false);
+        for scheme in [
+            Ktx2Supercompression::None,
+            Ktx2Supercompression::Zlib,
+            Ktx2Supercompression::Zstandard,
+        ] {
+            let options = Ktx2EncodeOptions::default()
+                .levels(Ktx2MipLevels::Full)
+                .supercompression(scheme);
+            let a = encode_rgba8(&src, Ktx2EncodeFormat::Rgba8, options).unwrap();
+            let b = encode_rgba8(&src, Ktx2EncodeFormat::Rgba8, options).unwrap();
+            assert_eq!(a, b, "方案 {} 输出应逐字节一致", scheme.label());
+            let reader = Ktx2Reader::from_bytes(a).unwrap();
+            assert_eq!(reader.level_count(), 3);
+            assert_eq!((reader.width(), reader.height()), (7, 5));
+            assert_eq!(reader.rgba8_preview().unwrap(), src);
+            assert_eq!(reader.level_dimensions(2).unwrap(), (1, 1));
+            assert_eq!(reader.decode_rgba8(2, 0, 0).unwrap().rgba.len(), 4);
+        }
+    }
+
+    #[test]
+    fn encode_bc1_opaque_and_transparent_roundtrip() {
+        // 纯色块应精确还原；透明块 alpha 应为 0。
+        let solid = Ktx2Image {
+            width: 4,
+            height: 4,
+            rgba: [12, 34, 56, 255].repeat(16),
+        };
+        let bytes = encode_rgba8(
+            &solid,
+            Ktx2EncodeFormat::Bc1Rgb,
+            Ktx2EncodeOptions::default(),
+        )
+        .unwrap();
+        let decoded = decode_image(bytes);
+        for pixel in decoded.rgba.chunks_exact(4) {
+            assert!(
+                pixel[0].abs_diff(12) <= 8
+                    && pixel[1].abs_diff(34) <= 4
+                    && pixel[2].abs_diff(56) <= 8
+            );
+            assert_eq!(pixel[3], 255);
+        }
+
+        let mut cutout = solid;
+        for i in 0..8 {
+            cutout.rgba[i * 4 + 3] = 0;
+        }
+        let bytes = encode_rgba8(
+            &cutout,
+            Ktx2EncodeFormat::Bc1Rgba,
+            Ktx2EncodeOptions::default(),
+        )
+        .unwrap();
+        let decoded = decode_image(bytes);
+        for i in 0..16 {
+            assert_eq!(decoded.rgba[i * 4 + 3], if i < 8 { 0 } else { 255 });
+        }
+
+        // 渐变块允许有损，但平均通道误差应远小于 256。
+        let src = gradient(16, 16, false);
+        let bytes =
+            encode_rgba8(&src, Ktx2EncodeFormat::Bc1Rgb, Ktx2EncodeOptions::default()).unwrap();
+        let decoded = decode_image(bytes);
+        let mean: f64 = src
+            .rgba
+            .iter()
+            .zip(&decoded.rgba)
+            .map(|(a, b)| a.abs_diff(*b) as f64)
+            .sum::<f64>()
+            / src.rgba.len() as f64;
+        assert!(mean < 24.0, "BC1 平均通道误差应可控，实际 {mean:.2}");
+    }
+
+    #[test]
+    fn encode_bc3_bc4_bc5_roundtrip() {
+        let src = gradient(8, 8, true);
+        for format in [
+            Ktx2EncodeFormat::Bc3,
+            Ktx2EncodeFormat::Bc4,
+            Ktx2EncodeFormat::Bc5,
+        ] {
+            let bytes = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            let _ = decode_image(bytes.clone());
+            let reader = Ktx2Reader::from_bytes(bytes).unwrap();
+            assert_eq!(reader.format(), format.format());
+        }
+        let bytes =
+            encode_rgba8(&src, Ktx2EncodeFormat::Bc3, Ktx2EncodeOptions::default()).unwrap();
+        let decoded = decode_image(bytes);
+        for i in 0..64 {
+            assert_eq!(decoded.rgba[i * 4 + 3], src.rgba[i * 4 + 3]);
+        }
+    }
+
+    #[test]
+    fn encode_rejects_invalid_inputs() {
+        let bad = Ktx2Image {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 8],
+        };
+        assert!(encode_rgba8(&bad, Ktx2EncodeFormat::Rgba8, Ktx2EncodeOptions::default()).is_err());
+        let empty = Ktx2Image {
+            width: 0,
+            height: 4,
+            rgba: Vec::new(),
+        };
+        assert!(
+            encode_rgba8(
+                &empty,
+                Ktx2EncodeFormat::Rgba8,
+                Ktx2EncodeOptions::default()
+            )
+            .is_err()
+        );
+    }
+}
