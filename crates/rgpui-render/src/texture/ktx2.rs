@@ -190,6 +190,62 @@ pub enum Ktx2Format {
     EacR11Unorm,
     /// VK_FORMAT_EAC_R11G11_UNORM_BLOCK (155)。
     EacR11G11Unorm,
+    /// VK_FORMAT_ASTC_4x4_UNORM_BLOCK (157)。
+    Astc4x4Unorm,
+    /// VK_FORMAT_ASTC_4x4_SRGB_BLOCK (158)。
+    Astc4x4Srgb,
+    /// VK_FORMAT_ASTC_5x4_UNORM_BLOCK (159)。
+    Astc5x4Unorm,
+    /// VK_FORMAT_ASTC_5x4_SRGB_BLOCK (160)。
+    Astc5x4Srgb,
+    /// VK_FORMAT_ASTC_5x5_UNORM_BLOCK (161)。
+    Astc5x5Unorm,
+    /// VK_FORMAT_ASTC_5x5_SRGB_BLOCK (162)。
+    Astc5x5Srgb,
+    /// VK_FORMAT_ASTC_6x5_UNORM_BLOCK (163)。
+    Astc6x5Unorm,
+    /// VK_FORMAT_ASTC_6x5_SRGB_BLOCK (164)。
+    Astc6x5Srgb,
+    /// VK_FORMAT_ASTC_6x6_UNORM_BLOCK (165)。
+    Astc6x6Unorm,
+    /// VK_FORMAT_ASTC_6x6_SRGB_BLOCK (166)。
+    Astc6x6Srgb,
+    /// VK_FORMAT_ASTC_8x5_UNORM_BLOCK (167)。
+    Astc8x5Unorm,
+    /// VK_FORMAT_ASTC_8x5_SRGB_BLOCK (168)。
+    Astc8x5Srgb,
+    /// VK_FORMAT_ASTC_8x6_UNORM_BLOCK (169)。
+    Astc8x6Unorm,
+    /// VK_FORMAT_ASTC_8x6_SRGB_BLOCK (170)。
+    Astc8x6Srgb,
+    /// VK_FORMAT_ASTC_8x8_UNORM_BLOCK (171)。
+    Astc8x8Unorm,
+    /// VK_FORMAT_ASTC_8x8_SRGB_BLOCK (172)。
+    Astc8x8Srgb,
+    /// VK_FORMAT_ASTC_10x5_UNORM_BLOCK (173)。
+    Astc10x5Unorm,
+    /// VK_FORMAT_ASTC_10x5_SRGB_BLOCK (174)。
+    Astc10x5Srgb,
+    /// VK_FORMAT_ASTC_10x6_UNORM_BLOCK (175)。
+    Astc10x6Unorm,
+    /// VK_FORMAT_ASTC_10x6_SRGB_BLOCK (176)。
+    Astc10x6Srgb,
+    /// VK_FORMAT_ASTC_10x8_UNORM_BLOCK (177)。
+    Astc10x8Unorm,
+    /// VK_FORMAT_ASTC_10x8_SRGB_BLOCK (178)。
+    Astc10x8Srgb,
+    /// VK_FORMAT_ASTC_10x10_UNORM_BLOCK (179)。
+    Astc10x10Unorm,
+    /// VK_FORMAT_ASTC_10x10_SRGB_BLOCK (180)。
+    Astc10x10Srgb,
+    /// VK_FORMAT_ASTC_12x10_UNORM_BLOCK (181)。
+    Astc12x10Unorm,
+    /// VK_FORMAT_ASTC_12x10_SRGB_BLOCK (182)。
+    Astc12x10Srgb,
+    /// VK_FORMAT_ASTC_12x12_UNORM_BLOCK (183)。
+    Astc12x12Unorm,
+    /// VK_FORMAT_ASTC_12x12_SRGB_BLOCK (184)。
+    Astc12x12Srgb,
 }
 
 impl Ktx2Format {
@@ -231,6 +287,34 @@ impl Ktx2Format {
             Format::ETC2_R8G8B8A8_SRGB_BLOCK => Self::Etc2RgbA8Srgb,
             Format::EAC_R11_UNORM_BLOCK => Self::EacR11Unorm,
             Format::EAC_R11G11_UNORM_BLOCK => Self::EacR11G11Unorm,
+            Format::ASTC_4x4_UNORM_BLOCK => Self::Astc4x4Unorm,
+            Format::ASTC_4x4_SRGB_BLOCK => Self::Astc4x4Srgb,
+            Format::ASTC_5x4_UNORM_BLOCK => Self::Astc5x4Unorm,
+            Format::ASTC_5x4_SRGB_BLOCK => Self::Astc5x4Srgb,
+            Format::ASTC_5x5_UNORM_BLOCK => Self::Astc5x5Unorm,
+            Format::ASTC_5x5_SRGB_BLOCK => Self::Astc5x5Srgb,
+            Format::ASTC_6x5_UNORM_BLOCK => Self::Astc6x5Unorm,
+            Format::ASTC_6x5_SRGB_BLOCK => Self::Astc6x5Srgb,
+            Format::ASTC_6x6_UNORM_BLOCK => Self::Astc6x6Unorm,
+            Format::ASTC_6x6_SRGB_BLOCK => Self::Astc6x6Srgb,
+            Format::ASTC_8x5_UNORM_BLOCK => Self::Astc8x5Unorm,
+            Format::ASTC_8x5_SRGB_BLOCK => Self::Astc8x5Srgb,
+            Format::ASTC_8x6_UNORM_BLOCK => Self::Astc8x6Unorm,
+            Format::ASTC_8x6_SRGB_BLOCK => Self::Astc8x6Srgb,
+            Format::ASTC_8x8_UNORM_BLOCK => Self::Astc8x8Unorm,
+            Format::ASTC_8x8_SRGB_BLOCK => Self::Astc8x8Srgb,
+            Format::ASTC_10x5_UNORM_BLOCK => Self::Astc10x5Unorm,
+            Format::ASTC_10x5_SRGB_BLOCK => Self::Astc10x5Srgb,
+            Format::ASTC_10x6_UNORM_BLOCK => Self::Astc10x6Unorm,
+            Format::ASTC_10x6_SRGB_BLOCK => Self::Astc10x6Srgb,
+            Format::ASTC_10x8_UNORM_BLOCK => Self::Astc10x8Unorm,
+            Format::ASTC_10x8_SRGB_BLOCK => Self::Astc10x8Srgb,
+            Format::ASTC_10x10_UNORM_BLOCK => Self::Astc10x10Unorm,
+            Format::ASTC_10x10_SRGB_BLOCK => Self::Astc10x10Srgb,
+            Format::ASTC_12x10_UNORM_BLOCK => Self::Astc12x10Unorm,
+            Format::ASTC_12x10_SRGB_BLOCK => Self::Astc12x10Srgb,
+            Format::ASTC_12x12_UNORM_BLOCK => Self::Astc12x12Unorm,
+            Format::ASTC_12x12_SRGB_BLOCK => Self::Astc12x12Srgb,
             _ => return None,
         })
     }
@@ -272,6 +356,34 @@ impl Ktx2Format {
             Self::Etc2RgbA8Srgb => Format::ETC2_R8G8B8A8_SRGB_BLOCK,
             Self::EacR11Unorm => Format::EAC_R11_UNORM_BLOCK,
             Self::EacR11G11Unorm => Format::EAC_R11G11_UNORM_BLOCK,
+            Self::Astc4x4Unorm => Format::ASTC_4x4_UNORM_BLOCK,
+            Self::Astc4x4Srgb => Format::ASTC_4x4_SRGB_BLOCK,
+            Self::Astc5x4Unorm => Format::ASTC_5x4_UNORM_BLOCK,
+            Self::Astc5x4Srgb => Format::ASTC_5x4_SRGB_BLOCK,
+            Self::Astc5x5Unorm => Format::ASTC_5x5_UNORM_BLOCK,
+            Self::Astc5x5Srgb => Format::ASTC_5x5_SRGB_BLOCK,
+            Self::Astc6x5Unorm => Format::ASTC_6x5_UNORM_BLOCK,
+            Self::Astc6x5Srgb => Format::ASTC_6x5_SRGB_BLOCK,
+            Self::Astc6x6Unorm => Format::ASTC_6x6_UNORM_BLOCK,
+            Self::Astc6x6Srgb => Format::ASTC_6x6_SRGB_BLOCK,
+            Self::Astc8x5Unorm => Format::ASTC_8x5_UNORM_BLOCK,
+            Self::Astc8x5Srgb => Format::ASTC_8x5_SRGB_BLOCK,
+            Self::Astc8x6Unorm => Format::ASTC_8x6_UNORM_BLOCK,
+            Self::Astc8x6Srgb => Format::ASTC_8x6_SRGB_BLOCK,
+            Self::Astc8x8Unorm => Format::ASTC_8x8_UNORM_BLOCK,
+            Self::Astc8x8Srgb => Format::ASTC_8x8_SRGB_BLOCK,
+            Self::Astc10x5Unorm => Format::ASTC_10x5_UNORM_BLOCK,
+            Self::Astc10x5Srgb => Format::ASTC_10x5_SRGB_BLOCK,
+            Self::Astc10x6Unorm => Format::ASTC_10x6_UNORM_BLOCK,
+            Self::Astc10x6Srgb => Format::ASTC_10x6_SRGB_BLOCK,
+            Self::Astc10x8Unorm => Format::ASTC_10x8_UNORM_BLOCK,
+            Self::Astc10x8Srgb => Format::ASTC_10x8_SRGB_BLOCK,
+            Self::Astc10x10Unorm => Format::ASTC_10x10_UNORM_BLOCK,
+            Self::Astc10x10Srgb => Format::ASTC_10x10_SRGB_BLOCK,
+            Self::Astc12x10Unorm => Format::ASTC_12x10_UNORM_BLOCK,
+            Self::Astc12x10Srgb => Format::ASTC_12x10_SRGB_BLOCK,
+            Self::Astc12x12Unorm => Format::ASTC_12x12_UNORM_BLOCK,
+            Self::Astc12x12Srgb => Format::ASTC_12x12_SRGB_BLOCK,
         };
         format.value()
     }
@@ -313,6 +425,34 @@ impl Ktx2Format {
             Self::Etc2RgbA8Srgb => "ETC2 RGBA8 sRGB",
             Self::EacR11Unorm => "EAC R11",
             Self::EacR11G11Unorm => "EAC R11G11",
+            Self::Astc4x4Unorm => "ASTC 4×4",
+            Self::Astc4x4Srgb => "ASTC 4×4 sRGB",
+            Self::Astc5x4Unorm => "ASTC 5×4",
+            Self::Astc5x4Srgb => "ASTC 5×4 sRGB",
+            Self::Astc5x5Unorm => "ASTC 5×5",
+            Self::Astc5x5Srgb => "ASTC 5×5 sRGB",
+            Self::Astc6x5Unorm => "ASTC 6×5",
+            Self::Astc6x5Srgb => "ASTC 6×5 sRGB",
+            Self::Astc6x6Unorm => "ASTC 6×6",
+            Self::Astc6x6Srgb => "ASTC 6×6 sRGB",
+            Self::Astc8x5Unorm => "ASTC 8×5",
+            Self::Astc8x5Srgb => "ASTC 8×5 sRGB",
+            Self::Astc8x6Unorm => "ASTC 8×6",
+            Self::Astc8x6Srgb => "ASTC 8×6 sRGB",
+            Self::Astc8x8Unorm => "ASTC 8×8",
+            Self::Astc8x8Srgb => "ASTC 8×8 sRGB",
+            Self::Astc10x5Unorm => "ASTC 10×5",
+            Self::Astc10x5Srgb => "ASTC 10×5 sRGB",
+            Self::Astc10x6Unorm => "ASTC 10×6",
+            Self::Astc10x6Srgb => "ASTC 10×6 sRGB",
+            Self::Astc10x8Unorm => "ASTC 10×8",
+            Self::Astc10x8Srgb => "ASTC 10×8 sRGB",
+            Self::Astc10x10Unorm => "ASTC 10×10",
+            Self::Astc10x10Srgb => "ASTC 10×10 sRGB",
+            Self::Astc12x10Unorm => "ASTC 12×10",
+            Self::Astc12x10Srgb => "ASTC 12×10 sRGB",
+            Self::Astc12x12Unorm => "ASTC 12×12",
+            Self::Astc12x12Srgb => "ASTC 12×12 sRGB",
         }
     }
 
@@ -331,13 +471,43 @@ impl Ktx2Format {
             | Self::R8G8B8A8Srgb
             | Self::B8G8R8A8Unorm
             | Self::B8G8R8A8Srgb => 1,
+            Self::Astc4x4Unorm | Self::Astc4x4Srgb => 4,
+            Self::Astc5x4Unorm | Self::Astc5x4Srgb => 5,
+            Self::Astc5x5Unorm | Self::Astc5x5Srgb => 5,
+            Self::Astc6x5Unorm | Self::Astc6x5Srgb => 6,
+            Self::Astc6x6Unorm | Self::Astc6x6Srgb => 6,
+            Self::Astc8x5Unorm | Self::Astc8x5Srgb => 8,
+            Self::Astc8x6Unorm | Self::Astc8x6Srgb => 8,
+            Self::Astc8x8Unorm | Self::Astc8x8Srgb => 8,
+            Self::Astc10x5Unorm | Self::Astc10x5Srgb => 10,
+            Self::Astc10x6Unorm | Self::Astc10x6Srgb => 10,
+            Self::Astc10x8Unorm | Self::Astc10x8Srgb => 10,
+            Self::Astc10x10Unorm | Self::Astc10x10Srgb => 10,
+            Self::Astc12x10Unorm | Self::Astc12x10Srgb => 12,
+            Self::Astc12x12Unorm | Self::Astc12x12Srgb => 12,
             _ => 4,
         }
     }
 
     /// 块高（像素）。
     pub fn block_height(self) -> u32 {
-        self.block_width()
+        match self {
+            Self::Astc4x4Unorm | Self::Astc4x4Srgb => 4,
+            Self::Astc5x4Unorm | Self::Astc5x4Srgb => 4,
+            Self::Astc5x5Unorm | Self::Astc5x5Srgb => 5,
+            Self::Astc6x5Unorm | Self::Astc6x5Srgb => 5,
+            Self::Astc6x6Unorm | Self::Astc6x6Srgb => 6,
+            Self::Astc8x5Unorm | Self::Astc8x5Srgb => 5,
+            Self::Astc8x6Unorm | Self::Astc8x6Srgb => 6,
+            Self::Astc8x8Unorm | Self::Astc8x8Srgb => 8,
+            Self::Astc10x5Unorm | Self::Astc10x5Srgb => 5,
+            Self::Astc10x6Unorm | Self::Astc10x6Srgb => 6,
+            Self::Astc10x8Unorm | Self::Astc10x8Srgb => 8,
+            Self::Astc10x10Unorm | Self::Astc10x10Srgb => 10,
+            Self::Astc12x10Unorm | Self::Astc12x10Srgb => 10,
+            Self::Astc12x12Unorm | Self::Astc12x12Srgb => 12,
+            _ => self.block_width(),
+        }
     }
 
     /// 单块字节数。
@@ -370,7 +540,35 @@ impl Ktx2Format {
             | Self::Bc7Srgb
             | Self::Etc2RgbA8Unorm
             | Self::Etc2RgbA8Srgb
-            | Self::EacR11G11Unorm => 16,
+            | Self::EacR11G11Unorm
+            | Self::Astc4x4Unorm
+            | Self::Astc4x4Srgb
+            | Self::Astc5x4Unorm
+            | Self::Astc5x4Srgb
+            | Self::Astc5x5Unorm
+            | Self::Astc5x5Srgb
+            | Self::Astc6x5Unorm
+            | Self::Astc6x5Srgb
+            | Self::Astc6x6Unorm
+            | Self::Astc6x6Srgb
+            | Self::Astc8x5Unorm
+            | Self::Astc8x5Srgb
+            | Self::Astc8x6Unorm
+            | Self::Astc8x6Srgb
+            | Self::Astc8x8Unorm
+            | Self::Astc8x8Srgb
+            | Self::Astc10x5Unorm
+            | Self::Astc10x5Srgb
+            | Self::Astc10x6Unorm
+            | Self::Astc10x6Srgb
+            | Self::Astc10x8Unorm
+            | Self::Astc10x8Srgb
+            | Self::Astc10x10Unorm
+            | Self::Astc10x10Srgb
+            | Self::Astc12x10Unorm
+            | Self::Astc12x10Srgb
+            | Self::Astc12x12Unorm
+            | Self::Astc12x12Srgb => 16,
         }
     }
 
@@ -392,11 +590,63 @@ impl Ktx2Format {
                 | Self::Etc2RgbSrgb
                 | Self::Etc2RgbA1Srgb
                 | Self::Etc2RgbA8Srgb
+                | Self::Astc4x4Srgb
+                | Self::Astc5x4Srgb
+                | Self::Astc5x5Srgb
+                | Self::Astc6x5Srgb
+                | Self::Astc6x6Srgb
+                | Self::Astc8x5Srgb
+                | Self::Astc8x6Srgb
+                | Self::Astc8x8Srgb
+                | Self::Astc10x5Srgb
+                | Self::Astc10x6Srgb
+                | Self::Astc10x8Srgb
+                | Self::Astc10x10Srgb
+                | Self::Astc12x10Srgb
+                | Self::Astc12x12Srgb
+        )
+    }
+
+    /// 是否为 ASTC 2D 块压缩格式（14 种块尺寸 × UNORM/sRGB）。
+    pub fn is_astc(self) -> bool {
+        matches!(
+            self,
+            Self::Astc4x4Unorm
+                | Self::Astc4x4Srgb
+                | Self::Astc5x4Unorm
+                | Self::Astc5x4Srgb
+                | Self::Astc5x5Unorm
+                | Self::Astc5x5Srgb
+                | Self::Astc6x5Unorm
+                | Self::Astc6x5Srgb
+                | Self::Astc6x6Unorm
+                | Self::Astc6x6Srgb
+                | Self::Astc8x5Unorm
+                | Self::Astc8x5Srgb
+                | Self::Astc8x6Unorm
+                | Self::Astc8x6Srgb
+                | Self::Astc8x8Unorm
+                | Self::Astc8x8Srgb
+                | Self::Astc10x5Unorm
+                | Self::Astc10x5Srgb
+                | Self::Astc10x6Unorm
+                | Self::Astc10x6Srgb
+                | Self::Astc10x8Unorm
+                | Self::Astc10x8Srgb
+                | Self::Astc10x10Unorm
+                | Self::Astc10x10Srgb
+                | Self::Astc12x10Unorm
+                | Self::Astc12x10Srgb
+                | Self::Astc12x12Unorm
+                | Self::Astc12x12Srgb
         )
     }
 
     /// 期望的 DFD 颜色模型（用于交叉校验头与 DFD）。
     fn dfd_color_model(self) -> Option<ColorModel> {
+        if self.is_astc() {
+            return Some(ColorModel::ASTC);
+        }
         if matches!(
             self,
             Self::Etc2RgbUnorm
@@ -830,8 +1080,8 @@ fn decode_block_image(
             let block = data
                 .get(off..off + format.block_bytes())
                 .ok_or_else(|| Ktx2Error::Malformed(format!("块 ({bx},{by}) 数据越界")))?;
-            let mut tile = [0u8; 4 * 4 * 4];
-            decode_block(format, block, &mut tile);
+            let mut tile = vec![0u8; (bw * bh * 4).max(64) as usize];
+            decode_block(format, block, &mut tile, bw, bh);
             for y in 0..bh as usize {
                 for x in 0..bw as usize {
                     let px = bx * bw as usize + x;
@@ -839,7 +1089,7 @@ fn decode_block_image(
                     if px >= width as usize || py >= height as usize {
                         continue;
                     }
-                    let src = (y * 4 + x) * 4;
+                    let src = (y * bw as usize + x) * 4;
                     let dst = (py * width as usize + px) * 4;
                     rgba[dst..dst + 4].copy_from_slice(&tile[src..src + 4]);
                 }
@@ -849,8 +1099,13 @@ fn decode_block_image(
     Ok(rgba)
 }
 
-/// 解码单个 4×4 块到行优先 tile（未压缩格式按 1×1 块处理）。
-fn decode_block(format: Ktx2Format, block: &[u8], out: &mut [u8; 64]) {
+/// 解码单个块到行优先 tile（ASTC 支持 4×4 至 12×12，其余按 4×4/1×1 处理）。
+fn decode_block(format: Ktx2Format, block: &[u8], out: &mut [u8], bw: u32, bh: u32) {
+    if format.is_astc() {
+        super::astc::decode_astc_block(block, out, bw, bh);
+        return;
+    }
+    let out: &mut [u8; 64] = (&mut out[..64]).try_into().unwrap();
     match format {
         Ktx2Format::R8Unorm | Ktx2Format::R8Srgb => {
             out[0..4].copy_from_slice(&[block[0], 0, 0, 255]);
@@ -920,6 +1175,34 @@ fn decode_block(format: Ktx2Format, block: &[u8], out: &mut [u8; 64]) {
                 out[i * 4..i * 4 + 4].copy_from_slice(&[r[i], g[i], 0, 255]);
             }
         }
+        Ktx2Format::Astc4x4Unorm
+        | Ktx2Format::Astc4x4Srgb
+        | Ktx2Format::Astc5x4Unorm
+        | Ktx2Format::Astc5x4Srgb
+        | Ktx2Format::Astc5x5Unorm
+        | Ktx2Format::Astc5x5Srgb
+        | Ktx2Format::Astc6x5Unorm
+        | Ktx2Format::Astc6x5Srgb
+        | Ktx2Format::Astc6x6Unorm
+        | Ktx2Format::Astc6x6Srgb
+        | Ktx2Format::Astc8x5Unorm
+        | Ktx2Format::Astc8x5Srgb
+        | Ktx2Format::Astc8x6Unorm
+        | Ktx2Format::Astc8x6Srgb
+        | Ktx2Format::Astc8x8Unorm
+        | Ktx2Format::Astc8x8Srgb
+        | Ktx2Format::Astc10x5Unorm
+        | Ktx2Format::Astc10x5Srgb
+        | Ktx2Format::Astc10x6Unorm
+        | Ktx2Format::Astc10x6Srgb
+        | Ktx2Format::Astc10x8Unorm
+        | Ktx2Format::Astc10x8Srgb
+        | Ktx2Format::Astc10x10Unorm
+        | Ktx2Format::Astc10x10Srgb
+        | Ktx2Format::Astc12x10Unorm
+        | Ktx2Format::Astc12x10Srgb
+        | Ktx2Format::Astc12x12Unorm
+        | Ktx2Format::Astc12x12Srgb => unreachable!("ASTC 块已在函数入口解码"),
     }
 }
 
@@ -1349,6 +1632,8 @@ pub(crate) mod tests {
                         | Ktx2Format::EacR11G11Unorm
                 ) {
                     161
+                } else if self.format.is_astc() {
+                    162
                 } else {
                     1
                 }
@@ -1509,6 +1794,19 @@ pub(crate) mod tests {
         assert_eq!(pos, 128);
         TestKtx2::new(format, 4, 4)
             .with_levels(vec![bits.to_le_bytes().to_vec()])
+            .finish()
+    }
+
+    /// 构造 ASTC 常量色块（RGBA = [0x12, 0x56, 0x9a, 0xcd]）的 KTX2，供跨模块预览测试复用。
+    pub(crate) fn astc_solid_ktx2(format: Ktx2Format) -> Vec<u8> {
+        let mut block = [0u8; 16];
+        block[0] = 0xfc;
+        block[1] = 0x0d; // bit9=0（UNORM16），bit10..11=3（2D void-extent 保留位）
+        block[3] = 0x02; // vx_high_s = 1 > vx_low_s = 0
+        block[6] = 0x08; // vx_high_t = 1 > vx_low_t = 0
+        block[8..16].copy_from_slice(&[0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xef, 0xcd]);
+        TestKtx2::new(format, format.block_width(), format.block_height())
+            .with_levels(vec![block.to_vec()])
             .finish()
     }
 
@@ -1742,6 +2040,77 @@ pub(crate) mod tests {
             let mut expected = vec![0u8, 0, 0, 255];
             expected.extend_from_slice(&second.repeat(15));
             assert_eq!(reader.rgba8_preview().unwrap().rgba, expected);
+        }
+    }
+
+    #[test]
+    fn astc_container_end_to_end_all_14_sizes() {
+        // VK_FORMAT_ASTC_4x4_UNORM_BLOCK ..= ASTC_12x12_SRGB_BLOCK 共 28 个变体。
+        for vk in 157..=184 {
+            let format = Ktx2Format::from_vk_format(vk).unwrap();
+            assert_eq!(format.vk_format(), vk);
+            assert_eq!(format.block_bytes(), 16);
+            assert_eq!(format.is_srgb(), vk % 2 == 0);
+            assert!(format.label().starts_with("ASTC "));
+            assert_eq!(format.dfd_color_model(), Some(ColorModel::ASTC));
+            let reader = Ktx2Reader::from_bytes(astc_solid_ktx2(format)).unwrap();
+            assert_eq!(reader.info().format, Some(format));
+            assert_eq!(reader.info().vk_format, vk);
+            assert_eq!(
+                (reader.width(), reader.height()),
+                (format.block_width(), format.block_height())
+            );
+            let expected = [0x12u8, 0x56, 0x9a, 0xcd];
+            let rgba = reader.rgba8_preview().unwrap().rgba;
+            assert_eq!(
+                rgba.len() as u32,
+                format.block_width() * format.block_height() * 4
+            );
+            assert!(
+                rgba.chunks_exact(4).all(|px| px == expected),
+                "vkFormat {vk}"
+            );
+        }
+    }
+
+    #[test]
+    fn astc_reference_vectors_with_supercompression() {
+        let cases: [(Ktx2Format, &str, u64, Ktx2Supercompression); 2] = [
+            (
+                Ktx2Format::Astc4x4Unorm,
+                "528481a3317748ebeeb91293c1ef553e",
+                0x2e3770d9_151712f3,
+                Ktx2Supercompression::Zlib,
+            ),
+            (
+                Ktx2Format::Astc8x8Srgb,
+                "448d2465ddeab18370a04480a89366cc",
+                0x00b44c64_7b9744b7,
+                Ktx2Supercompression::Zstandard,
+            ),
+        ];
+        for (format, hex, checksum, scheme) in cases {
+            let mut block = [0u8; 16];
+            for (i, byte) in block.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            let payload = match scheme {
+                Ktx2Supercompression::Zlib => zlib_compress(&block),
+                Ktx2Supercompression::Zstandard => zstd_compress(&block),
+                Ktx2Supercompression::None => unreachable!(),
+            };
+            let bytes = TestKtx2::new(format, format.block_width(), format.block_height())
+                .with_supercompression(scheme)
+                .with_levels(vec![payload])
+                .finish();
+            let reader = Ktx2Reader::from_bytes(bytes).unwrap();
+            assert_eq!(reader.info().supercompression, scheme);
+            let rgba = reader.rgba8_preview().unwrap().rgba;
+            let mut hash = 0xcbf29ce4_8422_2325u64;
+            for byte in &rgba {
+                hash = (hash ^ *byte as u64).wrapping_mul(0x100_0000_01b3);
+            }
+            assert_eq!(hash, checksum, "ASTC {} 容器解码校验", format.label());
         }
     }
 

@@ -1,4 +1,4 @@
-//! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 / BC7 / BC6H 五种 KTX2 容器
+//! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 / BC7 / BC6H / ASTC 六种 KTX2 容器
 //! （含 ZLIB 与 Zstandard 超压缩）→ 解码为 RGBA8 → 转为 `Atlas` → `SpriteBatch`
 //! → 核心 GPU 实例化管线；同时用 SDF 文本显示格式、尺寸、超压缩与校验摘要。
 //!
@@ -106,7 +106,9 @@ fn build_ktx2(
     let dfd_offset = level_index_end as u32;
     let kvd_offset = dfd_offset + dfd_len;
     let data_offset = kvd_offset;
-    let color_model = if matches!(
+    let color_model = if format.is_astc() {
+        162u8
+    } else if matches!(
         format,
         Ktx2Format::Etc2RgbUnorm
             | Ktx2Format::Etc2RgbSrgb
@@ -391,7 +393,37 @@ fn bc6h_expected_rgba() -> Vec<u8> {
     rgba
 }
 
-/// 内置五款纹理样本。
+/// ARM astc-encoder 官方 8×8 sRGB 参考块（多分区 + 双权重/端点量化）。
+const ASTC_REFERENCE_BLOCK_HEX: &str = "448d2465ddeab18370a04480a89366cc";
+
+/// 官方参考解压器对该块的 RGBA8 输出（按 4 种颜色压缩为 64 个像素索引）。
+const ASTC_REFERENCE_PIXELS: &str =
+    "0011332210012331011022300101321101112211101120110101211123332222";
+
+/// 解析官方参考块字节。
+fn astc_reference_block() -> Vec<u8> {
+    (0..16)
+        .map(|i| u8::from_str_radix(&ASTC_REFERENCE_BLOCK_HEX[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
+}
+
+/// 按官方参考输出还原 8×8 期望 RGBA8（与库实现无关）。
+fn astc_reference_rgba() -> Vec<u8> {
+    const PALETTE: [[u8; 4]; 4] = [
+        [182, 182, 182, 109],
+        [109, 109, 109, 109],
+        [103, 124, 62, 182],
+        [182, 219, 109, 109],
+    ];
+    assert_eq!(ASTC_REFERENCE_PIXELS.len(), 64);
+    let mut rgba = Vec::with_capacity(256);
+    for ch in ASTC_REFERENCE_PIXELS.bytes() {
+        rgba.extend_from_slice(&PALETTE[(ch - b'0') as usize]);
+    }
+    rgba
+}
+
+/// 内置六款纹理样本。
 fn samples() -> Vec<Sample> {
     let rgba = checkerboard_rgba();
     vec![
@@ -429,6 +461,13 @@ fn samples() -> Vec<Sample> {
             Ktx2Supercompression::Zstandard,
             &bc6h_checker_blocks(),
             bc6h_expected_rgba(),
+        ),
+        Sample::new(
+            "ASTC / ZLIB",
+            Ktx2Format::Astc8x8Unorm,
+            Ktx2Supercompression::Zlib,
+            &astc_reference_block(),
+            astc_reference_rgba(),
         ),
     ]
 }
@@ -617,7 +656,7 @@ impl Render for Ktx2Demo {
             )
             .child(
                 div().text_xs().text_color(rgb(0x6d7a9c)).child(
-                    "←/→ 切换纹理 · 空格 暂停 · R 重置 | KTX2 容器 → ZLIB/ZSTD 解压 → BC1/BC6H/BC7/ETC2 解码 → GPU 实例化",
+                    "←/→ 切换纹理 · 空格 暂停 · R 重置 | KTX2 容器 → ZLIB/ZSTD 解压 → BC1/BC6H/BC7/ETC2/ASTC 解码 → GPU 实例化",
                 ),
             )
     }
@@ -772,7 +811,7 @@ mod tests {
     fn builtin_samples_decode_deterministically() {
         let a = DemoState::new();
         let b = DemoState::new();
-        assert_eq!(a.samples.len(), 5);
+        assert_eq!(a.samples.len(), 6);
         assert_eq!(a.last_rgba, b.last_rgba);
         assert_eq!(a.last_rgba.len(), 8 * 8 * 4);
         for sample in &a.samples {
@@ -802,5 +841,9 @@ mod tests {
         assert_eq!(state.last_rgba[3], 255); // BC6H / ZSTD
         assert_eq!(&state.last_rgba[0..4], &[0, 0, 255, 255]);
         assert_eq!(&state.last_rgba[4..8], &[255, 0, 0, 255]);
+        state.select(5);
+        assert_eq!(state.last_rgba[3], 109); // ASTC / ZLIB 官方参考块
+        assert_eq!(&state.last_rgba[0..4], &[182, 182, 182, 109]);
+        assert_eq!(&state.last_rgba[252..256], &[103, 124, 62, 182]);
     }
 }
