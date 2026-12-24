@@ -37,7 +37,7 @@ cargo install --path crates/rgpui-cli
 | `rgpui assets zip [--out FILE] [--root DIR] [--list] [--extract DIR] [--store] [--level N] [--comment TEXT] [--zip64] <输入...>` | 打包或检视确定性标准 ZIP（固定时间戳、UTF-8 键名、CRC-32、Zip64），支持文件/目录/RGPK/ZIP 互转、`--list` 逐项校验与安全 `--extract` 解包 |
 | `rgpui assets preview <输入...>` | 嗅探并预览 Lottie / 图集清单 / Tiled 地图 / TTF 字体 / KTX2 纹理 / RGPK / ZIP 资源摘要 |
 | `rgpui assets subset --out FILE [--chars TEXT] [--text-file FILE] [--face N] [--keep-ascii] [--no-hinting] <INPUT>` | 按字符集裁剪 TrueType 字体为最小 TTF（复合字形闭包、TTC face、cmap format 4/12、SFNT 校验和），输出体积与字形统计 |
-| `rgpui assets ktx2 [--out FILE] [--format NAME] [--transcode] [--mipmaps] [--zlib\|--zstd] [--list] [--extract DIR] [--mip N] <INPUT>` | 编码 PNG 等位图为确定性 KTX2（全部 LDR 格式（R8/RG8/RGB8/BGR8/RGBA8/BGRA8、BC1–BC5、BC7、BC6H UF16/SF16、ETC2/EAC、ASTC 2D 全 14 种块尺寸）及 sRGB 变体、mip 链与超压缩，写出前自检）；输入 `.ktx2` 或 `--transcode` 时先解码为 RGBA8 再转码，`--list` 检视容器、`--extract` 解出 PNG |
+| `rgpui assets ktx2 [--out FILE] [--format NAME] [--transcode] [--mipmaps] [--zlib\|--zstd] [--list] [--extract DIR] [--mip N] <INPUT>` | 编码 PNG 等位图为确定性 KTX2（全部 LDR 格式（R8/RG8/RGB8/BGR8/RGBA8/BGRA8、BC1–BC5、BC7、BC6H UF16/SF16、ETC2/EAC、ASTC 2D 全 14 种块尺寸与 14 种 ASTC HDR SFLOAT 变体，共 76 种格式）及 sRGB 变体、mip 链与超压缩，写出前自检）；输入 `.ktx2` 或 `--transcode` 时先解码为 RGBA8 再转码，`--list` 检视容器、`--extract` 解出 PNG |
 | `rgpui <platform> doctor` | 检查平台环境（`android` / `ios` / `windows` / `linux` / `macos` / `term`；省略子命令时默认 doctor） |
 | `rgpui <platform> build [--release] [--target T] [--bin B] [--no-strip]` | 构建（桌面透传 `cargo build`；Android 走 `cargo ndk → llvm-strip → gradlew`） |
 | `rgpui <platform> run [通用参数]` | 构建并运行 |

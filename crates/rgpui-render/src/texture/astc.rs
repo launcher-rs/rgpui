@@ -644,7 +644,7 @@ pub(super) fn lerp32(e0: i32, e1: i32, weight: u8) -> i32 {
 }
 
 /// 16 位 LNS 转换为 FP16 位模式，与 ARM `lns_to_sf16` 一致。
-fn lns_to_sf16(p: i32) -> u16 {
+pub(super) fn lns_to_sf16(p: i32) -> u16 {
     let mc = p & 0x7ff;
     let ec = p >> 11;
     let mt = if mc < 512 {
@@ -658,7 +658,7 @@ fn lns_to_sf16(p: i32) -> u16 {
 }
 
 /// UNORM16 转换为 FP16 位模式（截断转换，与 ARM `unorm16_to_sf16` 一致）。
-fn unorm16_to_sf16(p: i32) -> u16 {
+pub(super) fn unorm16_to_sf16(p: i32) -> u16 {
     if p == 0xffff {
         return 0x3c00;
     }
@@ -770,7 +770,7 @@ fn hdr_rgbo_unpack(input: &[u8]) -> HdrEndpoints {
 }
 
 /// HDR RGB 直接端点（格式 11，6 字节），供格式 11/14/15 复用。
-fn hdr_rgb_unpack(input: &[u8]) -> ([u16; 4], [u16; 4]) {
+pub(super) fn hdr_rgb_unpack(input: &[u8]) -> ([u16; 4], [u16; 4]) {
     let v = [
         input[0] as i32,
         input[1] as i32,

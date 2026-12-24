@@ -37,7 +37,7 @@ struct Fit {
 }
 
 /// 取指定量化等级下的权重反量化表（支持纯位与 bits+trit，不含 quint）。
-fn weight_table(quant: usize) -> &'static [u8] {
+pub(super) fn weight_table(quant: usize) -> &'static [u8] {
     debug_assert_eq!(BTQ_QUINTS[quant], 0);
     let count = if BTQ_TRITS[quant] > 0 {
         3usize << BTQ_BITS[quant]
@@ -99,7 +99,7 @@ fn trit_tuple_to_tq(trits: [u8; 5]) -> u8 {
 }
 
 /// 将整数序列按 BISE 规则编码为低位优先比特流（仅支持纯位与 bits+trit）。
-fn encode_ise(values: &[u8], quant_level: usize) -> (u128, u32) {
+pub(super) fn encode_ise(values: &[u8], quant_level: usize) -> (u128, u32) {
     const BITS_TO_READ: [u32; 5] = [2, 2, 1, 2, 1];
     const BLOCK_SHIFT: [u32; 5] = [0, 2, 4, 5, 7];
 
@@ -132,13 +132,13 @@ fn encode_ise(values: &[u8], quant_level: usize) -> (u128, u32) {
 }
 
 /// 按量化等级计算理论上应占用的 BISE 位数（交叉校验编码结果）。
-fn expected_ise_bits(character_count: u32, quant_level: usize) -> u32 {
+pub(super) fn expected_ise_bits(character_count: u32, quant_level: usize) -> u32 {
     let divisor = ISE_DIVISOR[quant_level] as u32 * 2 + 1;
     (ISE_SCALE[quant_level] as u32 * character_count).div_ceil(divisor)
 }
 
 /// 向 16 字节块的小端位流写入 `n` 位。
-fn write_bits(pcb: &mut [u8; 16], pos: u32, n: u32, value: u128) {
+pub(super) fn write_bits(pcb: &mut [u8; 16], pos: u32, n: u32, value: u128) {
     debug_assert!(pos + n <= 128);
     for i in 0..n {
         let bit = (value >> i) & 1;

@@ -289,6 +289,7 @@ pub fn command() -> Command {
                                bc1-rgb、bc1-rgba、bc2、bc3、bc4、bc5、etc2-rgb、etc2-rgb-a1、\n\
                                etc2-rgba8、eac-r11、eac-r11g11、bc7、bc6h-uf16、bc6h-sf16、\n\
                                astc-4x4/5x4/5x5/6x5/6x6/8x5/8x6/8x8/10x5/10x6/10x8/10x10/12x10/12x12\n\
+                               astc-4x4-hdr/5x4-hdr/5x5-hdr/6x5-hdr/6x6-hdr/8x5-hdr/8x6-hdr/8x8-hdr/10x5-hdr/10x6-hdr/10x8-hdr/10x10-hdr/12x10-hdr/12x12-hdr\n\
                                （未压缩/BC1/BC2/BC3/BC7/ETC2/ASTC 支持 -srgb 变体）"),
                 )
                 .arg(
@@ -1719,6 +1720,24 @@ mod tests {
         assert_eq!(
             Ktx2Reader::open(&bc6h).unwrap().format(),
             Ktx2EncodeFormat::Bc6hSfloat.format()
+        );
+
+        let astc_hdr = root.join("astc_hdr.ktx2");
+        let to_astc_hdr = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--format",
+                "astc-6x6-hdr",
+                "--out",
+                astc_hdr.to_str().unwrap(),
+                base.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&to_astc_hdr).unwrap();
+        assert_eq!(
+            Ktx2Reader::open(&astc_hdr).unwrap().format(),
+            Ktx2EncodeFormat::AstcHdr6x6.format()
         );
 
         let _ = std::fs::remove_dir_all(&root);

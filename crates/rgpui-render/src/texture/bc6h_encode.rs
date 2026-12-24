@@ -14,7 +14,7 @@ use super::bc7::{ANCHOR2, PARTITION2, WEIGHTS3, WEIGHTS4};
 /// 8 位通道值 → 经 `half_to_u8` 往返仍精确等于该值的最小 binary16 位模式。
 /// 由穷举搜索 `half_to_u8(h) == v` 生成，保证 0..=255 逐值可逆。
 #[rustfmt::skip]
-const U8_TO_HALF: [u16; 256] = [
+pub(super) const U8_TO_HALF: [u16; 256] = [
 0x0000, 0x1805, 0x1e07, 0x2106, 0x2308, 0x2485, 0x2586, 0x2687,
     0x2788, 0x2845, 0x28c5, 0x2946, 0x29c6, 0x2a47, 0x2ac7, 0x2b48,
     0x2bc8, 0x2c25, 0x2c65, 0x2ca5, 0x2ce5, 0x2d26, 0x2d66, 0x2da6,

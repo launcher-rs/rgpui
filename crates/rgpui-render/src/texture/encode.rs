@@ -138,6 +138,34 @@ pub enum Ktx2EncodeFormat {
     Astc12x12,
     /// VK_FORMAT_ASTC_12x12_SRGB_BLOCK (184)。
     Astc12x12Srgb,
+    /// VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK (HDR)。
+    AstcHdr4x4,
+    /// VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK (HDR)。
+    AstcHdr5x4,
+    /// VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK (HDR)。
+    AstcHdr5x5,
+    /// VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK (HDR)。
+    AstcHdr6x5,
+    /// VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK (HDR)。
+    AstcHdr6x6,
+    /// VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK (HDR)。
+    AstcHdr8x5,
+    /// VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK (HDR)。
+    AstcHdr8x6,
+    /// VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK (HDR)。
+    AstcHdr8x8,
+    /// VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK (HDR)。
+    AstcHdr10x5,
+    /// VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK (HDR)。
+    AstcHdr10x6,
+    /// VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK (HDR)。
+    AstcHdr10x8,
+    /// VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK (HDR)。
+    AstcHdr10x10,
+    /// VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK (HDR)。
+    AstcHdr12x10,
+    /// VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK (HDR)。
+    AstcHdr12x12,
 }
 
 impl Ktx2EncodeFormat {
@@ -206,6 +234,20 @@ impl Ktx2EncodeFormat {
             Self::Astc12x10Srgb => Ktx2Format::Astc12x10Srgb,
             Self::Astc12x12 => Ktx2Format::Astc12x12Unorm,
             Self::Astc12x12Srgb => Ktx2Format::Astc12x12Srgb,
+            Self::AstcHdr4x4 => Ktx2Format::AstcHdr(4, 4),
+            Self::AstcHdr5x4 => Ktx2Format::AstcHdr(5, 4),
+            Self::AstcHdr5x5 => Ktx2Format::AstcHdr(5, 5),
+            Self::AstcHdr6x5 => Ktx2Format::AstcHdr(6, 5),
+            Self::AstcHdr6x6 => Ktx2Format::AstcHdr(6, 6),
+            Self::AstcHdr8x5 => Ktx2Format::AstcHdr(8, 5),
+            Self::AstcHdr8x6 => Ktx2Format::AstcHdr(8, 6),
+            Self::AstcHdr8x8 => Ktx2Format::AstcHdr(8, 8),
+            Self::AstcHdr10x5 => Ktx2Format::AstcHdr(10, 5),
+            Self::AstcHdr10x6 => Ktx2Format::AstcHdr(10, 6),
+            Self::AstcHdr10x8 => Ktx2Format::AstcHdr(10, 8),
+            Self::AstcHdr10x10 => Ktx2Format::AstcHdr(10, 10),
+            Self::AstcHdr12x10 => Ktx2Format::AstcHdr(12, 10),
+            Self::AstcHdr12x12 => Ktx2Format::AstcHdr(12, 12),
         }
     }
 
@@ -274,6 +316,20 @@ impl Ktx2EncodeFormat {
             Self::Astc12x10Srgb => "ASTC 12×10 sRGB",
             Self::Astc12x12 => "ASTC 12×12",
             Self::Astc12x12Srgb => "ASTC 12×12 sRGB",
+            Self::AstcHdr4x4 => "ASTC 4×4 HDR",
+            Self::AstcHdr5x4 => "ASTC 5×4 HDR",
+            Self::AstcHdr5x5 => "ASTC 5×5 HDR",
+            Self::AstcHdr6x5 => "ASTC 6×5 HDR",
+            Self::AstcHdr6x6 => "ASTC 6×6 HDR",
+            Self::AstcHdr8x5 => "ASTC 8×5 HDR",
+            Self::AstcHdr8x6 => "ASTC 8×6 HDR",
+            Self::AstcHdr8x8 => "ASTC 8×8 HDR",
+            Self::AstcHdr10x5 => "ASTC 10×5 HDR",
+            Self::AstcHdr10x6 => "ASTC 10×6 HDR",
+            Self::AstcHdr10x8 => "ASTC 10×8 HDR",
+            Self::AstcHdr10x10 => "ASTC 10×10 HDR",
+            Self::AstcHdr12x10 => "ASTC 12×10 HDR",
+            Self::AstcHdr12x12 => "ASTC 12×12 HDR",
         }
     }
 
@@ -342,6 +398,20 @@ impl Ktx2EncodeFormat {
             "astc-12x10-srgb" => Some(Self::Astc12x10Srgb),
             "astc-12x12" => Some(Self::Astc12x12),
             "astc-12x12-srgb" => Some(Self::Astc12x12Srgb),
+            "astc-4x4-hdr" => Some(Self::AstcHdr4x4),
+            "astc-5x4-hdr" => Some(Self::AstcHdr5x4),
+            "astc-5x5-hdr" => Some(Self::AstcHdr5x5),
+            "astc-6x5-hdr" => Some(Self::AstcHdr6x5),
+            "astc-6x6-hdr" => Some(Self::AstcHdr6x6),
+            "astc-8x5-hdr" => Some(Self::AstcHdr8x5),
+            "astc-8x6-hdr" => Some(Self::AstcHdr8x6),
+            "astc-8x8-hdr" => Some(Self::AstcHdr8x8),
+            "astc-10x5-hdr" => Some(Self::AstcHdr10x5),
+            "astc-10x6-hdr" => Some(Self::AstcHdr10x6),
+            "astc-10x8-hdr" => Some(Self::AstcHdr10x8),
+            "astc-10x10-hdr" => Some(Self::AstcHdr10x10),
+            "astc-12x10-hdr" => Some(Self::AstcHdr12x10),
+            "astc-12x12-hdr" => Some(Self::AstcHdr12x12),
             _ => None,
         }
     }
@@ -594,7 +664,7 @@ fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
                     )
                     .to_vec()
                 }
-                fmt if fmt.is_astc() => {
+                fmt if fmt.is_astc() || format.format().is_astc_hdr() => {
                     // ASTC 块尺寸可大于 4×4，按块实际宽高收集行优先纹素；
                     // 越界纹素用块内有效像素均值填充，避免把边界端点拉向黑色。
                     let mut astc_pixels = vec![[0u8; 4]; (bw * bh) as usize];
@@ -624,7 +694,11 @@ fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
                             astc_pixels[i] = mean;
                         }
                     }
-                    super::astc_encode::encode_astc_block(&astc_pixels, bw, bh).to_vec()
+                    if format.format().is_astc_hdr() {
+                        super::astc_hdr_encode::encode_astc_hdr_block(&astc_pixels, bw, bh).to_vec()
+                    } else {
+                        super::astc_encode::encode_astc_block(&astc_pixels, bw, bh).to_vec()
+                    }
                 }
                 _ => unreachable!("未压缩格式已在上方处理"),
             };
@@ -1438,6 +1512,158 @@ mod tests {
                 format.label()
             );
         }
+    }
+
+    #[test]
+    fn encode_astc_hdr_all_block_sizes_roundtrip() {
+        let (width, height) = (12u32, 12u32);
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let t = ((x + y) % 12) as u8;
+                rgba.extend_from_slice(&[200 + t, 210 + t, 220 + t, 255]);
+            }
+        }
+        let src = Ktx2Image {
+            width,
+            height,
+            rgba,
+        };
+        let names = [
+            "astc-4x4-hdr",
+            "astc-5x4-hdr",
+            "astc-5x5-hdr",
+            "astc-6x5-hdr",
+            "astc-6x6-hdr",
+            "astc-8x5-hdr",
+            "astc-8x6-hdr",
+            "astc-8x8-hdr",
+            "astc-10x5-hdr",
+            "astc-10x6-hdr",
+            "astc-10x8-hdr",
+            "astc-10x10-hdr",
+            "astc-12x10-hdr",
+            "astc-12x12-hdr",
+        ];
+        for name in names {
+            let format = Ktx2EncodeFormat::from_name(name).expect("ASTC HDR 名称应可解析");
+            let a = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            let b = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            assert_eq!(a, b, "{} 编码应逐字节一致", format.label());
+            let reader = Ktx2Reader::from_bytes(a).unwrap();
+            assert_eq!(
+                reader.info().format,
+                Some(format.format()),
+                "{name} vkFormat 一致"
+            );
+            let decoded = reader.rgba8_preview().unwrap();
+            let total: u64 = (0..144)
+                .map(|i| {
+                    (0..4)
+                        .map(|c| src.rgba[i * 4 + c].abs_diff(decoded.rgba[i * 4 + c]) as u64)
+                        .sum::<u64>()
+                })
+                .sum();
+            let mean = total as f64 / 576.0;
+            assert!(mean < 16.0, "{} 平均通道误差 {mean:.2}", format.label());
+        }
+    }
+
+    #[test]
+    fn encode_format_covers_all_ktx2_vk_formats() {
+        let mut expected = std::collections::HashSet::new();
+        for vk in 1..=200u32 {
+            if let Some(fmt) = Ktx2Format::from_vk_format(vk) {
+                expected.insert(fmt.vk_format());
+            }
+        }
+        for vk in 1000066000..=1000066013u32 {
+            expected.insert(Ktx2Format::from_vk_format(vk).unwrap().vk_format());
+        }
+        let names = [
+            "r8",
+            "r8-srgb",
+            "r8g8",
+            "r8g8-srgb",
+            "rgb8",
+            "rgb8-srgb",
+            "bgr8",
+            "bgr8-srgb",
+            "rgba8",
+            "rgba8-srgb",
+            "bgra8",
+            "bgra8-srgb",
+            "bc1-rgb",
+            "bc1-rgb-srgb",
+            "bc1-rgba",
+            "bc1-rgba-srgb",
+            "bc2",
+            "bc2-srgb",
+            "bc3",
+            "bc3-srgb",
+            "bc4",
+            "bc5",
+            "etc2-rgb",
+            "etc2-rgb-srgb",
+            "etc2-rgb-a1",
+            "etc2-rgb-a1-srgb",
+            "etc2-rgba8",
+            "etc2-rgba8-srgb",
+            "eac-r11",
+            "eac-r11g11",
+            "bc7",
+            "bc7-srgb",
+            "bc6h-uf16",
+            "bc6h-sf16",
+            "astc-4x4",
+            "astc-4x4-srgb",
+            "astc-5x4",
+            "astc-5x4-srgb",
+            "astc-5x5",
+            "astc-5x5-srgb",
+            "astc-6x5",
+            "astc-6x5-srgb",
+            "astc-6x6",
+            "astc-6x6-srgb",
+            "astc-8x5",
+            "astc-8x5-srgb",
+            "astc-8x6",
+            "astc-8x6-srgb",
+            "astc-8x8",
+            "astc-8x8-srgb",
+            "astc-10x5",
+            "astc-10x5-srgb",
+            "astc-10x6",
+            "astc-10x6-srgb",
+            "astc-10x8",
+            "astc-10x8-srgb",
+            "astc-10x10",
+            "astc-10x10-srgb",
+            "astc-12x10",
+            "astc-12x10-srgb",
+            "astc-12x12",
+            "astc-12x12-srgb",
+            "astc-4x4-hdr",
+            "astc-5x4-hdr",
+            "astc-5x5-hdr",
+            "astc-6x5-hdr",
+            "astc-6x6-hdr",
+            "astc-8x5-hdr",
+            "astc-8x6-hdr",
+            "astc-8x8-hdr",
+            "astc-10x5-hdr",
+            "astc-10x6-hdr",
+            "astc-10x8-hdr",
+            "astc-10x10-hdr",
+            "astc-12x10-hdr",
+            "astc-12x12-hdr",
+        ];
+        let covered: std::collections::HashSet<u32> = names
+            .iter()
+            .map(|n| Ktx2EncodeFormat::from_name(n).unwrap().format().vk_format())
+            .collect();
+        assert_eq!(covered.len(), names.len(), "编码名称应唯一");
+        assert_eq!(covered, expected, "Ktx2EncodeFormat 应覆盖全部 Ktx2Format");
     }
 
     #[test]
