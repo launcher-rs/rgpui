@@ -1,14 +1,14 @@
-//! RGBA8 → KTX2 确定性 CPU 编码：通道重排、BC1/BC3/BC4/BC5 块编码与 mipmap 生成。
+//! RGBA8 → KTX2 确定性 CPU 编码：通道重排、BC1/BC3/BC4/BC5 与 ETC2/EAC 块编码、mipmap 生成。
 //!
-//! 与 [`super::ktx2`] 的解码器共用 RGB565、BC 插值与 BC4 调色板公式，
+//! 与 [`super::ktx2`] 的解码器共用 RGB565、BC 插值、BC4 调色板与 ETC/EAC 修饰表公式，
 //! 保证「RGBA8 → 编码 → KTX2 → 解码 → RGBA8」闭环无系统时钟、逐字节可复现。
 //! 块编码采用精选候选端点 + 最近索引搜索，追求确定性而非有损压缩率最优。
 
 use std::io::Write;
 
 use super::ktx2::{
-    Ktx2Error, Ktx2Format, Ktx2Image, Ktx2Supercompression, Ktx2Writer, bc_interpolate,
-    bc4_palette, blocks, mip_dimension, rgb565,
+    EAC_MODIFIERS, ETC_MODIFIERS, Ktx2Error, Ktx2Format, Ktx2Image, Ktx2Supercompression,
+    Ktx2Writer, bc_interpolate, bc4_palette, blocks, mip_dimension, rgb565,
 };
 
 /// 可编码的目标格式（CPU 侧只生成这些格式，其余格式仍可由 [`Ktx2Writer`] 写入预编码块）。
@@ -38,6 +38,22 @@ pub enum Ktx2EncodeFormat {
     Bc4,
     /// VK_FORMAT_BC5_UNORM_BLOCK (141)（仅 R/G 通道）。
     Bc5,
+    /// VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK (147)。
+    Etc2Rgb,
+    /// VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK (148)。
+    Etc2RgbSrgb,
+    /// VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK (149)（1 位透明）。
+    Etc2RgbA1,
+    /// VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK (150)（1 位透明）。
+    Etc2RgbA1Srgb,
+    /// VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK (151)。
+    Etc2RgbA8,
+    /// VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK (152)。
+    Etc2RgbA8Srgb,
+    /// VK_FORMAT_EAC_R11_UNORM_BLOCK (153)（仅 R 通道）。
+    EacR11,
+    /// VK_FORMAT_EAC_R11G11_UNORM_BLOCK (155)（仅 R/G 通道）。
+    EacR11G11,
 }
 
 impl Ktx2EncodeFormat {
@@ -56,6 +72,14 @@ impl Ktx2EncodeFormat {
             Self::Bc3Srgb => Ktx2Format::Bc3Srgb,
             Self::Bc4 => Ktx2Format::Bc4Unorm,
             Self::Bc5 => Ktx2Format::Bc5Unorm,
+            Self::Etc2Rgb => Ktx2Format::Etc2RgbUnorm,
+            Self::Etc2RgbSrgb => Ktx2Format::Etc2RgbSrgb,
+            Self::Etc2RgbA1 => Ktx2Format::Etc2RgbA1Unorm,
+            Self::Etc2RgbA1Srgb => Ktx2Format::Etc2RgbA1Srgb,
+            Self::Etc2RgbA8 => Ktx2Format::Etc2RgbA8Unorm,
+            Self::Etc2RgbA8Srgb => Ktx2Format::Etc2RgbA8Srgb,
+            Self::EacR11 => Ktx2Format::EacR11Unorm,
+            Self::EacR11G11 => Ktx2Format::EacR11G11Unorm,
         }
     }
 
@@ -74,6 +98,14 @@ impl Ktx2EncodeFormat {
             Self::Bc3Srgb => "BC3 sRGB",
             Self::Bc4 => "BC4",
             Self::Bc5 => "BC5",
+            Self::Etc2Rgb => "ETC2 RGB",
+            Self::Etc2RgbSrgb => "ETC2 RGB sRGB",
+            Self::Etc2RgbA1 => "ETC2 RGB+A1",
+            Self::Etc2RgbA1Srgb => "ETC2 RGB+A1 sRGB",
+            Self::Etc2RgbA8 => "ETC2 RGBA8",
+            Self::Etc2RgbA8Srgb => "ETC2 RGBA8 sRGB",
+            Self::EacR11 => "EAC R11",
+            Self::EacR11G11 => "EAC R11G11",
         }
     }
 
@@ -92,6 +124,14 @@ impl Ktx2EncodeFormat {
             "bc3-srgb" => Some(Self::Bc3Srgb),
             "bc4" => Some(Self::Bc4),
             "bc5" => Some(Self::Bc5),
+            "etc2-rgb" => Some(Self::Etc2Rgb),
+            "etc2-rgb-srgb" => Some(Self::Etc2RgbSrgb),
+            "etc2-rgb-a1" => Some(Self::Etc2RgbA1),
+            "etc2-rgb-a1-srgb" => Some(Self::Etc2RgbA1Srgb),
+            "etc2-rgba8" => Some(Self::Etc2RgbA8),
+            "etc2-rgba8-srgb" => Some(Self::Etc2RgbA8Srgb),
+            "eac-r11" => Some(Self::EacR11),
+            "eac-r11g11" => Some(Self::EacR11G11),
             _ => None,
         }
     }
@@ -300,6 +340,31 @@ fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
                     block[8..].copy_from_slice(&encode_bc4_block(&g, false));
                     block.to_vec()
                 }
+                Ktx2EncodeFormat::Etc2Rgb | Ktx2EncodeFormat::Etc2RgbSrgb => {
+                    encode_etc2_rgb_block(&pixels, false).to_vec()
+                }
+                Ktx2EncodeFormat::Etc2RgbA1 | Ktx2EncodeFormat::Etc2RgbA1Srgb => {
+                    encode_etc2_rgb_block(&pixels, true).to_vec()
+                }
+                Ktx2EncodeFormat::Etc2RgbA8 | Ktx2EncodeFormat::Etc2RgbA8Srgb => {
+                    let alpha = std::array::from_fn(|i| pixels[i][3]);
+                    let mut block = [0u8; 16];
+                    block[..8].copy_from_slice(&encode_eac_block(&alpha));
+                    block[8..].copy_from_slice(&encode_etc2_rgb_block(&pixels, false));
+                    block.to_vec()
+                }
+                Ktx2EncodeFormat::EacR11 => {
+                    let r = std::array::from_fn(|i| pixels[i][0]);
+                    encode_eac_block(&r).to_vec()
+                }
+                Ktx2EncodeFormat::EacR11G11 => {
+                    let r = std::array::from_fn(|i| pixels[i][0]);
+                    let g = std::array::from_fn(|i| pixels[i][1]);
+                    let mut block = [0u8; 16];
+                    block[..8].copy_from_slice(&encode_eac_block(&r));
+                    block[8..].copy_from_slice(&encode_eac_block(&g));
+                    block.to_vec()
+                }
                 _ => unreachable!("未压缩格式已在上方处理"),
             };
             out[off..off + block.len()].copy_from_slice(&block);
@@ -495,6 +560,166 @@ fn encode_bc3_block(pixels: &[[u8; 4]; 16]) -> [u8; 16] {
     block
 }
 
+/// 在 64 位 ETC/EAC 字的指定位置写入位段（高位在前）。
+fn etc_set(w: &mut u64, lo: u32, n: u32, value: u64) {
+    debug_assert!(n <= 64 && lo + n <= 64);
+    let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    *w = (*w & !(mask << lo)) | ((value & mask) << lo);
+}
+
+/// 编码 ETC2 RGB / RGB+A1 块（8 字节，Individual 模式）。
+///
+/// 对两种子块划分（flip）与 RGB444 基色 / 8 张修饰表穷举最优组合，
+/// 与 [`super::ktx2::decode_etc2_rgb`] 的位布局及整数扩展完全一致。
+fn encode_etc2_rgb_block(pixels: &[[u8; 4]; 16], a1: bool) -> [u8; 8] {
+    let mut best: (u64, u64) = (u64::MAX, 0);
+    for flip in [false, true] {
+        let mut w = 0u64;
+        let mut total = 0u64;
+        for sub in 0..2usize {
+            let members: Vec<usize> = (0..16)
+                .filter(|&i| {
+                    let x = i % 4;
+                    let y = i / 4;
+                    let side = if flip {
+                        (y >= 2) as usize
+                    } else {
+                        (x >= 2) as usize
+                    };
+                    side == sub
+                })
+                .collect();
+            let lo = std::array::from_fn::<_, 3, _>(|c| {
+                (members.iter().map(|&i| pixels[i][c]).min().unwrap() / 17) as i32
+            });
+            let hi = std::array::from_fn::<_, 3, _>(|c| {
+                (members.iter().map(|&i| pixels[i][c]).max().unwrap() / 17) as i32
+            });
+            let mid = std::array::from_fn::<_, 3, _>(|c| (lo[c] + hi[c]) / 2);
+            let mut candidates = vec![lo, hi, mid];
+            candidates.dedup();
+
+            let mut sub_best: (u64, [i32; 3], usize, [usize; 8]) = (u64::MAX, lo, 0, [0; 8]);
+            for base444 in candidates {
+                let base = std::array::from_fn::<_, 3, _>(|c| base444[c] * 17);
+                for (table, &[a, b]) in ETC_MODIFIERS.iter().enumerate() {
+                    let mut sel = [0usize; 8];
+                    let mut err = 0u64;
+                    for (k, &i) in members.iter().enumerate() {
+                        let transparent = a1 && pixels[i][3] < 128;
+                        let mut chosen = 0usize;
+                        let mut lowest = u64::MAX;
+                        for (s, m) in [a, b, -a, -b].iter().enumerate() {
+                            if a1 && s == 2 {
+                                if transparent {
+                                    chosen = 2;
+                                    lowest = 0;
+                                    break;
+                                }
+                                continue;
+                            }
+                            let e: u64 = (0..3)
+                                .map(|c| {
+                                    let pred = (base[c] + m).clamp(0, 255);
+                                    let d = pred - pixels[i][c] as i32;
+                                    (d * d) as u64
+                                })
+                                .sum();
+                            if e < lowest {
+                                lowest = e;
+                                chosen = s;
+                            }
+                        }
+                        sel[k] = chosen;
+                        err += lowest;
+                    }
+                    if err < sub_best.0 {
+                        sub_best = (err, base444, table, sel);
+                    }
+                }
+            }
+            total += sub_best.0;
+
+            for (c, shift) in [60, 52, 44].into_iter().enumerate() {
+                etc_set(&mut w, shift - sub as u32 * 4, 4, sub_best.1[c] as u64);
+            }
+            etc_set(&mut w, 37 - sub as u32 * 3, 3, sub_best.2 as u64);
+            for (k, &i) in members.iter().enumerate() {
+                let pos = ((i % 4) * 4 + (i / 4)) as u32;
+                etc_set(&mut w, pos, 1, (sub_best.3[k] & 1) as u64);
+                etc_set(&mut w, 16 + pos, 1, ((sub_best.3[k] >> 1) & 1) as u64);
+            }
+        }
+        // diff = 0（Individual），flip 按上方遍历值写入。
+        etc_set(&mut w, 33, 1, 0);
+        etc_set(&mut w, 32, 1, flip as u64);
+        if total < best.0 {
+            best = (total, w);
+        }
+    }
+    best.1.to_be_bytes()
+}
+
+/// 编码 EAC 单通道块（8 字节：8 位基色 + 4 位乘数 + 4 位修饰表 + 16×3 位索引）。
+///
+/// 对修饰表与乘数候选做坐标下降求最优基色，与 [`super::ktx2::decode_eac`] 对称。
+fn encode_eac_block(values: &[u8; 16]) -> [u8; 8] {
+    let min = *values.iter().min().unwrap() as i32;
+    let max = *values.iter().max().unwrap() as i32;
+    let mut best: (u64, i32, i32, usize, [usize; 16]) = (u64::MAX, 0, 0, 0, [0; 16]);
+    for (table, modifiers) in EAC_MODIFIERS.iter().enumerate() {
+        let mod_min = modifiers.iter().copied().min().unwrap();
+        let mod_max = modifiers.iter().copied().max().unwrap();
+        for &mult in &[0i32, 1, 2, 3, 4, 6, 8, 11, 15] {
+            let mut base = if mult == 0 {
+                (min + max) / 2
+            } else {
+                ((min + max) / 2 - (mod_min + mod_max) * mult / 2).clamp(0, 255)
+            };
+            let mut sel = [0usize; 16];
+            for _ in 0..3 {
+                let mut sum = 0i64;
+                for (i, &v) in values.iter().enumerate() {
+                    let mut chosen = 0usize;
+                    let mut lowest = u64::MAX;
+                    for (s, &m) in modifiers.iter().enumerate() {
+                        let pred = (base + m * mult).clamp(0, 255);
+                        let d = (pred - v as i32).unsigned_abs() as u64;
+                        if d < lowest {
+                            lowest = d;
+                            chosen = s;
+                        }
+                    }
+                    sel[i] = chosen;
+                    sum += v as i64 - modifiers[chosen] as i64 * mult as i64;
+                }
+                base = (sum / 16).clamp(0, 255) as i32;
+            }
+            let err: u64 = (0..16)
+                .map(|i| {
+                    let pred = (base + modifiers[sel[i]] * mult).clamp(0, 255);
+                    let d = (pred - values[i] as i32).unsigned_abs() as u64;
+                    d * d
+                })
+                .sum();
+            if err < best.0 {
+                best = (err, base, mult, table, sel);
+            }
+        }
+    }
+    let mut w = 0u64;
+    etc_set(&mut w, 56, 8, best.1 as u64);
+    etc_set(&mut w, 52, 4, best.2 as u64);
+    etc_set(&mut w, 48, 4, best.3 as u64);
+    for y in 0..4 {
+        for x in 0..4 {
+            let i = (x * 4 + y) as u32;
+            etc_set(&mut w, 45 - 3 * i, 3, best.4[y * 4 + x] as u64);
+        }
+    }
+    w.to_be_bytes()
+}
+
 /// 使用 ZLIB 压缩单个 mip 级。
 fn zlib_compress(bytes: &[u8]) -> Result<Vec<u8>, Ktx2Error> {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
@@ -655,6 +880,94 @@ mod tests {
         for i in 0..64 {
             assert_eq!(decoded.rgba[i * 4 + 3], src.rgba[i * 4 + 3]);
         }
+    }
+
+    #[test]
+    fn encode_etc2_and_eac_formats_roundtrip() {
+        let src = gradient(8, 8, true);
+        let formats = [
+            Ktx2EncodeFormat::Etc2Rgb,
+            Ktx2EncodeFormat::Etc2RgbSrgb,
+            Ktx2EncodeFormat::Etc2RgbA1,
+            Ktx2EncodeFormat::Etc2RgbA1Srgb,
+            Ktx2EncodeFormat::Etc2RgbA8,
+            Ktx2EncodeFormat::Etc2RgbA8Srgb,
+            Ktx2EncodeFormat::EacR11,
+            Ktx2EncodeFormat::EacR11G11,
+        ];
+        for format in formats {
+            let a = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            let b = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            assert_eq!(a, b, "{} 编码应逐字节一致", format.label());
+            let decoded = decode_image(a);
+            // 单/双通道 EAC 格式只比较其携带的通道，其余通道由解码器固定为 0 / 255。
+            let channels: &[usize] = match format {
+                Ktx2EncodeFormat::Etc2Rgb
+                | Ktx2EncodeFormat::Etc2RgbSrgb
+                | Ktx2EncodeFormat::Etc2RgbA1
+                | Ktx2EncodeFormat::Etc2RgbA1Srgb => &[0, 1, 2],
+                Ktx2EncodeFormat::EacR11 => &[0],
+                Ktx2EncodeFormat::EacR11G11 => &[0, 1],
+                _ => &[0, 1, 2, 3],
+            };
+            let mut total = 0u64;
+            for i in 0..64 {
+                for &c in channels {
+                    total += src.rgba[i * 4 + c].abs_diff(decoded.rgba[i * 4 + c]) as u64;
+                }
+            }
+            let mean = total as f64 / (64 * channels.len()) as f64;
+            assert!(
+                mean < 40.0,
+                "{} 平均通道误差应可控，实际 {mean:.2}",
+                format.label()
+            );
+            if format == Ktx2EncodeFormat::EacR11 {
+                assert!(
+                    decoded
+                        .rgba
+                        .chunks_exact(4)
+                        .all(|p| p[1] == 0 && p[2] == 0 && p[3] == 255)
+                );
+            }
+            if format == Ktx2EncodeFormat::EacR11G11 {
+                assert!(
+                    decoded
+                        .rgba
+                        .chunks_exact(4)
+                        .all(|p| p[2] == 0 && p[3] == 255)
+                );
+            }
+        }
+
+        // ETC2 RGB+A1 的 1 位透明精确；ETC2 RGBA8 的 alpha 由 EAC 编码，误差有界。
+        let a1 = decode_image(
+            encode_rgba8(
+                &src,
+                Ktx2EncodeFormat::Etc2RgbA1,
+                Ktx2EncodeOptions::default(),
+            )
+            .unwrap(),
+        );
+        for i in 0..64 {
+            assert_eq!(a1.rgba[i * 4 + 3], src.rgba[i * 4 + 3]);
+        }
+        let rgba8 = decode_image(
+            encode_rgba8(
+                &src,
+                Ktx2EncodeFormat::Etc2RgbA8,
+                Ktx2EncodeOptions::default(),
+            )
+            .unwrap(),
+        );
+        let alpha_mean: f64 = (0..64)
+            .map(|i| src.rgba[i * 4 + 3].abs_diff(rgba8.rgba[i * 4 + 3]) as f64)
+            .sum::<f64>()
+            / 64.0;
+        assert!(
+            alpha_mean < 24.0,
+            "EAC alpha 平均误差应可控，实际 {alpha_mean:.2}"
+        );
     }
 
     #[test]

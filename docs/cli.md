@@ -105,12 +105,15 @@ rgpui assets pak --list dist/assets.pak                            # 列出并�
 rgpui assets preview assets/demo dist/assets.zip dist/assets.pak   # 内容嗅探与摘要
 rgpui assets preview assets/hero.ktx2                            # KTX2 纹理格式与尺寸摘要
 rgpui assets ktx2 --format bc3 --mipmaps --zstd --out dist/hero.ktx2 assets/hero.png
+rgpui assets ktx2 --format etc2-rgba8 --out dist/hero_mobile.ktx2 dist/hero.ktx2 # KTX2 格式间转码
 rgpui assets ktx2 --list dist/hero.ktx2                          # 检视容器与各级 mip 字节数
 rgpui assets ktx2 --extract dist/unpacked --mip 0 dist/hero.ktx2 # 解出指定 mip 为 PNG
 ```
 
 `assets ktx2` 把 PNG 等位图编码为确定性 KTX2（`--format` 支持 rgba8 / rgba8-srgb / bgra8 / bgra8-srgb /
-bc1-rgb / bc1-rgb-srgb / bc1-rgba / bc1-rgba-srgb / bc3 / bc3-srgb / bc4 / bc5，默认 rgba8），
+bc1-rgb / bc1-rgb-srgb / bc1-rgba / bc1-rgba-srgb / bc3 / bc3-srgb / bc4 / bc5 / etc2-rgb / etc2-rgb-a1 /
+etc2-rgba8 / eac-r11 / eac-r11g11，ETC2/EAC 均支持 `-srgb` 变体，默认 rgba8），
+输入为 `.ktx2` 或显式 `--transcode` 时先把已有 KTX2 解码为 RGBA8 再重编码，实现格式间转码；
 `--mipmaps` 生成完整盒式 mip 链，`--zlib` / `--zstd` 二选一做超压缩，写出前用 `Ktx2Reader` 自检；
 `--list` 与 `--extract` 进入检视模式，后者把指定 `--mip` 级解码为 RGBA8 PNG。
 

@@ -286,7 +286,14 @@ pub fn command() -> Command {
                         .long("format")
                         .value_name("NAME")
                         .help("目标编码格式（默认 rgba8）：rgba8、rgba8-srgb、bgra8、bgra8-srgb、\n\
-                               bc1-rgb、bc1-rgb-srgb、bc1-rgba、bc1-rgba-srgb、bc3、bc3-srgb、bc4、bc5"),
+                               bc1-rgb、bc1-rgb-srgb、bc1-rgba、bc1-rgba-srgb、bc3、bc3-srgb、\n\
+                               bc4、bc5、etc2-rgb、etc2-rgb-a1、etc2-rgba8、eac-r11、eac-r11g11（均支持 -srgb 变体）"),
+                )
+                .arg(
+                    Arg::new("transcode")
+                        .long("transcode")
+                        .help("从已有 KTX2 解码为 RGBA8 后重新编码为目标格式（输入为 .ktx2 时自动启用）")
+                        .action(ArgAction::SetTrue),
                 )
                 .arg(
                     Arg::new("mipmaps")
@@ -806,7 +813,19 @@ fn run_ktx2(m: &ArgMatches) -> anyhow::Result<()> {
         Ktx2Supercompression::None
     };
 
-    let source = read_png_rgba8(&input)?;
+    let from_ktx2 = m.get_flag("transcode")
+        || input
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"));
+    let source = if from_ktx2 {
+        Ktx2Reader::open(&input)
+            .map_err(|err| anyhow::anyhow!("{err}"))?
+            .rgba8_preview()
+            .map_err(|err| anyhow::anyhow!("{err}"))?
+    } else {
+        read_png_rgba8(&input)?
+    };
     let options = Ktx2EncodeOptions::default()
         .levels(if m.get_flag("mipmaps") {
             Ktx2MipLevels::Full
@@ -1544,6 +1563,73 @@ mod tests {
         for i in 0..64 {
             assert_eq!(bc3_image.rgba[i * 4 + 3], source.rgba[i * 4 + 3]);
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ktx2_cli_transcodes_between_formats() {
+        let root =
+            std::env::temp_dir().join(format!("rgpui_cli_ktx2_transcode_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let png = root.join("src.png");
+        write_png_rgba8(
+            &png,
+            &Ktx2Image {
+                width: 4,
+                height: 4,
+                rgba: [40, 180, 220, 255].repeat(16),
+            },
+        )
+        .unwrap();
+        let base = root.join("base.ktx2");
+        let encode = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--out",
+                base.to_str().unwrap(),
+                png.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&encode).unwrap();
+
+        // 输入为 .ktx2 时自动转码；显式 --transcode 也应生效。
+        let etc = root.join("etc.ktx2");
+        let to_etc = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--format",
+                "etc2-rgba8",
+                "--out",
+                etc.to_str().unwrap(),
+                base.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&to_etc).unwrap();
+        let reader = Ktx2Reader::open(&etc).unwrap();
+        assert_eq!(reader.format(), Ktx2EncodeFormat::Etc2RgbA8.format());
+        assert_eq!((reader.width(), reader.height()), (4, 4));
+
+        let bc1 = root.join("bc1.ktx2");
+        let to_bc1 = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--transcode",
+                "--format",
+                "bc1-rgb",
+                "--out",
+                bc1.to_str().unwrap(),
+                etc.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&to_bc1).unwrap();
+        assert_eq!(
+            Ktx2Reader::open(&bc1).unwrap().format(),
+            Ktx2EncodeFormat::Bc1Rgb.format()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

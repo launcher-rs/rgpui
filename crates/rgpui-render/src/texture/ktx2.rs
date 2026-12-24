@@ -1470,10 +1470,8 @@ fn decode_block(format: Ktx2Format, block: &[u8], out: &mut [u8], bw: u32, bh: u
                 out[i * 4..i * 4 + 4].copy_from_slice(&[r[i], g[i], 0, 255]);
             }
         }
-        Ktx2Format::Etc2RgbUnorm
-        | Ktx2Format::Etc2RgbSrgb
-        | Ktx2Format::Etc2RgbA1Unorm
-        | Ktx2Format::Etc2RgbA1Srgb => decode_etc2_rgb(block, out, false),
+        Ktx2Format::Etc2RgbUnorm | Ktx2Format::Etc2RgbSrgb => decode_etc2_rgb(block, out, false),
+        Ktx2Format::Etc2RgbA1Unorm | Ktx2Format::Etc2RgbA1Srgb => decode_etc2_rgb(block, out, true),
         Ktx2Format::Etc2RgbA8Unorm | Ktx2Format::Etc2RgbA8Srgb => decode_etc2_rgba8(block, out),
         Ktx2Format::EacR11Unorm => {
             let mut a = [0u8; 16];
@@ -1648,7 +1646,7 @@ fn decode_bc3(block: &[u8], out: &mut [u8; 64]) {
 }
 
 /// ETC1/ETC2 8 组亮度修饰表 `[a, b]`（对应 `+a, +b, -a, -b`）。
-const ETC_MODIFIERS: [[i32; 2]; 8] = [
+pub(super) const ETC_MODIFIERS: [[i32; 2]; 8] = [
     [2, 8],
     [5, 17],
     [9, 29],
@@ -1660,10 +1658,10 @@ const ETC_MODIFIERS: [[i32; 2]; 8] = [
 ];
 
 /// ETC2 T / H 补种模式的 8 个距离。
-const ETC_DISTANCES: [i32; 8] = [3, 6, 11, 16, 23, 32, 41, 64];
+pub(super) const ETC_DISTANCES: [i32; 8] = [3, 6, 11, 16, 23, 32, 41, 64];
 
 /// EAC 16 组调制表。
-const EAC_MODIFIERS: [[i32; 8]; 16] = [
+pub(super) const EAC_MODIFIERS: [[i32; 8]; 16] = [
     [-3, -6, -9, -15, 2, 5, 8, 14],
     [-3, -7, -10, -13, 2, 6, 9, 12],
     [-2, -5, -8, -13, 1, 4, 7, 12],
@@ -1683,12 +1681,12 @@ const EAC_MODIFIERS: [[i32; 8]; 16] = [
 ];
 
 /// 取大端 64 位 ETC 块中的位段。
-fn etc_bits(w: u64, lo: u32, n: u32) -> u64 {
+pub(super) fn etc_bits(w: u64, lo: u32, n: u32) -> u64 {
     (w >> lo) & ((1u64 << n) - 1)
 }
 
 /// ETC 4 位颜色扩展到 8 位。
-fn etc_ext4(v: u64) -> i32 {
+pub(super) fn etc_ext4(v: u64) -> i32 {
     let v = (v & 0xf) as i32;
     (v << 4) | v
 }
@@ -1699,7 +1697,7 @@ fn etc_ext5(v: i32) -> i32 {
 }
 
 /// ETC 像素的 2 位选择器（索引沿列增长：`x * 4 + y`）。
-fn etc_index(w: u64, x: usize, y: usize) -> usize {
+pub(super) fn etc_index(w: u64, x: usize, y: usize) -> usize {
     let i = (x * 4 + y) as u32;
     (((etc_bits(w, 16 + i, 1)) << 1) | etc_bits(w, i, 1)) as usize
 }
