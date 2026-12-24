@@ -1,4 +1,4 @@
-//! RGBA8 → ASTC 2D LDR 确定性 CPU 块编码（全 14 种块尺寸、1/2 分区、格式 12 RGBA 直接端点）。
+//! RGBA8 → ASTC 2D LDR 确定性 CPU 块编码（全 14 种块尺寸、1–4 分区、格式 12 RGBA 直接端点）。
 //!
 //! 与 [`super::astc`] 的解码器共用块模式解析、分区哈希、权重反采样、BISE 整数序列、
 //! 权重/端点反量化表与插值公式，保证「RGBA8 → 编码 → KTX2 → 解码 → RGBA8」闭环
@@ -7,7 +7,7 @@
 //! 算法：枚举该块尺寸下所有合法的 11 位块模式（单平面、权重量化等级 1/2/4/5/7/8/10/11、
 //! 端点颜色量化等级合法且非 quint），交替执行「每纹素连续权重 → 双线性反投影到权重网格 →
 //! 量化 BISE 索引 → 端点最小二乘重拟合」，跨配置按 4 通道 SSE 择优；1 分区误差较大时
-//! 再以分区内方差粗排前 3 个分区种子评估 2 分区（共享权重网格、独立端点对）。
+//! 逐级以分区内方差粗排分区种子评估 2/3/4 分区（共享权重网格、独立端点对）。
 
 use super::astc::{
     BTQ_BITS, BTQ_QUINTS, BTQ_TRITS, COLOR_SCRAMBLED_OFFSETS, COLOR_SCRAMBLED_TO_UQUANT,
@@ -23,6 +23,10 @@ struct Config {
     weights_y: u32,
     weight_quant: usize,
     color_quant: usize,
+    /// 端点格式：1/2 分区用格式 12（RGBA 直接，8 字节/分区），3/4 分区用格式 6（RGB Scale，4 字节/分区）。
+    format: u32,
+    /// 每分区颜色整数字节数。
+    color_bytes: usize,
     partitions: u32,
     partition_index: u32,
 }
@@ -74,17 +78,74 @@ fn quantize_color(target: u32, table: &[u8]) -> u8 {
     best
 }
 
-/// 将连续端点量化到颜色表，并在 RGB 和大于另一端点时交换（规避蓝色反收缩）。
-fn quantize_endpoints(cont: &[[u32; 4]; 2], colors: &[u8]) -> [[u8; 4]; 2] {
-    let mut q0 = [0u8; 4];
-    let mut q1 = [0u8; 4];
-    for c in 0..4 {
-        q0[c] = colors[quantize_color(cont[0][c], colors) as usize];
-        q1[c] = colors[quantize_color(cont[1][c], colors) as usize];
+/// 单个分区量化后的颜色字节与对应解码端点。
+#[derive(Clone, Copy)]
+struct QuantizedEndpoints {
+    bytes: [u8; 8],
+    ep: [[u8; 4]; 2],
+}
+
+/// 按配置把连续端点打包为颜色整数字节，再经指定颜色量化表求真实解码端点。
+fn quantize_region(cont: &[[u32; 4]; 2], config: Config, colors: &[u8]) -> QuantizedEndpoints {
+    let q = |v: u32| colors[quantize_color(v, colors) as usize];
+    if config.format == 12 {
+        let mut ep = [[0u8; 4]; 2];
+        for c in 0..4 {
+            ep[0][c] = q(cont[0][c]);
+            ep[1][c] = q(cont[1][c]);
+        }
+        let sum0 = ep[0][0] as u32 + ep[0][1] as u32 + ep[0][2] as u32;
+        let sum1 = ep[1][0] as u32 + ep[1][1] as u32 + ep[1][2] as u32;
+        if sum0 > sum1 {
+            ep.swap(0, 1);
+        }
+        let bytes = [
+            ep[0][0], ep[1][0], ep[0][1], ep[1][1], ep[0][2], ep[1][2], ep[0][3], ep[1][3],
+        ];
+        return QuantizedEndpoints { bytes, ep };
     }
-    let sum0 = q0[0] as u32 + q0[1] as u32 + q0[2] as u32;
-    let sum1 = q1[0] as u32 + q1[1] as u32 + q1[2] as u32;
-    if sum0 > sum1 { [q1, q0] } else { [q0, q1] }
+
+    // 格式 6（RGB Scale）：e1 = base，e0 = (base * scale) >> 8，alpha 恒 255。
+    let scale_candidates: [u8; 4] = [q(cont[1][0]), q(cont[1][1]), q(cont[1][2]), 255];
+    let mut best: Option<(u64, [u8; 4], [[u8; 4]; 2])> = None;
+    for flip in [false, true] {
+        let base_cont = if flip { cont[0] } else { cont[1] };
+        let scaled_cont = if flip { cont[1] } else { cont[0] };
+        let base = [
+            q(base_cont[0]),
+            q(base_cont[1]),
+            q(base_cont[2]),
+            scale_candidates[3],
+        ];
+        for scale_raw in 0..=255u32 {
+            let scale = q(scale_raw);
+            let scaled = [
+                (base[0] as u32 * scale as u32) >> 8,
+                (base[1] as u32 * scale as u32) >> 8,
+                (base[2] as u32 * scale as u32) >> 8,
+                255,
+            ];
+            let mut sse = 0u64;
+            for c in 0..3 {
+                let d0 = scaled[c] as i64 - scaled_cont[c] as i64;
+                let d1 = base[c] as i64 - base_cont[c] as i64;
+                sse += (d0 * d0 + d1 * d1) as u64;
+            }
+            if best.as_ref().is_none_or(|(prev, _, _)| sse < *prev) {
+                let scaled_u8 = [scaled[0] as u8, scaled[1] as u8, scaled[2] as u8, 255];
+                let ep = if flip {
+                    [scaled_u8, base]
+                } else {
+                    [base, scaled_u8]
+                };
+                best = Some((sse, [base[0], base[1], base[2], scale], ep));
+            }
+        }
+    }
+    let (_, bytes4, ep) = best.expect("RGB Scale 端点必有合法候选");
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&bytes4);
+    QuantizedEndpoints { bytes, ep }
 }
 
 /// 将 5 个 trit 值反查为 8 位 BISE 分组值（与 [`TRITS_OF_INTEGER`] 对称）。
@@ -169,14 +230,27 @@ fn candidate_modes(block_x: u32, block_y: u32) -> Vec<Config> {
             continue;
         }
         let weight_bits = ise_bitcount(mode.weights_x * mode.weights_y, mode.quant_mode);
-        for partitions in 1..=2u32 {
-            let color_bits = (if partitions == 1 { 111i32 } else { 99i32 }) - weight_bits as i32;
+        for partitions in 1..=4u32 {
+            // 1/2 分区用格式 12（8 字节/分区，matched CEM 无 highpart 位）；
+            // 3/4 分区端点预算不足以容纳 24/32 字节，改用格式 6（4 字节/分区 + highpart 位）。
+            let (format, color_bytes, highpart_size) = match partitions {
+                1 | 2 => (12u32, 8usize, 0i32),
+                _ => (6u32, 4usize, (3 * partitions - 4) as i32),
+            };
+            let header_bits = if partitions == 1 { 17i32 } else { 29 };
+            let color_bits = 128 - header_bits - weight_bits as i32 - highpart_size;
             if color_bits < 0 {
                 continue;
             }
-            let row = (8 * partitions as usize / 2).min(9) * 128 + (color_bits as usize).min(127);
+            let row = (color_bytes * partitions as usize / 2).min(9) * 128
+                + (color_bits as usize).min(127);
             let color_quant = QUANT_MODE_TABLE[row] as usize;
             if color_quant < 4 || BTQ_QUINTS[color_quant] != 0 {
+                continue;
+            }
+            if expected_ise_bits((color_bytes * partitions as usize) as u32, color_quant) as i32
+                > color_bits
+            {
                 continue;
             }
             out.push(Config {
@@ -185,6 +259,8 @@ fn candidate_modes(block_x: u32, block_y: u32) -> Vec<Config> {
                 weights_y: mode.weights_y,
                 weight_quant: mode.quant_mode,
                 color_quant,
+                format,
+                color_bytes,
                 partitions,
                 partition_index: 0,
             });
@@ -400,8 +476,13 @@ fn evaluate_config(
     let (colors, _) = color_table(config.color_quant);
     let (members, part_of) = partition_members(config, block_x, block_y);
     let mut endpoints = [[[0u8; 4]; 2]; 4];
+    let mut quantized = [QuantizedEndpoints {
+        bytes: [0u8; 8],
+        ep: [[0u8; 4]; 2],
+    }; 4];
     for p in 0..config.partitions as usize {
-        endpoints[p] = quantize_endpoints(&initial[p], colors);
+        quantized[p] = quantize_region(&initial[p], config, colors);
+        endpoints[p] = quantized[p].ep;
     }
     let mut grid_weights = vec![0u8; (config.weights_x * config.weights_y) as usize];
     let mut texel_weights = vec![0u8; texels];
@@ -435,11 +516,10 @@ fn evaluate_config(
             0,
         );
         let sse = score(&endpoints, &members, &texel_weights, pixels);
-        let mut color_indices = Vec::with_capacity(8 * config.partitions as usize);
+        let mut color_indices = Vec::with_capacity(config.color_bytes * config.partitions as usize);
         for p in 0..config.partitions as usize {
-            for c in 0..4 {
-                color_indices.push(quantize_color(endpoints[p][0][c] as u32, colors));
-                color_indices.push(quantize_color(endpoints[p][1][c] as u32, colors));
+            for &v in &quantized[p].bytes[..config.color_bytes] {
+                color_indices.push(quantize_color(v as u32, colors));
             }
         }
         if best.as_ref().is_none_or(|prev| sse < prev.sse) {
@@ -451,23 +531,30 @@ fn evaluate_config(
         }
         for p in 0..config.partitions as usize {
             let refined = refit_region(&members[p], &texel_weights, pixels);
-            endpoints[p] = quantize_endpoints(&refined, colors);
+            quantized[p] = quantize_region(&refined, config, colors);
+            endpoints[p] = quantized[p].ep;
         }
     }
     best.expect("至少执行一轮优化")
 }
 
-/// 按分区内 4 通道像素到均值的方差和粗排前 `limit` 个 2 分区种子。
-fn rank_partition_seeds(pixels: &[[u8; 4]], block_x: u32, block_y: u32, limit: usize) -> Vec<u32> {
+/// 按分区内 4 通道像素到均值的方差和粗排前 `limit` 个 2/3/4 分区种子（种子 0..1024）。
+fn rank_partition_seeds(
+    pixels: &[[u8; 4]],
+    block_x: u32,
+    block_y: u32,
+    partitions: u32,
+    limit: usize,
+) -> Vec<u32> {
     let small_block = ((block_x * block_y) as usize) < 32;
     let mut scores = Vec::new();
-    for seed in 0..64u32 {
-        let mut sum = [[0i64; 4]; 2];
-        let mut sum_sq = [[0i64; 4]; 2];
-        let mut count = [0i64; 2];
+    for seed in 0..1024u32 {
+        let mut sum = [[0i64; 4]; 4];
+        let mut sum_sq = [[0i64; 4]; 4];
+        let mut count = [0i64; 4];
         for y in 0..block_y {
             for x in 0..block_x {
-                let p = select_partition(seed, x, y, 2, small_block) as usize;
+                let p = select_partition(seed, x, y, partitions, small_block) as usize;
                 let t = (y * block_x + x) as usize;
                 count[p] += 1;
                 for c in 0..4 {
@@ -478,7 +565,7 @@ fn rank_partition_seeds(pixels: &[[u8; 4]], block_x: u32, block_y: u32, limit: u
             }
         }
         let mut err = 0i64;
-        for p in 0..2 {
+        for p in 0..partitions as usize {
             if count[p] == 0 {
                 err = i64::MAX;
                 break;
@@ -514,20 +601,44 @@ fn pack(config: Config, fit: &Fit) -> [u8; 16] {
     let mut pcb = [0u8; 16];
     write_bits(&mut pcb, 0, 11, config.block_mode as u128);
     write_bits(&mut pcb, 11, 2, (config.partitions - 1) as u128);
+    let (stream, bits) = encode_ise(&fit.color_indices, config.color_quant);
+    debug_assert_eq!(
+        bits,
+        expected_ise_bits(
+            (config.color_bytes * config.partitions as usize) as u32,
+            config.color_quant
+        )
+    );
     if config.partitions == 1 {
-        write_bits(&mut pcb, 13, 4, 12);
-        let (stream, bits) = encode_ise(&fit.color_indices, config.color_quant);
-        debug_assert_eq!(bits, expected_ise_bits(8, config.color_quant));
+        write_bits(&mut pcb, 13, 4, config.format as u128);
         write_bits(&mut pcb, 17, bits, stream);
     } else {
         write_bits(&mut pcb, 13, 10, config.partition_index as u128);
-        // encoded_type 低 2 位为 0 表示所有分区共用 (12 >> 2) = 3 的颜色格式。
-        write_bits(&mut pcb, 23, 6, 12);
-        let (stream, bits) = encode_ise(&fit.color_indices, config.color_quant);
-        debug_assert_eq!(
-            bits,
-            expected_ise_bits(8 * config.partitions, config.color_quant)
-        );
+        if config.format == 12 {
+            // matched CEM：低 2 位为 0，所有分区共用 (encoded_type >> 2) & 0xf = 格式 12，不占 highpart 位。
+            write_bits(&mut pcb, 23, 6, (config.format << 2) as u128);
+        } else {
+            // 非 matched CEM：低 2 位为 baseclass + 1 = class（格式 6 为 2），
+            // 每分区 class 选择位为 0，随后每分区 2 位给出格式低 2 位（格式 6 为 2）。
+            let mut encoded_type = (config.format >> 2) as u128 + 1;
+            let mut bitpos = 2 + config.partitions;
+            for _ in 0..config.partitions {
+                encoded_type |= ((config.format & 3) as u128) << bitpos;
+                bitpos += 2;
+            }
+            write_bits(&mut pcb, 23, 6, encoded_type & 0x3f);
+            let weight_bits =
+                ise_bitcount(config.weights_x * config.weights_y, config.weight_quant);
+            let highpart_size = 3 * config.partitions - 4;
+            let below_weights_pos = 128 - weight_bits - highpart_size;
+            debug_assert!(29 + bits <= below_weights_pos);
+            write_bits(
+                &mut pcb,
+                below_weights_pos,
+                highpart_size,
+                encoded_type >> 6,
+            );
+        }
         write_bits(&mut pcb, 29, bits, stream);
     }
     let (weight_stream, weight_bits) = encode_ise(&fit.grid_indices, config.weight_quant);
@@ -542,6 +653,41 @@ fn pack(config: Config, fit: &Fit) -> [u8; 16] {
         pcb[(target / 8) as usize] |= bit << (target % 8);
     }
     pcb
+}
+
+/// 评估 3/4 分区的候选配置与分区种子，仅以最小/最大像素对作端点初值控制搜索成本。
+fn try_multi_partition(
+    candidates: &[Config],
+    pixels: &[[u8; 4]],
+    block_x: u32,
+    block_y: u32,
+    partitions: u32,
+    seed_limit: usize,
+    best: &mut Option<(u64, Config, Fit)>,
+) {
+    let seeds = rank_partition_seeds(pixels, block_x, block_y, partitions, seed_limit);
+    for config in candidates
+        .iter()
+        .copied()
+        .filter(|c| c.partitions == partitions)
+    {
+        for &seed in &seeds {
+            let mut cfg = config;
+            cfg.partition_index = seed;
+            let (members, _) = partition_members(cfg, block_x, block_y);
+            let mut initial = [[[0u32; 4]; 2]; 4];
+            if members[..partitions as usize].iter().any(|m| m.is_empty()) {
+                continue;
+            }
+            for (p, m) in members.iter().enumerate().take(partitions as usize) {
+                initial[p] = initial_endpoints(&collect_pixels(pixels, m))[0];
+            }
+            let fit = evaluate_config(cfg, block_x, block_y, pixels, &initial);
+            if is_better(fit.sse, cfg, best) {
+                *best = Some((fit.sse, cfg, fit));
+            }
+        }
+    }
 }
 
 /// 将行优先 RGBA8 像素编码为单个确定性 ASTC 2D LDR 块（16 字节）。
@@ -570,7 +716,7 @@ pub(super) fn encode_astc_block(pixels: &[[u8; 4]], block_x: u32, block_y: u32) 
         .as_ref()
         .is_none_or(|(sse, _, _)| *sse > texels as u64 * 64)
     {
-        let seeds = rank_partition_seeds(pixels, block_x, block_y, 3);
+        let seeds = rank_partition_seeds(pixels, block_x, block_y, 2, 3);
         for config in candidates.iter().copied().filter(|c| c.partitions == 2) {
             for seed in &seeds {
                 let mut cfg = config;
@@ -593,6 +739,19 @@ pub(super) fn encode_astc_block(pixels: &[[u8; 4]], block_x: u32, block_y: u32) 
                     }
                 }
             }
+        }
+        // 3/4 分区按方差粗排种子，每分区以最小/最大像素对作初值逐级评估。
+        if best
+            .as_ref()
+            .is_none_or(|(sse, _, _)| *sse > texels as u64 * 100)
+        {
+            try_multi_partition(&candidates, pixels, block_x, block_y, 3, 3, &mut best);
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(sse, _, _)| *sse > texels as u64 * 144)
+        {
+            try_multi_partition(&candidates, pixels, block_x, block_y, 4, 2, &mut best);
         }
     }
     let (_, config, fit) = best.expect("每个块尺寸至少存在一档合法配置");
@@ -772,5 +931,75 @@ mod tests {
             .collect();
         let err = mean_error(&pixels, bx, by);
         assert!(err < 5.0, "2 分区锐利分界平均误差 {err}");
+    }
+
+    #[test]
+    fn astc_three_and_four_partition_encoder_handles_multicolor_split() {
+        let (bx, by) = (8, 8);
+        let three: Vec<[u8; 4]> = (0..by)
+            .flat_map(|y| {
+                (0..bx).map(move |x| {
+                    let band = (y * bx + x) / 16;
+                    match band {
+                        0 => [20, 40, 60, 240],
+                        1 => [220, 190, 150, 30],
+                        _ => [40, 210, 80, 180],
+                    }
+                })
+            })
+            .collect();
+        let err3 = mean_error(&three, bx, by);
+        assert!(err3 < 8.0, "3 色锐利分界平均误差 {err3}");
+
+        let four: Vec<[u8; 4]> = (0..by)
+            .flat_map(|y| {
+                (0..bx).map(move |x| match (x < bx / 2, y < by / 2) {
+                    (false, false) => [210, 30, 40, 255],
+                    (true, false) => [30, 210, 40, 255],
+                    (false, true) => [30, 40, 210, 255],
+                    (true, true) => [220, 210, 30, 255],
+                })
+            })
+            .collect();
+        let err4 = mean_error(&four, bx, by);
+        assert!(err4 < 10.0, "4 色锐利分界平均误差 {err4}");
+
+        // 验证 3/4 分区配置确实参与竞争并产出合法块（非洋红错误色）。
+        for partitions in [3u32, 4] {
+            let cfg = candidate_modes(bx, by)
+                .into_iter()
+                .find(|c| c.partitions == partitions)
+                .unwrap();
+            assert_eq!(cfg.format, 6);
+            let mut cfg = cfg;
+            cfg.partition_index = 288;
+            let (members, _) = partition_members(cfg, bx, by);
+            let mut initial = [[[0u32; 4]; 2]; 4];
+            for p in 0..partitions as usize {
+                initial[p] = initial_endpoints(&collect_pixels(&four, &members[p]))[0];
+            }
+            let fit = evaluate_config(cfg, bx, by, &four, &initial);
+            let block = pack(cfg, &fit);
+            let mut decoded = vec![0u8; (bx * by * 4) as usize];
+            super::super::astc::decode_astc_block(&block, &mut decoded, bx, by, false);
+            assert!(
+                !decoded.chunks_exact(4).all(|px| px == &[255, 0, 255, 255]),
+                "{partitions} 分区块不得为错误色"
+            );
+            let real_sse: u64 = four
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    (0..4)
+                        .map(|c| (p[c] as i32 - decoded[i * 4 + c] as i32).unsigned_abs() as u64)
+                        .map(|d| d * d)
+                        .sum::<u64>()
+                })
+                .sum();
+            assert!(
+                real_sse < 2_000_000,
+                "{partitions} 分区打包与拟合应一致：{real_sse}"
+            );
+        }
     }
 }
