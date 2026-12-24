@@ -162,14 +162,14 @@ rgpui（界面/布局/事件/主题/基础图元）
 
 ### P1 — 视觉特效与 2D 渲染核心（3–6 周）
 
-- [x] **RTT 后处理管线**：`EffectChain` / `EffectSurface`（离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色调/对比度/饱和度、Reinhard/Filmic/ACES 色调映射、复用 Lottie 公式的 W3C 16 种混合模式叠加、3×3 反锐化掩膜、色差、确定性噪点/溶解、暗角，经 `GpuContext` 上传呈现；示例 `examples/effects_showcase.rs` 实机截图确认；无 `gpu` feature 时 `EffectChain` 仍可独立用于 CPU 像素；TUI/Web/macOS 降级）。
+- [x] **RTT 后处理管线**：`EffectChain` / `EffectSurface`（离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色调/对比度/饱和度、Reinhard/Filmic/ACES 色调映射、复用 Lottie 公式的 W3C 16 种混合模式叠加、3×3 反锐化掩膜、斜向扫光、色差、确定性噪点/溶解、暗角，经 `GpuContext` 上传呈现；示例 `examples/effects_showcase.rs` 实机截图确认；无 `gpu` feature 时 `EffectChain` 仍可独立用于 CPU 像素；TUI/Web/macOS 降级）。
 - [ ] `SvgPath` 大半径发光自动切换 RTT（需核心提供离屏渲染目标 API，当前 `EffectChain` 仅处理调用方提供的 RGBA8 图像）。
 - [x] **`SpriteBatch`**：`Atlas` / `SpriteSheet` 图集与网格切帧、`Sprite` 平移/旋转/缩放/tint/UV 翻转、`Camera2D` 正交变换、z 序与裁剪剔除、`SpriteQuad` 烘焙；**GPU 实例化已落地**：`paint_batch` 把四边形反解为核心 `AtlasSprite`（外接矩形 + 仿射矩阵 + tint/opacity + flip UV）经 `Window::paint_atlas_sprites` 由三端 `PolychromeSprite` 管线逐精灵绘制（核心同步扩展 `PolychromeSprite.tint` 与 WGSL/HLSL/MSL 着色器）；`SpriteSurface` 保留 CPU 光栅化 + 单次上传路径（示例 `examples/sprite_batch.rs`、`examples/atlas_packer.rs` 实机截图确认 `core-instanced · 49 / 24 quads`）。**`sprite::packer` 图集打包与 JSON 清单已落地（`pack_atlas` / `AtlasManifest` / `Atlas::from_manifest`）；可选 `atlas-cli` feature 的 `atlas-pack` 与核心 `rgpui assets pack` 共用 `PackCliOptions` / `pack_png_files` 打包核心，参数语义与产物逐字节一致**。
 - [x] **粒子系统（CPU 确定性模拟 + GPU 实例化呈现）**：`EmitterShape`（点/圆盘/圆环/矩形/线段）、`Force`（重力/阻尼/径向/涡旋）、`WorldBounds` 反弹、`ColorRamp` 与尺寸曲线、1/120s 固定步长与确定性 RNG、统一 `ParticleInstance` 与 `ParticleSurface::paint_instanced_all` 多发射器合批实例化绘制（`ParticleSurface::new` 无需借设备；`render_all` 保留 CPU + 单次上传路径）；示例 `examples/particle_system.rs` 实机截图确认（`core-instanced · 371 particles` 动态变化）；与核心轻量 `particle_emitter` 的边界已写明。**compute 粒子迁移仍待补**。
 - [x] **`anim` 时间轴模块**：关键帧轨道（位置/缩放/旋转/颜色/路径参数）、缓动曲线（复用核心 easing/Spring）、时间轴事件、Tween/序列/并行动画；驱动任意 `SvgPath`/`AnimatedSvg` 属性与普通 `IntoElement`（`TimelinePlayer` / `TimelineBind`，配合 `SvgPath::transform`；示例 `examples/anim_timeline.rs` 实机截图确认。不做 path 命令 morph，留给 P3 Lottie）。
 - [x] **Shader 效果槽研究稿**：WGSL 唯一源码 + `naga 31` 交叉编译可行性已实测（`shader-lab` feature；`blur.wgsl` / `dissolve.wgsl` 在 `Capabilities::empty()` 下通过并产出 HLSL SM5.1 / MSL 2.0 / SPIR-V 1.0，59 项测试全绿），明确三端阻塞与接入路径见 [`docs/shader-effects-research.md`](shader-effects-research.md)；**三端原生着色器编译与管线接入（D3D11 DXBC、Metal MTLLibrary、wgpu WGSL 效果槽）仍待落地**。
 - [x] **文本渲染增强**：`rgpui_render::text` 落地 `SdfFont` / `SdfAtlas` / `SdfText` / `TextSpan`（零新依赖，仅用已在 lock 的 `ttf-parser 0.25.1`）：统一解析 TrueType `glyf` 与 CFF 轮廓并缓存 em 命令流，4× 超采样扫描线按非零环绕求覆盖率，亚像素精确点到线段距离生成单通道 SDF 与 Y/C/M 三通道伪 MSDF（中值重建保留锐角，实测尖角三角形重建 MSE 较单通道 SDF 降低约 37%）；按基准字号 Shelf 装箱字形图集，运行时按 0.25px 量化字号与颜色缓存重建预乘 RGBA8 字形，经 `paint_spans` 一次合批走核心 `paint_atlas_sprites`，支持多行换行、字距、对齐与确定性 CPU 光栅化；示例 `examples/sdf_text` 演示呼吸缩放、循环变色与缓存命中统计。与核心 `TextSystem`（UI 正文、IME、复杂脚本整形、无障碍文本树）边界清晰；不含 HarfBuzz 整形与双向文字。
-- [ ] 示例：`examples/effects_showcase`（辉光卡片、扫光按钮、溶解转场、粒子烟花），实机截图回归。
+- [x] 示例：`examples/effects_showcase`（三张并排离屏画布：Bloom 光球 + 混合叠加/ACES 色调映射/色差/暗角、溶解转场 + 噪点/调色/锐化、斜向扫光按钮 + Bloom；由 `anim::Timeline` 驱动，无 GPU 设备时安全降级）。粒子烟花展示仍待补。
 
 ### P2 — 小游戏运行时 `rgpui-play`（6–12 周）
 

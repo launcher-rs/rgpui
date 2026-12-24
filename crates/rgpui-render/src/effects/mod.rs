@@ -143,6 +143,19 @@ pub enum Effect {
         /// 锐化强度（0.0 为无效果，内部钳制到 `0.0..=2.0`）。
         strength: f32,
     },
+    /// 沿指定角度扫过的斜向高光带（扫光按钮/卡片流光），只提亮非透明像素。
+    Sweep {
+        /// 高光带中心位置（0.0 起点 → 1.0 终点，超出范围钳制）。
+        offset: f32,
+        /// 扫光行进方向角度（度，0 为左→右，45 为左上→右下）。
+        angle_deg: f32,
+        /// 光带半宽（相对画幅，内部钳制到 `0.01..=0.5`）。
+        width: f32,
+        /// 高光强度（0.0..=2.0）。
+        intensity: f32,
+        /// 高光颜色（RGBA8，仅使用 RGB）。
+        color: [u8; 4],
+    },
     /// 确定性逐像素噪点（同一 `seed` 输出稳定）。
     Noise {
         /// 噪点强度（0.0..=1.0）。
@@ -352,6 +365,15 @@ impl EffectChain {
                 opacity,
             } => blend_color(src, dst, color, mode, opacity),
             Effect::Sharpen { strength } => sharpen_rgba(src, dst, width, height, strength),
+            Effect::Sweep {
+                offset,
+                angle_deg,
+                width: band_width,
+                intensity,
+                color,
+            } => sweep_rgba(
+                src, dst, width, height, offset, angle_deg, band_width, intensity, color,
+            ),
             Effect::Noise { strength, seed } => noise_rgba(src, dst, width, height, strength, seed),
             Effect::Dissolve {
                 progress,
@@ -748,6 +770,58 @@ fn sharpen_rgba(src: &[u8], dst: &mut [u8], width: usize, height: usize, strengt
         out[3] = orig[3];
     }
     from_premultiplied(dst);
+}
+
+/// 斜向扫光带：按归一化投影距离生成平滑钟形高光，仅叠加到非透明像素。
+#[allow(clippy::too_many_arguments)]
+fn sweep_rgba(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    offset: f32,
+    angle_deg: f32,
+    band_width: f32,
+    intensity: f32,
+    color: [u8; 4],
+) {
+    let center = offset.clamp(0.0, 1.0);
+    let half_width = band_width.clamp(0.01, 0.5);
+    let intensity = intensity.clamp(0.0, 2.0);
+    if intensity <= 0.0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let radians = angle_deg.to_radians();
+    let (cos, sin) = (radians.cos(), radians.sin());
+    let span = cos.abs() + sin.abs();
+    let cx = (width as f32 - 1.0).max(1.0);
+    let cy = (height as f32 - 1.0).max(1.0);
+    for y in 0..height {
+        let v = y as f32 / cy - 0.5;
+        for x in 0..width {
+            let o = (y * width + x) * 4;
+            if src[o + 3] == 0 {
+                dst[o..o + 4].copy_from_slice(&src[o..o + 4]);
+                continue;
+            }
+            let u = x as f32 / cx - 0.5;
+            let t = (u * cos + v * sin) / span + 0.5;
+            let d = (t - center).abs() / half_width;
+            let band = if d >= 1.0 {
+                0.0
+            } else {
+                let q = 1.0 - d * d;
+                q * q * intensity * (src[o + 3] as f32 / 255.0)
+            };
+            for c in 0..3 {
+                dst[o + c] = (src[o + c] as f32 + color[c] as f32 * band)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            dst[o + 3] = src[o + 3];
+        }
+    }
 }
 
 /// 确定性整数哈希：把像素坐标与种子映射到 `0.0..1.0`。
@@ -1170,6 +1244,65 @@ mod tests {
             .apply(&src, &[Effect::Sharpen { strength: 0.0 }])
             .unwrap();
         assert_eq!(passthrough, &src[..]);
+    }
+
+    #[test]
+    fn sweep_moves_highlight_band_and_preserves_transparency() {
+        let mut chain = EffectChain::new(16, 8);
+        let mut src = solid(16, 8, [40, 60, 80, 200]);
+        // 最右侧透明，扫光不应在透明区域产生颜色。
+        for y in 0..8 {
+            for x in 12..16 {
+                let o = (y * 16 + x) * 4;
+                src[o..o + 4].fill(0);
+            }
+        }
+        let left = chain
+            .apply(
+                &src,
+                &[Effect::Sweep {
+                    offset: 0.2,
+                    angle_deg: 0.0,
+                    width: 0.12,
+                    intensity: 1.0,
+                    color: [255, 255, 255, 255],
+                }],
+            )
+            .unwrap()
+            .to_vec();
+        let right = chain
+            .apply(
+                &src,
+                &[Effect::Sweep {
+                    offset: 0.45,
+                    angle_deg: 0.0,
+                    width: 0.12,
+                    intensity: 1.0,
+                    color: [255, 255, 255, 255],
+                }],
+            )
+            .unwrap()
+            .to_vec();
+        assert!(pixel_at(&left, 16, 3, 4)[0] > pixel_at(&right, 16, 3, 4)[0]);
+        assert!(pixel_at(&right, 16, 7, 4)[0] > pixel_at(&left, 16, 7, 4)[0]);
+        assert_eq!(pixel_at(&left, 16, 12, 4), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&right, 16, 12, 4), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&left, 16, 2, 4)[3], 200);
+        // 45° 斜向扫光与水平扫光结果不同。
+        let diagonal = chain
+            .apply(
+                &src,
+                &[Effect::Sweep {
+                    offset: 0.5,
+                    angle_deg: 45.0,
+                    width: 0.12,
+                    intensity: 1.0,
+                    color: [255, 255, 255, 255],
+                }],
+            )
+            .unwrap()
+            .to_vec();
+        assert_ne!(pixel_at(&diagonal, 16, 2, 0), pixel_at(&diagonal, 16, 2, 7));
     }
 
     /// Windows WARP 设备上验证 `EffectSurface` 构造、后处理输出与 D3D11 上传链路。

@@ -1,5 +1,5 @@
 //! RTT 后处理链示例：在离屏 RGBA8 缓冲上实时绘制光球与渐变面板，
-//! 由 `anim::Timeline` 驱动 Bloom / 色差 / 色调映射 / W3C 混合 / 锐化 / 溶解 / 噪点，
+//! 由 `anim::Timeline` 驱动 Bloom / 色差 / 色调映射 / W3C 混合 / 锐化 / 溶解 / 噪点 / 扫光，
 //! 再经 `EffectSurface` 贴回窗口。
 //!
 //! 运行：
@@ -32,8 +32,9 @@ const BLOOM: anim::TrackId = anim::TrackId(1);
 const ABERRATION: anim::TrackId = anim::TrackId(2);
 const DISSOLVE: anim::TrackId = anim::TrackId(3);
 const NOISE: anim::TrackId = anim::TrackId(4);
+const SWEEP: anim::TrackId = anim::TrackId(5);
 
-/// 两张画布各自的状态（只在窗口 UI 线程访问）。
+/// 三张画布各自的状态（只在窗口 UI 线程访问）。
 #[derive(Default)]
 struct CanvasState {
     /// 借设备创建的离屏纹理与后处理链。
@@ -48,11 +49,12 @@ struct CanvasState {
     source: Vec<u8>,
 }
 
-/// 画布类型：左侧泛光光球、右侧溶解面板。
+/// 画布类型：泛光光球、溶解面板与扫光按钮。
 #[derive(Clone, Copy)]
 enum CanvasKind {
     BloomOrb,
     DissolvePanel,
+    SweepButton,
 }
 
 /// 在绘制阶段执行 RTT 后处理并贴回窗口的元素。
@@ -144,6 +146,53 @@ impl EffectCanvas {
                 pixels[offset + 1] = g.clamp(0.0, 255.0) as u8;
                 pixels[offset + 2] = b.clamp(0.0, 255.0) as u8;
                 pixels[offset + 3] = 0xff;
+            }
+        }
+    }
+
+    /// 生成扫光按钮源图：透明背景 + 圆角靛蓝渐变按钮 + 居中播放三角。
+    fn render_sweep_button(pixels: &mut Vec<u8>) {
+        pixels.resize((TEX_WIDTH * TEX_HEIGHT * 4) as usize, 0);
+        let (left, right) = (24.0f32, 168.0f32);
+        let (top, bottom) = (48.0f32, 96.0f32);
+        let radius = 18.0f32;
+        for y in 0..TEX_HEIGHT {
+            for x in 0..TEX_WIDTH {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let qx = (px - (left + right) * 0.5).abs() - (right - left) * 0.5 + radius;
+                let qy = (py - (top + bottom) * 0.5).abs() - (bottom - top) * 0.5 + radius;
+                let sdf = qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - radius;
+                if sdf > 1.0 {
+                    continue;
+                }
+                let u = (px - left) / (right - left);
+                let v = (py - top) / (bottom - top);
+                let mut r = 62.0 + 88.0 * u;
+                let mut g = 74.0 + 44.0 * (1.0 - v);
+                let mut b = 178.0 + 62.0 * v;
+                // 细边框与顶部高光。
+                if sdf > -2.0 {
+                    r += 60.0;
+                    g += 70.0;
+                    b += 45.0;
+                }
+                // 居中的白色播放三角。
+                let tx = px - 94.0;
+                let ty = py - 72.0;
+                if (-10.0..=14.0).contains(&tx) && (-12.0..=12.0).contains(&ty) {
+                    let bound = 12.0 - (tx + 10.0).abs() * 0.75;
+                    if ty.abs() < bound {
+                        r = 246.0;
+                        g = 248.0;
+                        b = 255.0;
+                    }
+                }
+                let offset = ((y * TEX_WIDTH + x) * 4) as usize;
+                let cov = (1.0 - sdf.clamp(0.0, 1.0)).round();
+                pixels[offset] = r.clamp(0.0, 255.0) as u8;
+                pixels[offset + 1] = g.clamp(0.0, 255.0) as u8;
+                pixels[offset + 2] = b.clamp(0.0, 255.0) as u8;
+                pixels[offset + 3] = (255.0 * cov) as u8;
             }
         }
     }
@@ -263,6 +312,23 @@ impl Element for EffectCanvas {
                     Effect::Sharpen { strength: 0.45 },
                 ]
             }
+            CanvasKind::SweepButton => {
+                Self::render_sweep_button(source);
+                vec![
+                    Effect::Sweep {
+                        offset: frame.float(SWEEP, -0.25),
+                        angle_deg: 35.0,
+                        width: 0.14,
+                        intensity: 0.9,
+                        color: [255, 255, 255, 255],
+                    },
+                    Effect::Bloom {
+                        threshold: 0.72,
+                        intensity: 0.35 * frame.float(SWEEP, 0.0).clamp(0.0, 1.0),
+                        radius: 3.0,
+                    },
+                ]
+            }
         };
 
         if let Err(err) = surface.render(window, bounds, source, &effects) {
@@ -316,10 +382,23 @@ fn panel_timeline() -> anim::Timeline {
     forward.then(backward).repeat(anim::Repeat::Infinite)
 }
 
-/// 示例视图：两张并排的离屏后处理画布与降级提示。
+/// 扫光按钮时间轴：斜向高光带从左下扫向右上，末尾留出停顿再循环。
+fn sweep_timeline() -> anim::Timeline {
+    let period = Duration::from_millis(2200);
+    let sweep = Duration::from_millis(1600);
+    anim::Timeline::new(period)
+        .tween(
+            anim::Tween::new(SWEEP, -0.25_f32, 1.25_f32, sweep)
+                .easing(anim::Easing::from_fn(ease_in_out_cubic)),
+        )
+        .repeat(anim::Repeat::Infinite)
+}
+
+/// 示例视图：三张并排的离屏后处理画布与降级提示。
 struct EffectsShowcase {
     orb: Rc<RefCell<CanvasState>>,
     panel: Rc<RefCell<CanvasState>>,
+    button: Rc<RefCell<CanvasState>>,
 }
 
 impl Render for EffectsShowcase {
@@ -331,8 +410,11 @@ impl Render for EffectsShowcase {
             .borrow()
             .backend
             .or_else(|| self.panel.borrow().backend)
+            .or_else(|| self.button.borrow().backend)
             .unwrap_or("探测中");
-        let unsupported = self.orb.borrow().unsupported && self.panel.borrow().unsupported;
+        let unsupported = self.orb.borrow().unsupported
+            && self.panel.borrow().unsupported
+            && self.button.borrow().unsupported;
         let title: SharedString = match backend {
             "探测中" => "RTT 后处理链 · EffectChain".into(),
             name => format!("RTT 后处理链 · {name}").into(),
@@ -405,12 +487,34 @@ impl Render for EffectsShowcase {
                                 .rounded(px(12.0))
                                 .overflow_hidden(),
                             ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xa5b4fc))
+                                    .child("扫光按钮 + Bloom（45° 斜向流光）"),
+                            )
+                            .child(
+                                EffectCanvas {
+                                    state: Rc::clone(&self.button),
+                                    kind: CanvasKind::SweepButton,
+                                    timeline: sweep_timeline(),
+                                    style: StyleRefinement::default(),
+                                }
+                                .w(px(TEX_WIDTH as f32 * 2.0))
+                                .h(px(TEX_HEIGHT as f32 * 2.0))
+                                .rounded(px(12.0))
+                                .overflow_hidden(),
+                            ),
                     ),
             );
         }
 
         root.child(div().text_sm().text_color(rgb(0x9aa4bf)).child(
-            "EffectChain：RGBA8 缓冲池 → 可分离盒式模糊 / Bloom / 色差 / 调色 / 噪点 / 溶解 → EffectSurface",
+            "EffectChain：RGBA8 缓冲池 → 模糊 / Bloom / 色差 / 调色 / 色调映射 / W3C 混合 / 锐化 / 扫光 / 噪点 / 溶解 → EffectSurface",
         ))
     }
 }
@@ -419,7 +523,7 @@ impl Render for EffectsShowcase {
 fn main() {
     rgpui_platform::application().run(|cx: &mut App| {
         rgpui::theme::init(cx);
-        let bounds = Bounds::centered(None, size(px(900.0), px(540.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1260.0), px(540.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -433,6 +537,7 @@ fn main() {
                 cx.new(|_| EffectsShowcase {
                     orb: Rc::new(RefCell::new(CanvasState::default())),
                     panel: Rc::new(RefCell::new(CanvasState::default())),
+                    button: Rc::new(RefCell::new(CanvasState::default())),
                 })
             },
         )
