@@ -5,7 +5,7 @@
 //! 权重反采样（双线性插值）、端点位展开与蓝色反收缩/差分重建。
 //! 颜色按 sRGB 编码值直接输出 RGBA8（不做线性化），保留模式与 HDR 端点输出洋红错误色。
 
-const QUINTS_OF_INTEGER: [u8; 384] = [
+pub(super) const QUINTS_OF_INTEGER: [u8; 384] = [
     0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0, 0, 4, 0, 4, 4, 0, 4, 4, 4, 0, 1, 0, 1, 1, 0, 2, 1,
     0, 3, 1, 0, 4, 1, 0, 1, 4, 0, 4, 4, 1, 4, 4, 4, 0, 2, 0, 1, 2, 0, 2, 2, 0, 3, 2, 0, 4, 2, 0, 2,
     4, 0, 4, 4, 2, 4, 4, 4, 0, 3, 0, 1, 3, 0, 2, 3, 0, 3, 3, 0, 4, 3, 0, 3, 4, 0, 4, 4, 3, 4, 4, 4,
@@ -20,7 +20,7 @@ const QUINTS_OF_INTEGER: [u8; 384] = [
     4, 3, 0, 2, 4, 1, 2, 4, 0, 3, 3, 1, 3, 3, 2, 3, 3, 3, 3, 3, 4, 3, 3, 3, 4, 3, 0, 3, 4, 1, 3, 4,
 ];
 
-const TRITS_OF_INTEGER: [u8; 1280] = [
+pub(super) const TRITS_OF_INTEGER: [u8; 1280] = [
     0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 2, 1,
     0, 0, 0, 1, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 2, 0, 0, 0, 2, 2, 0, 0, 0, 2, 0, 2, 0, 0, 0, 2, 2, 0,
     0, 1, 2, 2, 0, 0, 2, 2, 2, 0, 0, 2, 0, 2, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 2, 0, 1, 0, 0, 0,
@@ -63,27 +63,27 @@ const TRITS_OF_INTEGER: [u8; 1280] = [
     1, 2, 2, 2, 1, 1, 2, 2, 1, 2, 1, 2, 0, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2,
 ];
 
-const BTQ_BITS: [u8; 21] = [
+pub(super) const BTQ_BITS: [u8; 21] = [
     1, 0, 2, 0, 1, 3, 1, 2, 4, 2, 3, 5, 3, 4, 6, 4, 5, 7, 5, 6, 8,
 ];
 
-const BTQ_TRITS: [u8; 21] = [
+pub(super) const BTQ_TRITS: [u8; 21] = [
     0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0,
 ];
 
-const BTQ_QUINTS: [u8; 21] = [
+pub(super) const BTQ_QUINTS: [u8; 21] = [
     0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0,
 ];
 
-const ISE_SCALE: [u8; 21] = [
+pub(super) const ISE_SCALE: [u8; 21] = [
     1, 8, 2, 7, 13, 3, 10, 18, 4, 13, 23, 5, 16, 28, 6, 19, 33, 7, 22, 38, 8,
 ];
 
-const ISE_DIVISOR: [u8; 21] = [
+pub(super) const ISE_DIVISOR: [u8; 21] = [
     0, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
 ];
 
-const WEIGHT_UNSCRAMBLE_UNQUANT: [u8; 384] = [
+pub(super) const WEIGHT_UNSCRAMBLE_UNQUANT: [u8; 384] = [
     0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 32, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 21, 43, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -100,11 +100,11 @@ const WEIGHT_UNSCRAMBLE_UNQUANT: [u8; 384] = [
     48, 50, 52, 54, 56, 58, 60, 62, 64,
 ];
 
-const COLOR_SCRAMBLED_OFFSETS: [u16; 17] = [
+pub(super) const COLOR_SCRAMBLED_OFFSETS: [u16; 17] = [
     0, 6, 14, 24, 36, 52, 72, 96, 128, 168, 216, 280, 360, 456, 584, 744, 936,
 ];
 
-const COLOR_SCRAMBLED_TO_UQUANT: [u8; 1192] = [
+pub(super) const COLOR_SCRAMBLED_TO_UQUANT: [u8; 1192] = [
     0, 255, 51, 204, 102, 153, 0, 36, 73, 109, 146, 182, 219, 255, 0, 255, 28, 227, 56, 199, 84,
     171, 113, 142, 0, 255, 69, 186, 23, 232, 92, 163, 46, 209, 116, 139, 0, 17, 34, 51, 68, 85,
     102, 119, 136, 153, 170, 187, 204, 221, 238, 255, 0, 255, 67, 188, 13, 242, 80, 175, 27, 228,
@@ -165,7 +165,7 @@ const COLOR_SCRAMBLED_TO_UQUANT: [u8; 1192] = [
     249, 250, 251, 252, 253, 254, 255,
 ];
 
-const QUANT_MODE_TABLE: [i8; 1280] = [
+pub(super) const QUANT_MODE_TABLE: [i8; 1280] = [
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -226,7 +226,7 @@ fn read_bits(pcb: &[u8], bitcount: u32, bitoffset: u32) -> u32 {
 }
 
 /// 反转一个字节的位序（权重位流从块尾反向读取）。
-fn bitrev8(mut p: u8) -> u8 {
+pub(super) fn bitrev8(mut p: u8) -> u8 {
     p = ((p & 0x0f) << 4) | ((p >> 4) & 0x0f);
     p = ((p & 0x33) << 2) | ((p >> 2) & 0x33);
     p = ((p & 0x55) << 1) | ((p >> 1) & 0x55);
@@ -234,7 +234,7 @@ fn bitrev8(mut p: u8) -> u8 {
 }
 
 /// 计算 BISE 整数序列占用的比特数。
-fn ise_bitcount(character_count: u32, quant_level: usize) -> u32 {
+pub(super) fn ise_bitcount(character_count: u32, quant_level: usize) -> u32 {
     if quant_level >= ISE_SCALE.len() {
         return 1024;
     }
@@ -243,7 +243,7 @@ fn ise_bitcount(character_count: u32, quant_level: usize) -> u32 {
 }
 
 /// 解码 BISE（bits + trits 或 bits + quints）整数序列。
-fn decode_ise(
+pub(super) fn decode_ise(
     data: &[u8],
     bit_offset: u32,
     character_count: usize,
@@ -633,7 +633,7 @@ fn unpack_color_endpoints(format: u32, values: &[u8]) -> ([u8; 4], [u8; 4]) {
 type HdrEndpoints = ([u16; 4], [u16; 4], [bool; 4]);
 
 /// 32 位通道整数插值，与 ARM `lerp_color_int`（int32 通道）一致。
-fn lerp32(e0: i32, e1: i32, weight: u8) -> i32 {
+pub(super) fn lerp32(e0: i32, e1: i32, weight: u8) -> i32 {
     e0 + (((e1 - e0) * (weight as i32) + 32) >> 6)
 }
 

@@ -1,5 +1,5 @@
 //! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 / BC7 / BC6H / ASTC / ASTC HDR
-//! 及现场 `encode_rgba8` 编码的 BC3 / BC7 共九种 KTX2 容器（含 ZLIB 与 Zstandard 超压缩）
+//! 及现场 `encode_rgba8` 编码的 BC3 / BC7 / ASTC 4×4 共十种 KTX2 容器（含 ZLIB 与 Zstandard 超压缩）
 //! → 解码为 RGBA8 → 转为 `Atlas` → `SpriteBatch` → 核心 GPU 实例化管线；
 //! 同时用 SDF 文本显示格式、尺寸、超压缩与校验摘要。
 //!
@@ -372,7 +372,7 @@ fn astc_hdr_reference_rgba() -> Vec<u8> {
     rgba
 }
 
-/// 内置九款纹理样本（末两款由 `encode_rgba8` 现场编码）。
+/// 内置十款纹理样本（末三款由 `encode_rgba8` 现场编码）。
 fn samples() -> Vec<Sample> {
     let rgba = checkerboard_rgba();
     let mut out = vec![
@@ -481,6 +481,33 @@ fn samples() -> Vec<Sample> {
         format: Ktx2EncodeFormat::Bc7.label(),
         supercompression: Ktx2Supercompression::Zlib.label(),
         ktx2: bc7,
+    });
+
+    // 现场编码 ASTC 4×4：RGBA8 → ASTC + ZSTD → KTX2 → 解码校验。
+    let astc = encode_rgba8(
+        &Ktx2Image {
+            width: 8,
+            height: 8,
+            rgba: rgba.clone(),
+        },
+        Ktx2EncodeFormat::Astc4x4,
+        Ktx2EncodeOptions::default().supercompression(Ktx2Supercompression::Zstandard),
+    )
+    .expect("编码 ASTC 4×4");
+    let astc_decoded = Ktx2Reader::from_bytes(astc.clone())
+        .expect("解析 ASTC KTX2")
+        .rgba8_preview()
+        .expect("解码 ASTC KTX2");
+    for (a, b) in astc_decoded.rgba.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+        for c in 0..4 {
+            assert!(a[c].abs_diff(b[c]) <= 2, "ASTC 4×4 色差应可控");
+        }
+    }
+    out.push(Sample {
+        name: "Encode→ASTC 4×4 / ZSTD",
+        format: Ktx2EncodeFormat::Astc4x4.label(),
+        supercompression: Ktx2Supercompression::Zstandard.label(),
+        ktx2: astc,
     });
     out
 }
@@ -824,7 +851,7 @@ mod tests {
     fn builtin_samples_decode_deterministically() {
         let a = DemoState::new();
         let b = DemoState::new();
-        assert_eq!(a.samples.len(), 9);
+        assert_eq!(a.samples.len(), 10);
         assert_eq!(a.last_rgba, b.last_rgba);
         assert_eq!(a.last_rgba.len(), 8 * 8 * 4);
         for sample in &a.samples {
@@ -869,6 +896,11 @@ mod tests {
         assert!(state.last_rgba[2].abs_diff(240) <= 12);
         state.select(8);
         assert!(state.last_rgba[3] >= 254); // Encode→BC7 / ZLIB（P 位共享导致 1/255 权衡）
+        assert!(state.last_rgba[0].abs_diff(40) <= 2);
+        assert!(state.last_rgba[1].abs_diff(210) <= 2);
+        assert!(state.last_rgba[2].abs_diff(240) <= 2);
+        state.select(9);
+        assert_eq!(state.last_rgba[3], 255); // Encode→ASTC 4×4 / ZSTD
         assert!(state.last_rgba[0].abs_diff(40) <= 2);
         assert!(state.last_rgba[1].abs_diff(210) <= 2);
         assert!(state.last_rgba[2].abs_diff(240) <= 2);

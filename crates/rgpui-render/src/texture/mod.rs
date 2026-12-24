@@ -9,6 +9,8 @@
 
 /// ASTC 2D LDR / HDR 块解码（内部实现）。
 mod astc;
+/// RGBA8 → ASTC 2D LDR 4×4 确定性块编码（内部实现）。
+mod astc_encode;
 /// BC6H / BPTC HDR 块解码（内部实现）。
 mod bc6h;
 /// BC7 / BPTC 块解码（内部实现）。

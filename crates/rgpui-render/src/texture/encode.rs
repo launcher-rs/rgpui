@@ -1,4 +1,4 @@
-//! RGBA8 → KTX2 确定性 CPU 编码：通道重排、BC1/BC3/BC4/BC5、ETC2/EAC 与 BC7 块编码、mipmap 生成。
+//! RGBA8 → KTX2 确定性 CPU 编码：通道重排、BC1/BC3/BC4/BC5、ETC2/EAC、BC7 与 ASTC 4×4 块编码、mipmap 生成。
 //!
 //! 与 [`super::ktx2`] 的解码器共用 RGB565、BC 插值、BC4 调色板与 ETC/EAC 修饰表公式，
 //! 保证「RGBA8 → 编码 → KTX2 → 解码 → RGBA8」闭环无系统时钟、逐字节可复现。
@@ -58,6 +58,10 @@ pub enum Ktx2EncodeFormat {
     Bc7,
     /// VK_FORMAT_BC7_SRGB_BLOCK (146)。
     Bc7Srgb,
+    /// VK_FORMAT_ASTC_4x4_UNORM_BLOCK (157)。
+    Astc4x4,
+    /// VK_FORMAT_ASTC_4x4_SRGB_BLOCK (158)。
+    Astc4x4Srgb,
 }
 
 impl Ktx2EncodeFormat {
@@ -86,6 +90,8 @@ impl Ktx2EncodeFormat {
             Self::EacR11G11 => Ktx2Format::EacR11G11Unorm,
             Self::Bc7 => Ktx2Format::Bc7Unorm,
             Self::Bc7Srgb => Ktx2Format::Bc7Srgb,
+            Self::Astc4x4 => Ktx2Format::Astc4x4Unorm,
+            Self::Astc4x4Srgb => Ktx2Format::Astc4x4Srgb,
         }
     }
 
@@ -114,6 +120,8 @@ impl Ktx2EncodeFormat {
             Self::EacR11G11 => "EAC R11G11",
             Self::Bc7 => "BC7",
             Self::Bc7Srgb => "BC7 sRGB",
+            Self::Astc4x4 => "ASTC 4×4",
+            Self::Astc4x4Srgb => "ASTC 4×4 sRGB",
         }
     }
 
@@ -142,6 +150,8 @@ impl Ktx2EncodeFormat {
             "eac-r11g11" => Some(Self::EacR11G11),
             "bc7" => Some(Self::Bc7),
             "bc7-srgb" => Some(Self::Bc7Srgb),
+            "astc-4x4" => Some(Self::Astc4x4),
+            "astc-4x4-srgb" => Some(Self::Astc4x4Srgb),
             _ => None,
         }
     }
@@ -377,6 +387,9 @@ fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
                 }
                 Ktx2EncodeFormat::Bc7 | Ktx2EncodeFormat::Bc7Srgb => {
                     super::bc7_encode::encode_bc7_block(&pixels).to_vec()
+                }
+                Ktx2EncodeFormat::Astc4x4 | Ktx2EncodeFormat::Astc4x4Srgb => {
+                    super::astc_encode::encode_astc_4x4_block(&pixels).to_vec()
                 }
                 _ => unreachable!("未压缩格式已在上方处理"),
             };
@@ -1001,6 +1014,46 @@ mod tests {
             let mean = total as f64 / 256.0;
             assert!(
                 mean < 24.0,
+                "{} 平均通道误差应可控，实际 {mean:.2}",
+                format.label()
+            );
+        }
+    }
+
+    #[test]
+    fn encode_astc_4x4_formats_roundtrip() {
+        let mut rgba = Vec::new();
+        for y in 0..8 {
+            for x in 0..8 {
+                let w = 4 * x + y;
+                rgba.extend_from_slice(&[
+                    (20 + w * 9) as u8,
+                    (230 - w * 8) as u8,
+                    (40 + w * 6) as u8,
+                    (90 + w * 8) as u8,
+                ]);
+            }
+        }
+        let src = Ktx2Image {
+            width: 8,
+            height: 8,
+            rgba,
+        };
+        for format in [Ktx2EncodeFormat::Astc4x4, Ktx2EncodeFormat::Astc4x4Srgb] {
+            let a = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            let b = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            assert_eq!(a, b, "{} 编码应逐字节一致", format.label());
+            let decoded = decode_image(a);
+            let total: u64 = (0..64)
+                .map(|i| {
+                    (0..4)
+                        .map(|c| src.rgba[i * 4 + c].abs_diff(decoded.rgba[i * 4 + c]) as u64)
+                        .sum::<u64>()
+                })
+                .sum();
+            let mean = total as f64 / 256.0;
+            assert!(
+                mean < 20.0,
                 "{} 平均通道误差应可控，实际 {mean:.2}",
                 format.label()
             );
