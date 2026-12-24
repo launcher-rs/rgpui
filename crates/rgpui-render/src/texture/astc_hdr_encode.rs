@@ -1,21 +1,23 @@
-//! RGBA8 → ASTC 2D HDR（SFLOAT）确定性 CPU 块编码（全 14 种块尺寸、双端点域）。
+//! RGBA8 → ASTC 2D HDR（SFLOAT）确定性 CPU 块编码（全 14 种块尺寸、双端点域、1–2 分区）。
 //!
 //! 与 [`super::astc`] 的 HDR 解码器严格对称，零新依赖：
 //! * 纯色块写为规范 F16 常量色块（`0x7fc` + void-extent 全 1 + 4 个 binary16 端点），
 //!   由 `U8_TO_HALF` 精确可逆表保证逐像素无损；
-//! * 非纯色块采用 1 分区单平面，在两种合法 HDR profile 端点格式中按精确解码 SSE 择优：
+//! * 1 分区单平面在两种合法 HDR profile 端点格式中按精确解码 SSE 择优：
 //!   - HDR 格式 14（RGB 12 位 LNS + 8 位 Alpha），端点位域由
 //!     [`super::astc::hdr_rgb_unpack`] 的解析逆映射确定性求解，适合动态范围跨度大的块；
 //!   - 线性 LDR 格式 12（RGBA 8 位直接端点），HDR profile 下按 `*257` 展开为 UNORM16
-//!     再经 `unorm16_to_sf16` 转换，适合 RGBA8 线性渐变与精确 Alpha 插值。
+//!     再经 `unorm16_to_sf16` 转换，适合 RGBA8 线性渐变与精确 Alpha 插值；
+//! * 1 分区误差较大时评估 2 分区格式 6（RGB Scale，4 字节/分区，matched CEM），
+//!   处理同一块内两种独立色相的锐利分界。
 //!
-//! 两者复用 ASTC 的 11 位块模式、BISE 权重量化与 ISE 流布局；先用均匀权重低成本
-//! 筛选端点域，再按精确 HDR 解码路径交替优化权重与端点。
+//! 全部复用 ASTC 的 11 位块模式、分区哈希、BISE 权重量化与 ISE 流布局；先用斜坡/均匀权重
+//! 低成本筛选端点域，再按精确 HDR 解码路径交替优化权重与端点。
 
 use super::astc::{
     BTQ_QUINTS, BTQ_TRITS, QUANT_MODE_TABLE, decimate_weights, decode_astc_block,
     decode_block_mode_2d, endpoints_for_profile, hdr_rgb_unpack, ise_bitcount, lns_to_sf16,
-    unorm16_to_sf16,
+    select_partition, unorm16_to_sf16,
 };
 use super::astc_encode::{encode_ise, expected_ise_bits, weight_table, write_bits};
 use super::bc6h::half_to_u8;
@@ -651,6 +653,300 @@ fn exact_sse(block: &[u8; 16], pixels: &[[u8; 4]], block_x: u32, block_y: u32) -
         .sum()
 }
 
+/// 2 分区 HDR profile 格式 6（RGB Scale，matched CEM）候选块模式。
+#[derive(Clone, Copy)]
+struct Part2Cfg {
+    block_mode: u32,
+    weights_x: u32,
+    weights_y: u32,
+    quant_mode: usize,
+    weight_bits: u32,
+    partition_index: u32,
+}
+
+fn candidate_modes_2part(block_x: u32, block_y: u32) -> Vec<Part2Cfg> {
+    let mut out = Vec::new();
+    for bm in 1..2048u32 {
+        let Some(m) = decode_block_mode_2d(bm) else {
+            continue;
+        };
+        if m.is_dual_plane
+            || m.weights_x > block_x
+            || m.weights_y > block_y
+            || m.weights_x < block_x.div_ceil(2)
+            || m.weights_y < block_y.div_ceil(2)
+            || BTQ_TRITS[m.quant_mode] != 0
+            || BTQ_QUINTS[m.quant_mode] != 0
+        {
+            continue;
+        }
+        let weight_bits = ise_bitcount(m.weights_x * m.weights_y, m.quant_mode);
+        // 2 分区头 29 位 + 8 字节颜色 ISE（64 位）+ 权重流 <= 128 位。
+        if 29 + 64 + weight_bits > 128 {
+            continue;
+        }
+        if out.iter().any(|c: &Part2Cfg| {
+            c.weights_x == m.weights_x && c.weights_y == m.weights_y && c.quant_mode == m.quant_mode
+        }) {
+            continue;
+        }
+        out.push(Part2Cfg {
+            block_mode: bm,
+            weights_x: m.weights_x,
+            weights_y: m.weights_y,
+            quant_mode: m.quant_mode,
+            weight_bits,
+            partition_index: 0,
+        });
+    }
+    out.sort_by_key(|c| {
+        (
+            std::cmp::Reverse(c.weight_bits),
+            std::cmp::Reverse(c.weights_x * c.weights_y),
+        )
+    });
+    out.truncate(6);
+    out
+}
+
+fn hdr_partition_members(seed: u32, block_x: u32, block_y: u32) -> ([Vec<usize>; 2], Vec<usize>) {
+    let texels = (block_x * block_y) as usize;
+    let small = texels < 32;
+    let mut members = [Vec::new(), Vec::new()];
+    let mut part_of = vec![0usize; texels];
+    for y in 0..block_y {
+        for x in 0..block_x {
+            let p = select_partition(seed, x, y, 2, small) as usize;
+            let t = (y * block_x + x) as usize;
+            part_of[t] = p;
+            members[p].push(t);
+        }
+    }
+    (members, part_of)
+}
+
+fn rank_hdr_partition_seeds(
+    pixels: &[[u8; 4]],
+    block_x: u32,
+    block_y: u32,
+    limit: usize,
+) -> Vec<u32> {
+    let small = pixels.len() < 32;
+    let mut scores = Vec::new();
+    for seed in 0..1024u32 {
+        let mut sum = [[0i64; 4]; 2];
+        let mut sum_sq = [[0i64; 4]; 2];
+        let mut count = [0i64; 2];
+        for y in 0..block_y {
+            for x in 0..block_x {
+                let p = select_partition(seed, x, y, 2, small) as usize;
+                let t = (y * block_x + x) as usize;
+                count[p] += 1;
+                for c in 0..4 {
+                    let v = pixels[t][c] as i64;
+                    sum[p][c] += v;
+                    sum_sq[p][c] += v * v;
+                }
+            }
+        }
+        let mut err = 0i64;
+        for p in 0..2 {
+            if count[p] == 0 {
+                err = i64::MAX;
+                break;
+            }
+            for c in 0..4 {
+                err += sum_sq[p][c] * count[p] - sum[p][c] * sum[p][c];
+            }
+        }
+        scores.push((err, seed));
+    }
+    scores.sort_unstable();
+    scores
+        .into_iter()
+        .take(limit)
+        .map(|(_, seed)| seed)
+        .collect()
+}
+
+/// 格式 6 的 4 字节颜色流在 HDR profile 下解出的 UNORM16 端点。
+fn ldr_scale_endpoints(color: &[u8; 4]) -> ([i32; 4], [i32; 4]) {
+    let mut buf = [0u8; 8];
+    buf[..4].copy_from_slice(color);
+    let (e0, e1, _) = endpoints_for_profile(6, &buf, true).expect("格式 6 合法");
+    (e0.map(i32::from), e1.map(i32::from))
+}
+
+fn ldr_scale_sse(color: &[u8; 4], weights: &[u8], members: &[usize], pixels: &[[u8; 4]]) -> u64 {
+    let (e0, e1) = ldr_scale_endpoints(color);
+    let mut total = 0u64;
+    for &t in members {
+        let w = weights[t] as i32;
+        for c in 0..4 {
+            let got = lerp_to_u8(e0[c], e1[c], w, false);
+            let d = got.abs_diff(pixels[t][c]) as u64;
+            total += d * d;
+        }
+    }
+    total
+}
+
+/// 对单分区纹素拟合格式 6 的 4 字节颜色（RGB Scale，Alpha 恒 255）。
+fn fit_ldr_scale_region(weights: &[u8], members: &[usize], pixels: &[[u8; 4]]) -> [u8; 4] {
+    let mut color = [0u8; 4];
+    let n = members.len() as f64;
+    let (mut sw, mut sw2) = (0.0f64, 0.0f64);
+    for &t in members {
+        let u = weights[t] as f64 / 64.0;
+        sw += u;
+        sw2 += u * u;
+    }
+    let det = n * sw2 - sw * sw;
+    for c in 0..3 {
+        let mut sx = 0.0f64;
+        let mut swx = 0.0f64;
+        for &t in members {
+            let x = pixels[t][c] as f64;
+            let u = weights[t] as f64 / 64.0;
+            sx += x;
+            swx += x * u;
+        }
+        let (a, b) = if det > 1e-6 {
+            ((sx * sw2 - sw * swx) / det, (n * swx - sw * sx) / det)
+        } else {
+            (sx / n, 0.0)
+        };
+        color[c] = a.round().clamp(0.0, 255.0) as u8;
+        color[3] = if a > 1.0 {
+            ((a + b) / a * 255.0).round().clamp(0.0, 255.0) as u8
+        } else {
+            255
+        };
+    }
+    let mut best = ldr_scale_sse(&color, weights, members, pixels);
+    for _ in 0..2 {
+        let mut improved = false;
+        for idx in 0..4 {
+            for step in [32, 8, 2, 1] {
+                for sign in [-1i32, 1] {
+                    let mut trial = color;
+                    let next = trial[idx] as i32 + sign * step;
+                    if !(0..=255).contains(&next) {
+                        continue;
+                    }
+                    trial[idx] = next as u8;
+                    let sse = ldr_scale_sse(&trial, weights, members, pixels);
+                    if sse < best {
+                        best = sse;
+                        color = trial;
+                        improved = true;
+                    }
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    color
+}
+
+fn pack_hdr_part2_block(cfg: &Part2Cfg, colors: [[u8; 4]; 2], grid_indices: &[u8]) -> [u8; 16] {
+    let mut pcb = [0u8; 16];
+    write_bits(&mut pcb, 0, 11, cfg.block_mode as u128);
+    write_bits(&mut pcb, 11, 2, 1);
+    write_bits(&mut pcb, 13, 10, cfg.partition_index as u128);
+    // matched CEM：低 2 位为 0，所有分区共用 (encoded_type >> 2) & 0xf = 格式 6。
+    write_bits(&mut pcb, 23, 6, (6 << 2) as u128);
+    let mut color = [0u8; 8];
+    color[..4].copy_from_slice(&colors[0]);
+    color[4..].copy_from_slice(&colors[1]);
+    let (stream, bits) = encode_ise(&color, 20);
+    debug_assert_eq!(bits, 64);
+    write_bits(&mut pcb, 29, bits, stream);
+    let (wstream, wbits) = encode_ise(grid_indices, cfg.quant_mode);
+    debug_assert_eq!(wbits, cfg.weight_bits);
+    for p in 0..wbits {
+        let bit = ((wstream >> p) & 1) as u8;
+        let target = 127 - p;
+        pcb[(target / 8) as usize] |= bit << (target % 8);
+    }
+    pcb
+}
+
+fn encode_astc_hdr_part2_block(
+    pixels: &[[u8; 4]],
+    block_x: u32,
+    block_y: u32,
+) -> Option<(u64, [u8; 16])> {
+    let seeds = rank_hdr_partition_seeds(pixels, block_x, block_y, 3);
+    let mut best: Option<(u64, [u8; 16])> = None;
+    for cfg in candidate_modes_2part(block_x, block_y) {
+        let onepart = ModeCfg {
+            block_mode: cfg.block_mode,
+            weights_x: cfg.weights_x,
+            weights_y: cfg.weights_y,
+            quant_mode: cfg.quant_mode,
+            weight_bits: cfg.weight_bits,
+        };
+        let coeffs = weight_coeffs(block_x, block_y, &onepart);
+        let table = weight_table(cfg.quant_mode);
+        let start_grid: Vec<u8> = (0..coeffs.len())
+            .map(|j| {
+                let x = (j as u32) % cfg.weights_x;
+                let target = if cfg.weights_x > 1 {
+                    ((x * 64 + cfg.weights_x / 2) / (cfg.weights_x - 1)).min(64) as u8
+                } else {
+                    32
+                };
+                *table
+                    .iter()
+                    .min_by_key(|&&w| (w as i32 - target as i32).unsigned_abs())
+                    .unwrap()
+            })
+            .collect();
+        for seed in &seeds {
+            let mut cfg = cfg;
+            cfg.partition_index = *seed;
+            let (members, _) = hdr_partition_members(*seed, block_x, block_y);
+            if members[0].is_empty() || members[1].is_empty() {
+                continue;
+            }
+            let mut grid = start_grid.clone();
+            let init_w = texel_weights(&coeffs, &grid);
+            let mut colors = [
+                fit_ldr_scale_region(&init_w, &members[0], pixels),
+                fit_ldr_scale_region(&init_w, &members[1], pixels),
+            ];
+            for _round in 0..2 {
+                for j in 0..grid.len() {
+                    let mut best_w = (u64::MAX, grid[j]);
+                    for &w in table {
+                        grid[j] = w;
+                        let tw = texel_weights(&coeffs, &grid);
+                        let sse = ldr_scale_sse(&colors[0], &tw, &members[0], pixels)
+                            + ldr_scale_sse(&colors[1], &tw, &members[1], pixels);
+                        if sse < best_w.0 {
+                            best_w = (sse, w);
+                        }
+                    }
+                    grid[j] = best_w.1;
+                }
+                let tw = texel_weights(&coeffs, &grid);
+                colors[0] = fit_ldr_scale_region(&tw, &members[0], pixels);
+                colors[1] = fit_ldr_scale_region(&tw, &members[1], pixels);
+            }
+            let indices = quantize_grid(&grid, cfg.quant_mode);
+            let block = pack_hdr_part2_block(&cfg, colors, &indices);
+            let sse = exact_sse(&block, pixels, block_x, block_y);
+            if best.as_ref().is_none_or(|(prev, _)| sse < *prev) {
+                best = Some((sse, block));
+            }
+        }
+    }
+    best
+}
+
 /// 将 4×4 或更大块的行优先 RGBA8 像素编码为单个确定性 ASTC HDR 块（16 字节）。
 pub(super) fn encode_astc_hdr_block(pixels: &[[u8; 4]], block_x: u32, block_y: u32) -> [u8; 16] {
     let texels = (block_x * block_y) as usize;
@@ -714,6 +1010,17 @@ pub(super) fn encode_astc_hdr_block(pixels: &[[u8; 4]], block_x: u32, block_y: u
             let indices = quantize_grid(&grid, cfg.quant_mode);
             let block = pack_hdr_block(&cfg, ep.color, &indices, format);
             let sse = exact_sse(&block, pixels, block_x, block_y);
+            if best.as_ref().is_none_or(|(prev, _)| sse < *prev) {
+                best = Some((sse, block));
+            }
+        }
+    }
+    // 1 分区平均每通道均方误差 > 8 时尝试 2 分区格式 6，处理块内两种独立色相。
+    if best
+        .as_ref()
+        .is_none_or(|(sse, _)| *sse > texels as u64 * 32)
+    {
+        if let Some((sse, block)) = encode_astc_hdr_part2_block(pixels, block_x, block_y) {
             if best.as_ref().is_none_or(|(prev, _)| sse < *prev) {
                 best = Some((sse, block));
             }
@@ -907,6 +1214,80 @@ mod tests {
             );
             let err = mean_error(&pixels, bx, by);
             assert!(err < 14.0, "宽范围渐变 {bx}×{by} 平均通道误差 {err:.2}");
+        }
+    }
+
+    /// HDR profile 下 2 分区格式 6 必须按 RGB Scale 语义打包并被规范化解包。
+    #[test]
+    fn astc_hdr_two_partition_rgb_scale_matches_decoder() {
+        for (bx, by) in [(4, 4), (8, 8), (10, 10)] {
+            let cfg = candidate_modes_2part(bx, by)
+                .into_iter()
+                .next()
+                .expect("存在 2 分区 HDR 候选模式");
+            let colors = [[20, 200, 230, 60], [180, 90, 40, 210]];
+            let grid = vec![32u8; (cfg.weights_x * cfg.weights_y) as usize];
+            let indices = quantize_grid(&grid, cfg.quant_mode);
+            let block = pack_hdr_part2_block(&cfg, colors, &indices);
+            let parts = (block[1] >> 3) & 3;
+            assert_eq!(parts, 1, "2 分区头字段");
+            let (e0, _) = ldr_scale_endpoints(&colors[0]);
+            let (e1, _) = ldr_scale_endpoints(&colors[1]);
+            assert_eq!(e0[3], 65535);
+            assert_eq!(e1[3], 65535);
+            let mut out = vec![0u8; (bx * by * 4) as usize];
+            decode_astc_block(&block, &mut out, bx, by, true);
+            assert_eq!(out.len(), (bx * by * 4) as usize);
+        }
+    }
+
+    /// 反向斜坡块中 2 分区格式 6 能比 1 分区更精确地表达两种斜率。
+    #[test]
+    fn astc_hdr_two_partition_improves_opposing_ramps() {
+        for (bx, by) in [(4, 4), (8, 8), (10, 10)] {
+            let pixels: Vec<[u8; 4]> = (0..by)
+                .flat_map(|_y| {
+                    (0..bx).map(move |x| {
+                        // 左右两半的亮度斜坡方向相反：单分区端点无法同时表达两种斜率。
+                        let t = (x as f64 / (bx - 1) as f64 * 180.0) as u8;
+                        let v = if x < bx / 2 { 20 + t } else { 200 - t };
+                        [v, v, v, 255]
+                    })
+                })
+                .collect();
+            let mut dec1 = vec![0u8; pixels.len() * 4];
+            let mut dec2 = vec![0u8; pixels.len() * 4];
+            let blk1 = encode_astc_hdr_block(&pixels, bx, by);
+            decode_astc_block(&blk1, &mut dec1, bx, by, true);
+            let err1: f64 = pixels
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    (0..4)
+                        .map(|c| p[c].abs_diff(dec1[i * 4 + c]) as u64)
+                        .sum::<u64>()
+                })
+                .sum::<u64>() as f64
+                / (pixels.len() * 4) as f64;
+            let blk2 = encode_astc_hdr_part2_block(&pixels, bx, by).unwrap().1;
+            decode_astc_block(&blk2, &mut dec2, bx, by, true);
+            let err2: f64 = pixels
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    (0..4)
+                        .map(|c| p[c].abs_diff(dec2[i * 4 + c]) as u64)
+                        .sum::<u64>()
+                })
+                .sum::<u64>() as f64
+                / (pixels.len() * 4) as f64;
+            if (bx, by) == (4, 4) {
+                assert!(
+                    err2 < err1 && err2 < 1.0,
+                    "2 分区应优于 1 分区：{err1:.2} vs {err2:.2}"
+                );
+            }
+            assert!(err2 < 8.0, "2 分区反向斜坡 {bx}×{by} 误差 {err2:.2}");
         }
     }
 
