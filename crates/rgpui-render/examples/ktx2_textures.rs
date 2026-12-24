@@ -1,4 +1,4 @@
-//! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 / BC7 四种 KTX2 容器
+//! KTX2 压缩纹理演示：内置构造 RGBA8 / BC1 / ETC2 RGBA8 / BC7 / BC6H 五种 KTX2 容器
 //! （含 ZLIB 与 Zstandard 超压缩）→ 解码为 RGBA8 → 转为 `Atlas` → `SpriteBatch`
 //! → 核心 GPU 实例化管线；同时用 SDF 文本显示格式、尺寸、超压缩与校验摘要。
 //!
@@ -344,7 +344,54 @@ fn bc7_expected_rgba() -> Vec<u8> {
     rgba
 }
 
-/// 内置四款纹理样本。
+/// 构造 BC6H mode 10（10.10，无 delta）的红蓝棋盘块（4×4，16 字节）。
+fn bc6h_checker_block() -> [u8; 16] {
+    let mut value = 0u128;
+    let mut pos = 0u32;
+    let mut put = |bits_value: u32, width: u32| {
+        let mask = (1u32 << width) - 1;
+        value |= ((bits_value & mask) as u128) << pos;
+        pos += width;
+    };
+    put(0b00011, 5); // mode 10 前缀
+    // 端点 0：蓝色 (0,0,1023)；端点 1：红色 (1023,0,0)。
+    for channel in 0..3 {
+        put([0, 0, 1023][channel], 10);
+    }
+    for channel in 0..3 {
+        put([1023, 0, 0][channel], 10);
+    }
+    for i in 0..16 {
+        let x = i % 4;
+        let y = i / 4;
+        let index = if (x + y) % 2 == 1 { 15 } else { 0 };
+        put(index, if i == 0 { 3 } else { 4 });
+    }
+    assert_eq!(pos, 128);
+    value.to_le_bytes()
+}
+
+/// 8×8 的 BC6H 块序列（4 个相同块平铺）。
+fn bc6h_checker_blocks() -> Vec<u8> {
+    bc6h_checker_block().repeat(4)
+}
+
+/// 按 BC6H mode 10 端点独立计算期望 RGBA8（HDR 钳制到 8 位）。
+fn bc6h_expected_rgba() -> Vec<u8> {
+    let mut rgba = Vec::new();
+    for y in 0..8 {
+        for x in 0..8 {
+            rgba.extend_from_slice(if (x + y) % 2 == 0 {
+                &[0, 0, 255, 255]
+            } else {
+                &[255, 0, 0, 255]
+            });
+        }
+    }
+    rgba
+}
+
+/// 内置五款纹理样本。
 fn samples() -> Vec<Sample> {
     let rgba = checkerboard_rgba();
     vec![
@@ -376,6 +423,13 @@ fn samples() -> Vec<Sample> {
             &bc7_checker_blocks(),
             bc7_expected_rgba(),
         ),
+        Sample::new(
+            "BC6H / ZSTD",
+            Ktx2Format::Bc6hUfloat,
+            Ktx2Supercompression::Zstandard,
+            &bc6h_checker_blocks(),
+            bc6h_expected_rgba(),
+        ),
     ]
 }
 
@@ -395,7 +449,7 @@ struct DemoState {
 impl DemoState {
     fn new() -> Self {
         let font = Rc::new(SdfFont::from_bytes(FONT_REGULAR, 0).expect("解析内置字体"));
-        let chars = "KTX2RGBABCSDEETCZLIBZSTDNONE0123456789·×/-:()|. ";
+        let chars = "KTX2RGBABCSDEETCZLIBZSTDNONEUFH60123456789·×/-:()|. ";
         let atlas = SdfAtlas::new(font, 36, 6, chars).expect("构建预览字体图集");
         let mut state = Self {
             samples: samples(),
@@ -563,7 +617,7 @@ impl Render for Ktx2Demo {
             )
             .child(
                 div().text_xs().text_color(rgb(0x6d7a9c)).child(
-                    "←/→ 切换纹理 · 空格 暂停 · R 重置 | KTX2 容器 → ZLIB/ZSTD 解压 → BC1/BC7/ETC2 解码 → GPU 实例化",
+                    "←/→ 切换纹理 · 空格 暂停 · R 重置 | KTX2 容器 → ZLIB/ZSTD 解压 → BC1/BC6H/BC7/ETC2 解码 → GPU 实例化",
                 ),
             )
     }
@@ -718,7 +772,7 @@ mod tests {
     fn builtin_samples_decode_deterministically() {
         let a = DemoState::new();
         let b = DemoState::new();
-        assert_eq!(a.samples.len(), 4);
+        assert_eq!(a.samples.len(), 5);
         assert_eq!(a.last_rgba, b.last_rgba);
         assert_eq!(a.last_rgba.len(), 8 * 8 * 4);
         for sample in &a.samples {
@@ -744,5 +798,9 @@ mod tests {
         assert_eq!(state.last_rgba[3], 255); // BC7 / ZLIB
         assert_eq!(&state.last_rgba[0..4], &[255, 1, 1, 255]);
         assert_eq!(&state.last_rgba[4..8], &[1, 1, 255, 255]);
+        state.select(4);
+        assert_eq!(state.last_rgba[3], 255); // BC6H / ZSTD
+        assert_eq!(&state.last_rgba[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&state.last_rgba[4..8], &[255, 0, 0, 255]);
     }
 }

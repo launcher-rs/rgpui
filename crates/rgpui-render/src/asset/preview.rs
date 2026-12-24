@@ -382,6 +382,28 @@ mod tests {
     }
 
     #[test]
+    fn bc6h_ktx2_decodes_through_asset_server() {
+        let bytes =
+            crate::texture::ktx2::tests::bc6h_white_ktx2(crate::texture::Ktx2Format::Bc6hSfloat);
+        let reader = MemoryReader::new();
+        reader.insert("bc6h.ktx2", bytes);
+        let mut server = AssetServer::new(Arc::new(reader));
+        let key = AssetKey::new("bc6h.ktx2");
+        let _ = server.load(key.clone(), None).unwrap();
+        assert_eq!(server.poll().len(), 1);
+        let (value, summary) = preview_entry(&key, server.get(&key).unwrap()).unwrap();
+        assert_eq!(summary.kind, AssetKind::Ktx2);
+        assert!(summary.lines.iter().any(|line| line.contains("BC6H SF16")));
+        let AssetValue::Ktx2(tex) = value else {
+            panic!("应解析为 KTX2 纹理");
+        };
+        // 锚点纹素 0 用索引 0 取黑色端点 0，其余纹素用索引 15 取白色端点 1。
+        let mut expected = vec![0u8, 0, 0, 255];
+        expected.extend_from_slice(&[255u8, 255, 255, 255].repeat(15));
+        assert_eq!(tex.rgba8_preview().unwrap().rgba, expected);
+    }
+
+    #[test]
     fn invalid_json_reports_parse_error() {
         assert!(matches!(
             parse_asset(&AssetKey::new("bad.lottie"), b"{broken"),

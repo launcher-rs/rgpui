@@ -4,10 +4,10 @@
 //!   维度与 level 长度一致性检查。
 //! - 超压缩：支持 None / ZLIB / Zstandard（复用已在 lock 的 `flate2` / `zstd`），
 //!   BasisLZ 与其它方案给出明确诊断；解压受 `Ktx2Options` 上限约束。
-//! - 解码：支持 RGBA8/BGRA8/RGB8/RG8/R8、BC1–BC5、BC7（BPTC 全 8 模式）、
-//!   ETC2 RGB/A1/A8 与 EAC，
+//! - 解码：支持 RGBA8/BGRA8/RGB8/RG8/R8、BC1–BC5、BC6H（BPTC HDR 全 14 模式）、
+//!   BC7（BPTC 全 8 模式）、ETC2 RGB/A1/A8 与 EAC，
 //!   输出预乘无关、行优先的 RGBA8 缓冲；sRGB 格式保留编码值供 GPU 采样或
-//!   PNG 输出，不在此处做线性化。
+//!   PNG 输出，不在此处做线性化；BC6H 半浮点 HDR 钳制到 0..=255。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -166,6 +166,10 @@ pub enum Ktx2Format {
     Bc4Unorm,
     /// VK_FORMAT_BC5_UNORM_BLOCK (141)。
     Bc5Unorm,
+    /// VK_FORMAT_BC6H_UFLOAT_BLOCK (143)。
+    Bc6hUfloat,
+    /// VK_FORMAT_BC6H_SFLOAT_BLOCK (144)。
+    Bc6hSfloat,
     /// VK_FORMAT_BC7_UNORM_BLOCK (145)。
     Bc7Unorm,
     /// VK_FORMAT_BC7_SRGB_BLOCK (146)。
@@ -215,6 +219,8 @@ impl Ktx2Format {
             Format::BC3_SRGB_BLOCK => Self::Bc3Srgb,
             Format::BC4_UNORM_BLOCK => Self::Bc4Unorm,
             Format::BC5_UNORM_BLOCK => Self::Bc5Unorm,
+            Format::BC6H_UFLOAT_BLOCK => Self::Bc6hUfloat,
+            Format::BC6H_SFLOAT_BLOCK => Self::Bc6hSfloat,
             Format::BC7_UNORM_BLOCK => Self::Bc7Unorm,
             Format::BC7_SRGB_BLOCK => Self::Bc7Srgb,
             Format::ETC2_R8G8B8_UNORM_BLOCK => Self::Etc2RgbUnorm,
@@ -254,6 +260,8 @@ impl Ktx2Format {
             Self::Bc3Srgb => Format::BC3_SRGB_BLOCK,
             Self::Bc4Unorm => Format::BC4_UNORM_BLOCK,
             Self::Bc5Unorm => Format::BC5_UNORM_BLOCK,
+            Self::Bc6hUfloat => Format::BC6H_UFLOAT_BLOCK,
+            Self::Bc6hSfloat => Format::BC6H_SFLOAT_BLOCK,
             Self::Bc7Unorm => Format::BC7_UNORM_BLOCK,
             Self::Bc7Srgb => Format::BC7_SRGB_BLOCK,
             Self::Etc2RgbUnorm => Format::ETC2_R8G8B8_UNORM_BLOCK,
@@ -293,6 +301,8 @@ impl Ktx2Format {
             Self::Bc3Srgb => "BC3 sRGB",
             Self::Bc4Unorm => "BC4",
             Self::Bc5Unorm => "BC5",
+            Self::Bc6hUfloat => "BC6H UF16",
+            Self::Bc6hSfloat => "BC6H SF16",
             Self::Bc7Unorm => "BC7",
             Self::Bc7Srgb => "BC7 sRGB",
             Self::Etc2RgbUnorm => "ETC2 RGB",
@@ -354,6 +364,8 @@ impl Ktx2Format {
             | Self::Bc3Unorm
             | Self::Bc3Srgb
             | Self::Bc5Unorm
+            | Self::Bc6hUfloat
+            | Self::Bc6hSfloat
             | Self::Bc7Unorm
             | Self::Bc7Srgb
             | Self::Etc2RgbA8Unorm
@@ -866,6 +878,8 @@ fn decode_block(format: Ktx2Format, block: &[u8], out: &mut [u8; 64]) {
             out,
             !matches!(format, Ktx2Format::Bc1RgbUnorm | Ktx2Format::Bc1RgbSrgb),
         ),
+        Ktx2Format::Bc6hUfloat => super::bc6h::decode_bc6h_block(block, out, false),
+        Ktx2Format::Bc6hSfloat => super::bc6h::decode_bc6h_block(block, out, true),
         Ktx2Format::Bc7Unorm | Ktx2Format::Bc7Srgb => super::bc7::decode_bc7_block(block, out),
         Ktx2Format::Bc2Unorm | Ktx2Format::Bc2Srgb => decode_bc2(block, out),
         Ktx2Format::Bc3Unorm | Ktx2Format::Bc3Srgb => decode_bc3(block, out),
@@ -1467,6 +1481,37 @@ pub(crate) mod tests {
             .finish()
     }
 
+    /// 构造 4×4 BC6H mode 10 纯白单块 KTX2，供跨模块预览测试复用。
+    pub(crate) fn bc6h_white_ktx2(format: Ktx2Format) -> Vec<u8> {
+        let mut bits = 0u128;
+        let mut pos = 0u32;
+        let mut put = |value: u32, width: u32| {
+            bits |= (value as u128) << pos;
+            pos += width;
+        };
+        put(0b00011, 5);
+        for _ in 0..3 {
+            put(0, 10);
+        }
+        // 有符号格式 10 位最大正值为 511，无符号为 1023。
+        let high = if format == Ktx2Format::Bc6hSfloat {
+            511
+        } else {
+            1023
+        };
+        for _ in 0..3 {
+            put(high, 10);
+        }
+        put(0, 3);
+        for _ in 1..16 {
+            put(15, 4);
+        }
+        assert_eq!(pos, 128);
+        TestKtx2::new(format, 4, 4)
+            .with_levels(vec![bits.to_le_bytes().to_vec()])
+            .finish()
+    }
+
     fn zlib_compress(bytes: &[u8]) -> Vec<u8> {
         use std::io::Write;
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -1643,6 +1688,60 @@ pub(crate) mod tests {
             assert_eq!(reader.info().format, Some(format));
             assert_eq!(reader.info().vk_format, format.vk_format());
             assert_eq!(reader.rgba8_preview().unwrap().rgba, vec![255u8; 64]);
+        }
+    }
+
+    #[test]
+    fn bc6h_container_end_to_end_uf16_and_sf16() {
+        assert_eq!(Ktx2Format::Bc6hUfloat.vk_format(), 143);
+        assert_eq!(Ktx2Format::Bc6hSfloat.vk_format(), 144);
+        assert_eq!(
+            Ktx2Format::from_vk_format(143),
+            Some(Ktx2Format::Bc6hUfloat)
+        );
+        assert_eq!(
+            Ktx2Format::from_vk_format(144),
+            Some(Ktx2Format::Bc6hSfloat)
+        );
+        assert_eq!(Ktx2Format::Bc6hUfloat.label(), "BC6H UF16");
+        assert_eq!(Ktx2Format::Bc6hSfloat.label(), "BC6H SF16");
+        assert_eq!(Ktx2Format::Bc6hUfloat.block_bytes(), 16);
+        assert!(!Ktx2Format::Bc6hUfloat.is_srgb());
+        assert!(!Ktx2Format::Bc6hSfloat.is_srgb());
+
+        // 模式 10（前缀 00011）：w=(0,0,0)，x=(128,128,128)，索引全 15 取第二端点。
+        let mut bits = 0u128;
+        let mut pos = 0u32;
+        let mut put = |value: u32, width: u32| {
+            bits |= ((value as u128) & ((1u128 << width) - 1)) << pos;
+            pos += width;
+        };
+        put(0b00011, 5);
+        for _ in 0..3 {
+            put(0, 10);
+        }
+        for _ in 0..3 {
+            put(128, 10);
+        }
+        put(0, 3); // 纹素 0 锚点少存 1 位
+        for _ in 1..16 {
+            put(15, 4);
+        }
+        assert_eq!(pos, 128);
+        let block = bits.to_le_bytes().to_vec();
+
+        for (format, second) in [
+            (Ktx2Format::Bc6hUfloat, [0u8, 0, 0, 255]),
+            (Ktx2Format::Bc6hSfloat, [2u8, 2, 2, 255]),
+        ] {
+            let bytes = TestKtx2::new(format, 4, 4)
+                .with_levels(vec![block.clone()])
+                .finish();
+            let reader = Ktx2Reader::from_bytes(bytes).unwrap();
+            assert_eq!(reader.info().format, Some(format));
+            let mut expected = vec![0u8, 0, 0, 255];
+            expected.extend_from_slice(&second.repeat(15));
+            assert_eq!(reader.rgba8_preview().unwrap().rgba, expected);
         }
     }
 
