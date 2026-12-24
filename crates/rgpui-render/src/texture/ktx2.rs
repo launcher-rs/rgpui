@@ -246,12 +246,72 @@ pub enum Ktx2Format {
     Astc12x12Unorm,
     /// VK_FORMAT_ASTC_12x12_SRGB_BLOCK (184)。
     Astc12x12Srgb,
+    /// VK_FORMAT_ASTC_*_SFLOAT_BLOCK (1000066000..=1000066013，以块宽高区分)。
+    AstcHdr(u8, u8),
 }
 
+/// ASTC SFLOAT 14 种 2D 块尺寸的宽高表，与 vkFormat 1000066000..=1000066013 一一对应。
+const ASTC_HDR_DIMS: [(u8, u8); 14] = [
+    (4, 4),
+    (5, 4),
+    (5, 5),
+    (6, 5),
+    (6, 6),
+    (8, 5),
+    (8, 6),
+    (8, 8),
+    (10, 5),
+    (10, 6),
+    (10, 8),
+    (10, 10),
+    (12, 10),
+    (12, 12),
+];
+
+/// ASTC SFLOAT 展示名表。
+const ASTC_HDR_LABELS: [&str; 14] = [
+    "ASTC 4×4 SFLOAT",
+    "ASTC 5×4 SFLOAT",
+    "ASTC 5×5 SFLOAT",
+    "ASTC 6×5 SFLOAT",
+    "ASTC 6×6 SFLOAT",
+    "ASTC 8×5 SFLOAT",
+    "ASTC 8×6 SFLOAT",
+    "ASTC 8×8 SFLOAT",
+    "ASTC 10×5 SFLOAT",
+    "ASTC 10×6 SFLOAT",
+    "ASTC 10×8 SFLOAT",
+    "ASTC 10×10 SFLOAT",
+    "ASTC 12×10 SFLOAT",
+    "ASTC 12×12 SFLOAT",
+];
+
 impl Ktx2Format {
+    /// 由 ASTC SFLOAT 块尺寸表下标构造格式。
+    fn from_astc_hdr_index(index: usize) -> Self {
+        let (bw, bh) = ASTC_HDR_DIMS[index];
+        Self::AstcHdr(bw, bh)
+    }
+
+    /// 返回 ASTC SFLOAT 块尺寸表下标。
+    fn astc_hdr_index(self) -> Option<usize> {
+        match self {
+            Self::AstcHdr(bw, bh) => ASTC_HDR_DIMS.iter().position(|&dims| dims == (bw, bh)),
+            _ => None,
+        }
+    }
+
+    /// 是否为 ASTC SFLOAT（HDR）格式。
+    pub fn is_astc_hdr(self) -> bool {
+        matches!(self, Self::AstcHdr(..))
+    }
+
     /// 从 vkFormat 数值解析支持的格式。
     pub fn from_vk_format(vk_format: u32) -> Option<Self> {
         let format = Format::new(vk_format)?;
+        if (1000066000..=1000066013).contains(&vk_format) {
+            return Some(Self::from_astc_hdr_index((vk_format - 1000066000) as usize));
+        }
         Some(match format {
             Format::R8_UNORM => Self::R8Unorm,
             Format::R8_SRGB => Self::R8Srgb,
@@ -321,6 +381,9 @@ impl Ktx2Format {
 
     /// 对应的 vkFormat 数值。
     pub fn vk_format(self) -> u32 {
+        if let Some(index) = self.astc_hdr_index() {
+            return 1000066000 + index as u32;
+        }
         let format = match self {
             Self::R8Unorm => Format::R8_UNORM,
             Self::R8Srgb => Format::R8_SRGB,
@@ -384,12 +447,16 @@ impl Ktx2Format {
             Self::Astc12x10Srgb => Format::ASTC_12x10_SRGB_BLOCK,
             Self::Astc12x12Unorm => Format::ASTC_12x12_UNORM_BLOCK,
             Self::Astc12x12Srgb => Format::ASTC_12x12_SRGB_BLOCK,
+            Self::AstcHdr(..) => unreachable!("ASTC SFLOAT 已在函数入口返回"),
         };
         format.value()
     }
 
     /// 展示名（包含 sRGB 标记）。
     pub fn label(self) -> &'static str {
+        if let Some(index) = self.astc_hdr_index() {
+            return ASTC_HDR_LABELS[index];
+        }
         match self {
             Self::R8Unorm => "R8",
             Self::R8Srgb => "R8 sRGB",
@@ -453,6 +520,7 @@ impl Ktx2Format {
             Self::Astc12x10Srgb => "ASTC 12×10 sRGB",
             Self::Astc12x12Unorm => "ASTC 12×12",
             Self::Astc12x12Srgb => "ASTC 12×12 sRGB",
+            Self::AstcHdr(..) => unreachable!("ASTC SFLOAT 已在函数入口返回"),
         }
     }
 
@@ -485,6 +553,7 @@ impl Ktx2Format {
             Self::Astc10x10Unorm | Self::Astc10x10Srgb => 10,
             Self::Astc12x10Unorm | Self::Astc12x10Srgb => 12,
             Self::Astc12x12Unorm | Self::Astc12x12Srgb => 12,
+            Self::AstcHdr(bw, _) => bw as u32,
             _ => 4,
         }
     }
@@ -506,6 +575,7 @@ impl Ktx2Format {
             Self::Astc10x10Unorm | Self::Astc10x10Srgb => 10,
             Self::Astc12x10Unorm | Self::Astc12x10Srgb => 10,
             Self::Astc12x12Unorm | Self::Astc12x12Srgb => 12,
+            Self::AstcHdr(_, bh) => bh as u32,
             _ => self.block_width(),
         }
     }
@@ -568,7 +638,8 @@ impl Ktx2Format {
             | Self::Astc12x10Unorm
             | Self::Astc12x10Srgb
             | Self::Astc12x12Unorm
-            | Self::Astc12x12Srgb => 16,
+            | Self::Astc12x12Srgb
+            | Self::AstcHdr(..) => 16,
         }
     }
 
@@ -639,6 +710,7 @@ impl Ktx2Format {
                 | Self::Astc12x10Srgb
                 | Self::Astc12x12Unorm
                 | Self::Astc12x12Srgb
+                | Self::AstcHdr(..)
         )
     }
 
@@ -1102,7 +1174,7 @@ fn decode_block_image(
 /// 解码单个块到行优先 tile（ASTC 支持 4×4 至 12×12，其余按 4×4/1×1 处理）。
 fn decode_block(format: Ktx2Format, block: &[u8], out: &mut [u8], bw: u32, bh: u32) {
     if format.is_astc() {
-        super::astc::decode_astc_block(block, out, bw, bh);
+        super::astc::decode_astc_block(block, out, bw, bh, format.is_astc_hdr());
         return;
     }
     let out: &mut [u8; 64] = (&mut out[..64]).try_into().unwrap();
@@ -1202,7 +1274,8 @@ fn decode_block(format: Ktx2Format, block: &[u8], out: &mut [u8], bw: u32, bh: u
         | Ktx2Format::Astc12x10Unorm
         | Ktx2Format::Astc12x10Srgb
         | Ktx2Format::Astc12x12Unorm
-        | Ktx2Format::Astc12x12Srgb => unreachable!("ASTC 块已在函数入口解码"),
+        | Ktx2Format::Astc12x12Srgb
+        | Ktx2Format::AstcHdr(..) => unreachable!("ASTC 块已在函数入口解码"),
     }
 }
 
@@ -1810,6 +1883,16 @@ pub(crate) mod tests {
             .finish()
     }
 
+    /// 构造 ASTC HDR F16 常量色块（RGBA = [0.5, 0.25, 1.0, 0.75]）的 KTX2。
+    pub(crate) fn astc_hdr_solid_ktx2(format: Ktx2Format) -> Vec<u8> {
+        let mut block = [0xffu8; 16];
+        block[0] = 0xfc; // bit9=1（FLOAT16），bit10..11=3
+        block[8..16].copy_from_slice(&[0x00, 0x38, 0x00, 0x34, 0x00, 0x3c, 0x00, 0x3a]);
+        TestKtx2::new(format, format.block_width(), format.block_height())
+            .with_levels(vec![block.to_vec()])
+            .finish()
+    }
+
     fn zlib_compress(bytes: &[u8]) -> Vec<u8> {
         use std::io::Write;
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -2112,6 +2195,63 @@ pub(crate) mod tests {
             }
             assert_eq!(hash, checksum, "ASTC {} 容器解码校验", format.label());
         }
+    }
+
+    #[test]
+    fn astc_hdr_container_end_to_end_all_14_sizes() {
+        // VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK ..= ASTC_12x12_SFLOAT_BLOCK 共 14 个变体。
+        for (index, &(bw, bh)) in ASTC_HDR_DIMS.iter().enumerate() {
+            let vk = 1000066000 + index as u32;
+            let format = Ktx2Format::from_vk_format(vk).unwrap();
+            assert_eq!(format.vk_format(), vk);
+            assert!(format.is_astc_hdr());
+            assert!(!format.is_srgb());
+            assert_eq!(format.label(), ASTC_HDR_LABELS[index]);
+            assert_eq!(format.block_bytes(), 16);
+            assert_eq!(
+                (format.block_width(), format.block_height()),
+                (bw as u32, bh as u32)
+            );
+            assert_eq!(format.dfd_color_model(), Some(ColorModel::ASTC));
+            let reader = Ktx2Reader::from_bytes(astc_hdr_solid_ktx2(format)).unwrap();
+            assert_eq!(reader.info().format, Some(format));
+            assert_eq!(reader.info().vk_format, vk);
+            let rgba = reader.rgba8_preview().unwrap().rgba;
+            assert_eq!(rgba.len(), bw as usize * bh as usize * 4);
+            assert!(
+                rgba.chunks_exact(4).all(|px| px == [128, 64, 255, 191]),
+                "vkFormat {vk}"
+            );
+        }
+    }
+
+    #[test]
+    fn astc_hdr_reference_vector_with_zstd_supercompression() {
+        let format = Ktx2Format::AstcHdr(4, 4);
+        let block = bytes_from_hex("316c88a7c14ad4ada3b8da61c424d8b4");
+        let bytes = TestKtx2::new(format, 4, 4)
+            .with_supercompression(Ktx2Supercompression::Zstandard)
+            .with_levels(vec![zstd_compress(&block)])
+            .finish();
+        let reader = Ktx2Reader::from_bytes(bytes).unwrap();
+        assert_eq!(
+            reader.info().supercompression,
+            Ktx2Supercompression::Zstandard
+        );
+        let rgba = reader.rgba8_preview().unwrap().rgba;
+        assert_eq!(&rgba[0..4], &[177, 205, 255, 98]);
+        assert_eq!(&rgba[60..64], &[255, 255, 255, 255]);
+        let mut hash = 0xcbf29ce4_8422_2325u64;
+        for byte in &rgba {
+            hash = (hash ^ *byte as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        assert_eq!(hash, 0x825961af_9e61eec6);
+    }
+
+    fn bytes_from_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]

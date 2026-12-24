@@ -248,7 +248,7 @@ fn finish_unquantize(component: i32, signed: bool) -> u16 {
 }
 
 /// 将 IEEE 754 binary16 位模式钳制到 RGBA8 预览通道（HDR > 1 截断为 255，负值截断为 0）。
-fn half_to_u8(half: u16, signed: bool) -> u8 {
+pub(super) fn half_to_u8(half: u16, signed: bool) -> u8 {
     if signed && (half & 0x8000) != 0 {
         return 0;
     }

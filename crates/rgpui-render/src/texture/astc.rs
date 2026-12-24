@@ -629,11 +629,369 @@ fn unpack_color_endpoints(format: u32, values: &[u8]) -> ([u8; 4], [u8; 4]) {
     (convert(e0), convert(e1))
 }
 
+/// 一对 16 位端点及其 LNS（HDR）通道掩码。
+type HdrEndpoints = ([u16; 4], [u16; 4], [bool; 4]);
+
+/// 32 位通道整数插值，与 ARM `lerp_color_int`（int32 通道）一致。
+fn lerp32(e0: i32, e1: i32, weight: u8) -> i32 {
+    e0 + (((e1 - e0) * (weight as i32) + 32) >> 6)
+}
+
+/// 16 位 LNS 转换为 FP16 位模式，与 ARM `lns_to_sf16` 一致。
+fn lns_to_sf16(p: i32) -> u16 {
+    let mc = p & 0x7ff;
+    let ec = p >> 11;
+    let mt = if mc < 512 {
+        mc * 3
+    } else if mc < 1536 {
+        mc * 4 - 512
+    } else {
+        mc * 5 - 2048
+    };
+    ((ec << 10) | (mt >> 3)).min(0x7bff) as u16
+}
+
+/// UNORM16 转换为 FP16 位模式（截断转换，与 ARM `unorm16_to_sf16` 一致）。
+fn unorm16_to_sf16(p: i32) -> u16 {
+    if p == 0xffff {
+        return 0x3c00;
+    }
+    if p < 4 {
+        return (p << 8) as u16;
+    }
+    let fp32 = (p as f32).to_bits() as i32;
+    (((fp32 + (15 - 127 - 16) * (1 << 23)) as u32) >> 13) as u16
+}
+
+/// HDR RGB + 偏移端点（格式 7，4 字节）。
+fn hdr_rgbo_unpack(input: &[u8]) -> HdrEndpoints {
+    let (v0, v1, v2, v3) = (
+        input[0] as i32,
+        input[1] as i32,
+        input[2] as i32,
+        input[3] as i32,
+    );
+    let modeval = ((v0 & 0xc0) >> 6) | (((v1 & 0x80) >> 7) << 2) | (((v2 & 0x80) >> 7) << 3);
+    let (majcomp, mode) = if (modeval & 0xc) != 0xc {
+        (modeval >> 2, modeval & 3)
+    } else if modeval != 0xf {
+        (modeval & 3, 4)
+    } else {
+        (0, 5)
+    };
+    let mut red = v0 & 0x3f;
+    let mut green = v1 & 0x1f;
+    let mut blue = v2 & 0x1f;
+    let mut scale = v3 & 0x1f;
+    let bit0 = (v1 >> 6) & 1;
+    let bit1 = (v1 >> 5) & 1;
+    let bit2 = (v2 >> 6) & 1;
+    let bit3 = (v2 >> 5) & 1;
+    let bit4 = (v3 >> 7) & 1;
+    let bit5 = (v3 >> 6) & 1;
+    let bit6 = (v3 >> 5) & 1;
+    let ohcomp = 1 << mode;
+
+    if ohcomp & 0x30 != 0 {
+        green |= bit0 << 6;
+        blue |= bit2 << 6;
+    }
+    if ohcomp & 0x3a != 0 {
+        green |= bit1 << 5;
+        blue |= bit3 << 5;
+    }
+    if ohcomp & 0x3d != 0 {
+        scale |= bit6 << 5;
+    }
+    if ohcomp & 0x2d != 0 {
+        scale |= bit5 << 6;
+    }
+    if ohcomp & 0x04 != 0 {
+        scale |= bit4 << 7;
+    }
+    if ohcomp & 0x3b != 0 {
+        red |= bit4 << 6;
+    }
+    if ohcomp & 0x04 != 0 {
+        red |= bit3 << 6;
+    }
+    if ohcomp & 0x10 != 0 {
+        red |= bit5 << 7;
+    }
+    if ohcomp & 0x0f != 0 {
+        red |= bit2 << 7;
+    }
+    if ohcomp & 0x05 != 0 {
+        red |= bit1 << 8;
+    }
+    if ohcomp & 0x0a != 0 {
+        red |= bit0 << 8;
+    }
+    if ohcomp & 0x05 != 0 {
+        red |= bit0 << 9;
+    }
+    if ohcomp & 0x02 != 0 {
+        red |= bit6 << 9;
+    }
+    if ohcomp & 0x01 != 0 {
+        red |= bit3 << 10;
+    }
+    if ohcomp & 0x02 != 0 {
+        red |= bit5 << 10;
+    }
+
+    let shamt = [1, 1, 2, 3, 4, 5][mode as usize];
+    red <<= shamt;
+    green <<= shamt;
+    blue <<= shamt;
+    scale <<= shamt;
+    if mode != 5 {
+        green = red - green;
+        blue = red - blue;
+    }
+    match majcomp {
+        1 => std::mem::swap(&mut red, &mut green),
+        2 => std::mem::swap(&mut red, &mut blue),
+        _ => {}
+    }
+    let (red0, green0, blue0) = (red - scale, green - scale, blue - scale);
+    let c = |v: i32| (v.max(0) << 4) as u16;
+    (
+        [c(red0), c(green0), c(blue0), 0x7800],
+        [c(red), c(green), c(blue), 0x7800],
+        [true; 4],
+    )
+}
+
+/// HDR RGB 直接端点（格式 11，6 字节），供格式 11/14/15 复用。
+fn hdr_rgb_unpack(input: &[u8]) -> ([u16; 4], [u16; 4]) {
+    let v = [
+        input[0] as i32,
+        input[1] as i32,
+        input[2] as i32,
+        input[3] as i32,
+        input[4] as i32,
+        input[5] as i32,
+    ];
+    let modeval = ((v[1] & 0x80) >> 7) | (((v[2] & 0x80) >> 7) << 1) | (((v[3] & 0x80) >> 7) << 2);
+    let majcomp = ((v[4] & 0x80) >> 7) | (((v[5] & 0x80) >> 7) << 1);
+    if majcomp == 3 {
+        return (
+            [
+                (v[0] << 8) as u16,
+                (v[2] << 8) as u16,
+                ((v[4] & 0x7f) << 9) as u16,
+                0x7800,
+            ],
+            [
+                (v[1] << 8) as u16,
+                (v[3] << 8) as u16,
+                ((v[5] & 0x7f) << 9) as u16,
+                0x7800,
+            ],
+        );
+    }
+
+    let mut a = v[0] | ((v[1] & 0x40) << 2);
+    let mut b0 = v[2] & 0x3f;
+    let mut b1 = v[3] & 0x3f;
+    let mut c = v[1] & 0x3f;
+    let mut d0 = v[4] & 0x7f;
+    let mut d1 = v[5] & 0x7f;
+    let dbits = [7, 6, 7, 6, 5, 6, 5, 6][modeval as usize];
+    let bit0 = (v[2] >> 6) & 1;
+    let bit1 = (v[3] >> 6) & 1;
+    let bit2 = (v[4] >> 6) & 1;
+    let bit3 = (v[5] >> 6) & 1;
+    let bit4 = (v[4] >> 5) & 1;
+    let bit5 = (v[5] >> 5) & 1;
+    let ohmod = 1 << modeval;
+
+    if ohmod & 0xa4 != 0 {
+        a |= bit0 << 9;
+    }
+    if ohmod & 0x8 != 0 {
+        a |= bit2 << 9;
+    }
+    if ohmod & 0x50 != 0 {
+        a |= bit4 << 9;
+        a |= bit5 << 10;
+    }
+    if ohmod & 0xa0 != 0 {
+        a |= bit1 << 10;
+    }
+    if ohmod & 0xc0 != 0 {
+        a |= bit2 << 11;
+    }
+    if ohmod & 0x4 != 0 {
+        c |= bit1 << 6;
+    }
+    if ohmod & 0xe8 != 0 {
+        c |= bit3 << 6;
+    }
+    if ohmod & 0x20 != 0 {
+        c |= bit2 << 7;
+    }
+    if ohmod & 0x5b != 0 {
+        b0 |= bit0 << 6;
+        b1 |= bit1 << 6;
+    }
+    if ohmod & 0x12 != 0 {
+        b0 |= bit2 << 7;
+        b1 |= bit3 << 7;
+    }
+    if ohmod & 0xaf != 0 {
+        d0 |= bit4 << 5;
+        d1 |= bit5 << 5;
+    }
+    if ohmod & 0x5 != 0 {
+        d0 |= bit2 << 6;
+        d1 |= bit3 << 6;
+    }
+
+    let sx_shamt = 32 - dbits;
+    d0 = ((d0 as u32).wrapping_shl(sx_shamt as u32) as i32) >> sx_shamt;
+    d1 = ((d1 as u32).wrapping_shl(sx_shamt as u32) as i32) >> sx_shamt;
+    let val_shamt = ((modeval >> 1) ^ 3) as u32;
+    let shl = |x: i32| (x as u32).wrapping_shl(val_shamt) as i32;
+    a = shl(a);
+    b0 = shl(b0);
+    b1 = shl(b1);
+    c = shl(c);
+    d0 = shl(d0);
+    d1 = shl(d1);
+
+    let clamp12 = |x: i32| (x.clamp(0, 4095) << 4) as u16;
+    let mut red0 = clamp12(a - c);
+    let mut green0 = clamp12(a - b0 - c - d0);
+    let mut blue0 = clamp12(a - b1 - c - d1);
+    let mut red1 = clamp12(a);
+    let mut green1 = clamp12(a - b0);
+    let mut blue1 = clamp12(a - b1);
+    match majcomp {
+        1 => {
+            std::mem::swap(&mut red0, &mut green0);
+            std::mem::swap(&mut red1, &mut green1);
+        }
+        2 => {
+            std::mem::swap(&mut red0, &mut blue0);
+            std::mem::swap(&mut red1, &mut blue1);
+        }
+        _ => {}
+    }
+    ([red0, green0, blue0, 0x7800], [red1, green1, blue1, 0x7800])
+}
+
+/// HDR 的 12 位 alpha 端点解包（格式 15 的低 2 字节）。
+fn hdr_alpha_unpack(input: &[u8]) -> (u16, u16) {
+    let (mut v6, mut v7) = (input[0] as i32, input[1] as i32);
+    let modeval = ((v6 >> 7) & 1) | ((v7 >> 6) & 2);
+    v6 &= 0x7f;
+    v7 &= 0x7f;
+    let (a0, a1) = if modeval == 3 {
+        (v6 << 5, v7 << 5)
+    } else {
+        v6 |= (v7 << (modeval + 1)) & 0x780;
+        v7 &= 0x3f >> modeval;
+        v7 ^= 32 >> modeval;
+        v7 -= 32 >> modeval;
+        let base = v6 << (4 - modeval);
+        let delta = (v7 as u32).wrapping_shl((4 - modeval) as u32) as i32;
+        (base, (base + delta).clamp(0, 0xfff))
+    };
+    ((a0 << 4) as u16, (a1 << 4) as u16)
+}
+
+/// 按颜色格式解包 HDR 端点（16 位 LNS/unorm16 与 LNS 通道掩码）。
+fn unpack_color_endpoints_hdr(format: u32, values: &[u8]) -> Option<HdrEndpoints> {
+    match format {
+        2 => {
+            // FMT_HDR_LUMINANCE_LARGE_RANGE。
+            let (v0, v1) = (values[0] as i32, values[1] as i32);
+            let (y0, y1) = if v1 >= v0 {
+                (v0 << 8, v1 << 8)
+            } else {
+                ((v1 << 8) + 128, (v0 << 8) - 128)
+            };
+            let e = [y0 as u16, y0 as u16, y0 as u16, 0x7800];
+            let f = [y1 as u16, y1 as u16, y1 as u16, 0x7800];
+            Some((e, f, [true; 4]))
+        }
+        3 => {
+            // FMT_HDR_LUMINANCE_SMALL_RANGE。
+            let (v0, v1) = (values[0] as i32, values[1] as i32);
+            let (y0, y1) = if v0 & 0x80 != 0 {
+                (((v1 & 0xe0) << 4) | ((v0 & 0x7f) << 2), (v1 & 0x1f) << 2)
+            } else {
+                (((v1 & 0xf0) << 4) | ((v0 & 0x7f) << 1), (v1 & 0xf) << 1)
+            };
+            let y1 = (y1 + y0).min(0xfff);
+            let e = [((y0 << 4) as u16); 3];
+            let f = [((y1 << 4) as u16); 3];
+            Some((
+                [e[0], e[1], e[2], 0x7800],
+                [f[0], f[1], f[2], 0x7800],
+                [true; 4],
+            ))
+        }
+        7 => Some(hdr_rgbo_unpack(&values[..4])),
+        11 => {
+            let (e0, e1) = hdr_rgb_unpack(&values[..6]);
+            Some((e0, e1, [true; 4]))
+        }
+        14 => {
+            let (mut e0, mut e1) = hdr_rgb_unpack(&values[..6]);
+            e0[3] = (values[6] as u16) * 257;
+            e1[3] = (values[7] as u16) * 257;
+            Some((e0, e1, [true, true, true, false]))
+        }
+        15 => {
+            let (mut e0, mut e1) = hdr_rgb_unpack(&values[..6]);
+            let (a0, a1) = hdr_alpha_unpack(&values[6..8]);
+            e0[3] = a0;
+            e1[3] = a1;
+            Some((e0, e1, [true; 4]))
+        }
+        _ => None,
+    }
+}
+
+/// LDR 与 HDR 共用的端点解包：返回 16 位端点与 LNS 通道掩码。
+fn endpoints_for_profile(format: u32, values: &[u8], hdr: bool) -> Option<HdrEndpoints> {
+    if hdr {
+        if let Some(ep) = unpack_color_endpoints_hdr(format, values) {
+            return Some(ep);
+        }
+    } else if unpack_color_endpoints_hdr(format, values).is_some() {
+        // HDR 端点在 LDR 配置下仅该分区输出洋红错误色。
+        return None;
+    }
+    let (e0, e1) = unpack_color_endpoints(format, values);
+    let convert = |c: [u8; 4]| {
+        let expand = |v: u8| {
+            if hdr {
+                v as u16 * 257
+            } else {
+                ((v as u16) << 8) | 0x80
+            }
+        };
+        [expand(c[0]), expand(c[1]), expand(c[2]), expand(c[3])]
+    };
+    Some((convert(e0), convert(e1), [false; 4]))
+}
+
 /// 洋红错误色。
 const ERROR_COLOR: [u8; 4] = [255, 0, 255, 255];
 
 /// 解码单个 ASTC 2D 块到行优先 RGBA8 缓冲（长度 `block_x * block_y * 4`）。
-pub(super) fn decode_astc_block(block: &[u8], out: &mut [u8], block_x: u32, block_y: u32) {
+/// `hdr` 为 true 时按 SFLOAT profile 解包 LNS 端点并钳制到 RGBA8。
+pub(super) fn decode_astc_block(
+    block: &[u8],
+    out: &mut [u8],
+    block_x: u32,
+    block_y: u32,
+    hdr: bool,
+) {
     let texels = (block_x * block_y) as usize;
     debug_assert_eq!(out.len(), texels * 4);
     let pcb = &block[..16];
@@ -642,7 +1000,8 @@ pub(super) fn decode_astc_block(block: &[u8], out: &mut [u8], block_x: u32, bloc
     // 常量色与 void-extent 块。
     if block_mode & 0x1ff == 0x1fc {
         let is_const_f16 = block_mode & 0x200 != 0;
-        let mut valid = !is_const_f16;
+        // LDR profile 下 F16 常量色直接判错；HDR profile 下 F16/U16 均需通过 void-extent 校验。
+        let mut valid = hdr || !is_const_f16;
         if valid {
             // 2D void-extent 的保留位必须为 3，且 S/T 区间非空（或全 1 表示无约束）。
             let rsvbits = read_bits(pcb, 2, 10);
@@ -660,7 +1019,13 @@ pub(super) fn decode_astc_block(block: &[u8], out: &mut [u8], block_x: u32, bloc
             let mut c = [0u8; 4];
             for i in 0..4 {
                 let u = (pcb[2 * i + 8] as u16) | ((pcb[2 * i + 9] as u16) << 8);
-                c[i] = (u >> 8) as u8;
+                c[i] = if is_const_f16 {
+                    super::bc6h::half_to_u8(u, false)
+                } else if hdr {
+                    super::bc6h::half_to_u8(unorm16_to_sf16(u as i32), false)
+                } else {
+                    (u >> 8) as u8
+                };
             }
             c
         } else {
@@ -780,15 +1145,15 @@ pub(super) fn decode_astc_block(block: &[u8], out: &mut [u8], block_x: u32, bloc
         plane2_component = read_bits(pcb, 2, below_weights_pos - 2) as usize;
     }
 
-    let mut endpoints = [([0u8; 4], [0u8; 4]); 4];
+    let mut endpoints = [([0u16; 4], [0u16; 4], [false; 4]); 4];
     for i in 0..partition_count as usize {
-        endpoints[i] = unpack_color_endpoints(color_formats[i], &color_values[i]);
-    }
-    if invalid {
-        for px in out.chunks_exact_mut(4) {
-            px.copy_from_slice(&ERROR_COLOR);
-        }
-        return;
+        let Some(ep) = endpoints_for_profile(color_formats[i], &color_values[i], hdr) else {
+            for px in out.chunks_exact_mut(4) {
+                px.copy_from_slice(&ERROR_COLOR);
+            }
+            return;
+        };
+        endpoints[i] = ep;
     }
 
     // 权重反采样到每个纹素的两个平面。
@@ -824,16 +1189,22 @@ pub(super) fn decode_astc_block(block: &[u8], out: &mut [u8], block_x: u32, bloc
         for x in 0..block_x {
             let tix = (y * block_x + x) as usize;
             let p = select_partition(partition_index, x, y, partition_count, small_block) as usize;
-            let (e0, e1) = endpoints[p];
+            let (e0, e1, lns) = endpoints[p];
             let dst = &mut out[tix * 4..tix * 4 + 4];
             for c in 0..4 {
-                // 在 sRGB 8-bit 端点左移 8 位并置 0x80 的 16-bit 空间插值，再取高字节。
-                let a = (e0[c] as i32) << 8 | 0x80;
-                let b = (e1[c] as i32) << 8 | 0x80;
                 let plane = usize::from(mode.is_dual_plane && c == plane2_component);
-                let w = texel_weights[plane][tix] as i32;
-                let v = a + (((b - a) * w + 32) >> 6);
-                dst[c] = (v >> 8).clamp(0, 255) as u8;
+                let w = texel_weights[plane][tix];
+                let v = lerp32(e0[c] as i32, e1[c] as i32, w);
+                dst[c] = if hdr {
+                    let half = if lns[c] {
+                        lns_to_sf16(v)
+                    } else {
+                        unorm16_to_sf16(v)
+                    };
+                    super::bc6h::half_to_u8(half, false)
+                } else {
+                    (v >> 8) as u8
+                };
             }
         }
     }
@@ -854,7 +1225,7 @@ mod tests {
         block[6] = 0x08; // vx_high_t = 1 > vx_low_t = 0
         block[8..16].copy_from_slice(&[0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xef, 0xcd]);
         let mut out = [0u8; 64];
-        decode_astc_block(&block, &mut out, 4, 4);
+        decode_astc_block(&block, &mut out, 4, 4, false);
         assert_eq!(&out[0..4], &[0x12, 0x56, 0x9a, 0xcd]);
         assert!(out.chunks_exact(4).all(|px| px == &out[0..4]));
     }
@@ -863,12 +1234,12 @@ mod tests {
     #[test]
     fn astc_reserved_and_f16_constant_produce_error_color() {
         let mut out = [0u8; 64];
-        decode_astc_block(&[0xff; 16], &mut out, 4, 4);
+        decode_astc_block(&[0xff; 16], &mut out, 4, 4, false);
         assert!(out.chunks_exact(4).all(|px| px == &ERROR_COLOR));
         let mut f16_const = [0u8; 16];
         f16_const[0] = 0xfc;
         f16_const[1] = 0x0f; // bit9=1 (FLOAT16)
-        decode_astc_block(&f16_const, &mut out, 4, 4);
+        decode_astc_block(&f16_const, &mut out, 4, 4, false);
         assert!(out.chunks_exact(4).all(|px| px == &ERROR_COLOR));
     }
 
@@ -995,7 +1366,7 @@ mod tests {
                 *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
             }
             let mut out = vec![0u8; bx as usize * by as usize * 4];
-            decode_astc_block(&block, &mut out, bx, by);
+            decode_astc_block(&block, &mut out, bx, by, false);
             assert_eq!(&out[0..4], &first, "块 {bx}×{by} 首像素");
             assert_eq!(&out[out.len() - 4..], &last, "块 {bx}×{by} 末像素");
             let mut hash = 0xcbf29ce4_8422_2325u64;
@@ -1003,6 +1374,100 @@ mod tests {
                 hash = (hash ^ *byte as u64).wrapping_mul(0x100_0000_01b3);
             }
             assert_eq!(hash, checksum, "块 {bx}×{by} 全缓冲校验");
+        }
+    }
+
+    /// HDR 常量色块：F16 直解并钳制，UNORM16 经 FP16 转换。
+    #[test]
+    fn astc_hdr_constant_color_blocks() {
+        // F16: R=0.5(0x3800), G=0.25(0x3400), B=1.0(0x3c00), A=0.75(0x3a00)。
+        let mut f16_block = [0xffu8; 16];
+        f16_block[0] = 0xfc; // 低 9 位 0x1fc，bit9=1（FLOAT16），bit10..11=3
+        f16_block[8..16].copy_from_slice(&[0x00, 0x38, 0x00, 0x34, 0x00, 0x3c, 0x00, 0x3a]);
+        let mut out = [0u8; 64];
+        decode_astc_block(&f16_block, &mut out, 4, 4, true);
+        assert!(out.chunks_exact(4).all(|px| px == [128, 64, 255, 191]));
+
+        // UNORM16 常量色：高字节 [0x12, 0x56, 0x9a, 0xcd]。
+        let mut u16_block = [0u8; 16];
+        u16_block[0] = 0xfc;
+        u16_block[1] = 0x0d;
+        u16_block[3] = 0x02;
+        u16_block[6] = 0x08;
+        u16_block[8..16].copy_from_slice(&[0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xef, 0xcd]);
+        decode_astc_block(&u16_block, &mut out, 4, 4, true);
+        assert!(out.chunks_exact(4).all(|px| px == [0x12, 0x56, 0x9a, 0xcd]));
+    }
+
+    /// 保留块模式在 HDR profile 下仍输出洋红错误色。
+    #[test]
+    fn astc_hdr_reserved_block_produces_error_color() {
+        let mut out = [0u8; 64];
+        decode_astc_block(&[0xff; 16], &mut out, 4, 4, true);
+        assert!(out.chunks_exact(4).all(|px| px == &ERROR_COLOR));
+    }
+
+    /// 覆盖 HDR 全部 6 种端点格式（2/3/7/11/14/15）的 ARM 官方参考向量。
+    #[test]
+    fn astc_hdr_all_6_endpoint_formats_match_arm_reference() {
+        let vectors: [(u32, &str, [u8; 4], [u8; 4], u64); 6] = [
+            (
+                2,
+                "032ecd2a407ee81ad1e63b0fcbae667b",
+                [255, 255, 255, 255],
+                [255, 255, 255, 255],
+                0x84cc4da0_e20ecde5,
+            ),
+            (
+                3,
+                "51a8be72797ee4c8fddf496874b0a921",
+                [56, 67, 9, 255],
+                [255, 255, 255, 255],
+                0x967a7d22_ea3b33ea,
+            ),
+            (
+                7,
+                "12ca1ab9adcd7babdfa4cd1ba64bb47f",
+                [2, 3, 2, 255],
+                [1, 2, 1, 255],
+                0x5ed0dec3_8295e200,
+            ),
+            (
+                11,
+                "136805a7d1be5e9f276810fdf720d033",
+                [83, 195, 219, 255],
+                [52, 125, 235, 255],
+                0xe1efd6b4_8dc5a116,
+            ),
+            (
+                14,
+                "adab7c9cf417882e72872a79701251d5",
+                [0, 0, 0, 113],
+                [255, 207, 245, 204],
+                0x3423dd95_cc249601,
+            ),
+            (
+                15,
+                "316c88a7c14ad4ada3b8da61c424d8b4",
+                [177, 205, 255, 98],
+                [255, 255, 255, 255],
+                0x825961af_9e61eec6,
+            ),
+        ];
+        for (fmt, hex, first, last, checksum) in vectors {
+            let mut block = [0u8; 16];
+            for (i, byte) in block.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            let mut out = [0u8; 64];
+            decode_astc_block(&block, &mut out, 4, 4, true);
+            assert_eq!(&out[0..4], &first, "HDR 端点格式 {fmt} 首像素");
+            assert_eq!(&out[60..64], &last, "HDR 端点格式 {fmt} 末像素");
+            let mut hash = 0xcbf29ce4_8422_2325u64;
+            for byte in &out {
+                hash = (hash ^ *byte as u64).wrapping_mul(0x100_0000_01b3);
+            }
+            assert_eq!(hash, checksum, "HDR 端点格式 {fmt} 全缓冲校验");
         }
     }
 }

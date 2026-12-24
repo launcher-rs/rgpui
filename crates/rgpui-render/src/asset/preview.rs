@@ -433,6 +433,33 @@ mod tests {
     }
 
     #[test]
+    fn astc_hdr_ktx2_decodes_through_asset_server() {
+        let bytes = crate::texture::ktx2::tests::astc_hdr_solid_ktx2(
+            crate::texture::Ktx2Format::AstcHdr(8, 8),
+        );
+        let reader = MemoryReader::new();
+        reader.insert("astc_hdr.ktx2", bytes);
+        let mut server = AssetServer::new(Arc::new(reader));
+        let key = AssetKey::new("astc_hdr.ktx2");
+        let _ = server.load(key.clone(), None).unwrap();
+        assert_eq!(server.poll().len(), 1);
+        let (value, summary) = preview_entry(&key, server.get(&key).unwrap()).unwrap();
+        assert_eq!(summary.kind, AssetKind::Ktx2);
+        assert!(
+            summary
+                .lines
+                .iter()
+                .any(|line| line.contains("ASTC 8×8 SFLOAT"))
+        );
+        let AssetValue::Ktx2(tex) = value else {
+            panic!("应解析为 KTX2 纹理");
+        };
+        let rgba = tex.rgba8_preview().unwrap().rgba;
+        assert_eq!(rgba.len(), 8 * 8 * 4);
+        assert!(rgba.chunks_exact(4).all(|px| px == [128, 64, 255, 191]));
+    }
+
+    #[test]
     fn invalid_json_reports_parse_error() {
         assert!(matches!(
             parse_asset(&AssetKey::new("bad.lottie"), b"{broken"),
