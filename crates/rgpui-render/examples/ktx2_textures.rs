@@ -372,7 +372,7 @@ fn astc_hdr_reference_rgba() -> Vec<u8> {
     rgba
 }
 
-/// 内置十一款纹理样本（末四款由 `encode_rgba8` 现场编码）。
+/// 内置十二款纹理样本（末五款由 `encode_rgba8` 现场编码）。
 fn samples() -> Vec<Sample> {
     let rgba = checkerboard_rgba();
     let mut out = vec![
@@ -515,7 +515,7 @@ fn samples() -> Vec<Sample> {
         &Ktx2Image {
             width: 8,
             height: 8,
-            rgba,
+            rgba: rgba.clone(),
         },
         Ktx2EncodeFormat::Astc6x6,
         Ktx2EncodeOptions::default().supercompression(Ktx2Supercompression::Zlib),
@@ -532,6 +532,30 @@ fn samples() -> Vec<Sample> {
         format: Ktx2EncodeFormat::Astc6x6.label(),
         supercompression: Ktx2Supercompression::Zlib.label(),
         ktx2: astc66,
+    });
+
+    // 现场编码 BC6H SF16：HDR 半浮点端点经整数反量化域拟合。
+    let bc6h = encode_rgba8(
+        &Ktx2Image {
+            width: 8,
+            height: 8,
+            rgba,
+        },
+        Ktx2EncodeFormat::Bc6hSfloat,
+        Ktx2EncodeOptions::default().supercompression(Ktx2Supercompression::Zlib),
+    )
+    .expect("编码 BC6H SF16");
+    let bc6h_decoded = Ktx2Reader::from_bytes(bc6h.clone())
+        .expect("解析 BC6H SF16 KTX2")
+        .rgba8_preview()
+        .expect("解码 BC6H SF16 KTX2");
+    assert_eq!(bc6h_decoded.rgba.len(), 8 * 8 * 4);
+    assert!(bc6h_decoded.rgba.chunks_exact(4).all(|p| p[3] == 255));
+    out.push(Sample {
+        name: "Encode→BC6H SF16 / ZLIB",
+        format: Ktx2EncodeFormat::Bc6hSfloat.label(),
+        supercompression: Ktx2Supercompression::Zlib.label(),
+        ktx2: bc6h,
     });
     out
 }
@@ -875,7 +899,7 @@ mod tests {
     fn builtin_samples_decode_deterministically() {
         let a = DemoState::new();
         let b = DemoState::new();
-        assert_eq!(a.samples.len(), 11);
+        assert_eq!(a.samples.len(), 12);
         assert_eq!(a.last_rgba, b.last_rgba);
         assert_eq!(a.last_rgba.len(), 8 * 8 * 4);
         for sample in &a.samples {
@@ -930,5 +954,10 @@ mod tests {
         assert!(state.last_rgba[2].abs_diff(240) <= 2);
         state.select(10);
         assert_eq!(state.last_rgba[3], 255); // Encode→ASTC 6×6 / ZLIB
+        state.select(11);
+        assert_eq!(state.last_rgba[3], 255); // Encode→BC6H SF16 / ZLIB
+        assert!(state.last_rgba[0].abs_diff(40) <= 12);
+        assert!(state.last_rgba[1].abs_diff(210) <= 12);
+        assert!(state.last_rgba[2].abs_diff(240) <= 12);
     }
 }

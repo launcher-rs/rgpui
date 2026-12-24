@@ -7,7 +7,7 @@
 //! 语义整数钳制到 0..=255，全程纯整数运算，无系统时钟与浮点误差。
 
 /// 从块最低位起读取小端位流。
-struct Bits {
+pub(super) struct Bits {
     value: u128,
     pos: u32,
 }
@@ -37,7 +37,7 @@ impl Bits {
 
 /// 端点字段的一段连续位。
 #[derive(Clone, Copy)]
-struct Run {
+pub(super) struct Run {
     /// 高 2 位通道（0=R,1=G,2=B）、中 2 位端点（0=w,1=x,2=y,3=z）、低 4 位起始目标位。
     field: u8,
     /// 低 7 位为连续位数；最高位 0x80 表示目标位按降序写入（反序高位读取）。
@@ -45,7 +45,7 @@ struct Run {
 }
 
 /// 构造升序端点字段段。
-const fn r(channel: u8, endpoint: u8, bit: u8, count: u8) -> Run {
+pub(super) const fn r(channel: u8, endpoint: u8, bit: u8, count: u8) -> Run {
     Run {
         field: (channel << 6) | (endpoint << 4) | bit,
         count,
@@ -53,7 +53,7 @@ const fn r(channel: u8, endpoint: u8, bit: u8, count: u8) -> Run {
 }
 
 /// 构造降序端点字段段（`bit` 为最高目标位，码流首位置于该位）。
-const fn rr(channel: u8, endpoint: u8, bit: u8, count: u8) -> Run {
+pub(super) const fn rr(channel: u8, endpoint: u8, bit: u8, count: u8) -> Run {
     Run {
         field: (channel << 6) | (endpoint << 4) | bit,
         count: count | 0x80,
@@ -62,28 +62,28 @@ const fn rr(channel: u8, endpoint: u8, bit: u8, count: u8) -> Run {
 
 /// 单个 BC6H 模式的字段与端点布局。
 #[derive(Clone, Copy)]
-struct Mode {
+pub(super) struct Mode {
     /// 2 位或 5 位模式前缀的值（低位在前）。
-    prefix: u8,
+    pub(super) prefix: u8,
     /// 模式前缀位数。
-    prefix_bits: u32,
+    pub(super) prefix_bits: u32,
     /// 子集数（1 或 2）。
-    subsets: u32,
+    pub(super) subsets: u32,
     /// 基准端点 A0 的位宽 W。
-    base_bits: u32,
+    pub(super) base_bits: u32,
     /// 其余端点的位宽（按 R/G/B）。
-    delta_bits: [u32; 3],
+    pub(super) delta_bits: [u32; 3],
     /// 每纹素主索引位数。
-    index_bits: u32,
+    pub(super) index_bits: u32,
     /// 是否使用 delta 逆变换（模式 9/10 直接存绝对端点）。
-    transformed: bool,
+    pub(super) transformed: bool,
     /// 端点字段位段序列（顺序即码流顺序）。
-    runs: &'static [Run],
+    pub(super) runs: &'static [Run],
 }
 
 /// 按 Microsoft BC6H 规范逐模式列出端点位交错布局。
 #[rustfmt::skip]
-const MODES: [Mode; 14] = [
+pub(super) const MODES: [Mode; 14] = [
     Mode { prefix: 0b00000, prefix_bits: 2, subsets: 2, base_bits: 10, delta_bits: [5, 5, 5], index_bits: 3, transformed: true, runs: &[
         r(1,2,4,1), r(2,2,4,1), r(2,3,4,1),
         r(0,0,0,10), r(1,0,0,10), r(2,0,0,10),
@@ -159,7 +159,7 @@ const MODES: [Mode; 14] = [
 ];
 
 /// 解析 2/5 位模式前缀，保留前缀返回 `None`。
-fn decode_mode(bits: &mut Bits) -> Option<(usize, u32)> {
+pub(super) fn decode_mode(bits: &mut Bits) -> Option<(usize, u32)> {
     let lo2 = bits.read(2);
     if lo2 <= 1 {
         return Some((lo2 as usize, 2));
@@ -172,7 +172,7 @@ fn decode_mode(bits: &mut Bits) -> Option<(usize, u32)> {
 }
 
 /// 按有符号位宽做符号扩展。
-fn sign_extend(value: i32, bits: u32) -> i32 {
+pub(super) fn sign_extend(value: i32, bits: u32) -> i32 {
     (value << (32 - bits)) >> (32 - bits)
 }
 
@@ -199,7 +199,7 @@ fn read_endpoints(bits: &mut Bits, runs: &[Run]) -> [[i32; 4]; 3] {
 }
 
 /// 反量化：将量化端点提升到 16 位半浮点位模式域。
-fn unquantize(component: i32, bits: u32, signed: bool) -> i32 {
+pub(super) fn unquantize(component: i32, bits: u32, signed: bool) -> i32 {
     if !signed {
         if bits >= 15 {
             component
@@ -230,7 +230,7 @@ fn unquantize(component: i32, bits: u32, signed: bool) -> i32 {
 }
 
 /// 最终缩放：把插值结果转成半浮点位模式。
-fn finish_unquantize(component: i32, signed: bool) -> u16 {
+pub(super) fn finish_unquantize(component: i32, signed: bool) -> u16 {
     if !signed {
         ((component * 31) >> 6) as u16
     } else {
@@ -343,82 +343,82 @@ pub(super) fn decode_bc6h_block(block: &[u8], out: &mut [u8; 64], signed: bool) 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// 小端位写入器，按规范字段顺序构造精确 BC6H 块。
+pub(super) struct BitWriter {
+    value: u128,
+    pos: u32,
+}
 
-    /// 小端位写入器，按规范字段顺序构造精确 BC6H 块。
-    struct BitWriter {
-        value: u128,
-        pos: u32,
+impl BitWriter {
+    fn new() -> Self {
+        Self { value: 0, pos: 0 }
     }
 
-    impl BitWriter {
-        fn new() -> Self {
-            Self { value: 0, pos: 0 }
-        }
+    fn put(&mut self, value: u32, width: u32) {
+        assert!(width <= 32);
+        let mask = if width == 32 {
+            u32::MAX
+        } else {
+            (1u32 << width) - 1
+        };
+        self.value |= ((value & mask) as u128) << self.pos;
+        self.pos += width;
+    }
 
-        fn put(&mut self, value: u32, width: u32) {
-            assert!(width <= 32);
-            let mask = if width == 32 {
-                u32::MAX
+    fn put_fields(&mut self, runs: &[Run], fields: &[[u32; 4]; 3]) {
+        for run in runs {
+            let channel = (run.field >> 6) as usize;
+            let endpoint = ((run.field >> 4) & 3) as usize;
+            let start = (run.field & 15) as u32;
+            let count = run.count & 0x7f;
+            if run.count & 0x80 == 0 {
+                self.put(
+                    (fields[channel][endpoint] >> start) & ((1 << count) - 1),
+                    count as u32,
+                );
             } else {
-                (1u32 << width) - 1
-            };
-            self.value |= ((value & mask) as u128) << self.pos;
-            self.pos += width;
-        }
-
-        fn put_fields(&mut self, runs: &[Run], fields: &[[u32; 4]; 3]) {
-            for run in runs {
-                let channel = (run.field >> 6) as usize;
-                let endpoint = ((run.field >> 4) & 3) as usize;
-                let start = (run.field & 15) as u32;
-                let count = run.count & 0x7f;
-                if run.count & 0x80 == 0 {
-                    self.put(
-                        (fields[channel][endpoint] >> start) & ((1 << count) - 1),
-                        count as u32,
-                    );
-                } else {
-                    for i in 0..count as u32 {
-                        let bit = (fields[channel][endpoint] >> (start - i)) & 1;
-                        self.put(bit, 1);
-                    }
+                for i in 0..count as u32 {
+                    let bit = (fields[channel][endpoint] >> (start - i)) & 1;
+                    self.put(bit, 1);
                 }
             }
         }
-
-        fn finish(self) -> [u8; 16] {
-            assert_eq!(self.pos, 128, "一个 BC6H 块必须恰好 128 位");
-            self.value.to_le_bytes()
-        }
     }
 
-    /// 按给定模式构造块：先写模式前缀与端点字段，再写分区与索引。
-    fn build_mode_block(
-        index: usize,
-        fields: &[[u32; 4]; 3],
-        partition: u32,
-        indices: &[u32; 16],
-    ) -> [u8; 16] {
-        let mode = &MODES[index];
-        let mut writer = BitWriter::new();
-        writer.put(mode.prefix as u32, mode.prefix_bits);
-        writer.put_fields(mode.runs, fields);
-        if mode.subsets == 2 {
-            writer.put(partition, 5);
-        }
-        for (i, value) in indices.iter().enumerate() {
-            let anchor = if mode.subsets == 2 {
-                i == 0 || i == super::super::bc7::ANCHOR2[partition as usize] as usize
-            } else {
-                i == 0
-            };
-            writer.put(*value, mode.index_bits - anchor as u32);
-        }
-        writer.finish()
+    fn finish(self) -> [u8; 16] {
+        assert_eq!(self.pos, 128, "一个 BC6H 块必须恰好 128 位");
+        self.value.to_le_bytes()
     }
+}
+
+/// 按给定模式构造块：先写模式前缀与端点字段，再写分区与索引。
+pub(super) fn build_mode_block(
+    index: usize,
+    fields: &[[u32; 4]; 3],
+    partition: u32,
+    indices: &[u32; 16],
+) -> [u8; 16] {
+    let mode = &MODES[index];
+    let mut writer = BitWriter::new();
+    writer.put(mode.prefix as u32, mode.prefix_bits);
+    writer.put_fields(mode.runs, fields);
+    if mode.subsets == 2 {
+        writer.put(partition, 5);
+    }
+    for (i, value) in indices.iter().enumerate() {
+        let anchor = if mode.subsets == 2 {
+            i == 0 || i == super::bc7::ANCHOR2[partition as usize] as usize
+        } else {
+            i == 0
+        };
+        writer.put(*value, mode.index_bits - anchor as u32);
+    }
+    writer.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn bc6h_mode_tables_cover_exact_bit_budgets() {

@@ -287,7 +287,7 @@ pub fn command() -> Command {
                         .value_name("NAME")
                         .help("目标编码格式（默认 rgba8）：r8、r8g8、rgb8、bgr8、rgba8、bgra8、\n\
                                bc1-rgb、bc1-rgba、bc2、bc3、bc4、bc5、etc2-rgb、etc2-rgb-a1、\n\
-                               etc2-rgba8、eac-r11、eac-r11g11、bc7、\n\
+                               etc2-rgba8、eac-r11、eac-r11g11、bc7、bc6h-uf16、bc6h-sf16、\n\
                                astc-4x4/5x4/5x5/6x5/6x6/8x5/8x6/8x8/10x5/10x6/10x8/10x10/12x10/12x12\n\
                                （未压缩/BC1/BC2/BC3/BC7/ETC2/ASTC 支持 -srgb 变体）"),
                 )
@@ -1701,6 +1701,24 @@ mod tests {
         assert_eq!(
             Ktx2Reader::open(&bc2).unwrap().format(),
             Ktx2EncodeFormat::Bc2Srgb.format()
+        );
+
+        let bc6h = root.join("bc6h.ktx2");
+        let to_bc6h = command()
+            .try_get_matches_from([
+                "assets",
+                "ktx2",
+                "--format",
+                "bc6h-sf16",
+                "--out",
+                bc6h.to_str().unwrap(),
+                base.to_str().unwrap(),
+            ])
+            .unwrap();
+        run(&to_bc6h).unwrap();
+        assert_eq!(
+            Ktx2Reader::open(&bc6h).unwrap().format(),
+            Ktx2EncodeFormat::Bc6hSfloat.format()
         );
 
         let _ = std::fs::remove_dir_all(&root);

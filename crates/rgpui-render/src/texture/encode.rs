@@ -78,6 +78,10 @@ pub enum Ktx2EncodeFormat {
     Bc7,
     /// VK_FORMAT_BC7_SRGB_BLOCK (146)。
     Bc7Srgb,
+    /// VK_FORMAT_BC6H_UFLOAT_BLOCK (143)。
+    Bc6hUfloat,
+    /// VK_FORMAT_BC6H_SFLOAT_BLOCK (144)。
+    Bc6hSfloat,
     /// VK_FORMAT_ASTC_4x4_UNORM_BLOCK (157)。
     Astc4x4,
     /// VK_FORMAT_ASTC_4x4_SRGB_BLOCK (158)。
@@ -172,6 +176,8 @@ impl Ktx2EncodeFormat {
             Self::EacR11G11 => Ktx2Format::EacR11G11Unorm,
             Self::Bc7 => Ktx2Format::Bc7Unorm,
             Self::Bc7Srgb => Ktx2Format::Bc7Srgb,
+            Self::Bc6hUfloat => Ktx2Format::Bc6hUfloat,
+            Self::Bc6hSfloat => Ktx2Format::Bc6hSfloat,
             Self::Astc4x4 => Ktx2Format::Astc4x4Unorm,
             Self::Astc4x4Srgb => Ktx2Format::Astc4x4Srgb,
             Self::Astc5x4 => Ktx2Format::Astc5x4Unorm,
@@ -238,6 +244,8 @@ impl Ktx2EncodeFormat {
             Self::EacR11G11 => "EAC R11G11",
             Self::Bc7 => "BC7",
             Self::Bc7Srgb => "BC7 sRGB",
+            Self::Bc6hUfloat => "BC6H UF16",
+            Self::Bc6hSfloat => "BC6H SF16",
             Self::Astc4x4 => "ASTC 4×4",
             Self::Astc4x4Srgb => "ASTC 4×4 sRGB",
             Self::Astc5x4 => "ASTC 5×4",
@@ -304,6 +312,8 @@ impl Ktx2EncodeFormat {
             "eac-r11g11" => Some(Self::EacR11G11),
             "bc7" => Some(Self::Bc7),
             "bc7-srgb" => Some(Self::Bc7Srgb),
+            "bc6h-uf16" => Some(Self::Bc6hUfloat),
+            "bc6h-sf16" => Some(Self::Bc6hSfloat),
             "astc-4x4" => Some(Self::Astc4x4),
             "astc-4x4-srgb" => Some(Self::Astc4x4Srgb),
             "astc-5x4" => Some(Self::Astc5x4),
@@ -576,6 +586,13 @@ fn encode_level(image: &Ktx2Image, format: Ktx2EncodeFormat) -> Vec<u8> {
                 }
                 Ktx2EncodeFormat::Bc7 | Ktx2EncodeFormat::Bc7Srgb => {
                     super::bc7_encode::encode_bc7_block(&pixels).to_vec()
+                }
+                Ktx2EncodeFormat::Bc6hUfloat | Ktx2EncodeFormat::Bc6hSfloat => {
+                    super::bc6h_encode::encode_bc6h_block(
+                        &pixels,
+                        matches!(format, Ktx2EncodeFormat::Bc6hSfloat),
+                    )
+                    .to_vec()
                 }
                 fmt if fmt.is_astc() => {
                     // ASTC 块尺寸可大于 4×4，按块实际宽高收集行优先纹素；
@@ -1311,6 +1328,33 @@ mod tests {
             let mean = total as f64 / 256.0;
             assert!(
                 mean < 24.0,
+                "{} 平均通道误差应可控，实际 {mean:.2}",
+                format.label()
+            );
+        }
+    }
+
+    #[test]
+    fn encode_bc6h_formats_roundtrip() {
+        let src = gradient(8, 8, true);
+        for format in [Ktx2EncodeFormat::Bc6hUfloat, Ktx2EncodeFormat::Bc6hSfloat] {
+            let a = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            let b = encode_rgba8(&src, format, Ktx2EncodeOptions::default()).unwrap();
+            assert_eq!(a, b, "{} 编码应逐字节一致", format.label());
+            let reader = Ktx2Reader::from_bytes(a.clone()).unwrap();
+            assert_eq!(reader.info().format, Some(format.format()));
+            let decoded = decode_image(a);
+            let total: u64 = (0..64)
+                .map(|i| {
+                    (0..3)
+                        .map(|c| src.rgba[i * 4 + c].abs_diff(decoded.rgba[i * 4 + c]) as u64)
+                        .sum::<u64>()
+                })
+                .sum();
+            let mean = total as f64 / 192.0;
+            assert!(decoded.rgba.iter().skip(3).step_by(4).all(|&a| a == 255));
+            assert!(
+                mean < 16.0,
                 "{} 平均通道误差应可控，实际 {mean:.2}",
                 format.label()
             );
