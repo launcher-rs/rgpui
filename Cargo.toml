@@ -15,6 +15,7 @@ members = [
     "crates/rgpui-macros",
     "crates/rgpui-markdown",
     "crates/rgpui-platform",
+    "crates/rgpui-render",
     "crates/rgpui-term",
     "crates/rgpui-tooling",
     "crates/rgpui-tui",
@@ -26,6 +27,7 @@ members = [
     "examples/mobile_lab",
     "examples/desktop_pet",
     "examples/desktop_pet_3d",
+    "examples/rotate_demo",
     "examples/rgpui_story",
     "examples/rgpui_term_basic",
     "examples/rgpui_term_integration",
@@ -34,31 +36,33 @@ members = [
     "examples/tokio_example",
     "examples/tray",
     "examples/view_example",
+    "examples/web_render",
     "examples/webview",
 ]
 
 [workspace.package]
 edition = "2024"
-version = "1.9.0"
+version = "1.9.1"
 
 # ==================== 工作区依赖 ====================
 [workspace.dependencies]
 # ---- 内部 crates ----
-rgpui-macros = { path = "crates/rgpui-macros" ,version = "1.9.0"}
-rgpui = { path = "crates/rgpui", default-features = false ,version = "1.9.0"}
-rgpui-wgpu = { path = "crates/rgpui-wgpu",version = "1.9.0" }
-rgpui-linux = { path = "crates/rgpui-linux", default-features = false,version = "1.9.0" }
-rgpui-windows = { path = "crates/rgpui-windows", default-features = false ,version = "1.9.0"}
-rgpui-macos = { path = "crates/rgpui-macos", default-features = false ,version = "1.9.0"}
-rgpui-web = { path = "crates/rgpui-web", default-features = false, version = "1.9.0" }
-rgpui-platform = { path = "crates/rgpui-platform", default-features = false,version = "1.9.0" }
-rgpui-dom = { path = "crates/rgpui-dom", version = "1.9.0" }
-rgpui-android = { path = "crates/rgpui-android", default-features = false, version = "1.9.0" }
-rgpui-character = {path = "crates/rgpui-character",version = "1.9.0"}
-rgpui-3d = {path = "crates/rgpui-3d",version = "1.9.0"}
-rgpui-term = {path = "crates/rgpui-term", version = "1.9.0"}
-rgpui-tui = { path = "crates/rgpui-tui", version = "1.9.0" }
-rgpui-markdown = {path = "crates/rgpui-markdown", version = "1.9.0"}
+rgpui-macros = { path = "crates/rgpui-macros" ,version = "1.9.1"}
+rgpui = { path = "crates/rgpui", default-features = false ,version = "1.9.1"}
+rgpui-wgpu = { path = "crates/rgpui-wgpu",version = "1.9.1" }
+rgpui-linux = { path = "crates/rgpui-linux", default-features = false,version = "1.9.1" }
+rgpui-windows = { path = "crates/rgpui-windows", default-features = false ,version = "1.9.1"}
+rgpui-macos = { path = "crates/rgpui-macos", default-features = false ,version = "1.9.1"}
+rgpui-web = { path = "crates/rgpui-web", default-features = false, version = "1.9.1" }
+rgpui-platform = { path = "crates/rgpui-platform", default-features = false,version = "1.9.1" }
+rgpui-dom = { path = "crates/rgpui-dom", version = "1.9.1" }
+rgpui-android = { path = "crates/rgpui-android", default-features = false, version = "1.9.1" }
+rgpui-character = {path = "crates/rgpui-character",version = "1.9.1"}
+rgpui-3d = {path = "crates/rgpui-3d",version = "1.9.1"}
+rgpui-term = {path = "crates/rgpui-term", version = "1.9.1"}
+rgpui-tui = { path = "crates/rgpui-tui", version = "1.9.1" }
+rgpui-markdown = {path = "crates/rgpui-markdown", version = "1.9.1"}
+rgpui-render = { path = "crates/rgpui-render", default-features = false, version = "1.9.1" }
 
 
 # ---- 辅助功能（AccessKit） ----
@@ -122,6 +126,16 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # 宽松 JSON 解析
 serde_json_lenient = { version = "0.2.4", features = ["preserve_order"] }
+# XML 解析（Tiled TMX/TSX 瓦片地图）
+quick-xml = "0.41"
+# zlib / gzip 解压（Tiled 压缩 base64 瓦片数据）
+flate2 = "1.1"
+# RON 文本格式（存档可选编码）
+ron = "0.12"
+# postcard 紧凑二进制格式（存档可选编码）
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
+# zstd 压缩（Tiled 压缩 base64 瓦片数据）
+zstd = "0.13"
 # URL 编码序列化
 serde_urlencoded = "0.7.1"
 # 保持插入顺序的哈希表

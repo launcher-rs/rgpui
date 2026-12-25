@@ -269,9 +269,11 @@ DXGI 共享句柄跨不同物理适配器会返回 `E_INVALIDARG (0x80070057)`�
 mod.rs`）：D3D12 生产者对共享 fence `Signal(value)`、导出 NT 句柄，Windows 渲染器在采样前经
 `ID3D11Device5::OpenSharedFence` + `ID3D11DeviceContext4::Wait` 等待；句柄无效/设备不支持
 D3D11.3 时安全跳过该帧。`with_fence(value)` 只设值不设句柄，无法等待时会跳过（兼容旧调用）。
-wgpu 渲染器已接通同设备 RGBA 快路径：`WgpuTextureFrame::new(Arc<dyn Any + Send + Sync>, size)`
+wgpu 渲染器已接通同设备 RGBA 快路径：`WgpuTextureFrame::new(WgpuTextureHandle, size)`
 承载 `wgpu::Texture`（由 `rgpui_wgpu::WgpuRenderDevice` 借设备创建），渲染器 downcast 后直接采样；
-`rgpui_wgpu::wgpu_surface_frame(texture, size)` 提供便捷包装，Linux 侧 `BorrowedWgpuTextureProducer` 提供借设备出帧参考实现。
+`WgpuTextureHandle` 是平台类型别名：原生平台为 `Arc<dyn Any + Send + Sync>`，wasm 上放宽为 `Arc<dyn Any>`（浏览器 `wgpu::Texture` 不是 `Send + Sync`）；
+`rgpui_wgpu::wgpu_surface_frame(texture, size)` 提供便捷包装，Linux 侧 `BorrowedWgpuTextureProducer` 提供借设备出帧参考实现；
+`rgpui-web` 已实现 `with_render_device`（借出 `WgpuRenderDevice`），`rgpui-wgpu` 的 `WgpuTexture` 采样分支覆盖 wasm（编译通过，未浏览器实机验证）。
 Linux dma-buf（Vulkan HAL）导入与 macOS shader 的 BT.601 full 硬编码仍待接（TODO S3）。
 
 ## 文本元素

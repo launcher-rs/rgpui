@@ -308,10 +308,10 @@ impl RenderOnce for SVGRenderer {
                                 current_y = fy;
                             }
                             SvgCommand::CurveTo(x1, y1, x2, y2, x, y) => {
-                                let _cp1 = transform_point(*x1, *y1, &data.view_box, &bounds);
+                                let cp1 = transform_point(*x1, *y1, &data.view_box, &bounds);
                                 let cp2 = transform_point(*x2, *y2, &data.view_box, &bounds);
                                 let end = transform_point(*x, *y, &data.view_box, &bounds);
-                                builder.curve_to(cp2, end);
+                                builder.cubic_bezier_to(end, cp1, cp2);
                                 current_x = *x;
                                 current_y = *y;
                             }
@@ -366,10 +366,10 @@ impl RenderOnce for SVGRenderer {
                                 current_y = fy;
                             }
                             SvgCommand::CurveTo(x1, y1, x2, y2, x, y) => {
-                                let _cp1 = transform_point(*x1, *y1, &data.view_box, &bounds);
+                                let cp1 = transform_point(*x1, *y1, &data.view_box, &bounds);
                                 let cp2 = transform_point(*x2, *y2, &data.view_box, &bounds);
                                 let end = transform_point(*x, *y, &data.view_box, &bounds);
-                                builder.curve_to(cp2, end);
+                                builder.cubic_bezier_to(end, cp1, cp2);
                                 current_x = *x;
                                 current_y = *y;
                             }

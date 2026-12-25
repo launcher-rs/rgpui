@@ -15,6 +15,7 @@ __pycache__/
 *.log
 examples/rgpui_story/dist/
 examples/rgpui_story/test_shots2/
+examples/web_render/dist/
 .rgpui-crash
 .qoder/
 .workbuddy/

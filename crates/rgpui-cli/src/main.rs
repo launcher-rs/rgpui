@@ -5,6 +5,7 @@
 
 mod adb;
 mod android;
+mod assets;
 mod build;
 mod cli;
 mod config;

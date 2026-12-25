@@ -441,6 +441,26 @@ fn header(
     let border = theme.border;
     let is_dark = theme.is_dark();
     let actions = h_flex().items_center().gap(px(8.0));
+    // 顶栏「组件示例」入口：WASM 站内跳转到同源部署的 rgpui-story；桌面版没有站内路径，
+    // 改为在系统浏览器打开 GitHub Pages 上的 rgpui-story。
+    let actions = actions.child(
+        Button::new("docs-storybook")
+            .ghost()
+            .small()
+            .label(if is_narrow { "Story" } else { "组件示例" })
+            .on_click(cx.listener(|_, _, _, _cx| {
+                #[cfg(target_family = "wasm")]
+                {
+                    if let Some(window) = web_sys::window() {
+                        let _ = window.location().set_href("/rgpui/story/");
+                    }
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    _cx.open_url("https://launcher-rs.github.io/rgpui/story/");
+                }
+            })),
+    );
     #[cfg(target_family = "wasm")]
     let actions = actions.child(
         Button::new("docs-markdown-book")

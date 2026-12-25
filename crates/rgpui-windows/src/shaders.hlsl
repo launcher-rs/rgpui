@@ -769,12 +769,16 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 
     float2 size = quad.bounds.size;
     float2 half_size = size / 2.;
-    float2 the_point = input.position.xy - quad.bounds.origin;
+    // 使用未变换的局部坐标计算圆角/边框 SDF，使旋转/缩放后的形状不被裁错。
+    float2 the_point = input.local_position - quad.bounds.origin;
     float2 center_to_point = the_point - half_size;
 
-    // Signed distance field threshold for inclusion of pixels. 0.5 is the
-    // minimum distance between the center of the pixel and the edge.
-    const float antialias_threshold = 0.5;
+    // 抗锯齿阈值以局部像素为单位。旋转/缩放后局部坐标与屏幕像素不再 1:1，
+    // 用屏幕空间导数把 0.5 屏幕像素的过渡带换算到局部坐标，消除边缘锯齿。
+    float2 dpdx = ddx(input.local_position);
+    float2 dpdy = ddy(input.local_position);
+    float pixel_extent = max(abs(dpdx.x) + abs(dpdy.x), abs(dpdx.y) + abs(dpdy.y));
+    float antialias_threshold = 0.5 * max(pixel_extent, 1e-4);
 
     // Radius of the nearest corner
     float corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
@@ -1532,6 +1536,11 @@ struct PolychromeSprite {
     Corners corner_radii;
     AtlasTile tile;
     TransformationMatrix transformation;
+    // 对应 Rust `PolychromeSprite::tint_padding`：D3D11 StructuredBuffer 按成员紧排，
+    // 补 8 字节让 `tint` 落在偏移 128，与 WGSL/MSL（vec4/float4 16 字节对齐）及 Rust
+    // `repr(C)` 布局一致；否则 HLSL 会读到填充位，把逐实例 tint 采成黑色。
+    uint2 tint_padding;
+    float4 tint;
 };
 
 struct PolychromeSpriteVertexOutput {
@@ -1579,6 +1588,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         float3 grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = float4(grayscale, sample.a);
     }
+    color *= sprite.tint;
     color.a *= sprite.opacity * saturate(0.5 - distance);
     return color;
 }

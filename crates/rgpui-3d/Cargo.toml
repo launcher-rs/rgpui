@@ -22,8 +22,13 @@ log.workspace = true
 gltf = { version = "1.4.1", features = ["extras"] }
 serde_json = { workspace = true }
 smallvec = { workspace = true }
-smol = { workspace = true }
+futures = { workspace = true }
 rgpui-wgpu = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# 同步阻塞入口 `blocking_new` 使用 smol::block_on；wasm 没有线程/阻塞等待，
+# 由调用方通过异步 `new` + `render_async` 驱动。
+smol = { workspace = true }
 
 [dev-dependencies]
 rgpui-platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }

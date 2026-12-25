@@ -202,10 +202,16 @@ pub struct DomStyle {
     pub user_select: Option<bool>,
     /// 不透明度。
     pub opacity: Option<f32>,
+    /// 顺时针旋转角度（度数），对应 CSS `rotate(...)`。
+    pub rotate_deg: Option<f32>,
+    /// 缩放因子 (x, y)，对应 CSS `scale(...)`。
+    pub scale: Option<(f32, f32)>,
+    /// 变换原点，以元素大小比例表示 (0.0–1.0)。
+    pub transform_origin: Option<(f32, f32)>,
     /// 图片适配方式。
     pub object_fit: Option<DomObjectFit>,
-    /// z 轴层级（paint 顺序，由构建器填充）。
-    pub z_index: u32,
+    /// z 轴层级（paint 顺序，由构建器填充，支持负值）。
+    pub z_index: i32,
 }
 
 impl DomStyle {

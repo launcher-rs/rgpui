@@ -360,7 +360,7 @@ mod tests {
             .logs()
             .lines()
             .iter()
-            .map(|line| line.text.clone())
+            .map(|line| line.text.to_string())
             .collect();
         assert!(
             logs.iter().any(|line| line.contains("运行中")),
@@ -383,7 +383,7 @@ mod tests {
             .logs()
             .lines()
             .iter()
-            .map(|line| line.text.clone())
+            .map(|line| line.text.to_string())
             .collect();
         assert!(
             logs.iter().any(|line| line.contains("run sync")),
@@ -407,7 +407,7 @@ mod tests {
             .logs()
             .lines()
             .iter()
-            .map(|line| line.text.clone())
+            .map(|line| line.text.to_string())
             .collect();
         assert_eq!(logs, ["run sync"], "重跑应清空旧日志再执行");
         assert_eq!(

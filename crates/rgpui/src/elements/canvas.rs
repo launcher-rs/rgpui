@@ -240,8 +240,10 @@ impl<T: 'static> Element for Canvas<T> {
             register_canvas_a11y_actions(window, global_id, &a11y.semantics, handler);
         }
 
-        style.paint(bounds, window, cx, |window, cx| {
-            paint(bounds, prepaint, window, cx)
+        window.with_z_index_paint_opt(style.z_index, |window| {
+            style.paint(bounds, window, cx, |window, cx| {
+                paint(bounds, prepaint, window, cx)
+            })
         });
     }
 

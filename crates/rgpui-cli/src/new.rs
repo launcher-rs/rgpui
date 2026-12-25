@@ -32,10 +32,30 @@ impl ProjectKind {
     }
 }
 
-/// `rgpui new <name>` — 按目标平台创建新的 rgpui 工程。
+/// 新建工程的应用模板：决定 `src/lib.rs` 的业务骨架与依赖。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateKind {
+    /// 常规 rgpui 界面应用（默认）。
+    Default,
+    /// 基于 `rgpui-render` 的 2D 小游戏骨架（主循环 + 动作映射 + 平台物理 + 遥测）。
+    Game2d,
+}
+
+/// `rgpui new <name>` — 按目标平台创建新的 rgpui 工程（默认 UI 模板）。
 ///
 /// 输出统一走 [`Output`]：行式 CLI 照旧打印，TUI 向导捕获成日志事件。
 pub fn run(name: &str, cfg: &Config, out: &Arc<dyn Output>, kind: ProjectKind) -> Result<()> {
+    run_with_template(name, cfg, out, kind, TemplateKind::Default)
+}
+
+/// `rgpui new <name> --template game2d` — 带应用模板的项目创建入口。
+pub fn run_with_template(
+    name: &str,
+    cfg: &Config,
+    out: &Arc<dyn Output>,
+    kind: ProjectKind,
+    template: TemplateKind,
+) -> Result<()> {
     // 校验项目名
     if !is_valid_crate_name(name) {
         anyhow::bail!(
@@ -83,9 +103,13 @@ pub fn run(name: &str, cfg: &Config, out: &Arc<dyn Output>, kind: ProjectKind) -
     // 通用文件：所有平台都要 Rust 工程清单、视图代码与桌面 / Web 入口。
     write_file(
         &project_dir.join("Cargo.toml"),
-        &cargo_toml(name, cfg, !in_workspace),
+        &cargo_toml_with_template(name, cfg, !in_workspace, template),
     )?;
-    write_file(&project_dir.join("src/lib.rs"), &lib_rs(name, &lib_name))?;
+    let lib_source = match template {
+        TemplateKind::Default => lib_rs(name, &lib_name),
+        TemplateKind::Game2d => game2d_lib_rs(name, &lib_name),
+    };
+    write_file(&project_dir.join("src/lib.rs"), &lib_source)?;
     write_file(&project_dir.join("src/main.rs"), &main_rs(&lib_name))?;
     write_file(&project_dir.join(".gitignore"), PROJECT_GITIGNORE)?;
 
@@ -484,9 +508,25 @@ fn validate_project(
 /// `standalone` 为 true 时生成独立工程（自带 `[workspace]`），false 时作为
 /// workspace 成员（不声明 `[workspace]`，由外层 Cargo.toml 接管）——嵌套 workspace
 /// 在未声明 `workspace.exclude` 时会报「package is a member of wrong workspace」。
+#[cfg(test)]
 fn cargo_toml(name: &str, cfg: &Config, standalone: bool) -> String {
+    cargo_toml_with_template(name, cfg, standalone, TemplateKind::Default)
+}
+
+fn cargo_toml_with_template(
+    name: &str,
+    cfg: &Config,
+    standalone: bool,
+    template: TemplateKind,
+) -> String {
     let dep = cfg.dependency_spec();
     let edition = cfg.edition();
+    let render_dep = match template {
+        TemplateKind::Game2d => {
+            format!("rgpui-render = {{ version = {dep}, features = [\"gpu\"] }}\n")
+        }
+        TemplateKind::Default => String::new(),
+    };
     // Cargo 的 [lib] 目标名不能带连字符，且必须与 bin 名错开（trunk 按 target.name
     // 区分 wasm artifact）：`demo-app` 的 cdylib 是 libdemo_app_lib.so。
     // AndroidManifest 的 lib_name 与 RgpuiInputActivity 的 loadLibrary 都按这个口径。
@@ -515,7 +555,7 @@ path = "src/main.rs"
 [dependencies]
 rgpui = {dep}
 rgpui-platform = {dep}
-log = "0.4"
+{render_dep}log = "0.4"
 
 [target.'cfg(target_os = "android")'.dependencies]
 rgpui-android = {dep}
@@ -633,6 +673,308 @@ fn android_main(app: android_activity::AndroidApp) {{
     }};
     Application::with_platform(shared.into_rc()).run(|cx| {{
         // 连接 devserver（无 devserver 地址时为空操作，可长期保留）。
+        rgpui::hot_reload::connect();
+        open_main_window(cx);
+    }});
+}}
+
+// ── iOS 入口（M4 占位） ──────────────────────────────────────────────────────
+
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub extern "C" fn rgpui_ios_register_app() {{
+    log::info!("{name}: iOS 入口占位");
+}}
+"#
+    )
+}
+
+/// 2D 小游戏模板：`GameLoop` + `ActionMap` + `PlatformPhysics` + `Telemetry` 闭环。
+fn game2d_lib_rs(name: &str, lib_name: &str) -> String {
+    format!(
+        r#"//! `{name}` — 基于 rgpui-render 的 2D 小游戏骨架。
+//!
+//! 已接入 `GameLoop`（固定步长 1/120s）、`ActionMap`（键鼠动作映射）、
+//! `PlatformPhysics`（按轴最大分离 + 贴地探测）与 `Telemetry`（帧遥测）。
+//! 操作：←/→ 或 A/D 移动，空格跳跃，P 暂停/继续，R 重开。
+//!
+//! 下一步可接入 `TileMap` 瓦片地图、`CameraController` 相机与 `SaveManager` 存档。
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use rgpui::prelude::*;
+use rgpui::{{
+    App, Bounds, Context, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
+    MouseDownEvent, Render, SharedString, Window, WindowOptions, canvas, div, fill, point, px,
+    rgb, size,
+}};
+use rgpui_render::{{
+    ActionId, ActionMap, Collider, ColliderId, CollisionWorld, GameLoop, GameLoopConfig, InputKey,
+    LoopTick, PlatformBody, PlatformInput, PlatformPhysics, Shape, Telemetry, TelemetryConfig,
+}};
+
+const VIEW_W: f32 = 480.0;
+const VIEW_H: f32 = 320.0;
+const GROUND_Y: f32 = 264.0;
+const PLAYER_HW: f32 = 8.0;
+const PLAYER_HH: f32 = 12.0;
+const MOVE_SPEED: f32 = 150.0;
+
+const LEFT: ActionId = ActionId(1);
+const RIGHT: ActionId = ActionId(2);
+const JUMP: ActionId = ActionId(3);
+
+/// 把动作键名解析为核心按键（忽略 Windows 空格附带的 key_char）。
+fn key(name: &str) -> Keystroke {{
+    Keystroke::parse(name).unwrap()
+}}
+
+/// 小游戏状态：固定步长模拟与确定性物理。
+struct GameState {{
+    game: GameLoop,
+    actions: ActionMap,
+    collision: CollisionWorld,
+    body: PlatformBody,
+    player: ColliderId,
+    physics: PlatformPhysics,
+    telemetry: Telemetry,
+    last: Option<Instant>,
+}}
+
+impl GameState {{
+    fn new() -> Self {{
+        let physics = PlatformPhysics::default().with_bounds([0.0, 0.0, VIEW_W, VIEW_H]);
+        let mut collision = CollisionWorld::new(32.0);
+        collision.insert(Collider::new(
+            Shape::aabb([VIEW_W / 2.0, GROUND_Y + 16.0], [VIEW_W / 2.0, 16.0]),
+            physics.solid_layer,
+            u32::MAX,
+        ));
+        let body = PlatformBody::new([VIEW_W / 2.0, GROUND_Y - PLAYER_HH], [PLAYER_HW, PLAYER_HH]);
+        let player = collision.insert(body.collider(physics.body_layer, physics.body_mask));
+        let mut actions = ActionMap::new();
+        actions.bind(LEFT, [InputKey::key(key("left")), InputKey::key(key("a"))]);
+        actions.bind(RIGHT, [InputKey::key(key("right")), InputKey::key(key("d"))]);
+        actions.bind(JUMP, [InputKey::key(key("space"))]);
+        Self {{
+            game: GameLoop::new(GameLoopConfig::default().fixed_step(1.0 / 120.0)).unwrap(),
+            actions,
+            collision,
+            body,
+            player,
+            physics,
+            telemetry: Telemetry::new(TelemetryConfig::default().window(60)),
+            last: None,
+        }}
+    }}
+
+    fn on_key(&mut self, key: InputKey, pressed: bool) {{
+        if pressed {{
+            if key.matches(&InputKey::key(key("p"))) {{
+                if self.game.is_paused() {{
+                    self.game.resume();
+                }} else {{
+                    self.game.pause();
+                }}
+            }}
+            if key.matches(&InputKey::key(key("r"))) {{
+                self.reset();
+            }}
+            self.actions.press(key);
+        }} else {{
+            self.actions.release(key);
+        }}
+    }}
+
+    fn reset(&mut self) {{
+        self.game.reset();
+        self.actions.clear();
+        self.body = PlatformBody::new([VIEW_W / 2.0, GROUND_Y - PLAYER_HH], [PLAYER_HW, PLAYER_HH]);
+        self.collision.update(
+            self.player,
+            self.body.collider(self.physics.body_layer, self.physics.body_mask),
+        );
+    }}
+
+    fn step(&mut self, frame_dt: f32) {{
+        let sim_start = Instant::now();
+        self.game.push_frame(frame_dt);
+        let mut dropped = 0.0;
+        let mut paused = false;
+        loop {{
+            match self.game.step() {{
+                LoopTick::FixedUpdate {{ .. }} => {{
+                    let dt = self.game.config().fixed_step;
+                    let input = PlatformInput {{
+                        move_x: self.actions.axis(LEFT, RIGHT) * MOVE_SPEED,
+                        jump: self.actions.just_pressed(JUMP),
+                    }};
+                    let _ = self.physics.step(
+                        dt,
+                        &mut self.body,
+                        input,
+                        &mut self.collision,
+                        self.player,
+                    );
+                }}
+                LoopTick::Render {{ dropped: d, .. }} => {{
+                    dropped = d;
+                    break;
+                }}
+                LoopTick::Paused {{ .. }} => {{
+                    paused = true;
+                    break;
+                }}
+            }}
+        }}
+        // 输入边沿按帧消费一次，同一帧内所有固定步共享同一次 JustPressed/Held。
+        self.actions.step();
+        let sim_ms = sim_start.elapsed().as_secs_f32() * 1000.0;
+        self.telemetry
+            .record(if paused {{ 0.0 }} else {{ frame_dt }}, sim_ms, 1, 2, dropped);
+    }}
+}}
+
+/// 应用主视图：键盘焦点与 HUD。
+pub struct AppView {{
+    state: Rc<RefCell<GameState>>,
+    focus: FocusHandle,
+}}
+
+impl Render for AppView {{
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {{
+        window.request_animation_frame();
+        let (summary, paused, x, y) = {{
+            let state = self.state.borrow();
+            (
+                state.telemetry.stats().summary_line(),
+                state.game.is_paused(),
+                state.body.position[0],
+                state.body.position[1],
+            )
+        }};
+        let title: SharedString = format!(
+            "{name} · 2D 小游戏 · x={{x:.0}} y={{y:.0}} · {{}}",
+            if paused {{ "已暂停" }} else {{ "运行中" }}
+        )
+        .into();
+        let state = Rc::clone(&self.state);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_4()
+            .bg(rgb(0x0b1226))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {{
+                this.state
+                    .borrow_mut()
+                    .on_key(InputKey::key(event.keystroke.clone()), true);
+                cx.stop_propagation();
+            }}))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _window, cx| {{
+                this.state
+                    .borrow_mut()
+                    .on_key(InputKey::key(event.keystroke.clone()), false);
+                cx.stop_propagation();
+            }}))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, window, cx| {{
+                    window.focus(&this.focus, cx);
+                }}),
+            )
+            .child(div().text_lg().text_color(rgb(0xf4f6ff)).child(title))
+            .child(
+                canvas(
+                    move |_, _, _| {{}},
+                    move |bounds, _, window, _| {{
+                        window.request_animation_frame();
+                        let now = Instant::now();
+                        let mut state = state.borrow_mut();
+                        let dt = state
+                            .last
+                            .map(|last| (now - last).as_secs_f32())
+                            .unwrap_or(0.0);
+                        state.last = Some(now);
+                        state.step(dt);
+                        let ox = bounds.origin.x;
+                        let oy = bounds.origin.y;
+                        window.paint_quad(fill(
+                            Bounds {{
+                                origin: point(ox, oy + px(GROUND_Y)),
+                                size: size(px(VIEW_W), px(VIEW_H - GROUND_Y)),
+                            }},
+                            rgb(0x34487e),
+                        ));
+                        window.paint_quad(fill(
+                            Bounds {{
+                                origin: point(
+                                    ox + px(state.body.position[0] - PLAYER_HW),
+                                    oy + px(state.body.position[1] - PLAYER_HH),
+                                ),
+                                size: size(px(PLAYER_HW * 2.0), px(PLAYER_HH * 2.0)),
+                            }},
+                            rgb(0x6fe0c8),
+                        ));
+                    }},
+                )
+                .w(px(VIEW_W))
+                .h(px(VIEW_H))
+                .rounded(px(10.0))
+                .overflow_hidden(),
+            )
+            .child(div().text_xs().text_color(rgb(0x6fe0c8)).child(summary))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x9aa4bf))
+                    .child("←/→ 或 A/D：移动 · 空格：跳跃 · P：暂停 · R：重开"),
+            )
+    }}
+}}
+
+/// 打开主窗口（桌面与移动端共用）。
+pub fn open_main_window(cx: &mut App) {{
+    cx.open_window(WindowOptions::default(), |window, cx| {{
+        cx.new(|cx| {{
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            AppView {{
+                state: Rc::new(RefCell::new(GameState::new())),
+                focus,
+            }}
+        }})
+    }})
+    .expect("打开主窗口失败");
+    cx.activate(true);
+}}
+
+// ── Android 入口 ─────────────────────────────────────────────────────────────
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {{
+    use rgpui::Application;
+    use rgpui_android::bridge::{{init_platform, install_panic_hook, shared_platform}};
+
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("{lib_name}"),
+    );
+    install_panic_hook();
+    log::info!("{name}: android_main entered");
+    #[cfg(debug_assertions)]
+    rgpui::hot_reload::set_redraw_hook(rgpui_android::request_frame_from_any_thread);
+    let _platform = init_platform(&app);
+    let Some(shared) = shared_platform() else {{ return }};
+    Application::with_platform(shared.into_rc()).run(|cx| {{
         rgpui::hot_reload::connect();
         open_main_window(cx);
     }});
@@ -1101,6 +1443,38 @@ mod tests {
         std::env::set_current_dir(&cwd).expect("恢复当前目录");
         result.expect("生成工程应成功");
         root.join(name)
+    }
+
+    fn generate_with_template(
+        name: &str,
+        kind: ProjectKind,
+        template: super::TemplateKind,
+    ) -> std::path::PathBuf {
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "rgpui-new-template-{}-{}-{}",
+            std::process::id(),
+            template_name(template),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("建临时目录");
+        let cwd = std::env::current_dir().expect("当前目录");
+        std::env::set_current_dir(&root).expect("切到临时目录");
+        let out = crate::output::plain();
+        let result = super::run_with_template(name, &Config::default(), &out, kind, template);
+        std::env::set_current_dir(&cwd).expect("恢复当前目录");
+        result.expect("生成工程应成功");
+        root.join(name)
+    }
+
+    fn template_name(template: super::TemplateKind) -> &'static str {
+        match template {
+            super::TemplateKind::Default => "default",
+            super::TemplateKind::Game2d => "game2d",
+        }
     }
 
     fn kind_name(kind: ProjectKind) -> &'static str {
@@ -1583,5 +1957,47 @@ mod tests {
                 "{kind:?} 不应生成 trunk.toml"
             );
         }
+    }
+
+    #[test]
+    fn game2d_template_wires_render_play_skeleton() {
+        let dir = generate_with_template(
+            "mini-game",
+            ProjectKind::Desktop,
+            super::TemplateKind::Game2d,
+        );
+        let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let lib = fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+        assert!(
+            manifest.contains("rgpui-render"),
+            "应加入 rgpui-render 依赖"
+        );
+        assert!(manifest.contains("features = [\"gpu\"]"));
+        for symbol in [
+            "GameLoop",
+            "ActionMap",
+            "PlatformPhysics",
+            "PlatformInput",
+            "Telemetry",
+            "track_focus",
+            "canvas(",
+            "Keystroke::parse",
+        ] {
+            assert!(lib.contains(symbol), "模板缺少 {symbol}");
+        }
+        assert!(!lib.contains("Hello from rgpui!"));
+    }
+
+    #[test]
+    fn default_template_keeps_plain_ui_skeleton() {
+        let dir = generate_with_template(
+            "plain-app",
+            ProjectKind::Desktop,
+            super::TemplateKind::Default,
+        );
+        let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let lib = fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+        assert!(!manifest.contains("rgpui-render"));
+        assert!(lib.contains("Hello from rgpui!"));
     }
 }

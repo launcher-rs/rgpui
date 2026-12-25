@@ -30,11 +30,11 @@ use crate::Inspector;
 use crate::menu::NativeMenu;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
-    Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
+    BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-    Hsla, ImeEvent, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Hsla, ImageId, ImeEvent, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
     Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
     MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent,
     PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
@@ -823,6 +823,13 @@ pub struct Hitbox {
     pub bounds: Bounds<Pixels>,
     /// 插入 hitbox 时的内容遮罩。
     pub content_mask: ContentMask<Pixels>,
+    /// 元素局部坐标 → 窗口坐标的累积变换（逻辑像素空间）。
+    /// 仅当元素子树存在仿射变换时为 `Some`，供命中测试逆变换鼠标点精确判定。
+    pub transform: Option<TransformationMatrix>,
+    /// 未变换的局部边界，与 `transform` 配套使用。
+    pub local_bounds: Bounds<Pixels>,
+    /// 显式绘制层级（来自 `Style::z_index`），用于命中测试排序。
+    pub z_index: i32,
     /// 指定 hitbox 行为的标志。
     pub behavior: HitboxBehavior,
     /// 触摸命中此 hitbox 时是否保持软键盘与当前输入焦点（移动端）。
@@ -1120,7 +1127,16 @@ impl Frame {
         let mut hit_test = HitTest::default();
         for hitbox in self.hitboxes.iter().rev() {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            // 先用外接 AABB 粗筛，再对有仿射变换的 hitbox 逆变换鼠标点，
+            // 精确判断旋转/缩放后的元素区域是否被命中。
+            let hit = bounds.contains(&position)
+                && match hitbox.transform {
+                    Some(transform) => transform.inverse().is_some_and(|inverse| {
+                        hitbox.local_bounds.contains(&inverse.apply(position))
+                    }),
+                    None => true,
+                };
+            if hit {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1155,6 +1171,12 @@ impl Frame {
         }
 
         self.scene.finish();
+
+        // 命中测试按 hitboxes 逆序进行；按 z_index 稳定排序，使视觉上层级更高
+        // 的元素也优先被命中，同层级内维持原有插入顺序。
+        if self.hitboxes.iter().any(|hitbox| hitbox.z_index != 0) {
+            self.hitboxes.sort_by_key(|hitbox| hitbox.z_index);
+        }
     }
 }
 
@@ -1237,6 +1259,12 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    /// 元素仿射变换栈（逻辑像素空间）：栈顶为从窗口根到当前元素的累积变换。
+    /// 供 `Style::{rotate, scale, transform_origin}` 对通用元素子树实施变换。
+    pub(crate) element_transform_stack: Vec<TransformationMatrix>,
+    /// 显式 z-index 栈（栈顶为当前元素的绘制层级，栈空为默认 0）。
+    /// 供 `Style::z_index` 对通用元素子树控制绘制与命中测试顺序。
+    pub(crate) z_index_stack: Vec<i32>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
@@ -2305,6 +2333,8 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            element_transform_stack: Vec::new(),
+            z_index_stack: Vec::new(),
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -4357,6 +4387,16 @@ impl Window {
     ) -> R {
         self.invalidator.debug_assert_paint_or_prepaint();
         if let Some(mask) = mask {
+            // 内容遮罩按当前元素的累积变换变换后取外接 AABB，使旋转/缩放的
+            // 子树不会沿用未变换的裁剪框而被误裁。
+            let transform = self.element_transform();
+            let mask = if transform.is_unit() {
+                mask
+            } else {
+                ContentMask {
+                    bounds: transform.transformed_bounds_px(mask.bounds),
+                }
+            };
             let mask = mask.intersect(&self.content_mask());
             self.content_mask_stack.push(mask);
             let result = f(self);
@@ -4415,6 +4455,96 @@ impl Window {
         let result = f(self);
         self.element_opacity = previous_opacity;
         result
+    }
+
+    /// 在给定的局部仿射变换（逻辑像素空间）下执行 prepaint 或 paint。
+    ///
+    /// 变换与父级累积变换复合后压栈，使子树内的所有图元、内容遮罩与 hitbox
+    /// 都处于同一变换坐标系中。矩阵为单位变换时直接透传，零额外开销。
+    pub(crate) fn with_element_transform<R>(
+        &mut self,
+        transform: TransformationMatrix,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        if transform.is_unit() {
+            return f(self);
+        }
+        let combined = self.element_transform().compose(transform);
+        self.element_transform_stack.push(combined);
+        let result = f(self);
+        self.element_transform_stack.pop();
+        result
+    }
+
+    /// [`Self::with_element_transform`] 的 `Option` 便捷形式，便于直接传入
+    /// `Style::transform_matrix` 的结果。
+    #[inline]
+    pub(crate) fn with_element_transform_opt<R>(
+        &mut self,
+        transform: Option<TransformationMatrix>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        match transform {
+            Some(transform) => self.with_element_transform(transform, f),
+            None => f(self),
+        }
+    }
+
+    /// 当前显式 z-index 层级（栈空为默认 0）。
+    #[inline]
+    pub(crate) fn current_z_index(&self) -> i32 {
+        self.z_index_stack.last().copied().unwrap_or(0)
+    }
+
+    /// 在给定显式 z-index 下执行 prepaint（影响 hitbox 顺序）；paint 阶段请用
+    /// [`Self::with_z_index_paint`] 同步场景绘制顺序。
+    pub(crate) fn with_z_index<R>(&mut self, z_index: i32, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        self.z_index_stack.push(z_index);
+        let result = f(self);
+        self.z_index_stack.pop();
+        result
+    }
+
+    /// [`Self::with_z_index`] 的 `Option` 便捷形式。
+    #[inline]
+    pub(crate) fn with_z_index_opt<R>(
+        &mut self,
+        z_index: Option<i32>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        match z_index {
+            Some(z_index) => self.with_z_index(z_index, f),
+            None => f(self),
+        }
+    }
+
+    /// 在给定显式 z-index 下执行 paint：同时压入场景绘制层级栈与窗口 hitbox 层级栈，
+    /// 保证视觉覆盖顺序与命中测试顺序一致。
+    pub(crate) fn with_z_index_paint<R>(
+        &mut self,
+        z_index: i32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.scene.push_z_index(z_index);
+        let result = self.with_z_index(z_index, f);
+        self.next_frame.scene.pop_z_index();
+        result
+    }
+
+    /// [`Self::with_z_index_paint`] 的 `Option` 便捷形式。
+    #[inline]
+    pub(crate) fn with_z_index_paint_opt<R>(
+        &mut self,
+        z_index: Option<i32>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        match z_index {
+            Some(z_index) => self.with_z_index_paint(z_index, f),
+            None => f(self),
+        }
     }
 
     /// 以"可重试"方式对子元素执行预绘制，以便任何
@@ -4514,6 +4644,29 @@ impl Window {
     pub(crate) fn element_opacity(&self) -> f32 {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.element_opacity
+    }
+
+    /// 获取当前元素累积仿射变换（逻辑像素空间）。
+    #[inline]
+    pub(crate) fn element_transform(&self) -> TransformationMatrix {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        self.element_transform_stack
+            .last()
+            .copied()
+            .unwrap_or_else(TransformationMatrix::unit)
+    }
+
+    /// 获取当前元素累积仿射变换（设备像素空间），供 `Quad.transform` 与
+    /// sprite `transformation` 使用；逻辑像素平移按 scale_factor 放大，
+    /// 旋转/缩放的线性部分不变。
+    #[inline]
+    pub(crate) fn element_transform_device(&self) -> TransformationMatrix {
+        let transform = self.element_transform();
+        if transform.is_unit() {
+            transform
+        } else {
+            transform.scale_translation(self.scale_factor())
+        }
     }
 
     /// 获取当前内容遮罩。此方法只能在元素绘制期间调用。
@@ -4937,7 +5090,7 @@ impl Window {
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
             continuous_corners: 0,
-            transform: TransformationMatrix::default(),
+            transform: self.element_transform_device(),
             blend_mode: 0,
             depth: 0.0,
         };
@@ -4993,6 +5146,19 @@ impl Window {
             quad
         };
 
+        // 拆分出的子四边形几何范围已由自身 bounds 限定；仅在无变换时把
+        // content_mask 收紧到子矩形。存在仿射变换时，inner_bounds / strip 仍是
+        // 未变换坐标，若用它去 intersect 裁剪框会把旋转后的图元裁成碎片。
+        let clip_for = |rect: Bounds<ScaledPixels>| -> ContentMask<ScaledPixels> {
+            if quad.transform.is_unit() {
+                ContentMask {
+                    bounds: quad.content_mask.bounds.intersect(&rect),
+                }
+            } else {
+                quad.content_mask
+            }
+        };
+
         if inner_bounds.is_empty() {
             self.next_frame.scene.insert_primitive(strip_quad);
             return;
@@ -5000,9 +5166,7 @@ impl Window {
 
         if has_background {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&inner_bounds),
-                },
+                content_mask: clip_for(inner_bounds),
                 border_widths: Edges::default(),
                 corner_radii: Corners::default(),
                 ..quad
@@ -5035,9 +5199,7 @@ impl Window {
 
         for strip in strips {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&strip),
-                },
+                content_mask: clip_for(strip),
                 ..strip_quad
             });
         }
@@ -5145,6 +5307,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        let element_transform = self.element_transform_device();
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
@@ -5180,7 +5343,9 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: raster_bounds.size.map(Into::into),
             };
-            if !glyph_bounds.intersects(&content_mask.bounds) {
+            // 有元素变换时视觉范围可能超出未变换的 glyph_bounds，跳过粗筛，
+            // 交由场景的 visual_bounds 与着色器 clip_distance 精确裁剪。
+            if element_transform.is_unit() && !glyph_bounds.intersects(&content_mask.bounds) {
                 return Ok(());
             }
 
@@ -5204,7 +5369,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: element_transform,
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -5214,7 +5379,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: element_transform,
                 });
             }
         }
@@ -5257,6 +5422,7 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        let element_transform = self.element_transform_device();
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
@@ -5279,7 +5445,7 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: raster_bounds.size.map(Into::into),
             };
-            if !glyph_bounds.intersects(&content_mask.bounds) {
+            if element_transform.is_unit() && !glyph_bounds.intersects(&content_mask.bounds) {
                 return Ok(());
             }
 
@@ -5306,7 +5472,9 @@ impl Window {
                 content_mask,
                 tile,
                 opacity,
-                transformation: TransformationMatrix::default(),
+                transformation: element_transform,
+                tint_padding: [0; 2],
+                tint: [1.0; 4],
             });
         }
         Ok(())
@@ -5328,6 +5496,8 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        // 先应用 SVG 自身的变换，再应用祖先元素累积变换。
+        let transformation = self.element_transform_device().compose(transformation);
         let bounds = self.snap_bounds(bounds);
 
         let params = RenderSvgParams {
@@ -5430,8 +5600,102 @@ impl Window {
             corner_radii,
             tile,
             opacity,
-            transformation: TransformationMatrix::default(),
+            transformation: self.element_transform_device(),
+            tint_padding: [0; 2],
+            tint: [1.0; 4],
         });
+        Ok(())
+    }
+
+    /// 以 GPU 实例化方式批量提交共享图集的精灵。
+    ///
+    /// `atlas_bgra` 为 `atlas_size` 尺寸的 BGRA8 像素（与 `RenderImage::as_bytes`
+    /// 及平台精灵图集格式一致），按内容哈希注册到平台图集，同一张图集跨帧复用、
+    /// 无需重复上传；`sprites` 中每个实例独立指定图集子区域、仿射变换、tint、
+    /// 不透明度与裁剪。图集应为稳定复用的资源：每帧生成不同像素会不断占用新瓦片。
+    ///
+    /// 此方法只能作为元素绘制阶段的一部分调用；各平台沿用核心 `PolychromeSprite`
+    /// 的既有渲染与降级路径（Windows D3D11 / Linux·Android wgpu / macOS Metal 均已支持）。
+    pub fn paint_atlas_sprites(
+        &mut self,
+        atlas_size: Size<DevicePixels>,
+        atlas_bgra: &[u8],
+        sprites: &[AtlasSprite],
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        if sprites.is_empty() {
+            return Ok(());
+        }
+        let width = atlas_size.width.0;
+        let height = atlas_size.height.0;
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(|| anyhow!("图集尺寸溢出"))?;
+        if width <= 0 || height <= 0 || atlas_bgra.len() != expected {
+            return Err(anyhow!(
+                "图集 BGRA8 像素长度不匹配：{}×{} 期望 {} 字节，实际 {}",
+                width,
+                height,
+                expected,
+                atlas_bgra.len()
+            ));
+        }
+
+        // 内容哈希作为图集键：同一张图集跨帧命中同一瓦片，避免重复上传。
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        width.hash(&mut hasher);
+        height.hash(&mut hasher);
+        atlas_bgra.hash(&mut hasher);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(hasher.finish() as usize),
+            frame_index: 0,
+        });
+        let base = self
+            .sprite_atlas
+            .get_or_insert_with(&key, &mut || {
+                Ok(Some((atlas_size, Cow::Borrowed(atlas_bgra))))
+            })?
+            .ok_or_else(|| anyhow!("图集瓦片分配失败"))?;
+
+        let window_mask = self.snapped_content_mask();
+        let scale = self.scale_factor();
+        let element_opacity = self.element_opacity();
+        let element_transform = self.element_transform_device();
+        for sprite in sprites {
+            let tile = atlas_tile_for_sprite(&base, sprite, atlas_size)?;
+            let bounds = self.snap_bounds(sprite.bounds);
+            let mut content_mask = window_mask;
+            if let Some(clip) = sprite.clip {
+                content_mask.bounds = content_mask.bounds.intersect(&self.snap_bounds(clip));
+            }
+            if element_transform.is_unit() && !bounds.intersects(&content_mask.bounds) {
+                continue;
+            }
+            let mut transformation = sprite.transformation;
+            transformation.translation[0] *= scale;
+            transformation.translation[1] *= scale;
+            // 先应用精灵自身变换，再应用祖先元素累积变换。
+            let transformation = element_transform.compose(transformation);
+            self.next_frame.scene.insert_primitive(PolychromeSprite {
+                order: 0,
+                pad: 0,
+                grayscale: sprite.grayscale,
+                bounds,
+                content_mask,
+                corner_radii: Corners::default(),
+                tile,
+                opacity: element_opacity * sprite.opacity.clamp(0.0, 1.0),
+                transformation,
+                tint_padding: [0; 2],
+                tint: [
+                    sprite.tint[0].clamp(0.0, 1.0),
+                    sprite.tint[1].clamp(0.0, 1.0),
+                    sprite.tint[2].clamp(0.0, 1.0),
+                    sprite.tint[3].clamp(0.0, 1.0),
+                ],
+            });
+        }
         Ok(())
     }
 
@@ -5675,10 +5939,20 @@ impl Window {
 
         let content_mask = self.content_mask();
         let id = self.allocate_hitbox_id();
+        let transform = self.element_transform();
+        let local_bounds = bounds;
+        let bounds = if transform.is_unit() {
+            bounds
+        } else {
+            transform.transformed_bounds_px(bounds)
+        };
         let hitbox = Hitbox {
             id,
             bounds,
             content_mask,
+            transform: (!transform.is_unit()).then_some(transform),
+            local_bounds,
+            z_index: self.current_z_index(),
             behavior,
             keep_soft_keyboard,
         };
@@ -8717,6 +8991,132 @@ impl PaintQuad {
     }
 }
 
+/// 图集精灵批绘制中的单个实例（逻辑像素空间）。
+///
+/// 与 [`Window::paint_atlas_sprites`] 配合使用：所有精灵共享一张 RGBA8 图集，
+/// 图集只上传一次，每个精灵由平台后端的 GPU 实例化管线单独绘制。
+#[derive(Clone, Copy, Debug)]
+pub struct AtlasSprite {
+    /// 图集内子区域 `[x, y, width, height]`（图集像素，原点在左上角）。
+    pub region: [u32; 4],
+    /// 屏幕空间外接矩形（逻辑像素），同时作为裁剪与 damage 计算依据。
+    pub bounds: Bounds<Pixels>,
+    /// 相对 `bounds` 的二维仿射变换（逻辑像素空间；单位矩阵表示轴对齐矩形）。
+    pub transformation: TransformationMatrix,
+    /// RGBA 颜色乘数（各通道 `0..=1`）。
+    pub tint: [f32; 4],
+    /// 额外不透明度（`0..=1`），与 `tint[3]` 相乘。
+    pub opacity: f32,
+    /// 是否灰度化。
+    pub grayscale: bool,
+    /// 水平翻转图集 UV。
+    pub flip_x: bool,
+    /// 垂直翻转图集 UV。
+    pub flip_y: bool,
+    /// 可选裁剪矩形（逻辑像素），与当前内容蒙版取交集。
+    pub clip: Option<Bounds<Pixels>>,
+}
+
+impl AtlasSprite {
+    /// 用图集区域与屏幕外接矩形创建白色不透明精灵。
+    pub fn new(region: [u32; 4], bounds: Bounds<Pixels>) -> Self {
+        Self {
+            region,
+            bounds,
+            transformation: TransformationMatrix::unit(),
+            tint: [1.0; 4],
+            opacity: 1.0,
+            grayscale: false,
+            flip_x: false,
+            flip_y: false,
+            clip: None,
+        }
+    }
+
+    /// 设置相对 `bounds` 的二维仿射变换。
+    pub fn transformation(mut self, transformation: TransformationMatrix) -> Self {
+        self.transformation = transformation;
+        self
+    }
+
+    /// 设置 RGBA 颜色乘数。
+    pub fn tint(mut self, tint: [f32; 4]) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    /// 设置额外不透明度。
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
+    /// 启用灰度化。
+    pub fn grayscale(mut self, grayscale: bool) -> Self {
+        self.grayscale = grayscale;
+        self
+    }
+
+    /// 水平翻转图集 UV。
+    pub fn flip_x(mut self, flip_x: bool) -> Self {
+        self.flip_x = flip_x;
+        self
+    }
+
+    /// 垂直翻转图集 UV。
+    pub fn flip_y(mut self, flip_y: bool) -> Self {
+        self.flip_y = flip_y;
+        self
+    }
+
+    /// 设置裁剪矩形。
+    pub fn clip(mut self, clip: Bounds<Pixels>) -> Self {
+        self.clip = Some(clip);
+        self
+    }
+}
+
+/// 由共享图集基瓦片与精灵子区域构造 `AtlasTile`。
+///
+/// 图集 UV 翻转通过负瓦片尺寸表达：三端着色器的 `to_tile_position` 均为
+/// `origin + unit_vertex * size`，因此负尺寸可反向采样而无需额外着色器变体。
+fn atlas_tile_for_sprite(
+    base: &AtlasTile,
+    sprite: &AtlasSprite,
+    atlas_size: Size<DevicePixels>,
+) -> Result<AtlasTile> {
+    let [x, y, w, h] = sprite.region;
+    if w == 0
+        || h == 0
+        || x.saturating_add(w) > atlas_size.width.0 as u32
+        || y.saturating_add(h) > atlas_size.height.0 as u32
+    {
+        return Err(anyhow!("精灵图集区域越界：{:?}", sprite.region));
+    }
+    let mut origin = point(
+        base.bounds.origin.x + DevicePixels(x as i32),
+        base.bounds.origin.y + DevicePixels(y as i32),
+    );
+    let mut tile_size = size(DevicePixels(w as i32), DevicePixels(h as i32));
+    if sprite.flip_x {
+        origin.x += tile_size.width;
+        tile_size.width = DevicePixels(-tile_size.width.0);
+    }
+    if sprite.flip_y {
+        origin.y += tile_size.height;
+        tile_size.height = DevicePixels(-tile_size.height.0);
+    }
+    Ok(AtlasTile {
+        texture_id: base.texture_id,
+        tile_id: base.tile_id,
+        padding: 0,
+        bounds: Bounds {
+            origin,
+            size: tile_size,
+        },
+    })
+}
+
 /// 使用给定参数创建四边形。
 pub fn quad(
     bounds: Bounds<Pixels>,
@@ -8773,11 +9173,11 @@ mod tests {
 
     use super::{InputModality, input_modality_for};
     use crate::{
-        AppContext as _, BackgroundTag, BorderStyle, Bounds, BoxShadow, Context, Corners, Edges,
-        FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-        Modifiers, ParentElement, Pixels, PlatformInput, Quad, Render, Shadow, Styled,
-        TestAppContext, Window, WindowOptions, canvas, div, fill, outline, point, px, quad, size,
-        transparent_black,
+        AppContext as _, AtlasTile, BackgroundTag, BorderStyle, Bounds, BoxShadow, Context,
+        Corners, Edges, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+        Keystroke, Modifiers, ParentElement, Pixels, PlatformInput, Point, Quad, Radians, Render,
+        Shadow, Styled, TestAppContext, TransformationMatrix, Window, WindowOptions, canvas, div,
+        fill, outline, point, px, quad, rgba, size, transparent_black,
     };
 
     fn key_down(modifiers: Modifiers, prefer_character_input: bool) -> PlatformInput {
@@ -9251,6 +9651,44 @@ mod tests {
         );
     }
 
+    /// 旋转的圆角/边框矩形拆分后，子图元的蒙版不得用未变换的 inner_bounds/strip
+    /// 收紧，否则旋转后会被裁成三角形；所有子图元都应共享同一变换。
+    #[test]
+    fn test_paint_quad_split_under_transform_keeps_unclipped_mask() {
+        let mut cx = TestAppContext::single();
+        let quads = painted_quads(&mut cx, |window| {
+            let m = TransformationMatrix::around(
+                point(px(60.0), px(60.0)),
+                Radians(std::f32::consts::FRAC_PI_4),
+                size(1.0, 1.0),
+            );
+            window.with_element_transform(m, |window| {
+                window.paint_quad(quad(
+                    Bounds {
+                        origin: point(px(10.), px(10.)),
+                        size: size(px(100.), px(100.)),
+                    },
+                    px(8.),
+                    opaque_red(),
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            });
+        });
+        assert_eq!(quads.len(), 5, "一个内部 + 四条边带");
+        let transform = quads[0].transform;
+        assert!(!transform.is_unit(), "拆分图元应带元素变换");
+        let mask = quads[0].content_mask.bounds;
+        for q in &quads {
+            assert_eq!(q.transform, transform, "所有子图元共享同一变换");
+            assert_eq!(
+                q.content_mask.bounds, mask,
+                "存在变换时不得用未变换坐标收紧蒙版"
+            );
+        }
+    }
+
     /// 无填充的纯直角不透明边框：边带退化为边框色的实心矩形（不继承边框宽度）。
     #[test]
     fn test_paint_quad_plain_border_strips_become_border_colored() {
@@ -9412,5 +9850,338 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn atlas_tile_maps_sub_region_and_flips() {
+        use crate::{
+            AtlasTextureId, AtlasTextureKind, DevicePixels, TileId,
+            window::{AtlasSprite, atlas_tile_for_sprite},
+        };
+        let base = AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 3,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(7),
+            padding: 0,
+            bounds: Bounds {
+                origin: point(DevicePixels(10), DevicePixels(20)),
+                size: size(DevicePixels(64), DevicePixels(64)),
+            },
+        };
+        let atlas_size = size(DevicePixels(64), DevicePixels(64));
+        let sprite = AtlasSprite::new([4, 6, 8, 12], Bounds::default());
+        let tile = atlas_tile_for_sprite(&base, &sprite, atlas_size).unwrap();
+        assert_eq!(
+            tile.bounds.origin,
+            point(DevicePixels(14), DevicePixels(26))
+        );
+        assert_eq!(tile.bounds.size, size(DevicePixels(8), DevicePixels(12)));
+        assert_eq!(tile.tile_id, TileId(7));
+
+        let flipped =
+            atlas_tile_for_sprite(&base, &sprite.flip_x(true).flip_y(true), atlas_size).unwrap();
+        assert_eq!(
+            flipped.bounds.origin,
+            point(DevicePixels(22), DevicePixels(38))
+        );
+        assert_eq!(
+            flipped.bounds.size,
+            size(DevicePixels(-8), DevicePixels(-12))
+        );
+
+        assert!(
+            atlas_tile_for_sprite(
+                &base,
+                &AtlasSprite::new([60, 0, 8, 4], Bounds::default()),
+                atlas_size
+            )
+            .is_err()
+        );
+    }
+
+    struct RotatedDiv {
+        rotate: f32,
+        origin: Option<Point<f32>>,
+    }
+
+    impl Render for RotatedDiv {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut el = div()
+                .id("rotated")
+                .absolute()
+                .left(px(200.0))
+                .top(px(200.0))
+                .w(px(100.0))
+                .h(px(100.0))
+                .bg(rgba(0xff0000ff))
+                .cursor_pointer()
+                .rotate(self.rotate);
+            if let Some(origin) = self.origin {
+                el = el.transform_origin(origin.x, origin.y);
+            }
+            el
+        }
+    }
+
+    fn assert_matrix_close(a: TransformationMatrix, b: TransformationMatrix) {
+        for row in 0..2 {
+            for col in 0..2 {
+                assert!(
+                    (a.rotation_scale[row][col] - b.rotation_scale[row][col]).abs() < 1e-4,
+                    "rotation_scale[{row}][{}]: {} vs {}",
+                    col,
+                    a.rotation_scale[row][col],
+                    b.rotation_scale[row][col]
+                );
+            }
+            assert!(
+                (a.translation[row] - b.translation[row]).abs() < 1e-3,
+                "translation[{row}]: {} vs {}",
+                a.translation[row],
+                b.translation[row]
+            );
+        }
+    }
+
+    #[test]
+    fn test_with_element_transform_applies_to_quad_and_restores() {
+        let mut cx = TestAppContext::single();
+        let expected = Rc::new(RefCell::new(None));
+        let quads = painted_quads(&mut cx, {
+            let expected = expected.clone();
+            move |window| {
+                let m = TransformationMatrix::around(
+                    point(px(50.0), px(50.0)),
+                    Radians(std::f32::consts::FRAC_PI_2),
+                    size(1.0, 1.0),
+                );
+                assert!(window.element_transform().is_unit());
+                window.with_element_transform(m, |window| {
+                    assert_eq!(window.element_transform(), m);
+                    *expected.borrow_mut() = Some(window.element_transform_device());
+                    window.paint_quad(fill(
+                        Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(10.0), px(10.0)),
+                        },
+                        rgba(0xff0000ff),
+                    ));
+                });
+                assert!(window.element_transform().is_unit());
+            }
+        });
+        let quad = quads.last().expect("应当落下一个四边形");
+        assert_matrix_close(quad.transform, expected.borrow().unwrap());
+        assert!(!quad.transform.is_unit());
+    }
+
+    #[test]
+    fn test_div_rotate_applies_transform_to_quad_and_hitbox() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| RotatedDiv {
+            rotate: 90.0,
+            origin: None,
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let quad = window
+                .rendered_frame
+                .scene
+                .quads
+                .last()
+                .expect("旋转 div 应落下背景四边形");
+            let expected = TransformationMatrix::around(
+                point(px(250.0), px(250.0)),
+                Radians(std::f32::consts::FRAC_PI_2),
+                size(1.0, 1.0),
+            )
+            .scale_translation(window.scale_factor());
+            assert_matrix_close(quad.transform, expected);
+
+            let hitbox = window
+                .rendered_frame
+                .hitboxes
+                .iter()
+                .find(|h| h.transform.is_some())
+                .expect("旋转 div 应记录带变换的 hitbox");
+            assert!((hitbox.local_bounds.size.width.0 - 100.0).abs() < 1e-3);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_div_transform_origin_changes_rotation_center() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| RotatedDiv {
+            rotate: 90.0,
+            origin: Some(point(0.0, 0.0)),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let quad = window
+                .rendered_frame
+                .scene
+                .quads
+                .last()
+                .expect("旋转 div 应落下背景四边形");
+            // 原点为 div 左上角 (200, 200)，而非默认中心 (250, 250)。
+            let expected = TransformationMatrix::around(
+                point(px(200.0), px(200.0)),
+                Radians(std::f32::consts::FRAC_PI_2),
+                size(1.0, 1.0),
+            )
+            .scale_translation(window.scale_factor());
+            assert_matrix_close(quad.transform, expected);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_hit_test_respects_rotated_hitbox() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| RotatedDiv {
+            rotate: 45.0,
+            origin: None,
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let frame = &window.rendered_frame;
+            assert!(
+                !frame.hit_test(point(px(250.0), px(250.0))).ids.is_empty(),
+                "旋转矩形中心应命中"
+            );
+            assert!(
+                !frame.hit_test(point(px(250.0), px(190.0))).ids.is_empty(),
+                "旋转 45° 后上顶点附近应命中"
+            );
+            assert!(
+                frame.hit_test(point(px(185.0), px(185.0))).ids.is_empty(),
+                "外接 AABB 角上但位于旋转矩形之外，不应命中"
+            );
+        })
+        .unwrap();
+    }
+
+    struct ZIndexDivs {
+        first_z: Option<i32>,
+        second_z: Option<i32>,
+    }
+
+    impl Render for ZIndexDivs {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut first = div()
+                .id("first")
+                .absolute()
+                .left(px(200.0))
+                .top(px(200.0))
+                .w(px(100.0))
+                .h(px(100.0))
+                .bg(rgba(0x0000ffff))
+                .cursor_pointer();
+            if let Some(z) = self.first_z {
+                first = first.z_index(z);
+            }
+            let mut second = div()
+                .id("second")
+                .absolute()
+                .left(px(250.0))
+                .top(px(250.0))
+                .w(px(100.0))
+                .h(px(100.0))
+                .bg(rgba(0xff0000ff))
+                .cursor_pointer();
+            if let Some(z) = self.second_z {
+                second = second.z_index(z);
+            }
+            div().size_full().child(first).child(second)
+        }
+    }
+
+    /// 返回 `Scene::finish` 后 first / second 两个 div 背景四边形在 `quads` 中的下标。
+    /// 下标越大越晚绘制、越靠前（覆盖关系以此为准；同 order 时靠稳定排序下标）。
+    fn z_index_div_quad_positions(first_z: Option<i32>, second_z: Option<i32>) -> (usize, usize) {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| ZIndexDivs { first_z, second_z });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let quads = &window.rendered_frame.scene.quads;
+            let scale = window.scale_factor();
+            let first = quads
+                .iter()
+                .position(|q| (q.bounds.origin.x.0 - 200.0 * scale).abs() < 1.0)
+                .expect("first div 应落下背景四边形");
+            let second = quads
+                .iter()
+                .position(|q| (q.bounds.origin.x.0 - 250.0 * scale).abs() < 1.0)
+                .expect("second div 应落下背景四边形");
+            (first, second)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_div_z_index_affects_draw_order() {
+        // 默认（均未设置）时，DOM 中更晚的 second 绘制在 first 之上。
+        let (first, second) = z_index_div_quad_positions(None, None);
+        assert!(second > first, "默认情况下后插入元素应覆盖先插入元素");
+
+        // 即使 second 在 DOM 中更晚，first 的 z_index 更高时应盖住 second。
+        let (first, second) = z_index_div_quad_positions(Some(5), Some(-1));
+        assert!(first > second, "z_index 更高者应更晚绘制（盖住更低者）");
+
+        // 仅 second 设为负值，应落到 first 之下。
+        let (first, second) = z_index_div_quad_positions(None, Some(-10));
+        assert!(first > second, "负 z_index 应比默认层级 0 更早绘制");
+    }
+
+    #[test]
+    fn test_z_index_hit_test_follows_visual_order() {
+        // 重叠点 (260, 260) 同时落在 first 与 second 内。
+        let overlap = point(px(260.0), px(260.0));
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| ZIndexDivs {
+            first_z: None,
+            second_z: Some(10),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let frame = &window.rendered_frame;
+            let second_id = frame
+                .hitboxes
+                .iter()
+                .find(|h| (h.local_bounds.origin.x.0 - 250.0).abs() < 1.0)
+                .expect("second div 应生成 hitbox")
+                .id;
+            assert_eq!(
+                frame.hit_test(overlap).ids.first().copied(),
+                Some(second_id),
+                "z_index 更高者应优先被命中"
+            );
+        })
+        .unwrap();
+
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| ZIndexDivs {
+            first_z: None,
+            second_z: Some(-10),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let frame = &window.rendered_frame;
+            let first_id = frame
+                .hitboxes
+                .iter()
+                .find(|h| (h.local_bounds.origin.x.0 - 200.0).abs() < 1.0)
+                .expect("first div 应生成 hitbox")
+                .id;
+            assert_eq!(
+                frame.hit_test(overlap).ids.first().copied(),
+                Some(first_id),
+                "z_index 更低者应被上层元素盖住、不优先命中"
+            );
+        })
+        .unwrap();
     }
 }

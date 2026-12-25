@@ -14,11 +14,13 @@ pub mod lists;
 pub mod markdown;
 pub mod menus;
 pub mod platform;
+pub mod render;
 pub mod rich_text;
 pub mod showcase;
 pub mod tables;
 pub mod tabs;
 pub mod themes;
+pub mod three_d;
 
 use rgpui::{AnyView, App, Window};
 
@@ -56,6 +58,8 @@ pub fn registry() -> Vec<(&'static str, Vec<StoryItem>)> {
     }
 
     // 专项能力放最后。
+    groups.push(("高级渲染（rgpui-render）", render::stories()));
+    groups.push(("3D 渲染（rgpui-3d）", three_d::stories()));
     groups.push(("Markdown 渲染", markdown::stories()));
     groups.push(("平台契约", platform::stories()));
     groups

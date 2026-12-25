@@ -214,7 +214,7 @@ HEX/RGB 信息条；启动推流取首帧即停流，全程内存不落盘），
 `SearchMatch`（`:28`）、`SearchHighlight`（`:301`）。
 
 **MermaidDiagram**（`mermaid.rs:552`）：`new(source)`（`:559`）。
-**SVGRenderer**（`svg_renderer.rs:162`）：`new()`（`:179`）。
+**SVGRenderer**（`svg_renderer.rs:162`）：`new()`（`:179`）、`path_data`（`:191`）、`view_box`（`:197`）、`fill`（`:203`）、`stroke`（`:209`）、`stroke_width`（`:215`）。
 **Sparkline**（`sparkline.rs:182`）：`new(Vec<f64>)`（`:209`）。
 **Waveform**（`waveform.rs:18`）：`new()`（`:37`）。
 **NumberTicker**（`number_ticker.rs:11`）：`new(id, value: i64)`（`:23`）。

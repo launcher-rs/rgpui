@@ -120,7 +120,7 @@ impl CharacterRuntime {
 #[cfg(test)]
 mod tests {
     use crate::animation::AnimationClip;
-    use crate::behavior::ConstantMoveBehavior;
+    use crate::behavior::{ConstantMoveBehavior, IdleBehavior};
     use crate::core::{TextureId, Vec2};
 
     use super::*;
@@ -130,12 +130,14 @@ mod tests {
     fn runtime_updates_character_and_builds_render_command() {
         let mut runtime = CharacterRuntime::new();
         runtime.physics.friction = 1.0;
-        runtime.assets.register_animation(AnimationClip::new(
-            "idle",
-            vec![TextureId::new("idle-0")],
-            1.0,
-            true,
-        ));
+        runtime
+            .assets
+            .register_animation(AnimationClip::from_textures(
+                "idle",
+                vec![TextureId::new("idle-0")],
+                1.0,
+                true,
+            ));
 
         let mut character = Character::new("pet");
         character.animation.play("idle");
@@ -146,5 +148,43 @@ mod tests {
 
         assert_eq!(runtime.characters[0].position, Vec2::new(10.0, 0.0));
         assert_eq!(commands.len(), 1);
+    }
+
+    #[test]
+    /// 验证渲染命令携带图集区域、翻转与颜色乘算，可直接翻译为 sprite::Sprite。
+    fn render_command_carries_region_flip_and_tint() {
+        use crate::animation::FrameSprite;
+
+        let mut runtime = CharacterRuntime::new();
+        runtime.physics.friction = 1.0;
+        runtime.assets.register_animation(AnimationClip::new(
+            "walk",
+            vec![
+                FrameSprite::new(TextureId::new("atlas"), [0, 0, 16, 24])
+                    .flip_x(true)
+                    .tint([255, 200, 200, 255]),
+            ],
+            1.0,
+            true,
+        ));
+
+        let mut character = Character::new("pet");
+        character.animation.play("walk");
+        runtime.add_character(character);
+
+        let mut behavior = IdleBehavior;
+        let commands = runtime.update(1.0 / 60.0, &mut behavior);
+
+        let RenderCommand::DrawSprite {
+            texture,
+            region,
+            flip_x,
+            tint,
+            ..
+        } = &commands[0];
+        assert_eq!(texture, &TextureId::new("atlas"));
+        assert_eq!(region, &[0, 0, 16, 24]);
+        assert!(flip_x);
+        assert_eq!(tint, &[255, 200, 200, 255]);
     }
 }

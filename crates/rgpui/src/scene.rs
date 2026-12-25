@@ -32,6 +32,20 @@ fn invariant<T>(value: Option<T>, message: &str) -> T {
 /// 绘制顺序值，数值越小越先绘制。
 pub type DrawOrder = u32;
 
+/// `z_index` 编码进 [`DrawOrder`] 时的对称偏置，支持 [-512, 511] 的层级。
+const Z_INDEX_BIAS: i32 = 512;
+/// 每个 `z_index` 层级预留的局部绘制顺序空间。`BoundsTree` 分配的局部 order
+/// 远小于该值，因此不同层级编码后的区间互不重叠，最终完全由 z_index 决定前后。
+const Z_INDEX_STRIDE: u32 = 1 << 20;
+
+/// 把 `BoundsTree` 分配的局部顺序与显式 `z_index` 编码为全局绘制顺序。
+/// 低 20 位为局部重叠顺序，高位为 `(z_index + Z_INDEX_BIAS)`；
+/// 这样 z_index 大者恒定盖住小者，同层级内仍按视觉重叠关系排序。
+fn encode_draw_order(local_order: DrawOrder, z_index: i32) -> DrawOrder {
+    let z = (z_index + Z_INDEX_BIAS).clamp(0, 2 * Z_INDEX_BIAS) as u32;
+    z * Z_INDEX_STRIDE + local_order.min(Z_INDEX_STRIDE - 1)
+}
+
 /// 挂起中的绘制图层：记录图层内图元在 `paint_operations` 中的区间、并集边界与
 /// 种类聚合；图层关闭时才统一插入排序树分配绘制顺序（对标上游图元批处理改进）。
 struct Layer {
@@ -43,6 +57,8 @@ struct Layer {
     max_kind: PrimitiveKind,
     /// 图层内最严的 `max_shared_kind`（图层整体能否共享他方排序值）。
     max_shared_kind: PrimitiveKind,
+    /// 图层建立时的显式 z-index（由当前 z 栈决定）。
+    z_index: i32,
 }
 
 /// 渲染场景 — 收集所有绘制图元（四边形、文本、阴影等），供 GPU 批量渲染。
@@ -54,6 +70,8 @@ pub struct Scene {
     layer_stack: Vec<usize>,
     /// 挂起图层队列（先进先出，最外层关闭时统一落地）。
     layers: VecDeque<Layer>,
+    /// 显式 z-index 栈（栈底为 0，对应未设置 z-index 的默认层级）。
+    z_index_stack: Vec<i32>,
     /// 阴影图元列表。
     pub shadows: Vec<Shadow>,
     /// 四边形图元列表。
@@ -88,6 +106,7 @@ impl Scene {
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
+        self.z_index_stack.clear();
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -121,7 +140,7 @@ impl Scene {
         for operation in &prev.paint_operations[range] {
             if let PaintOperation::Primitive(primitive) = operation {
                 let clipped = primitive
-                    .bounds()
+                    .visual_bounds()
                     .intersect(&primitive.content_mask().bounds);
                 if !clipped.is_empty() {
                     self.damage.add_bounds(&clipped);
@@ -135,6 +154,24 @@ impl Scene {
         self.paint_operations.len()
     }
 
+    /// 当前显式 z-index 层级（栈空时为默认 0）。
+    pub(crate) fn current_z_index(&self) -> i32 {
+        self.z_index_stack.last().copied().unwrap_or(0)
+    }
+
+    /// 推入显式 z-index，其后的图元（含子树）都会落在该层级。
+    pub(crate) fn push_z_index(&mut self, z_index: i32) {
+        self.z_index_stack.push(z_index);
+        self.paint_operations
+            .push(PaintOperation::StartZIndex(z_index));
+    }
+
+    /// 弹出当前显式 z-index，恢复到上一层。
+    pub(crate) fn pop_z_index(&mut self) {
+        self.z_index_stack.pop();
+        self.paint_operations.push(PaintOperation::EndZIndex);
+    }
+
     /// 推入一个新的绘制图层，后续图元将在此图层内绘制。
     ///
     /// 图层不立刻占用绘制顺序：关闭时以「图层内图元的并集边界」插入排序树，
@@ -146,6 +183,7 @@ impl Scene {
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::Surface,
+            z_index: self.current_z_index(),
         });
         self.paint_operations.push(PaintOperation::StartLayer);
     }
@@ -174,7 +212,7 @@ impl Scene {
         for index in layer.primitives.into_iter().flatten() {
             if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
                 let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
+                self.push_primitive(primitive, order, layer.z_index);
             }
         }
     }
@@ -192,7 +230,7 @@ impl Scene {
     /// 动画精灵插入失败时不能登记动画项，否则动画表会指向不存在的图元。
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         let clipped_bounds = primitive
-            .bounds()
+            .visual_bounds()
             .intersect(&primitive.content_mask().bounds);
 
         if clipped_bounds.is_empty() {
@@ -227,7 +265,8 @@ impl Scene {
                 let order =
                     self.primitive_bounds
                         .insert(clipped_bounds, kind, kind.max_shared_kind());
-                self.push_primitive(primitive.clone(), order);
+                let z_index = self.current_z_index();
+                self.push_primitive(primitive.clone(), order, z_index);
             }
         }
         self.paint_operations
@@ -289,8 +328,9 @@ impl Scene {
         }
     }
 
-    /// 按给定绘制顺序把图元放入对应的种类列表。
-    fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
+    /// 按给定局部绘制顺序与显式 z-index 把图元放入对应的种类列表。
+    fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder, z_index: i32) {
+        let order = encode_draw_order(order, z_index);
         match primitive {
             Primitive::Shadow(mut shadow) => {
                 shadow.order = order;
@@ -346,6 +386,8 @@ impl Scene {
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartZIndex(z_index) => self.push_z_index(*z_index),
+                PaintOperation::EndZIndex => self.pop_z_index(),
             }
         }
         self.replaying = was_replaying;
@@ -356,6 +398,10 @@ impl Scene {
         debug_assert!(
             self.layer_stack.is_empty(),
             "场景图层未平衡（push/pop 不成对）"
+        );
+        debug_assert!(
+            self.z_index_stack.is_empty(),
+            "场景 z-index 未平衡（push/pop 不成对）"
         );
         // 排序策略见 `sort_in_place`：排小的 `(键, 下标)` 对，再把图元按置换
         // 逐环搬到位，每个图元只搬一次。`paths` / `surfaces` 不是 `Copy` 且数量少，
@@ -524,6 +570,8 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer,
     EndLayer,
+    StartZIndex(i32),
+    EndZIndex,
 }
 
 /// 渲染图元 — 场景中所有可绘制元素的枚举。
@@ -559,6 +607,24 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+        }
+    }
+
+    /// 获取此图元在屏幕上的实际外接 AABB（考虑仿射变换后的四角）。
+    ///
+    /// 变换后的旋转/缩放图元其视觉范围可能超出 `bounds`，脏区与图层排序需据此统计。
+    pub fn visual_bounds(&self) -> Bounds<ScaledPixels> {
+        let bounds = *self.bounds();
+        let transform = match self {
+            Primitive::Quad(quad) => Some(quad.transform),
+            Primitive::MonochromeSprite(sprite) => Some(sprite.transformation),
+            Primitive::SubpixelSprite(sprite) => Some(sprite.transformation),
+            Primitive::PolychromeSprite(sprite) => Some(sprite.transformation),
+            _ => None,
+        };
+        match transform {
+            Some(transform) if !transform.is_unit() => transform.transformed_bounds_scaled(bounds),
+            _ => bounds,
         }
     }
 
@@ -1069,6 +1135,107 @@ impl TransformationMatrix {
         }
         Point::new(output[0].into(), output[1].into())
     }
+
+    /// 是否为恒等变换（无旋转、无缩放、无平移）。
+    pub fn is_unit(&self) -> bool {
+        *self == Self::unit()
+    }
+
+    /// 围绕 `origin`（逻辑像素坐标）构造「先缩放、再旋转」的仿射变换。
+    ///
+    /// 等价于 `T(origin) · R(rotate) · S(scale) · T(-origin)`，供
+    /// `Style::{rotate, scale, transform_origin}` 的元素变换使用。
+    pub fn around(origin: Point<Pixels>, rotate: Radians, scale: Size<f32>) -> Self {
+        let (sin, cos) = (rotate.0.sin(), rotate.0.cos());
+        let a = cos * scale.width;
+        let b = -sin * scale.height;
+        let c = sin * scale.width;
+        let d = cos * scale.height;
+        let ox = origin.x.0;
+        let oy = origin.y.0;
+        Self {
+            rotation_scale: [[a, b], [c, d]],
+            translation: [ox - (a * ox + b * oy), oy - (c * ox + d * oy)],
+        }
+    }
+
+    /// 将平移分量按 `factor` 缩放（逻辑像素 → 物理像素）。
+    pub fn scale_translation(self, factor: f32) -> Self {
+        Self {
+            rotation_scale: self.rotation_scale,
+            translation: [self.translation[0] * factor, self.translation[1] * factor],
+        }
+    }
+
+    /// 求该仿射变换的逆变换；退化（行列式接近 0）时返回 `None`。
+    pub fn inverse(self) -> Option<Self> {
+        let [[a, b], [c, d]] = self.rotation_scale;
+        let det = a * d - b * c;
+        if det.abs() < 1e-8 {
+            return None;
+        }
+        let inv = [[d / det, -b / det], [-c / det, a / det]];
+        let [tx, ty] = self.translation;
+        let itx = inv[0][0] * tx + inv[0][1] * ty;
+        let ity = inv[1][0] * tx + inv[1][1] * ty;
+        Some(Self {
+            rotation_scale: inv,
+            translation: [-itx, -ity],
+        })
+    }
+
+    /// 对坐标点应用变换，返回 `[x, y]`（逻辑或物理像素，与构造矩阵时使用的一致）。
+    pub fn transform_point(&self, point: [f32; 2]) -> [f32; 2] {
+        let [x, y] = point;
+        [
+            self.translation[0] + self.rotation_scale[0][0] * x + self.rotation_scale[0][1] * y,
+            self.translation[1] + self.rotation_scale[1][0] * x + self.rotation_scale[1][1] * y,
+        ]
+    }
+
+    /// 对矩形四角应用变换后返回外接 AABB `[min_x, min_y, max_x, max_y]`。
+    pub fn transformed_corners(&self, corners: [[f32; 2]; 4]) -> [f32; 4] {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for corner in corners {
+            let [x, y] = self.transform_point(corner);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        [min_x, min_y, max_x, max_y]
+    }
+
+    /// 对逻辑像素矩形四角应用变换后取外接 AABB（用于命中测试与内容遮罩）。
+    pub fn transformed_bounds_px(self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let [min_x, min_y, max_x, max_y] = self.transformed_corners([
+            [bounds.origin.x.0, bounds.origin.y.0],
+            [bounds.bottom_right().x.0, bounds.origin.y.0],
+            [bounds.origin.x.0, bounds.bottom_right().y.0],
+            [bounds.bottom_right().x.0, bounds.bottom_right().y.0],
+        ]);
+        Bounds::from_corners(
+            Point::new(Pixels(min_x), Pixels(min_y)),
+            Point::new(Pixels(max_x), Pixels(max_y)),
+        )
+    }
+
+    /// 对缩放像素矩形四角应用变换后取外接 AABB（用于场景脏区与图层排序）。
+    pub fn transformed_bounds_scaled(self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        let [min_x, min_y, max_x, max_y] = self.transformed_corners([
+            [bounds.origin.x.0, bounds.origin.y.0],
+            [bounds.bottom_right().x.0, bounds.origin.y.0],
+            [bounds.origin.x.0, bounds.bottom_right().y.0],
+            [bounds.bottom_right().x.0, bounds.bottom_right().y.0],
+        ]);
+        Bounds::from_corners(
+            Point::new(ScaledPixels(min_x), ScaledPixels(min_y)),
+            Point::new(ScaledPixels(max_x), ScaledPixels(max_y)),
+        )
+    }
 }
 
 impl Default for TransformationMatrix {
@@ -1191,6 +1358,11 @@ pub struct PolychromeSprite {
     pub tile: AtlasTile,
     /// 二维变换矩阵。
     pub transformation: TransformationMatrix,
+    /// 16 字节对齐填充：WGSL/HLSL/MSL 的 `tint` 都是 `vec4`/`float4`（16 字节对齐），
+    /// `transformation` 结束于偏移 120，需补 8 字节让 `tint` 落在偏移 128。
+    pub tint_padding: [u32; 2],
+    /// RGBA 颜色乘数（默认 `[1.0; 4]` 表示不改色），供 GPU 实例化精灵批逐实例着色。
+    pub tint: [f32; 4],
 }
 
 impl From<PolychromeSprite> for Primitive {
@@ -1406,6 +1578,16 @@ mod tests {
         }
     }
 
+    /// PolychromeSprite 的 GPU 内存布局必须与 WGSL/HLSL/MSL 的自然对齐一致：
+    /// `transformation` 结束于 120，`tint`（vec4）对齐到 128，结构体总长 144。
+    /// 若 Rust 侧少了 `tint_padding`，WebGPU 会报 storage buffer 绑定尺寸不足或着色错位。
+    #[test]
+    fn test_polychrome_sprite_gpu_layout_matches_shader() {
+        assert_eq!(std::mem::offset_of!(PolychromeSprite, transformation), 96);
+        assert_eq!(std::mem::offset_of!(PolychromeSprite, tint), 128);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 144);
+    }
+
     /// 同纹理精灵必须聚成一个批次：排序键按 texture_id 而非 tile_id。
     #[test]
     fn test_sprite_sort_keeps_texture_batches_contiguous() {
@@ -1540,7 +1722,7 @@ mod tests {
 
         assert_eq!(
             scene.quads.iter().map(|q| q.order).collect::<Vec<_>>(),
-            vec![1, 1, 1],
+            vec![encode_draw_order(1, 0); 3],
             "Quad 与 Quad 种类安全，应共享顺序"
         );
         assert_eq!(scene.batches().count(), 1, "同一顺序同一种类应合成一个批次");
@@ -1594,10 +1776,10 @@ mod tests {
         scene.finish();
 
         // 精灵与 Quad 种类安全：共享顺序 1。
-        assert_eq!(scene.quads[0].order, 1);
-        assert_eq!(scene.monochrome_sprites[0].order, 1);
+        assert_eq!(scene.quads[0].order, encode_draw_order(1, 0));
+        assert_eq!(scene.monochrome_sprites[0].order, encode_draw_order(1, 0));
         // 精灵与精灵不共享：第二个精灵开新顺序 2。
-        assert_eq!(scene.monochrome_sprites[1].order, 2);
+        assert_eq!(scene.monochrome_sprites[1].order, encode_draw_order(2, 0));
     }
 
     /// 图层关闭后才统一落地：层内图元共用一个顺序，整层可与他方共享；
@@ -1617,7 +1799,7 @@ mod tests {
 
         assert_eq!(
             scene.quads.iter().map(|q| q.order).collect::<Vec<_>>(),
-            vec![1, 1, 1],
+            vec![encode_draw_order(1, 0); 3],
             "图层的并集边界与第一个 Quad 相交且种类安全，层内图元应共享顺序 1"
         );
         assert_eq!(scene.batches().count(), 1);
@@ -1638,7 +1820,7 @@ mod tests {
 
         assert_eq!(
             scene.quads.iter().map(|q| q.order).collect::<Vec<_>>(),
-            vec![1, 1],
+            vec![encode_draw_order(1, 0); 2],
             "与首个 Quad 不相交的图层不应因默认原点 (0,0) 而抬高顺序"
         );
     }
@@ -1660,7 +1842,7 @@ mod tests {
         // 外层只含第一个 Quad，内层只含第二个；两块边界不相交 → 共享顺序 1。
         assert_eq!(
             scene.quads.iter().map(|q| q.order).collect::<Vec<_>>(),
-            vec![1, 1]
+            vec![encode_draw_order(1, 0); 2]
         );
     }
 
@@ -1818,6 +2000,88 @@ mod tests {
             "同键精灵必须保持插入顺序"
         );
     }
+
+    #[test]
+    fn transformation_matrix_around_rotates_clockwise_around_origin() {
+        let center = point(crate::px(50.0), crate::px(50.0));
+        let m = TransformationMatrix::around(
+            center,
+            Radians(std::f32::consts::FRAC_PI_2),
+            size(1.0, 1.0),
+        );
+        let c = m.apply(center);
+        assert!((c.x.0 - 50.0).abs() < 1e-4 && (c.y.0 - 50.0).abs() < 1e-4);
+        // 屏幕坐标 y 向下，顺时针 90° 把中心右侧的点转到中心下方。
+        let p = m.apply(point(crate::px(100.0), crate::px(50.0)));
+        assert!((p.x.0 - 50.0).abs() < 1e-4, "x={}", p.x.0);
+        assert!((p.y.0 - 100.0).abs() < 1e-4, "y={}", p.y.0);
+    }
+
+    #[test]
+    fn transformation_matrix_inverse_round_trips_and_rejects_degenerate() {
+        let m = TransformationMatrix::around(
+            point(crate::px(30.0), crate::px(40.0)),
+            Radians(0.7),
+            size(2.0, 0.5),
+        );
+        let inv = m.inverse().expect("非退化变换可逆");
+        assert!(inv.compose(m).is_unit(), "逆变换与原变换复合应为单位矩阵");
+        let zero = TransformationMatrix::around(Point::default(), Radians(0.0), size(0.0, 1.0));
+        assert!(zero.inverse().is_none(), "退化变换不可逆");
+    }
+
+    #[test]
+    fn transformation_matrix_transformed_bounds_expands_for_rotation() {
+        let bounds = bounds(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(10.0), ScaledPixels(10.0)),
+        );
+        let m = TransformationMatrix::around(
+            point(crate::px(5.0), crate::px(5.0)),
+            Radians(std::f32::consts::FRAC_PI_4),
+            size(1.0, 1.0),
+        );
+        let rotated = m.transformed_bounds_scaled(bounds);
+        let expected = 10.0 * std::f32::consts::SQRT_2;
+        assert!((rotated.size.width.0 - expected).abs() < 1e-3);
+        assert!((rotated.size.height.0 - expected).abs() < 1e-3);
+    }
+
+    #[test]
+    fn primitive_visual_bounds_covers_rotated_quad() {
+        let quad_bounds = bounds(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(10.0), ScaledPixels(10.0)),
+        );
+        let m = TransformationMatrix::around(
+            point(crate::px(5.0), crate::px(5.0)),
+            Radians(std::f32::consts::FRAC_PI_4),
+            size(1.0, 1.0),
+        );
+        let quad = Quad {
+            order: 0,
+            bounds: quad_bounds,
+            content_mask: ContentMask {
+                bounds: bounds(
+                    point(ScaledPixels(-100.0), ScaledPixels(-100.0)),
+                    size(ScaledPixels(200.0), ScaledPixels(200.0)),
+                ),
+            },
+            background: Hsla::default().into(),
+            border_color: Hsla::default(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            border_style: BorderStyle::Solid,
+            continuous_corners: 0,
+            transform: m,
+            blend_mode: 0,
+            depth: 0.0,
+        };
+        let expected = 10.0 * std::f32::consts::SQRT_2;
+        let visual = Primitive::Quad(quad).visual_bounds();
+        assert!((visual.size.width.0 - expected).abs() < 1e-3);
+        assert_eq!(Primitive::Quad(quad).bounds(), &quad_bounds);
+    }
 }
 
 #[cfg(test)]
@@ -1946,5 +2210,92 @@ mod animation_tests {
         );
         let interval = scene.animation_frame_interval().expect("应有间隔");
         assert!((interval.as_secs_f32() - 1.0 / 15.0).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod z_index_tests {
+    use super::*;
+    use crate::{
+        Background, BorderStyle, ContentMask, Corners, Edges, Hsla, ScaledPixels, bounds, point,
+        size,
+    };
+
+    fn quad_at(x: f32, y: f32, w: f32, h: f32) -> Quad {
+        Quad {
+            order: 0,
+            border_style: BorderStyle::default(),
+            bounds: bounds(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            ),
+            content_mask: ContentMask {
+                bounds: bounds(
+                    point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size(ScaledPixels(1000.0), ScaledPixels(1000.0)),
+                ),
+            },
+            background: Background::default(),
+            border_color: Hsla::default(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            continuous_corners: 0,
+            transform: TransformationMatrix::default(),
+            blend_mode: 0,
+            depth: 0.0,
+        }
+    }
+
+    #[test]
+    fn test_encode_draw_order_z_index_dominates_local_order() {
+        // 高 z 层级的最小局部顺序，也必须大于低 z 层级的最大局部顺序。
+        let low = encode_draw_order(Z_INDEX_STRIDE - 1, -1);
+        let high = encode_draw_order(1, 0);
+        assert!(high > low, "z_index=0 应整体排在 z_index=-1 之上");
+        assert!(
+            encode_draw_order(1, 5) > encode_draw_order(Z_INDEX_STRIDE - 1, 1),
+            "z_index=5 应整体排在 z_index=1 之上"
+        );
+        assert_eq!(encode_draw_order(1, 0), encode_draw_order(1, 0));
+        // 相同 z 内仍由局部顺序决定。
+        assert!(encode_draw_order(2, 0) > encode_draw_order(1, 0));
+    }
+
+    #[test]
+    fn test_scene_z_index_stack_and_replay() {
+        let mut scene = Scene::default();
+        assert_eq!(scene.current_z_index(), 0);
+        scene.push_z_index(3);
+        assert_eq!(scene.current_z_index(), 3);
+        scene.push_z_index(-2);
+        assert_eq!(scene.current_z_index(), -2);
+        // 在 z=-2 下插入图元。
+        scene.insert_primitive(quad_at(0., 0., 10., 10.));
+        scene.pop_z_index();
+        assert_eq!(scene.current_z_index(), 3);
+        scene.pop_z_index();
+        assert_eq!(scene.current_z_index(), 0);
+
+        // 重放后 z-index 层级仍被保留。
+        let mut replayed = Scene::default();
+        replayed.replay(0..scene.len(), &scene);
+        replayed.finish();
+        let expected = encode_draw_order(1, -2);
+        assert_eq!(replayed.quads[0].order, expected, "重放应保留 z_index=-2");
+    }
+
+    #[test]
+    fn test_scene_z_index_controls_quad_order() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad_at(0., 0., 10., 10.)); // 默认 z=0
+        scene.push_z_index(10);
+        scene.insert_primitive(quad_at(0., 0., 10., 10.)); // z=10，与前者重叠
+        scene.pop_z_index();
+        scene.finish();
+        assert_eq!(scene.quads.len(), 2);
+        assert!(
+            scene.quads[1].order > scene.quads[0].order,
+            "z=10 的图元即使局部顺序更低，也应排在 z=0 之上"
+        );
     }
 }

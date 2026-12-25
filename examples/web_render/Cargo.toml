@@ -1,0 +1,26 @@
+[package]
+name = "web_render"
+description = "rgpui-render Web 宿主示例：在浏览器中验证 GpuContext 借窗口 wgpu 设备与离屏纹理呈现"
+version = "0.1.0"
+edition = "2024"
+publish = false
+autobins = false
+
+[[bin]]
+name = "web_render"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+rgpui.workspace = true
+rgpui-platform = { workspace = true, features = ["desktop"] }
+rgpui-render = { workspace = true, features = ["gpu"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# wasm 入口需要 `#[wasm_bindgen(start)]` 把启动函数导出给 trunk。
+wasm-bindgen = { workspace = true }
+# 读取 `?mode=rtt|sprite` 选择初始演示模式（便于直接打开/自动化验证各模式）。
+web-sys = { workspace = true, features = ["console", "Document", "Element", "Location", "UrlSearchParams", "Window"] }
+
+[lints]
+workspace = true

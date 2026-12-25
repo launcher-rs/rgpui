@@ -1502,6 +1502,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cocoa"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2419,6 +2428,18 @@ dependencies = [
  "vswhom",
  "winreg",
 ]
+
+[[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "encode_unicode"
@@ -5936,6 +5957,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6783,7 +6816,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -6853,6 +6886,7 @@ dependencies = [
  "paste",
  "percent-encoding",
  "pin-project",
+ "png",
  "pollster 1.0.3",
  "postage",
  "pretty_assertions",
@@ -6937,9 +6971,10 @@ dependencies = [
 
 [[package]]
 name = "rgpui-3d"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "bytemuck",
+ "futures",
  "gltf",
  "image",
  "log",
@@ -6957,7 +6992,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-android"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -6980,24 +7015,27 @@ dependencies = [
 
 [[package]]
 name = "rgpui-character"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rgpui-cli"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "anyhow",
  "clap",
  "console",
  "dirs 6.0.0",
+ "image",
  "libc",
  "object 0.39.1",
  "pdb",
+ "png",
  "rand 0.10.4",
  "rgpui",
+ "rgpui-render",
  "rgpui-tui",
  "serde",
  "serde_json",
@@ -7010,7 +7048,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-dom"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "js-sys",
  "rgpui",
@@ -7061,7 +7099,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-linux"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -7107,7 +7145,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-macos"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -7152,7 +7190,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-macros"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -7162,7 +7200,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-markdown"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "mermaid-renderer",
  "pollster 1.0.3",
@@ -7177,7 +7215,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-platform"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "console_error_panic_hook",
  "rgpui",
@@ -7190,8 +7228,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgpui-render"
+version = "1.9.1"
+dependencies = [
+ "anyhow",
+ "criterion",
+ "flate2",
+ "image",
+ "ktx2",
+ "naga 31.0.1",
+ "png",
+ "postcard",
+ "quick-xml",
+ "rgpui",
+ "rgpui-platform",
+ "rgpui-wgpu",
+ "rgpui-windows",
+ "ron",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "tiny-skia",
+ "ttf-parser",
+ "web-time",
+ "windows 0.62.2",
+ "zstd",
+]
+
+[[package]]
 name = "rgpui-term"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7207,7 +7273,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-tooling"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "anyhow",
  "image",
@@ -7219,7 +7285,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-tui"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -7255,7 +7321,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-web"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -7277,7 +7343,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-wgpu"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -7308,7 +7374,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-windows"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -7378,10 +7444,15 @@ dependencies = [
  "lyon",
  "rand 0.10.4",
  "rgpui",
+ "rgpui-3d",
  "rgpui-markdown",
  "rgpui-platform",
+ "rgpui-render",
+ "rgpui-web",
  "serde",
  "serde_json",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
@@ -7427,12 +7498,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ron"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97b3fe97c18ff24299ea56f802c5693eb34266fb0bc8317f4e101debc8a3ceaf"
+dependencies = [
+ "bitflags 2.13.2",
+ "serde",
+ "serde_derive",
+ "typeid",
+ "unicode-ident",
+]
+
+[[package]]
 name = "ropey"
 version = "2.0.0-beta.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4045a00dc327d084a2bbf126976e14125b54f23bd30511d45b842eba76c52d74"
 dependencies = [
  "str_indices",
+]
+
+[[package]]
+name = "rotate_demo"
+version = "0.1.0"
+dependencies = [
+ "rgpui",
+ "rgpui-platform",
 ]
 
 [[package]]
@@ -9596,6 +9688,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
+name = "typeid"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10117,6 +10215,17 @@ dependencies = [
  "phf_codegen",
  "string_cache",
  "string_cache_codegen",
+]
+
+[[package]]
+name = "web_render"
+version = "0.1.0"
+dependencies = [
+ "rgpui",
+ "rgpui-platform",
+ "rgpui-render",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -11604,6 +11713,34 @@ dependencies = [
  "socket2",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]

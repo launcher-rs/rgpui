@@ -198,12 +198,18 @@ impl Character {
     }
 
     /// 根据当前角色动画和位置构建渲染命令。
+    ///
+    /// 输出包含图集区域（像素坐标 `[x, y, width, height]`）、水平翻转标志与
+    /// 颜色乘算（RGBA8），宿主应用可直接翻译为 `rgpui_render::sprite::Sprite`
+    /// 喂给 `paint_batch`，无需二次查询资源表。
     pub fn build_render(&self) -> Option<RenderCommand> {
         self.animation
-            .current_texture()
-            .cloned()
-            .map(|texture| RenderCommand::DrawSprite {
-                texture,
+            .current_frame_sprite()
+            .map(|frame| RenderCommand::DrawSprite {
+                texture: frame.texture.clone(),
+                region: frame.region,
+                flip_x: frame.flip_x,
+                tint: frame.tint,
                 position: self.position,
                 scale: self.scale,
                 rotation: self.rotation,

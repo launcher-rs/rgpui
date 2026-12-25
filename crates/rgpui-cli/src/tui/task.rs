@@ -235,7 +235,7 @@ mod tests {
             .logs()
             .lines()
             .iter()
-            .map(|line| (line.kind, line.text.as_str()))
+            .map(|line| (line.kind, line.text.as_ref()))
             .collect();
         assert!(
             lines.contains(&(LineKind::Level(LogLevel::Info), "step 1")),
@@ -282,7 +282,7 @@ mod tests {
             .logs()
             .lines()
             .iter()
-            .map(|line| line.text.as_str())
+            .map(|line| line.text.as_ref())
             .collect();
         assert_eq!(lines, ["run 2"], "重跑应清掉上一轮日志");
     }

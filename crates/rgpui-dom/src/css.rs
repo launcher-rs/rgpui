@@ -132,6 +132,23 @@ pub fn dom_style_to_css(style: &DomStyle) -> String {
     if let Some(opacity) = style.opacity {
         let _ = write!(out, "opacity:{};", opacity);
     }
+    // 旋转与缩放组合成 CSS transform；原点为比例值，默认中心 (50%, 50%)。
+    if style.rotate_deg.is_some() || style.scale.is_some() {
+        let rotate = style.rotate_deg.unwrap_or(0.0);
+        let (scale_x, scale_y) = style.scale.unwrap_or((1.0, 1.0));
+        let _ = write!(
+            out,
+            "transform:rotate({rotate}deg) scale({scale_x},{scale_y});"
+        );
+        if let Some((origin_x, origin_y)) = style.transform_origin {
+            let _ = write!(
+                out,
+                "transform-origin:{}% {}%;",
+                origin_x * 100.0,
+                origin_y * 100.0
+            );
+        }
+    }
     if let Some(fit) = style.object_fit {
         let css = match fit {
             DomObjectFit::Fill => "fill",
@@ -385,5 +402,42 @@ mod tests {
         assert!(css.contains("box-shadow:1px 2px 3px 4px "), "{css}");
         // 渐变与纯色背景互斥：有渐变时不输出 background-color。
         assert!(!css.contains("background-color"), "{css}");
+    }
+
+    #[test]
+    fn test_dom_style_to_css_transform() {
+        let style = DomStyle {
+            rotate_deg: Some(45.0),
+            scale: Some((1.5, 0.5)),
+            transform_origin: Some((0.0, 1.0)),
+            ..Default::default()
+        };
+        let css = dom_style_to_css(&style);
+        assert!(
+            css.contains("transform:rotate(45deg) scale(1.5,0.5);"),
+            "{css}"
+        );
+        assert!(css.contains("transform-origin:0% 100%;"), "{css}");
+
+        // 仅旋转时原点取 CSS 默认中心，不输出 transform-origin。
+        let rotate_only = DomStyle {
+            rotate_deg: Some(90.0),
+            ..Default::default()
+        };
+        let css = dom_style_to_css(&rotate_only);
+        assert!(css.contains("transform:rotate(90deg) scale(1,1);"), "{css}");
+        assert!(!css.contains("transform-origin"), "{css}");
+    }
+
+    #[test]
+    fn test_dom_style_to_css_negative_z_index() {
+        let style = DomStyle {
+            z_index: -3,
+            ..Default::default()
+        };
+        assert!(
+            dom_style_to_css(&style).contains("z-index:-3;"),
+            "负 z-index 应原样输出"
+        );
     }
 }

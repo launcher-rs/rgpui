@@ -530,23 +530,25 @@ fn register_cat_assets(runtime: &mut CharacterRuntime) {
         CatActivity::Turn,
     ] {
         // 注册动画片段：包含名称、帧纹理、帧速率和是否循环
-        runtime.assets.register_animation(AnimationClip::new(
-            // 动画名称（如 "walk"）
-            activity.animation_name(),
-            // 帧纹理列表（0-3 共 4 帧）
-            (0..4)
-                .map(|frame| TextureId::new(frame_path(activity, frame)))
-                .collect(),
-            // 帧速率（每秒播放帧数），不同动作速度不同
-            match activity {
-                CatActivity::Walk | CatActivity::Spin | CatActivity::Turn => 8.0,
-                CatActivity::Eat => 6.0,
-                CatActivity::Yawn => 5.0,
-                CatActivity::Sleep => 2.0,
-            },
-            // 是否循环播放
-            true,
-        ));
+        runtime
+            .assets
+            .register_animation(AnimationClip::from_textures(
+                // 动画名称（如 "walk"）
+                activity.animation_name(),
+                // 帧纹理列表（0-3 共 4 帧）
+                (0..4)
+                    .map(|frame| TextureId::new(frame_path(activity, frame)))
+                    .collect(),
+                // 帧速率（每秒播放帧数），不同动作速度不同
+                match activity {
+                    CatActivity::Walk | CatActivity::Spin | CatActivity::Turn => 8.0,
+                    CatActivity::Eat => 6.0,
+                    CatActivity::Yawn => 5.0,
+                    CatActivity::Sleep => 2.0,
+                },
+                // 是否循环播放
+                true,
+            ));
     }
 }
 

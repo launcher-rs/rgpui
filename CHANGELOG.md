@@ -2,6 +2,47 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [1.9.1] - 2026-12-25
+
+本版是 1.9.0 之后的增强与修复版本：新增独立高级渲染扩展 `rgpui-render`（矢量特效、RTT
+后处理、精灵批、粒子、Lottie、SDF 文本、2D 游戏运行时与纹理/资产工具链），核心补齐 GPU
+实例化精灵/粒子绘制能力，`rgpui-3d` 接入 WebGPU 异步回读，`rgpui-story` 新增渲染与 3D
+示例并部署到 GitHub Pages；同时修复 WebGPU 精灵实例化内存布局、wasm 下 Lottie 播放与
+CLI/TUI 控制台的已知问题。
+
+### 新增
+
+- **`rgpui-render` 高级渲染扩展**：
+  - 矢量与特效：`SvgPath` / 静态与动画 SVG 元素、路径 LRU 缓存、发光质量档位、径向/锥形/多段渐变、`anim` 关键帧时间轴与缓动/弹簧；`effects` 离屏 RTT 后处理链（盒式近似高斯模糊、Bloom、色差、曝光/对比度/饱和度、确定性噪点、溶解、暗角、Reinhard/Filmic/ACES 色调映射、W3C 16 种混合模式、锐化、斜向扫光）；`gpu::GpuContext` 借窗口设备创建离屏纹理并经 `surface()` 呈现，无设备平台安全降级。
+  - 精灵与粒子：`sprite` 的 `Atlas` / `SpriteSheet` / `SpriteBatch` / `Camera2D` / `paint_batch`（图集打包、网格帧、平移/旋转/缩放、tint/UV 翻转、z 排序、裁剪、GPU 实例化合批与 CPU 光栅双路径）；`particle` 发射器（Disk/Ring）、重力/阻尼/径向/涡旋力场、生命周期颜色与尺寸渐变、确定性固定步长 `GameLoop`、`ParticleSurface::paint_instanced_all`。
+  - Lottie 子集管线（`lottie`）：Phase 1/2/3 解析求值（预合成、图片/文本层、蒙版、模糊/投影/填充效果、混合模式、渐变、修剪路径、虚线、重复器、圆角、分离维度、路径/属性表达式子集与空间切线），`LottiePlayer` / `LottieView` 与可选 `lottie-raster` 光栅合成。
+  - 文本与字体：`text` 的 SDF/伪 MSDF 字形图集与 `paint_spans` 合批；`text::subset::subset_font` 按字符集裁剪 TrueType 字体（复合字形闭包、gid/cmap/hmtx/glyf/loca 重建、校验和）及 `rgpui assets subset`。
+  - 2D 游戏运行时（`play`）：固定步长主循环与帧遥测、确定性随机、2D 碰撞与刚体冲量动力学（多点接触流形）、平台角色物理（单向斜坡/梯子/移动平台）、Tiled 瓦片地图（TMX/TSX/TMJ，正交/等距/六边形网格、无限 chunks、地形集 Wang sets、图层组、图像层/图像集合、zlib/gzip/zstd 压缩数据）、帧动画状态机、九宫格、虚拟触屏控件与多指动作、轻量组件表、场景转场、版本化存档（RON/postcard）、输入映射、相机控制、性能 HUD 与确定性回放调试器。
+  - 资产与工具链（`asset` / `texture`）：RGPK 归档与标准 ZIP 双向读写、`AssetServer` 异步加载/版本缓存、`AssetWatcher`/`AutoWatcher` 热重载、Lottie/图集/Tiled/SDF 资源预览；KTX2 容器与 CPU 编解码覆盖全部 LDR/HDR 格式（R8/RG8/RGB8/BGR8/RGBA8/BGRA8、BC1–BC5/BC7、BC6H UF16/SF16、ETC2/EAC、ASTC 2D 全 14 种块尺寸及 1–4 分区、HDR SFLOAT）、盒式 mip 链与 ZLIB/Zstandard 超压缩；`rgpui assets pack|atlas-pack|ktx2|zip|subset|preview` 命令行闭环；`gamepad` 统一手柄输入抽象；`shader-lab` 用 `naga` 验证 WGSL→HLSL/MSL/SPIR-V 交叉编译。
+  - Web 宿主：`examples/web_render` 提供 trunk Web 宿主，Chrome WebGPU 实机验证 `GpuContext`、RTT 后处理与 `SpriteBatch` 三种模式。
+- **核心 GPU 实例化绘制**：`Window::paint_atlas_sprites` / `paint_instanced_all`、`AtlasSprite` 与 `PolychromeSprite` 逐实例 tint，供精灵批与粒子共用核心 GPU 管线。
+- **`rgpui-3d` WebGPU 兼容与异步回读**：`Scenix3D::new().await` + `render_async().await` 等待浏览器 WebGPU 映射回调（同步 `render` 在 wasm 返回 `Unsupported`）；设备 `max_bind_groups` 调整为 4 兼容 WebGPU 默认上限；`smol` 仅作为桌面依赖；补充 `rgpui-3d` 的 README 与 `rgpui_story` 桌面端 glTF 渲染示例。
+- **`rgpui-story` 渲染与 3D 示例**：新增「高级渲染（rgpui-render）」分组（RTT 后处理特效、GPU 精灵批、粒子系统、Lottie 动画）与「3D 渲染（rgpui-3d）」分组；支持 `?demo=<标题>` / `RGPUI_STORY_TITLE` 深链；桌面/Web 依赖按目标拆分，wasm 下关闭纯 DOM 后端统一走 canvas，release 构建约 19MB；GitHub Pages 新增 `/rgpui/story/` 部署，文档站顶栏新增「组件示例」入口（桌面版在浏览器打开 Pages 链接）。
+- **CLI 与 TUI 控制台**：`rgpui` 无参数 / `rgpui tui` 进入交互式控制台（平台选择、doctor、新建项目向导、Android/桌面热更新、APK 构建、场景自检、Android 工程维护、日志选区复制、目标进程指标监控、workspace 目标选择）；新增 `rgpui tui dev|run|build|doctor` 操作终端后端（`term` 保留兼容），`--profile` 全平台透传与进程树清理；新增 `rgpui assets` 工具链命令。
+- **`rgpui-character`**：帧精灵图集区域与渲染命令对齐 `sprite::Sprite`。
+
+### 变更
+
+- **Web/WASM**：`rgpui-render` 在 `wasm32-unknown-unknown` 编译通过（zstd 按平台拆分，wasm 走纯 Rust `ruzstd`）；`rgpui-web` 实现 `with_render_device` 借出 `WgpuRenderDevice`；`rgpui-wgpu` 的 `WgpuTexture` 采样分支覆盖 wasm，`WgpuTextureFrame` 句柄在 wasm 上放宽为 `Arc<dyn Any>`。
+- **公共结构体兼容性**：`rgpui::scene::PolychromeSprite` 新增 `tint_padding: [u32; 2]` 以匹配 WGSL/HLSL/MSL 的 16 字节对齐（总长 144 字节）；手动构造该结构体的下游代码需补该字段（通常填 `[0; 2]`）。
+- **Lottie 时钟**：`rgpui-render` 引入 `web-time` 作为播放计时（wasm 上 `std::time::Instant::now()` 会 panic，浏览器改走 `performance.now`）。
+- **文档站**：补充 `rgpui-render` 路线图/Web DOM 后端说明、`rgpui-story` 部署说明，并同步 CJK 字体子集与 `docs/rgpui-docs/Cargo.lock`（移除已下线的 `android_logger`）。
+- 除上述 `PolychromeSprite` 字段补充外，公开 API 保持向后兼容；工具链新增能力与 CLI 行为变更见 `docs/cli.md` 与 `docs/rgpui-render-roadmap.md`。
+
+### 修复
+
+- **WebGPU/三端精灵实例化布局**：`PolychromeSprite` 的 `tint` 原落在偏移 120，WGSL/MSL 按 `vec4`/`float4` 16 字节对齐要求偏移 128；补 `tint_padding: [u32; 2]` 后布局为 144 字节，并新增 `test_polychrome_sprite_gpu_layout_matches_shader` 回归测试，修复 WebGPU 存储缓冲绑定尺寸不足与着色错位；同步 `rgpui-windows` DX11 HLSL 结构（显式 `uint2 tint_padding`，避免 StructuredBuffer 紧排后把 tint 读成黑色）、`rgpui-tui` 光栅与各端测试构造。
+- **旋转精灵批坐标偏移**：`paint_batch` 反解核心 `AtlasSprite` 时，平移抵消窗口原点分量，修复非零 `bounds.origin` 下旋转精灵被额外平移 `(I - R) * origin` 的问题，并补非零原点回归测试。
+- **Chrome/Tint uniformity 校验**：`fs_quad` 的 `dpdx`/`dpdy` 提前到所有早退之前，`fs_surface_rgba` 先 `textureSample` 再裁剪早退；`rgpui-wgpu` 错误捕获只保留首条未捕获根因，避免被派生 `Invalid CommandBuffer` 覆盖。
+- **Lottie 播放与 Web 支持**：`LottiePlayer::advance_realtime` 把计时器保存在播放器内并限制单帧步长 ≤0.1s，修复上层视图每帧重建 `LottieView` 时动画停在首帧；修正内置示例背景层顺序（Lottie 图层数组首项最靠前，背景放末位避免遮盖其他图形）。
+- **CLI/TUI 控制台**：修复任务完成后 `busy` 释放晚于结束事件的竞态、日志选区列/高与高亮错位、不透明实心 Quad 压住字形导致右键菜单透出底层日志、热更新面板返回再进端口占用、Linux 下的未使用导入/死代码告警以及 wasm 下 `runtime_stats` 的 `libc` 门控。
+- **其他**：修复 `rgpui-core` 通用 z-index 层级、子树旋转/缩放裁剪与 Metal 旋转抗锯齿、SDF 抗锯齿；修复发布版 CLI 依赖与帮助中文化、Android 图标与热更新开发流若干问题。
+
 ## [1.9.0] - 2026-12-20
 
 本版主线三条：① 把热更新从「三个互不相干的原型」收敛成一条框架级通道（subsecond 补丁 dylib +

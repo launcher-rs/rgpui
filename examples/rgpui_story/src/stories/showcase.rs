@@ -19585,7 +19585,9 @@ mod editor {
                 ),
             );
             editor.update(cx, |state, cx| {
-                // 高亮器经编辑器状态透传接入（大纲同步刷新）。
+                // 高亮器经编辑器状态透传接入（大纲同步刷新）；tree-sitter 仅在桌面端启用，
+                // Web 端不设置语法高亮器，编辑/行号/折叠等其余能力保持可用。
+                #[cfg(not(target_family = "wasm"))]
                 state.set_highlighter(Some(rgpui::highlight::rust_highlighter()), window, cx);
                 // 面包屑放状态栏（顶栏永不出现，无高度跳变，编辑区不位移）。
                 state.set_sticky_position(StickyPosition::Status, cx);

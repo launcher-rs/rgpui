@@ -532,7 +532,12 @@ impl WgpuRenderer {
             let mut guard = last_error_clone
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            *guard = Some(error.to_string());
+            // 一帧内可能连续触发多条未捕获错误：编码期校验错误发生后，提交时还会
+            // 追加「Invalid CommandBuffer」这类派生错误。只记录首条（根因），避免
+            // 派生错误覆盖真正的校验信息，让 `draw` 的日志直接指向根因。
+            if guard.is_none() {
+                *guard = Some(error.to_string());
+            }
         }));
 
         let resources = WgpuResources {
@@ -2308,7 +2313,7 @@ impl WgpuRenderer {
 
     /// 绘制外部 surface（S2/S3）。
     ///
-    /// - Linux `WgpuTexture`：同设备纹理直接采样（S2 快路径）。
+    /// - Linux / Android / Web `WgpuTexture`：同设备纹理直接采样（S2 快路径）。
     /// - Linux `DmaBuf`：通过 Vulkan HAL 导入为纹理后采样（S3 零拷贝）；不支持的
     ///   格式/后端/修饰符可观测降级跳过，不 panic。
     ///
@@ -2322,18 +2327,17 @@ impl WgpuRenderer {
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
         for surface in surfaces {
-            // Linux 与 Android 都用 wgpu + 同设备 RGBA 纹理上传，共享 surface 采样路径。
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            // Linux、Android 与 Web 都用 wgpu + 同设备 RGBA 纹理上传，共享 surface 采样路径。
+            #[cfg(any(target_os = "linux", target_os = "android", target_family = "wasm"))]
             {
                 match &surface.source {
                     rgpui::SurfaceSource::WgpuTexture(frame) => {
-                        let Some(texture) = frame
-                            .texture
-                            .clone()
-                            .downcast::<wgpu::Texture>()
-                            .ok()
-                            .map(|arc| (*arc).clone())
-                        else {
+                        // 用 `&dyn Any` 的 downcast_ref 而不是 `Arc::downcast`：
+                        // 原生平台句柄是 `Arc<dyn Any + Send + Sync>`、wasm 上是
+                        // `Arc<dyn Any>`（浏览器 wgpu 纹理不是 Send+Sync），两者都能
+                        // 先 coerce 成 `&dyn Any` 再取引用，`wgpu::Texture` 本身是 Clone 句柄。
+                        let any: &dyn std::any::Any = frame.texture.as_ref();
+                        let Some(texture) = any.downcast_ref::<wgpu::Texture>().cloned() else {
                             log::warn!("WgpuTexture 帧句柄类型不是 wgpu::Texture，已跳过");
                             continue;
                         };
@@ -2378,14 +2382,14 @@ impl WgpuRenderer {
             }
 
             // 其他来源（当前后端未接通）安全跳过。
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_family = "wasm")))]
             let _ = surface;
         }
         true
     }
 
-    /// 把一张已就绪的 RGBA 纹理按 surface bounds 画出来（Linux/Android surface 快路径共用）。
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// 把一张已就绪的 RGBA 纹理按 surface bounds 画出来（Linux / Android / Web surface 快路径共用）。
+    #[cfg(any(target_os = "linux", target_os = "android", target_family = "wasm"))]
     fn draw_surface_texture(
         &mut self,
         texture: &wgpu::Texture,

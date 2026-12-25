@@ -1182,7 +1182,13 @@ fn draw_polychrome_sprite(
             let gray = gray.round().clamp(0.0, 255.0) as u8;
             rgb = [gray, gray, gray];
         }
-        (rgb, src_alpha)
+        let tint = sprite.tint;
+        let rgb = [
+            (rgb[0] as f32 * tint[0]).round().clamp(0.0, 255.0) as u8,
+            (rgb[1] as f32 * tint[1]).round().clamp(0.0, 255.0) as u8,
+            (rgb[2] as f32 * tint[2]).round().clamp(0.0, 255.0) as u8,
+        ];
+        (rgb, (src_alpha * tint[3]).clamp(0.0, 1.0))
     };
 
     if is_identity_transform(&sprite.transformation) {
@@ -2023,6 +2029,8 @@ mod tests {
             pad: 0,
             grayscale: false,
             opacity: 1.0,
+            tint_padding: [0; 2],
+            tint: [1.0; 4],
             bounds: Bounds {
                 origin: rgpui::Point::new(ScaledPixels(0.0), ScaledPixels(0.0)),
                 size: rgpui::size(ScaledPixels(2.0), ScaledPixels(1.0)),

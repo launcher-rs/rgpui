@@ -1,0 +1,170 @@
+[package]
+name = "rgpui-render"
+description = "rgpui 的高级渲染扩展库：矢量图形、SVG 动画、视觉效果与实时渲染"
+publish = true
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+repository = "https://github.com/launcher-rs/rgpui"
+
+[features]
+default = ["gpu"]
+# 纯 DOM 后端下把矢量路径回退为等价的 `<img src="data:image/svg+xml...">`，
+# 需要与应用的 `rgpui/dom-backend` 同步开启。
+dom-backend = ["rgpui/dom-backend"]
+# 暴露 `#[doc(hidden)]` 基准钩子给 `benches/svg.rs`（仅性能测量使用，非稳定 API）。
+bench-internals = []
+# 窗口 GPU 上下文（借设备 + 离屏纹理 + surface 呈现）：按目标自动接入平台后端 crate。
+gpu = ["dep:anyhow", "dep:rgpui-windows", "dep:rgpui-wgpu", "dep:windows"]
+# 图集打包命令行工具 `atlas-pack`：仅工具链需要图像编解码器，默认不引入。
+atlas-cli = ["dep:image", "dep:png"]
+# WGSL 效果槽交叉编译可行性验证（naga：WGSL → HLSL / MSL / SPIR-V）。
+shader-lab = ["dep:naga"]
+# Lottie 图层矢量遮罩的 CPU 光栅合成（tiny-skia + image 均已在 lock 中）。
+lottie-raster = ["dep:image", "dep:tiny-skia"]
+
+[lints]
+workspace = true
+
+[dependencies]
+rgpui = { workspace = true }
+anyhow = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+quick-xml = { workspace = true }
+flate2 = { workspace = true }
+ron = { workspace = true }
+postcard = { workspace = true }
+# 跨平台时钟：wasm 上 `std::time::Instant::now()` 会 panic，Lottie 播放计时改用 web-time。
+web-time = { workspace = true }
+image = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+naga = { version = "31.0.1", optional = true, features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
+tiny-skia = { version = "0.12.0", optional = true }
+# 游戏内 SDF/MSDF 字形图集：字体轮廓解析（已在 lock 中，零新版本）。
+ttf-parser = { workspace = true }
+# KTX2 纹理容器解析（0.4.0 已在 lock 中，零新版本；仅容器/DFD/KVD）。
+ktx2 = { version = "0.4.0", default-features = false }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# zstd 压缩（Tiled 压缩 base64 瓦片数据、KTX2 超压缩）：原生平台用 C 实现。
+zstd = { workspace = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# 纯 Rust zstd（0.8.3 已在 Cargo.lock 中，由 object 引入），避免 wasm32 上
+# zstd-sys 的 C 源码构建（需要带 wasm target 的 clang）。
+ruzstd = "0.8.3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rgpui-windows = { workspace = true, optional = true }
+windows = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_family = "wasm"))'.dependencies]
+rgpui-wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion.workspace = true
+rgpui = { workspace = true, features = ["test-support"] }
+rgpui-platform = { workspace = true, features = ["desktop", "font-kit"] }
+
+[[example]]
+name = "svg_effects"
+path = "examples/svg_effects.rs"
+
+[[example]]
+name = "anim_timeline"
+path = "examples/anim_timeline.rs"
+
+[[example]]
+name = "gpu_checkerboard"
+path = "examples/gpu_checkerboard.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "effects_showcase"
+path = "examples/effects_showcase.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "fireworks"
+path = "examples/fireworks.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "sprite_batch"
+path = "examples/sprite_batch.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "particle_system"
+path = "examples/particle_system.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "atlas_packer"
+path = "examples/atlas_packer.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "breakout"
+path = "examples/breakout.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "sprite_animation"
+path = "examples/sprite_animation.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "tilemap_explorer"
+path = "examples/tilemap_explorer.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "dynamics_demo"
+path = "examples/dynamics_demo.rs"
+required-features = ["gpu"]
+
+[[example]]
+name = "lottie_player"
+path = "examples/lottie_player.rs"
+
+[[example]]
+name = "lottie_raster"
+path = "examples/lottie_raster.rs"
+required-features = ["lottie-raster"]
+
+[[example]]
+name = "sdf_text"
+path = "examples/sdf_text.rs"
+
+[[example]]
+name = "asset_preview"
+path = "examples/asset_preview.rs"
+
+[[example]]
+name = "font_subset"
+path = "examples/font_subset.rs"
+
+[[example]]
+name = "ktx2_textures"
+path = "examples/ktx2_textures.rs"
+
+[[example]]
+name = "shader_cross_compile"
+path = "examples/shader_cross_compile.rs"
+required-features = ["shader-lab"]
+
+[[bin]]
+name = "atlas-pack"
+path = "src/bin/atlas-pack.rs"
+required-features = ["atlas-cli"]
+
+[[bench]]
+name = "svg"
+harness = false
+required-features = ["bench-internals"]
+
+[[bench]]
+name = "render"
+harness = false

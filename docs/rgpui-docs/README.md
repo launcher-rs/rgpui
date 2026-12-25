@@ -65,3 +65,8 @@ MSYS_NO_PATHCONV=1 trunk build --release --dist dist-sub --public-url /rgpui/doc
 ```
 
 生成后再检查 `dist-sub/index.html` 中的 JS/WASM 引用是否都带 `/rgpui/docs/` 前缀。
+
+GitHub Pages 上同时部署 `rgpui-story`（组件与渲染示例大全）到 `/rgpui/story/`，
+由 `.github/workflows/docs.yml` 的 `Build rgpui-story` 步骤构建；文档站顶栏的
+「组件示例」按钮在 WASM 站点内跳转到 `/rgpui/story/`，桌面版则在系统浏览器打开
+`https://launcher-rs.github.io/rgpui/story/`。

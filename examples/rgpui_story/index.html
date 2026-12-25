@@ -4,7 +4,10 @@
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1.0, user-scalable=0" />
         <title>rgpui 组件示例大全（Web）</title>
-        <link data-trunk rel="rust" data-bin="rgpui_story" data-bindgen-target="web" data-keep-debug data-wasm-opt="0" />
+        <!-- release 配置 strip = true 会移除 target_features 段，wasm-opt 需要显式开启
+             Rust 默认启用的 wasm 特性（bulk-memory / reference-types / sign-ext 等），
+             否则校验报 memory.copy operations require bulk memory operations。 -->
+        <link data-trunk rel="rust" data-bin="rgpui_story" data-bindgen-target="web" data-wasm-opt="z" data-wasm-opt-params="--all-features" />
         <style>
             * {
                 margin: 0;

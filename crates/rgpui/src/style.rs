@@ -13,8 +13,8 @@ use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BlendMode, BorderStyle, Bounds, ContentMask,
     Corners, CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement,
     Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels,
-    Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window,
-    black, phi, point, px, quad, rems, size,
+    Point, PointRefinement, Radians, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun,
+    TransformationMatrix, Window, black, phi, point, px, quad, rems, size,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -312,6 +312,10 @@ pub struct Style {
 
     /// 变换原点，以元素大小的比例表示 (0.0-1.0)。默认为中心 (0.5, 0.5)
     pub transform_origin: Option<Point<f32>>,
+
+    /// 显式的绘制层级（类似 CSS `z-index`）。数值越大越靠前绘制、越晚被覆盖；
+    /// 未设置时按元素之间的视觉重叠关系自动分配绘制顺序。
+    pub z_index: Option<i32>,
 
     /// 此元素的网格列
     /// 大致等效于 Tailwind 的 `grid-cols-<number>`
@@ -748,6 +752,30 @@ impl Style {
         }
     }
 
+    /// 根据 `rotate`、`scale`、`transform_origin` 计算围绕元素变换原点的仿射变换
+    /// （逻辑像素空间，先缩放再旋转）。三者均为默认时返回 `None`，表示无需包裹子树。
+    pub fn transform_matrix(&self, bounds: Bounds<Pixels>) -> Option<TransformationMatrix> {
+        const EPSILON: f32 = 1e-6;
+        let rotate = self.rotate.unwrap_or(0.0);
+        let scale = self.scale.unwrap_or_else(|| point(1.0, 1.0));
+        if rotate.abs() < EPSILON
+            && (scale.x - 1.0).abs() < EPSILON
+            && (scale.y - 1.0).abs() < EPSILON
+        {
+            return None;
+        }
+        let origin_ratio = self.transform_origin.unwrap_or_else(|| point(0.5, 0.5));
+        let origin = Point::new(
+            bounds.origin.x + bounds.size.width * origin_ratio.x,
+            bounds.origin.y + bounds.size.height * origin_ratio.y,
+        );
+        Some(TransformationMatrix::around(
+            origin,
+            Radians(rotate),
+            size(scale.x, scale.y),
+        ))
+    }
+
     /// 使用此样式绘制元素的背景。
     pub fn paint(
         &self,
@@ -927,6 +955,7 @@ impl Default for Style {
             rotate: None,
             scale: None,
             transform_origin: None,
+            z_index: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

@@ -31,7 +31,7 @@ mod watch;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 /// 交互界面发给开发内核的指令（行式 CLI 永远不发送）。
 ///
@@ -678,4 +678,357 @@ fn print_watch_help() {
          --once      只做一次基线扫描并打印条目数，用来确认盯对了目录\n\n\
          判定是启发式的；真正生效以 `rgpui dev serve` 的「补丁已下发」为准。"
     );
+}
+
+/// 目标工程的 `hot-reload` feature 状态。
+///
+/// 桌面热补丁链路要求应用把 `hot-reload` 转发给 `rgpui/hot-reload`，
+/// 否则入口里的 `rgpui::hot_reload::connect()` 全是空实现，devserver 也连不上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotReloadFeature {
+    /// `[features] hot-reload` 已声明并转发给 `*/hot-reload`。
+    Enabled,
+    /// 声明了 `hot-reload`，但没有转发给任何 `*/hot-reload`。
+    NotForwarded,
+    /// 未声明 `[features] hot-reload`。
+    Missing,
+}
+
+impl HotReloadFeature {
+    /// 是否已具备热更新埋点所需的 feature 转发。
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    /// 面向用户的诊断与修复建议（可直接展示在 TUI 提示或日志里）。
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Enabled => "hot-reload feature 已转发给 rgpui",
+            Self::NotForwarded => {
+                "项目声明了 [features] hot-reload 但未转发给 rgpui；\n\
+                 请在 Cargo.toml 中写 hot-reload = [\"rgpui/hot-reload\"]"
+            }
+            Self::Missing => {
+                "项目未开启 [features] hot-reload；\n\
+                 请在 Cargo.toml 添加 hot-reload = [\"rgpui/hot-reload\"] 并在入口调用\n\
+                 rgpui::hot_reload::connect()，或直接用 cargo run 运行"
+            }
+        }
+    }
+}
+
+/// 从 `root` 向上查找最近的 Cargo.toml，判断 `hot-reload` feature 是否已转发给 rgpui。
+///
+/// 与 `serve::preflight` 的查找规则一致：向上找第一份声明了 `[features] hot-reload`
+/// 的清单（可能是 workspace 根或具体 crate），再检查其转发目标。
+pub fn detect_hot_reload_feature(root: &Path) -> HotReloadFeature {
+    let mut dir = Some(root);
+    while let Some(current) = dir {
+        let manifest = current.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&manifest)
+            && let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(&text)
+            && let Some(feature) = table
+                .get("features")
+                .and_then(|features| features.get("hot-reload"))
+        {
+            let forwarded = feature
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(toml::Value::as_str)
+                        .any(|item| item == "rgpui/hot-reload" || item.ends_with("/hot-reload"))
+                })
+                .unwrap_or(false);
+            return if forwarded {
+                HotReloadFeature::Enabled
+            } else {
+                HotReloadFeature::NotForwarded
+            };
+        }
+        dir = current.parent();
+    }
+    HotReloadFeature::Missing
+}
+
+/// 自动配置热更新的结果：列出实际改动的文件与仍需手动处理的提示。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HotReloadSetup {
+    /// 本次修改过的文件（升序）。
+    pub modified: Vec<PathBuf>,
+    /// 无法自动完成、需要用户手动处理的提示。
+    pub notices: Vec<String>,
+}
+
+/// 为当前工程自动配置热更新。
+///
+/// 在 `Cargo.toml` 声明并转发 `[features] hot-reload = ["rgpui/hot-reload"]`（保留原有注释与格式），
+/// 并在常见模板入口 `src/main.rs` 的 `application().run(|cx| {` 后补 `rgpui::hot_reload::connect()`；
+/// 入口形态不匹配时不猜改代码，只在 `notices` 里提示手动接入。
+pub fn auto_configure_hot_reload(root: &Path) -> Result<HotReloadSetup> {
+    let manifest = root.join("Cargo.toml");
+    if !manifest.is_file() {
+        bail!("当前目录没有 Cargo.toml，无法自动配置热更新");
+    }
+    let text = std::fs::read_to_string(&manifest)
+        .with_context(|| format!("读取 {} 失败", manifest.display()))?;
+    let value: toml::Value =
+        toml::from_str(&text).with_context(|| format!("解析 {} 失败", manifest.display()))?;
+    let table = match value {
+        toml::Value::Table(table) => table,
+        _ => bail!("{} 不是合法的 Cargo 清单", manifest.display()),
+    };
+    if !has_rgpui_dependency(&table) {
+        bail!("当前工程未声明 rgpui 依赖，无法自动配置热更新；请先接入 rgpui");
+    }
+
+    let mut setup = HotReloadSetup::default();
+    if !detect_hot_reload_feature(root).is_enabled()
+        && let Some(updated) = ensure_hot_reload_feature(&text)
+    {
+        std::fs::write(&manifest, updated)
+            .with_context(|| format!("写入 {} 失败", manifest.display()))?;
+        setup.modified.push(manifest.clone());
+    }
+    let main_rs = root.join("src/main.rs");
+    if main_rs.is_file() {
+        let main_text = std::fs::read_to_string(&main_rs)
+            .with_context(|| format!("读取 {} 失败", main_rs.display()))?;
+        if !main_text.contains("hot_reload::connect()") {
+            if let Some(updated) = insert_connect_call(&main_text) {
+                std::fs::write(&main_rs, updated)
+                    .with_context(|| format!("写入 {} 失败", main_rs.display()))?;
+                setup.modified.push(main_rs);
+            } else {
+                setup.notices.push(
+                    "入口 src/main.rs 形态不常见，请在应用启动回调中手动调用 rgpui::hot_reload::connect()"
+                        .into(),
+                );
+            }
+        }
+    }
+    if !detect_hot_reload_feature(root).is_enabled() {
+        bail!(
+            "自动配置后仍未检测到 hot-reload feature 转发，请检查 {}",
+            manifest.display()
+        );
+    }
+    setup.modified.sort();
+    Ok(setup)
+}
+
+/// 检查 Cargo.toml 是否在普通依赖或 target 段依赖里声明了 `rgpui`。
+fn has_rgpui_dependency(table: &toml::map::Map<String, toml::Value>) -> bool {
+    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if table
+            .get(key)
+            .and_then(|v| v.as_table())
+            .is_some_and(|deps| deps.contains_key("rgpui"))
+        {
+            return true;
+        }
+    }
+    table
+        .get("target")
+        .and_then(|v| v.as_table())
+        .is_some_and(|targets| {
+            targets.values().any(|cfg| {
+                cfg.as_table()
+                    .and_then(|t| t.get("dependencies"))
+                    .and_then(|v| v.as_table())
+                    .is_some_and(|deps| deps.contains_key("rgpui"))
+            })
+        })
+}
+
+/// 在 Cargo.toml 文本中幂等地确保 `[features] hot-reload = ["rgpui/hot-reload"]`。
+/// 返回 `Some(新文本)` 表示需要写回，`None` 表示已转发无需改动。
+fn ensure_hot_reload_feature(text: &str) -> Option<String> {
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let Some(start) = lines.iter().position(|line| line.trim() == "[features]") else {
+        let mut result = text.trim_end_matches('\n').to_owned();
+        result.push_str("\n\n[features]\nhot-reload = [\"rgpui/hot-reload\"]\n");
+        return Some(result);
+    };
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find_map(|(i, line)| {
+            (line.trim_start().starts_with('[') && line.trim_end().ends_with(']')).then_some(i)
+        })
+        .unwrap_or(lines.len());
+    let existing = lines[start + 1..end]
+        .iter()
+        .position(|line| {
+            line.trim_start()
+                .strip_prefix("hot-reload")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        })
+        .map(|offset| start + 1 + offset);
+    let mut out = lines;
+    if let Some(at) = existing {
+        let line = &out[at];
+        let (prefix, comment) = match line.as_str().split_once('#') {
+            Some((code, comment)) => (code, Some(comment)),
+            None => (line.as_str(), None),
+        };
+        let indent = prefix.len() - prefix.trim_start().len();
+        let mut replacement = format!("{}hot-reload = [\"rgpui/hot-reload\"]", " ".repeat(indent));
+        if let Some(comment) = comment {
+            replacement.push_str(" #");
+            replacement.push_str(comment);
+        }
+        out[at] = replacement;
+    } else {
+        // 插到 [features] 段末尾（保留段内空行与注释）。
+        let insert_at = if end > start + 1 && out[end - 1].trim().is_empty() {
+            end - 1
+        } else {
+            end
+        };
+        out.insert(insert_at, "hot-reload = [\"rgpui/hot-reload\"]".to_owned());
+    }
+    let mut result = out.join("\n");
+    if text.ends_with('\n') {
+        result.push('\n');
+    }
+    Some(result)
+}
+
+/// 在常见 `.run(... |cx...| {` 应用入口插入 `rgpui::hot_reload::connect()`。
+fn insert_connect_call(text: &str) -> Option<String> {
+    let run_at = text.find(".run(")?;
+    let closure_at = text[run_at..].find("|cx")? + run_at;
+    let insert_at = text[closure_at..].find('{')?.checked_add(closure_at)? + 1;
+    if insert_at.saturating_sub(run_at) > 512 {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    out.push_str(&text[..insert_at]);
+    out.push_str("\n        rgpui::hot_reload::connect();");
+    out.push_str(&text[insert_at..]);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_hot_reload_feature_status() {
+        let root = std::env::temp_dir().join(format!("rgpui_hot_feature_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let manifest = root.join("Cargo.toml");
+        assert_eq!(
+            detect_hot_reload_feature(&root.join("src")),
+            HotReloadFeature::Missing
+        );
+        assert!(!HotReloadFeature::Missing.is_enabled());
+        assert!(HotReloadFeature::Missing.hint().contains("cargo run"));
+
+        std::fs::write(&manifest, "[package]\nname = \"demo\"\n").unwrap();
+        assert_eq!(detect_hot_reload_feature(&root), HotReloadFeature::Missing);
+
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\n[features]\nhot-reload = []\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_hot_reload_feature(&root),
+            HotReloadFeature::NotForwarded
+        );
+        assert!(
+            HotReloadFeature::NotForwarded
+                .hint()
+                .contains("rgpui/hot-reload")
+        );
+
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\n[features]\nhot-reload = [\"rgpui/hot-reload\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_hot_reload_feature(&root.join("src")),
+            HotReloadFeature::Enabled
+        );
+        assert!(HotReloadFeature::Enabled.is_enabled());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_configure_hot_reload_updates_manifest_and_entry() {
+        let root = std::env::temp_dir().join(format!("rgpui_auto_hot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        assert!(auto_configure_hot_reload(&root).is_err(), "无清单应报错");
+
+        let manifest = root.join("Cargo.toml");
+        std::fs::write(&manifest, "[package]\nname = \"demo\"\n").unwrap();
+        assert!(
+            auto_configure_hot_reload(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("rgpui 依赖")
+        );
+
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\n[dependencies]\nrgpui = \"1.9\"\n# keep\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    let app = rgpui_platform::application();\n    app.run(move |cx: &mut App| {\n        open(cx);\n    });\n}\n",
+        )
+        .unwrap();
+        let setup = auto_configure_hot_reload(&root).unwrap();
+        assert_eq!(
+            setup.modified,
+            vec![manifest.clone(), root.join("src/main.rs")]
+        );
+        assert!(setup.notices.is_empty());
+        let manifest_text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(manifest_text.contains("# keep"));
+        assert!(manifest_text.contains("hot-reload = [\"rgpui/hot-reload\"]"));
+        assert!(
+            std::fs::read_to_string(root.join("src/main.rs"))
+                .unwrap()
+                .contains("rgpui::hot_reload::connect();")
+        );
+        assert_eq!(detect_hot_reload_feature(&root), HotReloadFeature::Enabled);
+        // 再次配置应幂等，不重复改动文件。
+        assert!(
+            auto_configure_hot_reload(&root)
+                .unwrap()
+                .modified
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_configure_updates_unforwarded_feature_and_notices_unknown_entry() {
+        let root = std::env::temp_dir().join(format!("rgpui_auto_hot2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let manifest = root.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\n[dependencies]\nrgpui = \"1.9\"\n[features]\nhot-reload = [] # 占位\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() { custom(); }\n").unwrap();
+        let setup = auto_configure_hot_reload(&root).unwrap();
+        assert_eq!(setup.modified, vec![manifest.clone()]);
+        assert_eq!(setup.notices.len(), 1);
+        assert!(setup.notices[0].contains("connect()"));
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("hot-reload = [\"rgpui/hot-reload\"] # 占位"));
+        assert_eq!(detect_hot_reload_feature(&root), HotReloadFeature::Enabled);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
