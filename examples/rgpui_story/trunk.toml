@@ -5,3 +5,7 @@ open = true
 
 # 与 hello_web 保持一致；单线程模式下非必需，但保留无副作用。
 headers = { "Cross-Origin-Embedder-Policy" = "require-corp", "Cross-Origin-Opener-Policy" = "same-origin" }
+
+[tools]
+# 与文档站一致固定 Binaryen 版本，确保 release 构建产物体积可复现。
+wasm_opt = "version_131"

@@ -17,24 +17,23 @@ rgpui = { workspace = true, features = [
     "effects",
     "qr-code",
     "dom-backend",
-    "reqwest",
     "input-latency-histogram",
     "editor",
-    "tree-sitter",
-    "tree-sitter-json",
-    "tree-sitter-toml",
-    "tree-sitter-javascript",
-    "tree-sitter-python",
-    "tree-sitter-go",
     "ribbon",
     "viewport",
     "spreadsheet",
     "document",
-    "control-channel",
-    "screen-capture",
 ] }
-rgpui-platform.workspace = true
+# 桌面后端需要显式开启 `desktop` feature 才有 `application()`；wasm 目标由
+# `target_family = "wasm"` 分支提供 `single_threaded_web()`，不会带入桌面依赖。
+rgpui-platform = { workspace = true, features = ["desktop"] }
 rgpui-markdown = { workspace = true, features = ["latex", "mermaid"] }
+# 高级渲染扩展：RTT 后处理、GPU 精灵批、粒子系统与 Lottie（gpu 走窗口 wgpu 设备）。
+rgpui-render = { workspace = true, features = ["gpu"] }
+# 3D 场景渲染仅在桌面端启用：scenekit 依赖 wgpu 30，而核心窗口使用 wgpu 31，
+# 两者同时编进 wasm 时 wasm-bindgen 会因 WebGPU 绑定重复导出而失败。
+# 跨平台时钟（wasm 上标准库 Instant 不可用）。
+web-time.workspace = true
 serde = { workspace = true, features = ["derive"] }
 anyhow.workspace = true
 lsp-types.workspace = true
@@ -44,6 +43,29 @@ lyon.workspace = true
 serde_json.workspace = true
 log.workspace = true
 env_logger.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# Web 端 HTTP 客户端：由 rgpui-web 提供基于 fetch 的实现。
+rgpui-web = { workspace = true }
+# 解析 `?demo=<故事标题>` 深链参数（方便部署后直达某个示例/自动化验证）。
+web-sys = { workspace = true, features = ["Location", "UrlSearchParams", "Window"] }
+
+# tree-sitter（C 解析器）、reqwest/control-channel（依赖 tokio+mio）与
+# screen-capture 都属于桌面能力，wasm32 无法编译；仅在桌面目标启用，
+# Web 端 HTTP 改用 rgpui_web::FetchHttpClient，高亮降级为纯文本。
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rgpui-3d = { workspace = true }
+rgpui = { workspace = true, features = [
+    "tree-sitter",
+    "tree-sitter-json",
+    "tree-sitter-toml",
+    "tree-sitter-javascript",
+    "tree-sitter-python",
+    "tree-sitter-go",
+    "reqwest",
+    "control-channel",
+    "screen-capture",
+] }
 
 [lints]
 workspace = true

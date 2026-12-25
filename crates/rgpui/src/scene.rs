@@ -1358,6 +1358,9 @@ pub struct PolychromeSprite {
     pub tile: AtlasTile,
     /// 二维变换矩阵。
     pub transformation: TransformationMatrix,
+    /// 16 字节对齐填充：WGSL/HLSL/MSL 的 `tint` 都是 `vec4`/`float4`（16 字节对齐），
+    /// `transformation` 结束于偏移 120，需补 8 字节让 `tint` 落在偏移 128。
+    pub tint_padding: [u32; 2],
     /// RGBA 颜色乘数（默认 `[1.0; 4]` 表示不改色），供 GPU 实例化精灵批逐实例着色。
     pub tint: [f32; 4],
 }
@@ -1573,6 +1576,16 @@ mod tests {
             },
             transformation: TransformationMatrix::default(),
         }
+    }
+
+    /// PolychromeSprite 的 GPU 内存布局必须与 WGSL/HLSL/MSL 的自然对齐一致：
+    /// `transformation` 结束于 120，`tint`（vec4）对齐到 128，结构体总长 144。
+    /// 若 Rust 侧少了 `tint_padding`，WebGPU 会报 storage buffer 绑定尺寸不足或着色错位。
+    #[test]
+    fn test_polychrome_sprite_gpu_layout_matches_shader() {
+        assert_eq!(std::mem::offset_of!(PolychromeSprite, transformation), 96);
+        assert_eq!(std::mem::offset_of!(PolychromeSprite, tint), 128);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 144);
     }
 
     /// 同纹理精灵必须聚成一个批次：排序键按 texture_id 而非 tile_id。

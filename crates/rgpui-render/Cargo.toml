@@ -35,6 +35,8 @@ quick-xml = { workspace = true }
 flate2 = { workspace = true }
 ron = { workspace = true }
 postcard = { workspace = true }
+# 跨平台时钟：wasm 上 `std::time::Instant::now()` 会 panic，Lottie 播放计时改用 web-time。
+web-time = { workspace = true }
 image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 naga = { version = "31.0.1", optional = true, features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }

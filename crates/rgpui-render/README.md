@@ -46,7 +46,7 @@ rgpui-render 是 rgpui 生态中的**独立高级渲染扩展库**，提供基�
 | 图形变换与时间轴动画 | 已落地 | `rgpui_render::anim` 关键帧时间轴（轨道 / 缓动 / 事件 / 序列与并行 / 元素绑定）+ `SvgPath::transform`；底层复用核心 `Animation`、缓动与 `Spring` |
 | Glow / Blur / Gradient 视觉效果 | 部分落地 | `SvgGlow` 多层描边发光与 `LinearGradientSpec` / `RadialGradientSpec` / `ConicGradientSpec` 渐变已可用；`SvgPath` 大半径发光自动切换 RTT 计划中 |
 | RTT 后处理链 | 已落地 | `rgpui_render::effects::EffectChain` / `EffectSurface`：离屏 RGBA8 缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、色调映射（Reinhard/Filmic/ACES）、W3C 16 种混合模式叠加、反锐化掩膜、斜向扫光、确定性噪点与溶解、暗角；经 `GpuContext` 上传呈现，无 GPU 设备时安全降级 |
-| 窗口 GPU 上下文 | 已落地 | `rgpui_render::gpu::GpuContext`：绘制阶段借窗口渲染设备（Windows D3D11 / Linux·Android wgpu）、创建同设备离屏纹理、上传 RGBA8、经 `surface()` 呈现；macOS / Web / TUI 安全降级 |
+| 窗口 GPU 上下文 | 已落地 | `rgpui_render::gpu::GpuContext`：绘制阶段借窗口渲染设备（Windows D3D11 / Linux·Android·Web wgpu）、创建同设备离屏纹理、上传 RGBA8、经 `surface()` 呈现；macOS / TUI 安全降级 |
 | 2D 精灵批渲染 | 已落地 | `rgpui_render::sprite::{Atlas, SpriteSheet, SpriteBatch, SpriteSurface, paint_batch, pack_atlas}`：图集打包与 JSON 清单、网格帧、正交相机、平移/旋转/缩放、tint/UV 翻转、z 排序与裁剪；`paint_batch` 经核心 `Window::paint_atlas_sprites` 逐精灵 GPU 实例化绘制，另保留 CPU 光栅化 + 单次上传路径 |
 | Shader 特效支持 | 可行性已验证 | `shader-lab` feature 用 `naga` 将一份 WGSL 交叉编译到 HLSL / MSL / SPIR-V（两份效果槽样例、59 项测试通过）；三端原生编译与管线接入待落地，见 [`docs/shader-effects-research.md`](../../docs/shader-effects-research.md) |
 | Particle 粒子系统 | 已落地 | `rgpui_render::particle`：发射器形状、重力/阻尼/径向/涡旋力场、边界反弹、生命周期颜色与尺寸渐变、确定性固定步长模拟与统一实例数据，经 `paint_instanced_all` 核心 GPU 实例化绘制；compute 粒子迁移计划中 |
@@ -178,7 +178,7 @@ use rgpui_render::gpu::GpuContext;
 // 只能在元素的绘制阶段（Element::paint）调用
 fn paint_offscreen(window: &mut Window, bounds: Bounds<Pixels>, pixels_rgba: &[u8]) {
     let Some(gpu) = GpuContext::from_window(window) else {
-        return; // macOS / Web / TUI 或设备忙：降级显示占位图，不 panic
+        return; // macOS / TUI 或设备忙：降级显示占位图，不 panic
     };
     let texture = gpu.create_texture(320, 240).expect("创建离屏纹理");
     gpu.upload_rgba(&texture, pixels_rgba).expect("上传紧凑 RGBA8 像素");
@@ -190,7 +190,8 @@ fn paint_offscreen(window: &mut Window, bounds: Bounds<Pixels>, pixels_rgba: &[u
 |------|------|------------|----------|
 | Windows | D3D11 | 借 `WindowsRenderDevice`，在窗口设备上建 `B8G8R8A8` 本地纹理（local 快路径，跳过共享句柄导入） | 单测 + 示例实机运行截图确认（滚动棋盘格） |
 | Linux / Android | wgpu | 借 `WgpuRenderDevice`，建 `Rgba8Unorm` 纹理走 `SurfaceSource::WgpuTexture` | 已写无头渲染端到端单测（`aarch64-linux-android --tests` 交叉编译通过，未在本机运行）；真机运行与截图待补 |
-| macOS / iOS / Web / TUI | 无 | `GpuContext::from_window` 返回 `None` | 明确降级，不 panic |
+| Web（wasm32） | wgpu | 同上，经 `rgpui-web` 借出设备 | Chrome WebGPU 实机验证（`examples/web_render` 三模式：离屏纹理滚动棋盘格、RTT 后处理 Bloom/ACES/色差/暗角、`SpriteBatch` 实例化旋转动画精灵；均无 console error） |
+| macOS / iOS / TUI | 无 | `GpuContext::from_window` 返回 `None` | 明确降级，不 panic |
 
 - **像素格式**：`upload_rgba` 统一接受紧凑 RGBA8（`width × height × 4`）；Windows 后端内部转换为 BGRA8 上传。
 - **生命周期**：纹理必须存活到本帧 GPU 采样完成；`GpuTexture::paint` 通过 `Window::release_surface_after_present` 自动把 `Arc` 保活登记到呈现后队列。手工使用 `surface_source()` 时需自行保活。
@@ -225,7 +226,7 @@ fn paint_post(
 - **效果集**：`Blur { radius, quality }`（`BlurQuality::{Fast, Balanced, High}` 对应 1/2/3 次可分离滑动窗口盒式模糊，复杂度与半径无关，预乘 Alpha 空间避免黑边）、`Bloom`（阈值提取 + 模糊 + 叠加）、`ChromaticAberration`（红/蓝通道反向水平偏移）、`ColorGrade`（曝光/对比度/饱和度）、`Noise`（确定性种子噪点）、`Dissolve`（确定性阈值溶解与边缘发光带）、`Vignette`（径向暗角）。
 - **缓冲池**：`EffectChain` 在尺寸不变时复用上一帧输出与暂存缓冲（池上限 8）；`EffectSurface::render` 检测到尺寸变化会重建同设备纹理；`EffectError` 明确报告长度不符、尺寸非法或无 GPU 设备。
 - **与 `anim` 组合**：`Timeline::sample_at` 可直接驱动 `Bloom.intensity` / `Dissolve.progress` / `ChromaticAberration.offset` 等数值参数。
-- **边界与降级**：当前处理调用方提供的 RGBA8 图像；`SvgPath` 大半径发光自动重定向到 RTT 需核心离屏渲染目标 API，暂未实现。不支持借设备的平台（macOS / iOS / Web / TUI）`EffectSurface::from_window` 返回 `None`，调用方降级显示静态内容。
+- **边界与降级**：当前处理调用方提供的 RGBA8 图像；`SvgPath` 大半径发光自动重定向到 RTT 需核心离屏渲染目标 API，暂未实现。不支持借设备的平台（macOS / iOS / TUI）`EffectSurface::from_window` 返回 `None`，调用方降级显示静态内容（Web 已接通 wgpu 后端）。
 - **示例**：`cargo run -p rgpui-render --example effects_showcase`，三张并排画布由时间轴驱动光球 Bloom/混合叠加/ACES 色调映射/色差/暗角、面板溶解/噪点/调色/锐化与斜向扫光按钮，Windows 实机截图确认。
 
 ### 2D 精灵批渲染（图集 · 正交相机 · z 排序 · 裁剪）
@@ -261,7 +262,8 @@ fn paint_sprites(
 - **几何与排序**：`SpriteBatch::build(atlas, camera, clip)` 返回按 z 升序稳定排序的 `Vec<SpriteQuad>`（含目标像素坐标四角、图集 UV、tint），可做视口/裁剪包围盒剔除；`Camera2D::transform` 提供正交仿射矩阵（平移、缩放、旋转）。
 - **GPU 实例化（推荐）**：`paint_batch` 把图集转换一次 BGRA8 后按内容哈希注册到核心精灵图集（跨帧复用），每个 `SpriteQuad` 反解为核心 `AtlasSprite`（外接矩形 + 仿射变换 + tint/opacity + flip UV），经 `Window::paint_atlas_sprites` 由 Windows D3D11 / Linux·Android wgpu / macOS Metal 既有 `PolychromeSprite` 实例化管线逐精灵绘制。不需要 `gpu` feature 或 `with_render_device`，不烘焙整帧像素、不上传整帧纹理。
 - **CPU 光栅化（保留）**：`SpriteBatch::render_rgba` / `SpriteSurface::render_buffer` 采用预乘 Alpha 双线性采样并限制在图集区域内部防渗色，支持 src-over 混合、tint、UV 翻转与裁剪；`SpriteSurface` 借 `GpuContext` 单次上传呈现，适合像素回读与无窗口单测，在 macOS / iOS / Web / TUI 需要 `with_render_device` 时返回 `None` 降级。
-- **示例**：`cargo run -p rgpui-render --example sprite_batch`，程序化生成 2×2 图集与 49 个精灵（旋转、呼吸缩放、帧动画、z 交错、裁剪），Windows 实机截图确认 `core-instanced · 49 quads`。
+- **示例**：`cargo run -p rgpui-render --example sprite_batch`，程序化生成 2×2 图集与 49 个精灵（旋转、呼吸缩放、帧动画、z 交错、裁剪），Windows 实机截图确认 `core-instanced · 49 quads`；Web 端在 `examples/web_render` 的 `?mode=sprite` 同样实机确认动画精灵渲染。
+- **GPU 结构布局**：核心 `PolychromeSprite` 的 `tint` 在 WGSL/HLSL/MSL 中为 16 字节对齐（偏移 128），Rust 侧以 `tint_padding: [u32; 2]` 补齐（总长 144）并有布局回归测试；`paint_batch` 反解旋转精灵时平移已抵消窗口原点分量，避免非零 `bounds.origin` 下出现 `(I - R) * origin` 的整体偏移。
 - **帧动画状态机**：`AnimationMachine` 定义命名状态（帧区域、时长、偏移、tint、循环方式 `Once`/`Repeat`/`PingPong`、帧事件）与自动转移（`Complete` / `Event`）；`AnimationController` 是显式「播放/暂停/结束」状态机，由 `GameLoop` 固定步长驱动，逐帧发出 `ControllerEffect::{Frame, Event, Transition, Loop, Finished}`，不直接执行用户副作用；`sprite` / `sprite_from_regions` 直接产出当前帧 `Sprite`。`NineSlice` 按 3×3 边距展开为 9 个精灵，四角不变形、四边与中心拉伸，可并入同一 `SpriteBatch` 一次提交；`NineSlice::rasterize` 提供 CPU/离屏整块光栅化：逐像素连续映射回源图后一次预乘双线性采样，消除分块独立采样的接缝与边缘重影，目标外沿按像素覆盖面积抗锯齿（支持非整数位置与尺寸），越界/长度不符安全报错。示例 `cargo run -p rgpui-render --example sprite_animation` 演示 idle/run/jump 状态机、脚步事件尘土与九宫格面板（←/→ 或 A/D 移动、空格跳跃、P 暂停、R 重开，Windows 实机截图确认 `jump · 跳跃 1`）。
 - **图集打包与清单**：`pack_atlas(&[PackerInput], PackOptions)` 按高度降序 Shelf 装箱，四周留 `padding`、相邻留 `2 × padding` 防渗色，可选对齐 2 的幂；`PackedAtlas::to_json()` 输出稳定 JSON 清单（版本、尺寸、留白、命名区域），`AtlasManifest::from_json` + `Atlas::from_manifest` 校验并还原图集。示例 `cargo run -p rgpui-render --example atlas_packer` 演示「打包 → JSON 往返 → 还原 → 24 精灵批渲染」（Windows 实机截图确认 `core-instanced · 24 quads · 128×64 · 4 regions`）。
 - **命令行工具 `atlas-pack` / `rgpui assets pack`**（可选 `atlas-cli` feature，仅工具链引入 `image` / `png`，默认依赖图不含解码器）：把 PNG 文件/目录打包为单张图集 PNG + JSON 清单，支持 `name=path.png` 命名、`--padding`、`--max-width/height`、`--power-of-two`、`--trim`（裁剪透明边）、`--recursive`（递归收集目录并以相对路径命名），写出后自动校验清单往返一致。两者共用 `sprite::PackCliOptions` / `pack_png_files`（参数语义与产物逐字节一致）：
@@ -333,7 +335,7 @@ cargo run -p rgpui-render --example dynamics_demo`，把 anim 水面瓦片、远
 - **属性表达式子集**：属性 JSON 的 `x` 字符串在解析期编译为表达式（`LottieProperty::expression()` 可读取源码；`sample_with_context` 按当前合成帧率与尺寸求值，预合成使用内层合成上下文）。支持 `time` / `frame` / `fps` / `value`、`thisComp.width` / `height` / `duration` / `frameDuration`、算术与幂 `^`、比较/逻辑/三元/数组下标、`var` 声明与赋值、`Math.*`、`clamp` / `linear` / `ease` / 角度换算、`valueAtTime`、`loopOut("cycle" | "pingpong" | "offset", n)` 与确定性 `wiggle`；路径属性支持 `createPath(vertices, inTangents?, outTangents?, isClosed?)`（点数组字面量 `[[x, y], ...]`、`pts[i][j]` 下标、`length`、`true`/`false`）与基准路径只读成员 `value.vertices` / `value.inTangents` / `value.outTangents` / `value.isClosed`；源码长度、Token、语句、递归深度与变量数量均有上限，无系统时钟与 `random()`；未知函数、非有限结果、类型不兼容或语法错误自动回退关键帧值，不阻断合成解析。
 - **几何与画刷**：`LottieBezierPath` 统一表示 Lottie 路径、椭圆、圆角矩形与星形/多边形；`trim` 与 `dash` 先按自适应采样求弧长，再用 de Casteljau 精确切分三次曲线（支持起止百分比、偏移角、连续模式与虚线实线/间隔/动态相位，不把曲线退化为折线）；`round_corners` 对折线拐角做三次贝塞尔圆角；`rp` 重复器按仿射幂复制路径并逐份衰减不透明度。
 - **绘制、效果与遮罩**：`LottieFrame` 按图层组织 `LottieLayerFrame`（形状 / 文本 / 图片 / 遮罩 / 混合模式 / 效果），`paint` / `paint_with_app` / `paint_with_images` 把形状等比映射到元素 bounds 并提交核心 `paint_path`（超过 4 个渐变停止点自动分段、虚线拆为独立开放子路径）、用核心文本系统排版文本、经 `LottieImageResolver` 贴回图片；`to_svg_paths` 输出 `SvgPath` 元素列表以复用既有发光能力。纯 CPU 模块 [`fx`](src/lottie/fx.rs) 提供 W3C 16 种混合模式、三次盒式近似高斯模糊、投影与填充（预乘 RGBA8，可直接单测）。开启 `lottie-raster` 后，`tiny-skia` 按图层离屏绘制并应用 Add / Subtract / Intersect / Inverted 遮罩、效果与混合模式合成整帧后贴回窗口，`decode_lottie_image` / `decode_embedded_base64` 负责内嵌 PNG 解码。
-- **播放与集成**：`LottiePlayer` 提供无系统时钟的确定性播放状态（`advance(dt)` / `seek` / `seek_progress` / `play` / `pause` / `set_looping` / `set_speed`）；`LottieView` 借核心动画帧调度驱动共享播放器，可与外部控件共享同一个 `Rc<RefCell<LottiePlayer>>`，并用 `with_images` 绑定图片资源解析器。示例 `cargo run -p rgpui-render --example lottie_player` 内置渐变旋转星、修剪路径圆环、空间切线轨道圆点、预合成、重复器、圆角、文本与遮罩；`cargo run -p rgpui-render --features lottie-raster --example lottie_raster` 演示内嵌 PNG 图片层、动态虚线、滤色混合、模糊/投影与矢量遮罩合成。
+- **播放与集成**：`LottiePlayer` 提供无系统时钟的确定性播放状态（`advance(dt)` / `seek` / `seek_progress` / `play` / `pause` / `set_looping` / `set_speed`），并额外提供按真实时钟推进的 `advance_realtime()`（时间戳保存在播放器内，单次帧差钳制 ≤0.1s；`LottieView` 每帧调用，避免上层视图每帧重建元素时重置计时器导致停在首帧）；`LottieView` 借核心动画帧调度驱动共享播放器，可与外部控件共享同一个 `Rc<RefCell<LottiePlayer>>`，并用 `with_images` 绑定图片资源解析器。计时使用 `web-time`（wasm 上 `std::time::Instant::now()` 会 panic，浏览器走 `performance.now`）。示例 `cargo run -p rgpui-render --example lottie_player` 内置渐变旋转星、修剪路径圆环、空间切线轨道圆点、预合成、重复器、圆角、文本与遮罩；`cargo run -p rgpui-render --features lottie-raster --example lottie_raster` 演示内嵌 PNG 图片层、动态虚线、滤色混合、模糊/投影与矢量遮罩合成。
 - **边界**：暂不支持顶点数变化路径的逐点形变（切帧回退）；路径表达式不支持 `pointsOnPath` / `getPointAtLength` 等路径方法，也暂不支持对点集做算术；文本表达式不支持 `text.sourceText` / `toUpperCase` 等文档属性与方法；光栅图层中的渐变退化为首停止点纯色，文本层在合成图后单独排版绘制、不参与遮罩/效果/混合。后续可评估 `velato` 解析器 + 自有 `RenderSink`。
 
 ### 游戏内 SDF / 伪 MSDF 文本（`text`）
@@ -518,10 +520,12 @@ cargo run -p rgpui-render --example tilemap_explorer
 cargo run -p rgpui-render --example dynamics_demo
 ```
 
-### Web 宿主示例（`examples/web_render`）
+### Web 宿主示例（`examples/web_render` / `examples/rgpui_story`）
 
 `rgpui-render` 的 examples 带 `test-support` 开发依赖（`proptest` → `wait-timeout` 不支持 wasm），
-无法直接编译到浏览器；Web 端验证使用独立宿主子 crate `examples/web_render`，与桌面共用同一份源码：
+无法直接编译到浏览器；Web 端验证使用独立宿主子 crate `examples/web_render`，与桌面共用同一份源码。
+`examples/rgpui_story` 的「高级渲染（rgpui-render）」分组也收录了 RTT 后处理、GPU 精灵批、粒子系统与
+Lottie 四个故事，原生与 Web 共用一套代码；GitHub Pages 部署在 `/rgpui/story/`：
 
 ```bash
 # 浏览器（Chrome / Edge 支持 WebGPU）：在 examples/web_render 目录执行
@@ -542,7 +546,7 @@ cargo run -p web_render
 | Linux | ✅ 完整 | ✅ wgpu（`rgpui-wgpu`） | ✅ 完整可玩 |
 | Android | ✅ 完整 | ✅ wgpu（`rgpui-wgpu`） | ⚠️ `examples/*.rs` 是桌面 bin，宿主需独立 NDK 子 crate |
 | macOS | ✅ 完整 | ⚠️ 无后端 → 空后端，返回 `None` 降级 | ⚠️ 能编译，GPU 呈现降级为空画面 |
-| wasm32 | ✅ 编译通过（含默认 `gpu`） | ✅ wgpu 后端，Chrome WebGPU 实机验证（`examples/web_render`） | ⚠️ 逻辑可编译；Web 宿主见 `examples/web_render` + trunk |
+| wasm32 | ✅ 编译通过（含默认 `gpu`） | ✅ wgpu 后端，Chrome WebGPU 实机验证（`examples/web_render` 与 `examples/rgpui_story` 新故事） | ⚠️ 逻辑可编译；Web 宿主见 `examples/web_render` / `examples/rgpui_story` + trunk |
 
 > **平台说明**：`play::gamepad` 等纯逻辑模块没有任何平台 `cfg`——纯逻辑、零依赖、不碰 GPU 也不碰 OS，全平台可编译。`gpu` feature 的平台后端覆盖 Windows（D3D11）与 Linux / Android / Web（wgpu），其余平台（macOS / iOS / TUI）落到 `gpu::backend` 的空后端（`GpuContext::from_window` 返回 `None`，调用方降级）。**wasm32 已接通并实机验证**：zstd 按平台拆分（原生 `zstd` / wasm 纯 Rust `ruzstd`，避免 `zstd-sys` 的 C 构建）；`rgpui-web` 实现 `with_render_device` 借出 `WgpuRenderDevice`；`rgpui-render` 的 wgpu 后端与 `rgpui-wgpu` 的 `WgpuTexture` 采样分支均覆盖 wasm；核心 `WgpuTextureFrame` 的句柄类型在 wasm 上放宽为 `Arc<dyn Any>`（浏览器 `wgpu::Texture` 不是 `Send + Sync`）。独立 Web 宿主子 crate `examples/web_render` 在 Chrome WebGPU 实机确认 `GpuContext::from_window → create_texture → upload_rgba → GpuTexture::paint` 呈现滚动棋盘格、控制台无 error；实机同时修复了 Chrome/Tint 的 uniformity 校验（`fs_quad` 的 `dpdx`/`dpdy` 提到提前返回之前、`fs_surface_rgba` 先 `textureSample` 再裁剪早退）。真实手柄后端（`gilrs` 等）作为独立 feature crate 按平台选择性编译（Windows XInput / Linux evdev / macOS GameController / Web Gamepad API / Android NDK），不进默认编译、不污染主库依赖。
 

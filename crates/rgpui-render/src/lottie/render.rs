@@ -10,7 +10,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+
+// wasm 不支持 std 的 Instant::now()；web-time 在桌面透传 std、在浏览器走 performance.now。
+use web_time::Instant;
 
 use rgpui::{
     App, Bounds, Corners, FillOptions, Font, IntoElement, ParentElement as _, PathBuilder,
@@ -315,6 +317,9 @@ pub struct LottiePlayer {
     looping: bool,
     /// 播放倍速（钳制到 0.1..=4.0）。
     speed: f32,
+    /// 上次实时推进时间戳（仅 [`Self::advance_realtime`] 使用；跨帧保存在播放器上，
+    /// 避免视图每帧重建元素时把计时器重置为 `None` 导致动画停在首帧）。
+    last_wall: Option<Instant>,
 }
 
 impl LottiePlayer {
@@ -328,6 +333,7 @@ impl LottiePlayer {
             playing: true,
             looping: true,
             speed: 1.0,
+            last_wall: None,
         }
     }
 
@@ -432,6 +438,22 @@ impl LottiePlayer {
         self.speed = speed.clamp(0.1, 4.0);
     }
 
+    /// 按真实时钟自动推进播放：`LottieView` 每帧绘制时调用。
+    ///
+    /// 计时器存储在播放器自身而非元素闭包里，因此即使上层视图每帧重建
+    /// `LottieView`（`RenderOnce::render` 重新执行）也能连续累计帧差；单次
+    /// 帧差上限 0.1s，避免故事切换/标签页挂起后恢复时瞬间跳到片尾。
+    pub fn advance_realtime(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .last_wall
+            .map(|previous| (now - previous).as_secs_f32())
+            .unwrap_or(0.0)
+            .clamp(0.0, 0.1);
+        self.last_wall = Some(now);
+        self.advance(dt);
+    }
+
     /// 求值当前帧。
     pub fn evaluate(&self) -> LottieFrame {
         self.composition.evaluate(self.frame)
@@ -490,19 +512,12 @@ impl RenderOnce for LottieView {
         let player = self.player;
         let images = self.images;
         let style = self.style;
-        let last = Rc::new(RefCell::new(None::<Instant>));
 
         let canvas = canvas(
             move |_bounds, _window, _cx| player,
             move |bounds, player, window, cx| {
                 window.request_animation_frame();
-                let now = Instant::now();
-                let dt = last
-                    .borrow()
-                    .map(|previous| (now - previous).as_secs_f32())
-                    .unwrap_or(0.0);
-                *last.borrow_mut() = Some(now);
-                player.borrow_mut().advance(dt);
+                player.borrow_mut().advance_realtime();
                 let frame = player.borrow().evaluate();
                 if let Some(resolver) = &images {
                     frame.paint_with_images(window, cx, bounds, &**resolver);

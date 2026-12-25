@@ -50,6 +50,16 @@ impl RenderResult {
     }
 }
 
+/// 一帧已提交但尚未映射完成的回读缓冲（内部中间态）。
+struct ReadbackFrame {
+    /// 映射目标缓冲，行已按 256 字节对齐。
+    readback: wgpu::Buffer,
+    /// 每行对齐后的字节数。
+    row_padded: u32,
+    /// 每行有效像素字节数。
+    row_unpadded: u32,
+}
+
 /// 3D 场景渲染上下文
 ///
 /// 管理 wgpu 设备、离屏渲染目标、scenekit GPU 场景资源和渲染管线。
@@ -193,7 +203,9 @@ impl Scenix3D {
                 label: Some("rgpui-3d.device"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits {
-                    max_bind_groups: 5,
+                    // WebGPU 默认上限 maxBindGroups = 4；管线实际只绑定 frame/object/material/texture
+                    // 四组，保持 4 才能同时通过桌面与浏览器设备校验。
+                    max_bind_groups: 4,
                     max_texture_dimension_2d: 4096,
                     max_storage_buffers_per_shader_stage: 4,
                     ..Default::default()
@@ -210,6 +222,7 @@ impl Scenix3D {
     ///
     /// 内部将 async future 放到堆上（`Box::pin`），避免 debug 模式下
     /// 大型 wgpu async future + D3D11 调试层栈帧导致栈溢出（STATUS_ACCESS_VIOLATION）。
+    #[cfg(not(target_family = "wasm"))]
     pub fn blocking_new(width: u32, height: u32) -> Result<Self, ScenixError> {
         smol::block_on(Box::pin(Self::new(width, height)))
     }
@@ -2757,12 +2770,12 @@ impl Scenix3D {
     // 渲染
     // ========================================================================
 
-    /// 渲染场景并返回像素结果
-    pub fn render(
+    /// 提交一帧渲染并返回待映射的回读缓冲（不阻塞等待 GPU）。
+    fn encode_frame(
         &mut self,
         scene: &mut SceneGraph,
         camera: &PerspectiveCamera,
-    ) -> Result<RenderResult, ScenixError> {
+    ) -> Result<ReadbackFrame, ScenixError> {
         scene.update_world_transforms();
         let (draws, _env_draws, _stats) = collect_visible_draws(scene, &self.gpu_scene, camera)?;
 
@@ -3146,28 +3159,28 @@ impl Scenix3D {
 
         self.queue.submit(std::iter::once(encoder.finish()));
 
-        let slice = readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|_| ScenixError::Gpu(GpuError::Upload))?;
-        rx.recv()
-            .map_err(|_| ScenixError::Gpu(GpuError::Upload))?
-            .map_err(|_| ScenixError::Gpu(GpuError::Upload))?;
+        Ok(ReadbackFrame {
+            readback,
+            row_padded,
+            row_unpadded,
+        })
+    }
 
-        let mapped = slice
+    /// 把已完成映射的回读缓冲拷贝为紧凑像素数组并解除映射。
+    fn copy_frame(&mut self, frame: ReadbackFrame) -> Result<RenderResult, ScenixError> {
+        let bpp = 4u32;
+        let mapped = frame
+            .readback
+            .slice(..)
             .get_mapped_range()
             .map_err(|_| ScenixError::Gpu(GpuError::Unsupported))?;
         let mut pixels = Vec::with_capacity((self.width * self.height * bpp) as usize);
         for row in 0..self.height as usize {
-            let off = row * row_padded as usize;
-            pixels.extend_from_slice(&mapped[off..off + row_unpadded as usize]);
+            let off = row * frame.row_padded as usize;
+            pixels.extend_from_slice(&mapped[off..off + frame.row_unpadded as usize]);
         }
         drop(mapped);
-        readback.unmap();
+        frame.readback.unmap();
 
         self.frame_index += 1;
 
@@ -3176,6 +3189,66 @@ impl Scenix3D {
             width: self.width,
             height: self.height,
         })
+    }
+
+    /// 渲染场景并返回像素结果（同步阻塞等待 GPU 回读）。
+    ///
+    /// wasm 目标无法同步等待浏览器 GPU 映射回调，返回
+    /// [`ScenixError::Gpu(GpuError::Unsupported)`]；Web 端请使用 [`Self::render_async`]。
+    pub fn render(
+        &mut self,
+        scene: &mut SceneGraph,
+        camera: &PerspectiveCamera,
+    ) -> Result<RenderResult, ScenixError> {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (scene, camera);
+            Err(ScenixError::Gpu(GpuError::Unsupported))
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let frame = self.encode_frame(scene, camera)?;
+            let slice = frame.readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|_| ScenixError::Gpu(GpuError::Upload))?;
+            rx.recv()
+                .map_err(|_| ScenixError::Gpu(GpuError::Upload))?
+                .map_err(|_| ScenixError::Gpu(GpuError::Upload))?;
+            let _ = slice;
+            self.copy_frame(frame)
+        }
+    }
+
+    /// 渲染场景并异步等待 GPU 回读（wasm / WebGPU 使用）。
+    ///
+    /// 桌面端同样可用：提交后阻塞轮询设备，再等待映射回调。
+    pub async fn render_async(
+        &mut self,
+        scene: &mut SceneGraph,
+        camera: &PerspectiveCamera,
+    ) -> Result<RenderResult, ScenixError> {
+        let frame = self.encode_frame(scene, camera)?;
+        let slice = frame.readback.slice(..);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = slice;
+        #[cfg(not(target_family = "wasm"))]
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|_| ScenixError::Gpu(GpuError::Upload))?;
+        let mapped = rx
+            .await
+            .map_err(|_| ScenixError::Gpu(GpuError::Upload))?
+            .map_err(|_| ScenixError::Gpu(GpuError::Upload))?;
+        let _ = mapped;
+        self.copy_frame(frame)
     }
 
     /// 确保 uniform 缓冲区能容纳 `needed` 个 draw call

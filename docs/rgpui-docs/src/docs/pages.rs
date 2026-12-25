@@ -147,13 +147,7 @@ fn section_card(theme: &Theme, title: &'static str, content: AnyElement) -> AnyE
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(theme.primary),
-                )
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme.primary))
                 .child(
                     div()
                         .text_size(px(12.0))

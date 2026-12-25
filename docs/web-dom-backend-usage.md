@@ -113,7 +113,7 @@ rgpui::set_dom_font_face("JetBrains Mono", include_bytes!("fonts/JetBrainsMono-R
 | 示例 | 路径 | 说明 |
 |------|------|------|
 | `hello_web` | `crates/rgpui-web/examples/hello_web/` | 最小可运行示例，`main()` 中演示了开启 DOM 后端的写法 |
-| `rgpui_story` | `examples/rgpui_story/` | 组件示例大全（侧边栏 + 大量文本），wasm 下已开启 DOM 后端并注册 Inter 字体 |
+| `rgpui_story` | `examples/rgpui_story/` | 组件示例大全（侧边栏 + 大量文本），wasm 下默认走 canvas 渲染以支持 `rgpui-render` GPU 画布等自定义 Element，并内嵌 Inter / Noto 字体；调试 DOM 后方可手动改 `set_dom_layer_enabled(true)` |
 
 运行方式（Web）：
 
@@ -126,6 +126,8 @@ cargo install trunk
 
 cd crates/rgpui-web/examples/hello_web && trunk serve
 cd examples/rgpui_story && trunk serve
+# rgpui_story release 构建（体积过大，debug wasm 不适合浏览器加载）
+cd examples/rgpui_story && trunk build --release
 ```
 
 ## 9. 当前能力与限制（v1）

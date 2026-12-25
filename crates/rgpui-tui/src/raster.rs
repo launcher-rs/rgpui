@@ -2029,6 +2029,7 @@ mod tests {
             pad: 0,
             grayscale: false,
             opacity: 1.0,
+            tint_padding: [0; 2],
             tint: [1.0; 4],
             bounds: Bounds {
                 origin: rgpui::Point::new(ScaledPixels(0.0), ScaledPixels(0.0)),

@@ -5,10 +5,8 @@
 
 use std::time::Duration;
 
-use rgpui::animation::{
-    Spring, bounce_in, ease_out_back, fade_in, scale_in, slide_up,
-};
 use rgpui::animation::easings::pulsating_between;
+use rgpui::animation::{Spring, bounce_in, ease_out_back, fade_in, scale_in, slide_up};
 use rgpui::prelude::*;
 use rgpui::{
     Animation, AnimationExt as _, AnyElement, Button, ButtonVariants as _, Context, Entity,
@@ -229,44 +227,55 @@ impl Render for AnimationPage {
                 // 预设只提供时长与缓动曲线，具体「变成什么」由 animator 决定。
                 // 之前所有卡片都只改 opacity，slide-up / scale-in / bounce-in 的
                 // 标签与实际效果不符（六张卡片看起来都只是淡入）。
-                let card = |id: &'static str,
-                            color: rgpui::Hsla,
-                            anim: Animation,
-                            effect: usize| {
-                    div()
-                        .id(id)
-                        .w(px(120.0))
-                        .h(px(48.0))
-                        .rounded(px(8.0))
-                        .bg(color)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
-                        .text_color(readable_on(color))
-                        .child(id)
-                        .with_animation((id, tick), anim, move |el, delta| {
-                            let el = el.opacity(delta);
-                            match effect {
-                                // 上滑进入
-                                1 => el.top(px(24.0 * (1.0 - delta))),
-                                // 缩放进入（DOM 模式没有 transform 合成，直接改布局尺寸）
-                                2 => el
-                                    .w(px(72.0 + 48.0 * delta))
-                                    .h(px(28.0 + 20.0 * delta)),
-                                // 回弹进入
-                                3 => el.top(px(-14.0 * (1.0 - delta))),
-                                _ => el,
-                            }
-                        })
-                };
+                let card =
+                    |id: &'static str, color: rgpui::Hsla, anim: Animation, effect: usize| {
+                        div()
+                            .id(id)
+                            .w(px(120.0))
+                            .h(px(48.0))
+                            .rounded(px(8.0))
+                            .bg(color)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(readable_on(color))
+                            .child(id)
+                            .with_animation((id, tick), anim, move |el, delta| {
+                                let el = el.opacity(delta);
+                                match effect {
+                                    // 上滑进入
+                                    1 => el.top(px(24.0 * (1.0 - delta))),
+                                    // 缩放进入（DOM 模式没有 transform 合成，直接改布局尺寸）
+                                    2 => el.w(px(72.0 + 48.0 * delta)).h(px(28.0 + 20.0 * delta)),
+                                    // 回弹进入
+                                    3 => el.top(px(-14.0 * (1.0 - delta))),
+                                    _ => el,
+                                }
+                            })
+                    };
                 h_flex()
                     .gap(px(12.0))
                     .items_center()
                     .child(card("fade-in", theme.primary, fade_in().to_animation(), 0))
-                    .child(card("slide-up", theme.success, slide_up().to_animation(), 1))
-                    .child(card("scale-in", theme.warning, scale_in().to_animation(), 2))
-                    .child(card("bounce-in", theme.danger, bounce_in().to_animation(), 3))
+                    .child(card(
+                        "slide-up",
+                        theme.success,
+                        slide_up().to_animation(),
+                        1,
+                    ))
+                    .child(card(
+                        "scale-in",
+                        theme.warning,
+                        scale_in().to_animation(),
+                        2,
+                    ))
+                    .child(card(
+                        "bounce-in",
+                        theme.danger,
+                        bounce_in().to_animation(),
+                        3,
+                    ))
                     .child(card(
                         "loop-pulse",
                         theme.primary,

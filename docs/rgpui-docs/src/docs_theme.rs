@@ -151,14 +151,8 @@ pub(crate) fn init(cx: &mut App) {
         return;
     }
 
-    let light = registry
-        .themes()
-        .get("rgpui Docs Light")
-        .cloned();
-    let dark = registry
-        .themes()
-        .get("rgpui Docs Dark")
-        .cloned();
+    let light = registry.themes().get("rgpui Docs Light").cloned();
+    let dark = registry.themes().get("rgpui Docs Dark").cloned();
     let (Some(light), Some(dark)) = (light, dark) else {
         return;
     };

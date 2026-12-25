@@ -53,6 +53,7 @@ struct StoryApp {
 impl StoryApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let groups = registry();
+        let active = resolve_initial_active(&groups);
         // 一次性构建所有故事视图，保证状态实体跨帧存活。
         let mut views = Vec::new();
         for (_, items) in &groups {
@@ -62,7 +63,7 @@ impl StoryApp {
         }
         Self {
             groups,
-            active: (0, 0),
+            active,
             views,
         }
     }
@@ -138,6 +139,29 @@ impl Render for StoryApp {
             // 导致遮罩无法遮蔽下层内容、点击事件穿透到下层按钮。
             .when_some(dialog_layer, |d, layer| d.child(layer))
     }
+}
+
+/// 按故事标题解析初始激活项，支持深链直达：
+/// - Web：`?demo=<故事标题>`（URL 编码，如 `?demo=RTT%20后处理特效`）；
+/// - 桌面：环境变量 `RGPUI_STORY_TITLE=<故事标题>`。
+/// 未指定或找不到时回落到第一组第一项。
+fn resolve_initial_active(groups: &[(&'static str, Vec<StoryItem>)]) -> (usize, usize) {
+    #[cfg(target_family = "wasm")]
+    let requested: Option<String> = web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .and_then(|search| web_sys::UrlSearchParams::new_with_str(&search).ok())
+        .and_then(|params| params.get("demo"));
+    #[cfg(not(target_family = "wasm"))]
+    let requested: Option<String> = std::env::var("RGPUI_STORY_TITLE").ok();
+
+    if let Some(demo) = requested {
+        for (gix, (_, items)) in groups.iter().enumerate() {
+            if let Some(six) = items.iter().position(|item| item.title == demo) {
+                return (gix, six);
+            }
+        }
+    }
+    (0, 0)
 }
 
 /// 渲染自定义标题栏，右侧提供主题切换下拉菜单。
@@ -265,11 +289,12 @@ fn main() {
     #[cfg(target_family = "wasm")]
     rgpui_platform::web_init();
 
-    // wasm 下启用 DOM 文本覆盖层：让浏览器原生提供文本选择/复制/IME 能力
-    // （在 canvas 之上叠加绘制，v1 接受双重绘制）。可在打开窗口前按需关闭：
-    // rgpui::set_dom_layer_enabled(false)。
+    // wasm 下关闭纯 DOM 后端、统一走 canvas 渲染：纯 DOM 模式会隐藏 canvas 并跳过
+    // wgpu 绘制，只渲染 div/文本，自定义 Element（rgpui-render 的 RTT/精灵批/粒子
+    // 画布、3D 占位等）以及按钮/输入框/图表等组件会不可见；画布模式下所有组件与
+    // GPU 示例都能正常显示，文本由内嵌字体绘制。
     #[cfg(target_family = "wasm")]
-    rgpui::set_dom_layer_enabled(true);
+    rgpui::set_dom_layer_enabled(false);
 
     // wasm 使用单线程 Web 平台（无需 SharedArrayBuffer/atomics），
     // 桌面端使用默认平台。

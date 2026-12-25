@@ -5473,6 +5473,7 @@ impl Window {
                 tile,
                 opacity,
                 transformation: element_transform,
+                tint_padding: [0; 2],
                 tint: [1.0; 4],
             });
         }
@@ -5600,6 +5601,7 @@ impl Window {
             tile,
             opacity,
             transformation: self.element_transform_device(),
+            tint_padding: [0; 2],
             tint: [1.0; 4],
         });
         Ok(())
@@ -5685,6 +5687,7 @@ impl Window {
                 tile,
                 opacity: element_opacity * sprite.opacity.clamp(0.0, 1.0),
                 transformation,
+                tint_padding: [0; 2],
                 tint: [
                     sprite.tint[0].clamp(0.0, 1.0),
                     sprite.tint[1].clamp(0.0, 1.0),

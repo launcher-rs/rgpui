@@ -124,11 +124,16 @@ fn quad_to_atlas_sprite(
     let b = dy1 / width;
     let c = dx3 / height;
     let d = dy3 / height;
+    // 核心着色器对整个 bounds（含窗口原点）施加仿射：`position = 窗口坐标 + 局部`,
+    // 再计算 `rotation_scale * position + translation`。因此平移必须同时抵消窗口原点
+    // 分量，否则 `bounds.origin` 非零且精灵有旋转时会被额外平移 `(I - R) * origin`。
+    let abs_min_x = origin.x.as_f32() + min_x;
+    let abs_min_y = origin.y.as_f32() + min_y;
     let transformation = TransformationMatrix {
         rotation_scale: [[a, c], [b, d]],
         translation: [
-            p0[0] - (a * min_x + c * min_y),
-            p0[1] - (b * min_x + d * min_y),
+            origin.x.as_f32() + p0[0] - (a * abs_min_x + c * abs_min_y),
+            origin.y.as_f32() + p0[1] - (b * abs_min_x + d * abs_min_y),
         ],
     };
 
@@ -206,8 +211,9 @@ mod tests {
         );
         let quads = batch.build(&atlas, Camera2D::default(), None);
         assert_eq!(quads.len(), 1);
-        // 用零窗口原点，使辅助函数可直接以 quad 局部坐标复核四角。
-        let origin = point(px(0.0), px(0.0));
+        // 用非零窗口原点：着色器对含窗口原点的绝对坐标施加仿射，必须验证平移已抵消
+        // 原点分量，否则旋转后的精灵会整体偏移 `(I - R) * origin`。
+        let origin = point(px(120.0), px(80.0));
         let sprite = quad_to_atlas_sprite(&quads[0], &atlas, origin).unwrap();
         assert_eq!(sprite.region, [2, 3, 4, 5]);
         assert!(sprite.flip_x);
@@ -217,9 +223,11 @@ mod tests {
         let units = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         for (corner, unit) in quads[0].corners.iter().zip(units) {
             let restored = transformed_corner(&sprite, unit);
+            let expected = [corner[0] + 120.0, corner[1] + 80.0];
             assert!(
-                (restored[0] - corner[0]).abs() < 1e-3 && (restored[1] - corner[1]).abs() < 1e-3,
-                "角点不一致：{restored:?} vs {corner:?}"
+                (restored[0] - expected[0]).abs() < 1e-3
+                    && (restored[1] - expected[1]).abs() < 1e-3,
+                "角点不一致：{restored:?} vs {expected:?}"
             );
         }
     }
