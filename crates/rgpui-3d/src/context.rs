@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 
 /// 3D 渲染结果，包含 BGRA 格式像素数据和尺寸
 pub struct RenderResult {
-    /// BGRA 格式像素数据（需要 RGBA 时调用 [`Self::into_rgba`]）
+    /// BGRA 格式像素数据（与 rgpui `RenderImage` 的字节序一致，不要在此转换通道）
     pub data: Vec<u8>,
     /// 图像宽度（像素）
     pub width: u32,
@@ -25,16 +25,10 @@ pub struct RenderResult {
 }
 
 impl RenderResult {
-    /// 把 GPU 回读的 BGRA8 像素就地转换为 RGBA8 并返回。
-    ///
-    /// 直接消费 [`Self::data`] 自行合成图像（如叠加骨架、标注）时，必须先调用
-    /// 此方法，否则 red / blue 通道会互换。
-    pub fn into_rgba(mut self) -> Vec<u8> {
-        bgra_to_rgba(&mut self.data);
-        self.data
-    }
-
     /// 转换为 rgpui RenderImage，可直接在窗口中绘制
+    ///
+    /// 离屏目标为 `Bgra8UnormSrgb`，回读字节本身就是 BGRA；核心图集上传时会按
+    /// 目标纹理格式换序，因此这里**不能**再做 BGRA→RGBA 转换，否则红蓝通道会颠倒。
     ///
     /// 像素缓冲与宽高不匹配（GPU 回读异常）时不再 panic：记一条警告并退回一帧
     /// 1×1 全透明占位图，宁可这一帧画不出内容，也不让整个应用跟着崩掉。
@@ -45,7 +39,7 @@ impl RenderResult {
             .saturating_mul(4);
         let actual = self.data.len();
         let img_buffer = if actual == expected {
-            image::RgbaImage::from_raw(width, height, self.into_rgba())
+            image::RgbaImage::from_raw(width, height, self.data)
         } else {
             None
         }
@@ -3291,43 +3285,34 @@ impl Scenix3D {
 unsafe impl Send for Scenix3D {}
 unsafe impl Sync for Scenix3D {}
 
-/// 把 GPU 回读的 BGRA8 像素就地转为 RGBA8（离屏目标格式 `Bgra8UnormSrgb`）。
-fn bgra_to_rgba(data: &mut [u8]) {
-    for pixel in data.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{RenderResult, bgra_to_rgba};
+    use super::RenderResult;
 
+    /// 核心 RenderImage 期望 BGRA 字节（图集上传时按目标格式换序），
+    /// 因此 into_render_image 必须原样保留回读字节，不能做通道交换。
     #[test]
-    fn readback_bgra_converts_to_rgba() {
-        let mut data = vec![10, 20, 30, 255, 40, 50, 60, 128];
-        bgra_to_rgba(&mut data);
-        assert_eq!(data, vec![30, 20, 10, 255, 60, 50, 40, 128]);
-    }
-
-    /// 直接消费像素与转 RenderImage 两条路径都必须是 RGBA，避免示例/调用方红蓝颠倒。
-    #[test]
-    fn render_result_exposes_rgba_pixels() {
+    fn render_result_into_render_image_preserves_bgra_bytes() {
         let data = vec![10, 20, 30, 255, 40, 50, 60, 128];
-        let expected = vec![30, 20, 10, 255, 60, 50, 40, 128];
-        let raw = RenderResult {
-            data: data.clone(),
-            width: 2,
-            height: 1,
-        };
-        assert_eq!(raw.into_rgba(), expected);
-
         let image = RenderResult {
-            data,
+            data: data.clone(),
             width: 2,
             height: 1,
         }
         .into_render_image();
-        assert_eq!(image.as_bytes(0), Some(expected.as_slice()));
+        assert_eq!(image.as_bytes(0), Some(data.as_slice()));
+    }
+
+    /// 尺寸不符时退回 1×1 透明占位，不 panic。
+    #[test]
+    fn render_result_mismatched_size_falls_back_to_transparent_pixel() {
+        let image = RenderResult {
+            data: vec![10, 20, 30, 255],
+            width: 2,
+            height: 1,
+        }
+        .into_render_image();
+        assert_eq!(image.as_bytes(0), Some([0u8; 4].as_slice()));
     }
 }
 

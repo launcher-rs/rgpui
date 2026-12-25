@@ -9,7 +9,7 @@
 ### 修复
 
 - **`rgpui-3d` 升级 scenekit 0.2.2 / wgpu 31 与 WebGPU 绑定组修复**：scenekit 0.2.2 与核心窗口统一 wgpu 31，恢复 `shared-wgpu` 默认启用（wasm 下按目标拆分依赖），`rgpui_story` 的「glTF 场景（scenekit）」在桌面与 Web 两端均为实际渲染；蒙皮骨骼/morph storage 与 object uniform 合并为 `@group(1)`，所有管线只用 4 个绑定组（适配 WebGPU 默认 `maxBindGroups = 4`），修复蒙皮模型创建管线时校验失败；公开 `clip_duration(clip_index)`。
-- **`rgpui-3d` 回读通道顺序**：`RenderResult::into_render_image` 将离屏 `Bgra8UnormSrgb` 回读数据由 BGRA 转为 RGBA，修复画面红蓝颠倒；新增 `RenderResult::into_rgba`，并同步修正 `viewer3d` / `scenekit_skin` 示例直接使用 `result.data` 导致的通道错位；Web 端故事改为单次排帧驱动。
+- **`rgpui-3d` 回读通道顺序（后续修正）**：离屏 `Bgra8UnormSrgb` 回读字节本身即 BGRA，核心 `RenderImage` 图集上传时会按目标纹理格式换序，因此移除 `into_render_image` 中多余的 BGRA→RGBA 交换，修复画面红蓝颠倒；`viewer3d` / `scenekit_skin` 示例直接使用 `result.data` 与核心字节序保持一致；Web 端故事改为单次排帧驱动。
 - **TUI 菜单栏**：`rgpui-tui` 保存 `set_menus` 传入的菜单并实现 `get_menus`，修复终端下标题栏菜单栏不显示、菜单项无法展开的问题。
 - **TUI 字符格尺寸**：新增 `rgpui_platform::tui::cell_pixels()`，暴露终端字符格的像素尺寸，供应用按整格对齐布局与自绘浮层。
 - **TUI 鼠标命中**：将终端鼠标坐标按字符格中心换算，修复按钮、标签关闭等控件点击命中偏移。

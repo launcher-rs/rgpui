@@ -7,7 +7,7 @@ rgpui 元素树以 `img()` 呈现。
 
 - `Scenix3D`：独立的 wgpu 设备/管线/离屏目标，glTF/GLB 资产经 `register_gltf_asset` 注册到 GPU 场景；
 - `PerspectiveCamera` 透视相机与 `SceneGraph` 场景图；
-- 每帧同步/异步回读像素并转换为 `RenderImage`（BGRA8 → RGBA8）；
+- 每帧同步/异步回读 BGRA8 像素并封装为 `RenderImage`（核心图集按目标纹理格式换序，不再重复交换通道）；
 - 桌面：`blocking_new` 同步创建 + `render` 同步回读（示例用后台线程驱动）；
 - Web（wasm32）：`new().await` 异步创建 + `render_async().await` 等待浏览器 WebGPU 映射回调，
   同步 `render` 在 wasm 上返回 `Unsupported` 错误（浏览器不能阻塞等待 GPU）。

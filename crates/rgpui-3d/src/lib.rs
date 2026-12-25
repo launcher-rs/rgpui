@@ -2,9 +2,8 @@
 //!
 //! 本 crate 提供：
 //! - [`Scenix3D`]：管理 wgpu 设备、离屏渲染目标和 scenekit GPU 场景资源
-//! - [`RenderResult`]：渲染结果，包含 BGRA 像素数据和尺寸，可通过
-//!   [`RenderResult::into_rgba`] 转为 RGBA
-//! - 与 rgpui 的 `RenderImage` 转换支持（自动 BGRA8 → RGBA8）
+//! - [`RenderResult`]：渲染结果，包含 BGRA 像素数据和尺寸
+//! - 与 rgpui 的 `RenderImage` 转换支持（BGRA 字节原样交给核心图集按目标格式换序）
 //!
 //! 模块结构：
 //! - [`shader`]：WGSL 着色器源码
