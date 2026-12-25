@@ -783,6 +783,8 @@ fn locate_tui_exe(project_dir: &Path, profile: &str, bin_name: &str) -> PathBuf 
 /// macOS 用 `open -a Terminal`。工作目录设为 `project_dir`，让应用读到项目文件。
 fn spawn_in_terminal(exe: &Path, project_dir: &Path, out: &Arc<dyn Output>) -> Result<()> {
     let exe_str = exe.to_string_lossy();
+    // macOS 分支通过 `cmd.current_dir` 设置工作目录，不使用 `dir_str`。
+    #[cfg(not(target_os = "macos"))]
     let dir_str = project_dir.to_string_lossy();
     #[cfg(target_os = "windows")]
     {

@@ -930,10 +930,10 @@ fn sample_premultiplied(
     let fx = (su - x0).clamp(0.0, 1.0);
     let fy = (sv - y0).clamp(0.0, 1.0);
     let mut acc = [0.0f32; 4];
-    for (iy, wy) in [(y0, 1.0 - fy), (y1, fy)] {
+    for (y_idx, wy) in [(y0, 1.0 - fy), (y1, fy)] {
         for (ix, wx) in [(x0, 1.0 - fx), (x1, fx)] {
             let w = wx * wy;
-            let p = sample_premultiplied_nearest(atlas, ix, iy);
+            let p = sample_premultiplied_nearest(atlas, ix, y_idx);
             for c in 0..4 {
                 acc[c] += p[c] * w;
             }
@@ -945,11 +945,11 @@ fn sample_premultiplied(
 /// 读取单个预乘 Alpha 图集像素；越界返回全透明。
 fn sample_premultiplied_nearest(atlas: &Atlas, x: f32, y: f32) -> [f32; 4] {
     let ix = x.round() as i32;
-    let iy = y.round() as i32;
-    if ix < 0 || iy < 0 || ix >= atlas.width() as i32 || iy >= atlas.height() as i32 {
+    let y_idx = y.round() as i32;
+    if ix < 0 || y_idx < 0 || ix >= atlas.width() as i32 || y_idx >= atlas.height() as i32 {
         return [0.0; 4];
     }
-    let idx = (iy as u32 * atlas.width() + ix as u32) as usize * 4;
+    let idx = (y_idx as u32 * atlas.width() + ix as u32) as usize * 4;
     let p = &atlas.pixels()[idx..idx + 4];
     let a = p[3] as f32;
     let scale = a / 255.0;
