@@ -27,9 +27,10 @@ use rgpui::{
 };
 use rgpui_render::{
     ActionId, ActionMap, Atlas, AtlasRegion, Camera2D, CameraController, ClipRect, ColliderId,
-    CollisionWorld, FrameStats, GameLoop, GameLoopConfig, InputKey, LoopTick, MemoryBackend,
-    PlatformBody, PlatformInput, PlatformPhysics, SaveManager, Shape, Sprite, SpriteBatch,
-    Telemetry, TelemetryConfig, TileMap, TouchControls, VirtualButton, VirtualStick, paint_batch,
+    CollisionWorld, FrameStats, GameLoop, GameLoopConfig, GamepadButton, GamepadManager, InputKey,
+    LoopTick, MemoryBackend, PlatformBody, PlatformInput, PlatformPhysics, SaveManager, Shape,
+    Sprite, SpriteBatch, Telemetry, TelemetryConfig, TileMap, TouchControls, VirtualButton,
+    VirtualStick, paint_batch,
 };
 
 /// 画布逻辑宽。
@@ -334,6 +335,11 @@ struct ExplorerWorld {
     game: GameLoop,
     actions: ActionMap,
     touch: TouchControls,
+    /// 手柄管理器：每帧轮询设备并把按钮边沿同步进 `actions`。
+    ///
+    /// 预置 stub——无真实手柄时恒空快照，键鼠/触屏路径不受影响；未来接入真实后端时
+    /// 只需替换设备。DPad ←/→ 移动、South（A）跳跃与虚拟触屏按钮共用动作槽位。
+    gamepad: GamepadManager,
     map: TileMap,
     collision: CollisionWorld,
     player: ColliderId,
@@ -376,16 +382,29 @@ impl ExplorerWorld {
         let body = PlatformBody::new(spawn, [PLAYER_HW, PLAYER_HH]);
         let player = collision.insert(body.collider(LAYER_PLAYER, LAYER_SOLID));
         let mut actions = ActionMap::new();
-        actions.bind(LEFT, [InputKey::key(key("left")), InputKey::key(key("a"))]);
+        actions.bind(
+            LEFT,
+            [
+                InputKey::key(key("left")),
+                InputKey::key(key("a")),
+                GamepadButton::DpadLeft.as_input_key(),
+            ],
+        );
         actions.bind(
             RIGHT,
-            [InputKey::key(key("right")), InputKey::key(key("d"))],
+            [
+                InputKey::key(key("right")),
+                InputKey::key(key("d")),
+                GamepadButton::DpadRight.as_input_key(),
+            ],
         );
         actions.bind(
             JUMP,
             [
                 InputKey::key(key("space")),
+                // 虚拟触屏按钮与手柄 South（A）共用跳跃动作：槽位数值相同。
                 InputKey::Gamepad(JUMP_BUTTON_SLOT),
+                GamepadButton::South.as_input_key(),
             ],
         );
         actions.bind(PAUSE, [InputKey::key(key("p"))]);
@@ -406,6 +425,7 @@ impl ExplorerWorld {
         let mut world = Self {
             game: GameLoop::new(GameLoopConfig::default().fixed_step(1.0 / 120.0)).unwrap(),
             actions,
+            gamepad: GamepadManager::with_stub(),
             touch: TouchControls::new()
                 .with_stick(VirtualStick::new(STICK_CENTER, STICK_RADIUS))
                 .with_button(VirtualButton::new(
@@ -534,6 +554,10 @@ impl ExplorerWorld {
             self.telemetry.record(frame_dt, 0.0, 0, 0, 0.0);
             return;
         }
+        // 把手柄设备快照同步进动作映射（DPad 移动、South 跳跃），与虚拟触屏/键鼠边沿在同一帧合并。
+        let gamepad_snapshot = self.gamepad.poll_devices();
+        self.gamepad
+            .sync_actions(&mut self.actions, &gamepad_snapshot);
         // 把触屏/鼠标虚拟控件的按下/释放同步进动作映射，再推进固定步。
         self.touch.sync_actions(&mut self.actions);
         self.game.push_frame(frame_dt);
@@ -1162,6 +1186,76 @@ mod tests {
         );
         assert!(end.captured);
         assert_eq!(world.touch.axis(), [0.0, 0.0]);
+    }
+
+    /// 脚本化手柄：按预置快照序列轮询，用于验证 GamepadManager → ActionMap 链路。
+    struct ScriptedPad {
+        snapshots: std::collections::VecDeque<Option<rgpui_render::GamepadSnapshot>>,
+    }
+
+    impl rgpui_render::GamepadDevice for ScriptedPad {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn poll(&mut self) -> Option<rgpui_render::GamepadSnapshot> {
+            self.snapshots.pop_front()?
+        }
+    }
+
+    /// 构造一个只按下指定按钮的快照。
+    fn snap_with(button: GamepadButton) -> rgpui_render::GamepadSnapshot {
+        let mut s = rgpui_render::GamepadSnapshot::empty();
+        s.buttons.insert(button);
+        s
+    }
+
+    #[test]
+    fn gamepad_dpad_and_south_drive_player_move_and_jump() {
+        let mut world = ExplorerWorld::new();
+        // 先落稳到地面，确保跳跃边沿在着地时被消费。
+        for _ in 0..40 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(world.body.on_ground);
+        let start_x = world.body.position[0];
+        let start_y = world.body.position[1];
+
+        // 脚本设备：DPadRight 持续按住 + South（A）按住一帧后松开。
+        let pad = ScriptedPad {
+            snapshots: [
+                Some(snap_with(GamepadButton::DpadRight)),
+                Some(snap_with(GamepadButton::DpadRight)),
+                Some(snap_with(GamepadButton::DpadRight)),
+                Some({
+                    let mut s = snap_with(GamepadButton::DpadRight);
+                    s.buttons.insert(GamepadButton::South);
+                    s
+                }),
+                Some(snap_with(GamepadButton::DpadRight)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let mut manager = GamepadManager::new();
+        manager.add_device(Box::new(pad));
+        world.gamepad = manager;
+
+        for _ in 0..30 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(
+            world.body.position[0] > start_x + 5.0,
+            "DPadRight 应驱动角色右移: {} -> {}",
+            start_x,
+            world.body.position[0]
+        );
+        assert!(
+            world.body.position[1] < start_y - 5.0,
+            "South（A）应触发跳跃离地: {} -> {}",
+            start_y,
+            world.body.position[1]
+        );
     }
 
     #[test]

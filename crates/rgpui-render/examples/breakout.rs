@@ -2,6 +2,8 @@
 //! 分层掩码碰撞与核心 GPU 实例化精灵批串成完整可玩闭环。
 //!
 //! 操作：←/→ 或 A/D 移动挡板；空格或鼠标左键发球；P 暂停；R 重开。
+//! 手柄：DPad ←/→ 移动、A（South）发球、X（West）暂停、B（East）重开
+//! （经 `play::gamepad` 抽象接入，无真实手柄时静默降级，不影响键鼠路径）。
 //!
 //! 运行：
 //!
@@ -24,8 +26,8 @@ use rgpui::{
 };
 use rgpui_render::{
     ActionId, ActionMap, Atlas, AtlasRegion, Camera2D, ClipRect, Collider, ColliderId,
-    CollisionWorld, GameLoop, GameLoopConfig, InputKey, LoopTick, Node, NodeId, Scene, Shape,
-    Sprite, SpriteBatch, Transform2D, paint_batch,
+    CollisionWorld, GameLoop, GameLoopConfig, GamepadButton, GamepadManager, InputKey, LoopTick,
+    Node, NodeId, Scene, Shape, Sprite, SpriteBatch, Transform2D, paint_batch,
 };
 
 /// 游戏逻辑画布宽（世界坐标单位与像素 1:1）。
@@ -100,6 +102,11 @@ struct BreakoutWorld {
     game: GameLoop,
     /// 键鼠统一动作映射。
     actions: ActionMap,
+    /// 手柄管理器：每帧轮询设备并把按钮边沿同步进 `actions`。
+    ///
+    /// 默认预置 [`GamepadManager::with_stub`]——没有真实手柄时 stub 恒空快照，
+    /// 不产生任何输入，键鼠路径完全不受影响；未来接入真实后端时只需替换设备。
+    gamepad: GamepadManager,
     /// 节点树（世界根 → 砖块/挡板/球）。
     scene: Scene,
     /// 分层碰撞世界。
@@ -144,11 +151,34 @@ impl BreakoutWorld {
         )
         .unwrap();
         let mut actions = ActionMap::new();
-        actions.bind(LEFT, [key("left"), key("a")]);
-        actions.bind(RIGHT, [key("right"), key("d")]);
-        actions.bind(LAUNCH, [key("space"), InputKey::mouse(MouseButton::Left)]);
-        actions.bind(PAUSE, [key("p")]);
-        actions.bind(RESET, [key("r")]);
+        // 手柄按钮槽位与键盘/鼠标共用同一动作：DPad 左右移动、South（A）发球、
+        // West（X）暂停、East（B）重开。无真实手柄时这些绑定不会产生输入。
+        actions.bind(
+            LEFT,
+            [
+                key("left"),
+                key("a"),
+                GamepadButton::DpadLeft.as_input_key(),
+            ],
+        );
+        actions.bind(
+            RIGHT,
+            [
+                key("right"),
+                key("d"),
+                GamepadButton::DpadRight.as_input_key(),
+            ],
+        );
+        actions.bind(
+            LAUNCH,
+            [
+                key("space"),
+                InputKey::mouse(MouseButton::Left),
+                GamepadButton::South.as_input_key(),
+            ],
+        );
+        actions.bind(PAUSE, [key("p"), GamepadButton::West.as_input_key()]);
+        actions.bind(RESET, [key("r"), GamepadButton::East.as_input_key()]);
 
         let mut scene = Scene::new();
         let root = scene.add_root(Node::new("world"));
@@ -240,6 +270,7 @@ impl BreakoutWorld {
         let mut world = Self {
             game,
             actions,
+            gamepad: GamepadManager::with_stub(),
             scene,
             colliders,
             batch: SpriteBatch::new(CANVAS_W, CANVAS_H),
@@ -336,6 +367,11 @@ impl BreakoutWorld {
     /// 暂停与重开属于帧级控制：暂停期间主循环不产生固定步，因此必须在 `push_frame`
     /// 之前处理，否则暂停后无法用 P / R 恢复或重开。
     fn step(&mut self, frame_dt: f32) -> LoopTick {
+        // 手柄轮询先于键鼠边沿消费：每帧拉取设备快照并把按下/释放写进 actions，
+        // 与键鼠事件回调注入的边沿在同一帧内合并。无真实手柄时 stub 恒空，无副作用。
+        let snapshot = self.gamepad.poll_devices();
+        self.gamepad.sync_actions(&mut self.actions, &snapshot);
+
         if self.actions.just_pressed(PAUSE) {
             if self.game.is_paused() {
                 self.game.resume();
@@ -920,5 +956,81 @@ mod tests {
         assert!(!world.game.is_paused());
         assert_eq!(world.game.time().tick, 0);
         assert_eq!(world.bricks.len(), 45);
+    }
+
+    /// 脚本化手柄：按预置快照序列轮询，用于验证 GamepadManager → ActionMap 链路。
+    struct ScriptedPad {
+        snapshots: std::collections::VecDeque<Option<rgpui_render::GamepadSnapshot>>,
+    }
+
+    impl rgpui_render::GamepadDevice for ScriptedPad {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn poll(&mut self) -> Option<rgpui_render::GamepadSnapshot> {
+            self.snapshots.pop_front()?
+        }
+    }
+
+    /// 构造一个只按下指定按钮的快照。
+    fn snap_with(button: GamepadButton) -> rgpui_render::GamepadSnapshot {
+        let mut s = rgpui_render::GamepadSnapshot::empty();
+        s.buttons.insert(button);
+        s
+    }
+
+    #[test]
+    fn gamepad_buttons_drive_paddle_and_launch_via_manager() {
+        let mut world = BreakoutWorld::new();
+        // 替换为脚本化手柄：帧1 DPadRight 按住；帧2 仍按住；帧3 松开。
+        let pad = ScriptedPad {
+            snapshots: [
+                Some(snap_with(GamepadButton::DpadRight)),
+                Some(snap_with(GamepadButton::DpadRight)),
+                Some(rgpui_render::GamepadSnapshot::empty()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let mut manager = GamepadManager::new();
+        manager.add_device(Box::new(pad));
+        world.gamepad = manager;
+
+        let start_x = world.paddle_x;
+        // 驱动两帧（DPadRight 持续按住），挡板应右移。
+        world.step(1.0 / 60.0);
+        world.step(1.0 / 60.0);
+        assert!(
+            world.paddle_x > start_x,
+            "DPadRight 应驱动挡板右移，start={start_x} now={}",
+            world.paddle_x
+        );
+
+        // 帧3 松开，挡板不再因手柄右移。
+        let x_after = world.paddle_x;
+        world.step(1.0 / 60.0);
+        // 球未发射时挡板只受输入驱动；松开后轴值 0，挡板保持。
+        assert_eq!(world.paddle_x, x_after);
+    }
+
+    #[test]
+    fn gamepad_south_button_launches_ball() {
+        let mut world = BreakoutWorld::new();
+        assert!(!world.launched);
+        let pad = ScriptedPad {
+            snapshots: [
+                Some(snap_with(GamepadButton::South)),
+                Some(rgpui_render::GamepadSnapshot::empty()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let mut manager = GamepadManager::new();
+        manager.add_device(Box::new(pad));
+        world.gamepad = manager;
+
+        world.step(1.0 / 60.0); // South 按下 → 发球
+        assert!(world.launched, "手柄 South（A）应触发发球");
     }
 }

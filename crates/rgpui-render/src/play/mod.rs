@@ -22,6 +22,8 @@ pub mod debug;
 pub mod dynamics;
 /// 固定步长主循环与时间插值。
 pub mod game_loop;
+/// 手柄输入抽象：设备快照、多设备聚合与边沿同步到动作映射（零依赖，真实后端由未来 crate 实现）。
+pub mod gamepad;
 /// 平台角色物理：按轴最大分离、贴地探测与确定性跳跃。
 pub mod physics;
 /// 版本化存档：校验和、顺序迁移、原子写入与内存/文件后端。
@@ -51,6 +53,9 @@ pub use debug::{DebugHud, HudConfig, HudMetric, ReplayDebugger, ReplayState, Rep
 pub use dynamics::{DynamicsOutcome, DynamicsWorld, RigidBody, RigidBodyId};
 pub use game_loop::{
     BackgroundPolicy, GameLoop, GameLoopConfig, GameLoopError, LoopTick, PauseReason, Time,
+};
+pub use gamepad::{
+    GamepadAxis, GamepadButton, GamepadDevice, GamepadManager, GamepadSnapshot, StubGamepad,
 };
 pub use physics::{
     Locomotion, MovingPlatform, PlatformBody, PlatformInput, PlatformOutcome, PlatformPhysics,
