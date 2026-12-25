@@ -7,7 +7,11 @@ use rgpui::{PlatformDispatcher, Priority, RunnableVariant};
 use std::{
     cmp::Ordering,
     collections::BinaryHeap,
-    sync::{Arc, atomic::AtomicBool, atomic::Ordering as AtomicOrdering, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+        mpsc,
+    },
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
@@ -257,18 +261,27 @@ mod tests {
     fn timers_fire_in_due_order() {
         let (dispatcher, fg_rx, background) = new_runtime();
         let fired = Arc::new(StdMutex::new(Vec::new()));
+        let started = Arc::new(AtomicUsize::new(0));
 
-        // 创建顺序与到期顺序不一致：2(10ms) → 3(35ms) → 1(60ms)。
-        for (id, ms) in [(1u8, 60u64), (2, 10), (3, 35)] {
+        // 创建顺序与到期顺序不一致：2(60ms) → 3(400ms) → 1(900ms)。
+        // 间隔取宽一些并等待三个任务都进入 `timer.await`，避免 CI 上后台线程迟到轮询时
+        // 按创建顺序直接完成（或注册时刻抖动）造成假失败。
+        for (id, ms) in [(1u8, 900u64), (2, 60), (3, 400)] {
             let timer = background.timer(Duration::from_millis(ms));
             let fired = fired.clone();
+            let started = started.clone();
             background
                 .spawn(async move {
+                    started.fetch_add(1, AtomicOrdering::SeqCst);
                     timer.await;
                     fired.lock().unwrap().push(id);
                 })
                 .detach();
         }
+        let all_waiting = spin_until(Instant::now() + Duration::from_secs(5), || {
+            started.load(AtomicOrdering::SeqCst) == 3
+        });
+        assert!(all_waiting, "三个定时任务应在超时前全部开始等待");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while fired.lock().unwrap().len() < 3 && Instant::now() < deadline {
