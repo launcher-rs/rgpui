@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [1.9.3] - 2026-12-26
+
+仅独立发布 `rgpui-3d` 补丁版本，其余 crate 仍为 1.9.2，无需重新发布。
+
+### 修复
+
+- **`rgpui-3d` 回读通道顺序**：移除 1.9.2 发布包中 `RenderResult::into_render_image` 多余的 BGRA→RGBA 通道交换（核心 `RenderImage` 期望 BGRA 字节，图集上传时按目标纹理格式换序），修复 1.glb 等场景画面红蓝颠倒；同步移除 `into_rgba()` 并回退示例直接消费 `result.data`，新增回归测试。
+
 ## [1.9.2] - 2026-12-25
 
 本版补齐 TUI 后端的菜单栏、字符格尺寸与鼠标命中修复，并统一 3D 渲染的 wgpu 版本、修复 WebGPU 绑定组与离屏回读通道。

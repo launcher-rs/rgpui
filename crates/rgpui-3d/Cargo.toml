@@ -3,7 +3,9 @@ name = "rgpui-3d"
 description = "scenekit 3D 渲染引擎的 rgpui 集成，支持 3D 场景渲染和合成"
 publish=true
 license = "Apache-2.0"
-version.workspace = true
+# 1.9.2 发布包含多余的 BGRA→RGBA 通道交换，1.9.3 仅单独修复本 crate，
+# 其余 crate 维持 workspace 1.9.2，故此处独立升 patch 版本。
+version = "1.9.3"
 edition.workspace = true
 repository = "https://github.com/launcher-rs/rgpui"
 
