@@ -13,7 +13,7 @@ pub mod render;
 pub mod runtime;
 
 // 动画模块
-pub use animation::{AnimationClip, AnimationPlayer, AnimationState};
+pub use animation::{AnimationClip, AnimationPlayer, AnimationState, FrameSprite};
 
 // 资源模块
 pub use asset::{AssetError, AssetManager};
