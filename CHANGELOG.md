@@ -36,7 +36,7 @@ CLI/TUI 控制台的已知问题。
 
 ### 修复
 
-- **WebGPU 精灵实例化布局**：`PolychromeSprite` 的 `tint` 原落在偏移 120，三端着色器按 `vec4`/`float4` 16 字节对齐要求偏移 128；补 `tint_padding` 后布局为 144 字节并新增 `test_polychrome_sprite_gpu_layout_matches_shader` 回归测试，修复 WebGPU 存储缓冲绑定尺寸不足与着色错位；同步 `rgpui-windows` 与 `rgpui-tui` 的光栅/测试构造。
+- **WebGPU/三端精灵实例化布局**：`PolychromeSprite` 的 `tint` 原落在偏移 120，WGSL/MSL 按 `vec4`/`float4` 16 字节对齐要求偏移 128；补 `tint_padding: [u32; 2]` 后布局为 144 字节，并新增 `test_polychrome_sprite_gpu_layout_matches_shader` 回归测试，修复 WebGPU 存储缓冲绑定尺寸不足与着色错位；同步 `rgpui-windows` DX11 HLSL 结构（显式 `uint2 tint_padding`，避免 StructuredBuffer 紧排后把 tint 读成黑色）、`rgpui-tui` 光栅与各端测试构造。
 - **旋转精灵批坐标偏移**：`paint_batch` 反解核心 `AtlasSprite` 时，平移抵消窗口原点分量，修复非零 `bounds.origin` 下旋转精灵被额外平移 `(I - R) * origin` 的问题，并补非零原点回归测试。
 - **Chrome/Tint uniformity 校验**：`fs_quad` 的 `dpdx`/`dpdy` 提前到所有早退之前，`fs_surface_rgba` 先 `textureSample` 再裁剪早退；`rgpui-wgpu` 错误捕获只保留首条未捕获根因，避免被派生 `Invalid CommandBuffer` 覆盖。
 - **Lottie 播放与 Web 支持**：`LottiePlayer::advance_realtime` 把计时器保存在播放器内并限制单帧步长 ≤0.1s，修复上层视图每帧重建 `LottieView` 时动画停在首帧；修正内置示例背景层顺序（Lottie 图层数组首项最靠前，背景放末位避免遮盖其他图形）。
