@@ -20167,6 +20167,7 @@ mod editor {
                     div()
                         .relative()
                         .flex_1()
+                        .min_h_0()
                         .child(
                             Editor::new(&self.editor)
                                 .flex_1()

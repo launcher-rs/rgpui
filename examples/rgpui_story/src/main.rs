@@ -124,14 +124,24 @@ impl Render for StoryApp {
                             .flex_1()
                             .h_full()
                             .min_w_0()
-                            .overflow_y_scroll()
                             .when_some(content, |d, view| {
                                 // 给当前激活的故事视图包一层「按分类+条目」唯一且跨帧稳定的 id，
                                 // 使其 DOM 节点的 key 与其他视图区分。否则不同视图的根元素会作为
                                 // story-content 下的匿名子节点共享同一 key，切换组件时互相碰撞、
                                 // 样式错乱（ViewElement 是透传包裹，本身不产生 DOM 节点）。
+                                //
+                                // 这层包裹必须自己占满视口并承担滚动：故事视图根节点普遍用
+                                // `size_full()`（百分比高度），若包裹是 auto 高度，百分比无法解析，
+                                // 依赖 `flex_1()` 撑满的视图（如 editor）会塌成一行；同时高内容
+                                // 视图仍需在包裹内滚动，不能把滚动留在外层（外层子节点高度只有视口）。
                                 let (gix, six) = active;
-                                d.child(div().id(format!("story-view-{gix}-{six}")).child(view))
+                                d.child(
+                                    div()
+                                        .id(format!("story-view-{gix}-{six}"))
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .child(view),
+                                )
                             }),
                     ),
             )
