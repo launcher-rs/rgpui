@@ -44,6 +44,12 @@ jobs:
           # clippy -D warnings 失败时也要保存已编好的依赖缓存，避免修错后全冷启动
           cache-on-failure: true
 
+      - name: cargo fetch (locked)
+        # rust-cache 恢复的缓存可能缺少新增的可选依赖（tree-sitter-* 等只在 feature 组合里启用）；
+        # 后续 clippy --offline 在冷缓存上会直接失败。先按 Cargo.lock 在线预热本地 crate 缓存，
+        # 编译与 lint 仍保持 --offline。
+        run: cargo fetch --locked
+
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |

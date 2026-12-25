@@ -198,7 +198,7 @@ impl PlatformDispatcher for TuiDispatcher {
 mod tests {
     use super::*;
     use rgpui::BackgroundExecutor;
-    use std::sync::Mutex as StdMutex;
+    use std::sync::{Mutex as StdMutex, atomic::AtomicUsize};
 
     /// 构造一套与生产一致的运行时：后台 worker 线程 + 前台待 pump 的接收端。
     /// `timer()` 只在 `BackgroundExecutor` 上，且定时完成 runnable 会被送回前台队列。
@@ -257,18 +257,27 @@ mod tests {
     fn timers_fire_in_due_order() {
         let (dispatcher, fg_rx, background) = new_runtime();
         let fired = Arc::new(StdMutex::new(Vec::new()));
+        let started = Arc::new(AtomicUsize::new(0));
 
-        // 创建顺序与到期顺序不一致：2(10ms) → 3(35ms) → 1(60ms)。
-        for (id, ms) in [(1u8, 60u64), (2, 10), (3, 35)] {
+        // 创建顺序与到期顺序不一致：2(60ms) → 3(400ms) → 1(900ms)。
+        // 间隔取宽一些并等待三个任务都进入 `timer.await`，避免 CI 上后台线程迟到轮询时
+        // 按创建顺序直接完成（或注册时刻抖动）造成假失败。
+        for (id, ms) in [(1u8, 900u64), (2, 60), (3, 400)] {
             let timer = background.timer(Duration::from_millis(ms));
             let fired = fired.clone();
+            let started = started.clone();
             background
                 .spawn(async move {
+                    started.fetch_add(1, AtomicOrdering::SeqCst);
                     timer.await;
                     fired.lock().unwrap().push(id);
                 })
                 .detach();
         }
+        let all_waiting = spin_until(Instant::now() + Duration::from_secs(5), || {
+            started.load(AtomicOrdering::SeqCst) == 3
+        });
+        assert!(all_waiting, "三个定时任务应在超时前全部开始等待");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while fired.lock().unwrap().len() < 3 && Instant::now() < deadline {
