@@ -1536,6 +1536,10 @@ struct PolychromeSprite {
     Corners corner_radii;
     AtlasTile tile;
     TransformationMatrix transformation;
+    // 对应 Rust `PolychromeSprite::tint_padding`：D3D11 StructuredBuffer 按成员紧排，
+    // 补 8 字节让 `tint` 落在偏移 128，与 WGSL/MSL（vec4/float4 16 字节对齐）及 Rust
+    // `repr(C)` 布局一致；否则 HLSL 会读到填充位，把逐实例 tint 采成黑色。
+    uint2 tint_padding;
     float4 tint;
 };
 
