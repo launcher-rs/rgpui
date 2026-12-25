@@ -10211,6 +10211,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "web_render"
+version = "0.1.0"
+dependencies = [
+ "rgpui",
+ "rgpui-platform",
+ "rgpui-render",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "webkit2gtk"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

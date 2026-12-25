@@ -518,6 +518,20 @@ cargo run -p rgpui-render --example tilemap_explorer
 cargo run -p rgpui-render --example dynamics_demo
 ```
 
+### Web 宿主示例（`examples/web_render`）
+
+`rgpui-render` 的 examples 带 `test-support` 开发依赖（`proptest` → `wait-timeout` 不支持 wasm），
+无法直接编译到浏览器；Web 端验证使用独立宿主子 crate `examples/web_render`，与桌面共用同一份源码：
+
+```bash
+# 浏览器（Chrome / Edge 支持 WebGPU）：在 examples/web_render 目录执行
+# 必须用 release：debug 构建带完整调试信息，wasm 约 340MB，浏览器无法加载
+trunk serve --release
+
+# 桌面（同一份源码）
+cargo run -p web_render
+```
+
 > **手柄接入说明**：以上游戏示例默认预置 `GamepadManager::with_stub()`——没有真实手柄时 stub 恒空快照，键鼠/触屏路径完全不受影响。要接真实手柄，未来由独立 feature crate 实现 `GamepadDevice` trait 后通过 `GamepadManager::add_device(Box::new(...))` 注入即可，示例游戏逻辑零改动。手柄抽象本身（`play::gamepad`）是纯逻辑、零依赖、与平台无关的，不引入 `gilrs` 或 OS 原生绑定。
 
 ### 平台支持矩阵
@@ -528,9 +542,9 @@ cargo run -p rgpui-render --example dynamics_demo
 | Linux | ✅ 完整 | ✅ wgpu（`rgpui-wgpu`） | ✅ 完整可玩 |
 | Android | ✅ 完整 | ✅ wgpu（`rgpui-wgpu`） | ⚠️ `examples/*.rs` 是桌面 bin，宿主需独立 NDK 子 crate |
 | macOS | ✅ 完整 | ⚠️ 无后端 → 空后端，返回 `None` 降级 | ⚠️ 能编译，GPU 呈现降级为空画面 |
-| wasm32 | ✅ 编译通过（含默认 `gpu`） | ✅ 已接通 wgpu 后端（编译通过，未浏览器实机验证） | ⚠️ 逻辑可编译；需 Web 宿主子 crate + trunk |
+| wasm32 | ✅ 编译通过（含默认 `gpu`） | ✅ wgpu 后端，Chrome WebGPU 实机验证（`examples/web_render`） | ⚠️ 逻辑可编译；Web 宿主见 `examples/web_render` + trunk |
 
-> **平台说明**：`play::gamepad` 等纯逻辑模块没有任何平台 `cfg`——纯逻辑、零依赖、不碰 GPU 也不碰 OS，全平台可编译。`gpu` feature 的平台后端覆盖 Windows（D3D11）与 Linux / Android / Web（wgpu），其余平台（macOS / iOS / TUI）落到 `gpu::backend` 的空后端（`GpuContext::from_window` 返回 `None`，调用方降级）。**wasm32 已接通**：zstd 按平台拆分（原生 `zstd` / wasm 纯 Rust `ruzstd`，避免 `zstd-sys` 的 C 构建）；`rgpui-web` 实现 `with_render_device` 借出 `WgpuRenderDevice`；`rgpui-render` 的 wgpu 后端与 `rgpui-wgpu` 的 `WgpuTexture` 采样分支均覆盖 wasm；核心 `WgpuTextureFrame` 的句柄类型在 wasm 上放宽为 `Arc<dyn Any>`（浏览器 `wgpu::Texture` 不是 `Send + Sync`）。**尚未在浏览器实机验证渲染结果**——这是下一步。真实手柄后端（`gilrs` 等）作为独立 feature crate 按平台选择性编译（Windows XInput / Linux evdev / macOS GameController / Web Gamepad API / Android NDK），不进默认编译、不污染主库依赖。
+> **平台说明**：`play::gamepad` 等纯逻辑模块没有任何平台 `cfg`——纯逻辑、零依赖、不碰 GPU 也不碰 OS，全平台可编译。`gpu` feature 的平台后端覆盖 Windows（D3D11）与 Linux / Android / Web（wgpu），其余平台（macOS / iOS / TUI）落到 `gpu::backend` 的空后端（`GpuContext::from_window` 返回 `None`，调用方降级）。**wasm32 已接通并实机验证**：zstd 按平台拆分（原生 `zstd` / wasm 纯 Rust `ruzstd`，避免 `zstd-sys` 的 C 构建）；`rgpui-web` 实现 `with_render_device` 借出 `WgpuRenderDevice`；`rgpui-render` 的 wgpu 后端与 `rgpui-wgpu` 的 `WgpuTexture` 采样分支均覆盖 wasm；核心 `WgpuTextureFrame` 的句柄类型在 wasm 上放宽为 `Arc<dyn Any>`（浏览器 `wgpu::Texture` 不是 `Send + Sync`）。独立 Web 宿主子 crate `examples/web_render` 在 Chrome WebGPU 实机确认 `GpuContext::from_window → create_texture → upload_rgba → GpuTexture::paint` 呈现滚动棋盘格、控制台无 error；实机同时修复了 Chrome/Tint 的 uniformity 校验（`fs_quad` 的 `dpdx`/`dpdy` 提到提前返回之前、`fs_surface_rgba` 先 `textureSample` 再裁剪早退）。真实手柄后端（`gilrs` 等）作为独立 feature crate 按平台选择性编译（Windows XInput / Linux evdev / macOS GameController / Web Gamepad API / Android NDK），不进默认编译、不污染主库依赖。
 
 WGSL 效果槽三端交叉编译验证与阻塞点见 [`docs/shader-effects-research.md`](../../docs/shader-effects-research.md)；技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`；**生态调查、小游戏支持与长期 TODO** 见 [`docs/rgpui-render-roadmap.md`](../../docs/rgpui-render-roadmap.md)。
 

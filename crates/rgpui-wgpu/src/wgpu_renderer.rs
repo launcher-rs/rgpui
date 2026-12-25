@@ -532,7 +532,12 @@ impl WgpuRenderer {
             let mut guard = last_error_clone
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            *guard = Some(error.to_string());
+            // 一帧内可能连续触发多条未捕获错误：编码期校验错误发生后，提交时还会
+            // 追加「Invalid CommandBuffer」这类派生错误。只记录首条（根因），避免
+            // 派生错误覆盖真正的校验信息，让 `draw` 的日志直接指向根因。
+            if guard.is_none() {
+                *guard = Some(error.to_string());
+            }
         }));
 
         let resources = WgpuResources {

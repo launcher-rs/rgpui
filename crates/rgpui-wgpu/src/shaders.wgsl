@@ -888,6 +888,11 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
 
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+    // 屏幕空间导数必须在 uniform 控制流中求值（WebGPU/Tint 的 uniformity 校验强制），
+    // 所以提到所有提前返回与快路径分支之前，后续再复用结果。
+    let dpdx = dpdx(input.local_position);
+    let dpdy = dpdy(input.local_position);
+
     // Alpha clip first, since we don't have `clip_distance`.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
@@ -919,8 +924,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
 
     // 抗锯齿阈值以局部像素为单位。旋转/缩放后局部坐标与屏幕像素不再 1:1，
     // 用屏幕空间导数把 0.5 屏幕像素的过渡带换算到局部坐标，消除边缘锯齿。
-    let dpdx = dpdx(input.local_position);
-    let dpdy = dpdy(input.local_position);
+    // （`dpdx`/`dpdy` 已在函数开头 uniform 控制流中求值。）
     let pixel_extent = max(abs(dpdx.x) + abs(dpdy.x), abs(dpdx.y) + abs(dpdy.y));
     let antialias_threshold = 0.5 * max(pixel_extent, 1e-4);
 
@@ -1785,11 +1789,13 @@ fn vs_surface_rgba(@builtin(vertex_index) vertex_id: u32, @builtin(instance_inde
 
 @fragment
 fn fs_surface_rgba(input: SurfaceRgbaVarying) -> @location(0) vec4<f32> {
+    // 隐式导数采样必须在 uniform 控制流中执行，所以先采样再做裁剪早退。
+    let color = textureSample(t_sprite, s_sprite, input.texture_position);
+
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
 
-    let color = textureSample(t_sprite, s_sprite, input.texture_position);
     return blend_color(color, 1.0);
 }

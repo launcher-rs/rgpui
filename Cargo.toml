@@ -36,6 +36,7 @@ members = [
     "examples/tokio_example",
     "examples/tray",
     "examples/view_example",
+    "examples/web_render",
     "examples/webview",
 ]
 
