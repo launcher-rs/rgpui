@@ -2110,6 +2110,37 @@ pub(crate) fn rasterize_text(
                 }
             }
         }
+        // 相邻的水平边框段在字符网格上相连（例如并排表格单元格各自的顶边框）：
+        // 接缝两侧都有水平臂时补上相对的臂，避免用字符网格把相邻的线断成两个角。
+        for row in 0..rows {
+            for col in 0..cols.saturating_sub(1) {
+                let left = borders[row * cols + col];
+                let right = borders[row * cols + col + 1];
+                let left_h = left.arms & (ARM_LEFT | ARM_RIGHT) != 0;
+                let right_h = right.arms & (ARM_LEFT | ARM_RIGHT) != 0;
+                if left_h && right_h {
+                    borders[row * cols + col].arms |= ARM_RIGHT;
+                    borders[row * cols + col + 1].arms |= ARM_LEFT;
+                }
+            }
+        }
+        // 相邻的垂直边框段在字符网格上相连（例如表格某行底框线与下一行单元格竖边）：
+        // 上方格只有向上臂、下方格有竖边时补下臂，反方向同理。只补被水平线截断的
+        // 那一侧（缺臂的一侧），避免把上下相邻盒子的普通圆角连成十字。
+        for row in 0..rows.saturating_sub(1) {
+            for col in 0..cols {
+                let top = borders[row * cols + col];
+                let bottom = borders[(row + 1) * cols + col];
+                let top_v = top.arms & (ARM_UP | ARM_DOWN) != 0;
+                let bottom_v = bottom.arms & (ARM_UP | ARM_DOWN) != 0;
+                if top.arms & ARM_UP != 0 && top.arms & ARM_DOWN == 0 && bottom_v {
+                    borders[row * cols + col].arms |= ARM_DOWN;
+                }
+                if bottom.arms & ARM_DOWN != 0 && bottom.arms & ARM_UP == 0 && top_v {
+                    borders[(row + 1) * cols + col].arms |= ARM_UP;
+                }
+            }
+        }
         for row in 0..rows {
             for col in 0..cols {
                 let border = borders[row * cols + col];

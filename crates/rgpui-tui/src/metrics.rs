@@ -41,6 +41,15 @@ impl TerminalMetrics {
     }
 }
 
+/// 当前终端字符格的物理像素尺寸 `(cell_w, cell_h)`。
+///
+/// TUI 下逻辑像素 = 物理像素，Scene 坐标以字符格为最小单位：需要与字形落格
+/// 对齐的绘制（如文本光标、选区）可用它把像素矩形吸附到格子上，避免出现
+/// 「一个矩形跨两格」「光标与文字不同格」的错位。
+pub fn cell_pixels() -> (usize, usize) {
+    detect_cell_pixels()
+}
+
 /// 探测字符格物理像素尺寸。
 fn detect_cell_pixels() -> (usize, usize) {
     // 1. 显式覆盖：RGPUI_TUI_CELL=10x20

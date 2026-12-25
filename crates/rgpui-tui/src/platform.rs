@@ -20,7 +20,7 @@ use crossterm::style::{Attribute, SetAttribute};
 use rgpui::{
     AnyWindowHandle, BackgroundExecutor, BatteryStatus, Bounds, ClipboardEntry, ClipboardItem,
     CursorStyle, DirectoryEntry, DisplayId, DummyKeyboardMapper, ForegroundExecutor, Keymap,
-    Keystroke, Menu, MenuItem, PathPromptOptions, PickedPath, Platform, PlatformDisplay,
+    Keystroke, Menu, MenuItem, OwnedMenu, PathPromptOptions, PickedPath, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Point,
     Result, SavePath, ScrollDelta, Size, Task, ThermalState, TouchPhase, WindowAppearance,
     WindowParams, size,
@@ -64,6 +64,9 @@ pub(crate) struct TuiPlatform {
     /// 最近一次向 rgpui 报告的修饰键状态。crossterm 没有独立的修饰键事件，
     /// 需要从键盘/鼠标事件携带的 modifiers 派生 `ModifiersChanged`。
     modifiers: Cell<rgpui::Modifiers>,
+    /// 应用菜单栏。终端没有系统菜单栏，由应用层（标题栏组件）经 `get_menus`
+    /// 取走后自行渲染，因此这里只负责保存 `set_menus` 写入的副本。
+    menus: RefCell<Vec<OwnedMenu>>,
 }
 
 impl TuiPlatform {
@@ -131,6 +134,7 @@ impl TuiPlatform {
             last_click: RefCell::new(None),
             pending_click_count: RefCell::new(None),
             modifiers: Cell::new(rgpui::Modifiers::default()),
+            menus: RefCell::new(Vec::new()),
         })
     }
 
@@ -224,10 +228,8 @@ impl TuiPlatform {
                     self.cursor_hidden.set(false);
                 }
                 let metrics = self.frame_sink.metrics.get();
-                let position = Point::new(
-                    rgpui::px(mouse.column as f32 * metrics.cell_w.max(1) as f32),
-                    rgpui::px(mouse.row as f32 * metrics.cell_h.max(1) as f32),
-                );
+                let position =
+                    mouse_cell_position(mouse.column, mouse.row, metrics.cell_w, metrics.cell_h);
                 let modifiers = to_modifiers(mouse.modifiers);
                 self.sync_modifiers(&window, modifiers);
                 let bounds = window.bounds();
@@ -650,7 +652,16 @@ impl Platform for TuiPlatform {
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
+    fn set_menus(&self, menus: Vec<Menu>, _keymap: &Keymap) {
+        // 终端没有系统菜单栏：存下副本，供应用层标题栏（如 rumark 的 TitleBar）
+        // 经 `get_menus` 取走后在窗内渲染。
+        *self.menus.borrow_mut() = menus.into_iter().map(|menu| menu.owned()).collect();
+    }
+
+    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
+        let menus = self.menus.borrow();
+        (!menus.is_empty()).then(|| menus.clone())
+    }
 
     fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
 
@@ -903,6 +914,23 @@ fn take_pending_click_count(
     }
 }
 
+/// 终端鼠标事件只给字符格坐标；映射到该格中心，命中的才是屏幕上看到的
+/// 那个字符/控件。取格左上角会让宽高不足一格的控件（如标签关闭按钮、对话框
+/// 按钮）在格边缘处漏点。
+fn mouse_cell_position(
+    column: u16,
+    row: u16,
+    cell_w: usize,
+    cell_h: usize,
+) -> Point<rgpui::Pixels> {
+    let cell_w = cell_w.max(1) as f32;
+    let cell_h = cell_h.max(1) as f32;
+    Point::new(
+        rgpui::px((column as f32 + 0.5) * cell_w),
+        rgpui::px((row as f32 + 0.5) * cell_h),
+    )
+}
+
 /// 把 crossterm 鼠标事件映射为 rgpui `PlatformInput`。
 ///
 /// 纯函数：坐标换算只依赖 cell 尺寸，便于单测；返回 None 表示终端修饰键组合
@@ -915,10 +943,7 @@ fn map_mouse_event(
 ) -> Option<rgpui::PlatformInput> {
     use rgpui::PlatformInput;
 
-    let position = Point::new(
-        rgpui::px(mouse.column as f32 * cell_w.max(1) as f32),
-        rgpui::px(mouse.row as f32 * cell_h.max(1) as f32),
-    );
+    let position = mouse_cell_position(mouse.column, mouse.row, cell_w, cell_h);
     let modifiers = to_modifiers(mouse.modifiers);
     // 滚轮方向与桌面平台/Viewport 一致：向上、向左为正（滚动内容向下/向右）。
     // Shift + 竖向滚轮转成横向滚动，对齐 X11 `make_scroll_wheel_event` 与 Windows 的处理。
@@ -1063,8 +1088,9 @@ mod tests {
         let Some(PlatformInput::MouseDown(event)) = input else {
             panic!("应为 MouseDown");
         };
-        assert_eq!(event.position.x.as_f32(), 70.0);
-        assert_eq!(event.position.y.as_f32(), 60.0);
+        // 取所在字符格中心，避免格左上角落在控件命中区之外。
+        assert_eq!(event.position.x.as_f32(), 75.0);
+        assert_eq!(event.position.y.as_f32(), 70.0);
         assert_eq!(event.button, rgpui::MouseButton::Left);
         assert_eq!(event.click_count, 1);
     }

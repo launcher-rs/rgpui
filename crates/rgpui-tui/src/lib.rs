@@ -18,6 +18,7 @@ mod text_grid;
 mod text_system;
 mod window;
 
+pub use metrics::cell_pixels;
 pub use terminal::RenderMode;
 
 use rgpui::Application;
