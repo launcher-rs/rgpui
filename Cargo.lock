@@ -998,15 +998,6 @@ dependencies = [
 
 [[package]]
 name = "bit-set"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
-dependencies = [
- "bit-vec 0.9.1",
-]
-
-[[package]]
-name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
@@ -1019,12 +1010,6 @@ name = "bit-vec"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
-
-[[package]]
-name = "bit-vec"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
 
 [[package]]
 name = "bit-vec"
@@ -3281,18 +3266,6 @@ dependencies = [
 
 [[package]]
 name = "glow"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29038e1c483364cc6bb3cf78feee1816002e127c331a1eec55a4d202b9e1adb5"
-dependencies = [
- "js-sys",
- "slotmap",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "glow"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "263218b0ba2b0715c3370fb04674f5f8aa331594b521c94ff0a8e4a8472d1386"
@@ -4801,32 +4774,6 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "naga"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd0dd362bf26c0ffdd143df6da66a25d287e196eff482f117771010b207ad163"
-dependencies = [
- "arrayvec",
- "bit-set 0.10.0",
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases",
- "codespan-reporting",
- "half",
- "hashbrown 0.17.2",
- "indexmap",
- "libm",
- "log",
- "naga-types 30.0.2",
- "num-traits",
- "once_cell",
- "rustc-hash 1.1.0",
- "spirv",
- "thiserror 2.0.21",
- "unicode-ident",
-]
-
-[[package]]
-name = "naga"
 version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17ba9a16a6cd50901d4f029de1ad351bd014bcc23d883c66f1911b0f27b7f508"
@@ -4842,25 +4789,13 @@ dependencies = [
  "indexmap",
  "libm",
  "log",
- "naga-types 31.0.1",
+ "naga-types",
  "num-traits",
  "once_cell",
  "rustc-hash 1.1.0",
  "spirv",
  "thiserror 2.0.21",
  "unicode-ident",
-]
-
-[[package]]
-name = "naga-types"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14474170feb673cfb18b3565111a9869797cc1d290fb9ec969c53f5e1e231c6d"
-dependencies = [
- "hashbrown 0.17.2",
- "indexmap",
- "rustc-hash 1.1.0",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6987,7 +6922,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "smol",
- "wgpu 30.0.2",
+ "wgpu",
 ]
 
 [[package]]
@@ -7236,7 +7171,7 @@ dependencies = [
  "flate2",
  "image",
  "ktx2",
- "naga 31.0.1",
+ "naga",
  "png",
  "postcard",
  "quick-xml",
@@ -7369,7 +7304,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "wgpu 31.0.1",
+ "wgpu",
 ]
 
 [[package]]
@@ -7784,9 +7719,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa786863a6bd5ec056d59efd393d8dbd216204fac51871aed8fd25a744e5a6bb"
+checksum = "9f6b9badf2476f4bb03590837ca5bc93dc7fd5088a3fe5176f1cf2fa39d2e1dc"
 dependencies = [
  "scenekit-animato",
  "scenekit-audio",
@@ -7818,9 +7753,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-animato"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c2c1d42b1edc8118846ef44ab0cba69fc4139b277537362457eba9bc1cdbab5"
+checksum = "0cccb2d4092460ec0720a62297b593c2e6b34880747bff29fbcf6aaf7b0e78ba"
 dependencies = [
  "animato",
  "scenekit-camera",
@@ -7833,9 +7768,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-audio"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63a6218b65b27f5ba6163d7bdaba2dac97aedec6a628a788e0d190467f008901"
+checksum = "b22b978f1fa7cd4e3421a77d28075f4808faa83f9f4c6240fc226ec22cdd84ad"
 dependencies = [
  "scenekit-core",
  "scenekit-math",
@@ -7843,9 +7778,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-camera"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32b9b7b0c71247df1c720cd33d1853158a8f7074e5819d08e9162dd125f51ff8"
+checksum = "909fe5c7e85343ba5e3e9ca1538f30b7474313ce488e4f8673c133267fce629e"
 dependencies = [
  "scenekit-core",
  "scenekit-input",
@@ -7854,9 +7789,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-core"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e546c91b4edf9a7ce6c3844c8629aff08141b3c26878142aaa26690423e5b304"
+checksum = "7be7648fe778a89588dedc5c515efff7708e9307322bcd1c9a38c4c0e0d70a53"
 dependencies = [
  "scenekit-math",
  "serde",
@@ -7864,9 +7799,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-editor"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bbd5183c679b6f35c48656ad2b528a80e94c20092c6b411a493e8112b8ac0cc"
+checksum = "21e47115000fc2f5e63b590a41b80ca46abfff435f0799da9900cf92aa66008e"
 dependencies = [
  "scenekit-animato",
  "scenekit-core",
@@ -7879,9 +7814,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-helpers"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cb628bd6961b813523db44384eb4900ac3777e893f17da17b1d73c42c2889b4"
+checksum = "d312c7e37fe3b96156e9e03c9670804156666d4e5d39718c2c2536366b34f9d8"
 dependencies = [
  "scenekit-camera",
  "scenekit-core",
@@ -7893,18 +7828,18 @@ dependencies = [
 
 [[package]]
 name = "scenekit-input"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7a5bac032db0b2f24e43ac8fe613790c04dedab978c0e0404cba38f3310b8d8"
+checksum = "7cf0c6c4c07404aaa517e4f594e989304a57dd380837217b4c97cba5b094cd73"
 dependencies = [
  "scenekit-math",
 ]
 
 [[package]]
 name = "scenekit-light"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c2244a23fb759eddb8d66e58ebf51eb39772026384ed2153141a25131fb095c"
+checksum = "b847212e1ef73e96c18b632a160585fc640d1cd78f107f4251ffe18b8aeecb28"
 dependencies = [
  "scenekit-core",
  "scenekit-math",
@@ -7912,9 +7847,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-loader"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f68c6472e61c598148f4d8b93e2aaac8707d73a823310af02c1913f6e389eeab"
+checksum = "731140be0d292bdfcb901eeaaac63859f83fad1b445e803a4514e0cccb6f9900"
 dependencies = [
  "gltf",
  "image",
@@ -7934,9 +7869,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-material"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3147bdbd2fa3a23ce86b42b610ee511d6811e97b34ed88e59c896ff45f19e0"
+checksum = "91ff4b4a4b1f3fa9a111872de97535efa9a1c0489e6d7895f54ea4db8e817ef6"
 dependencies = [
  "scenekit-core",
  "scenekit-math",
@@ -7944,18 +7879,18 @@ dependencies = [
 
 [[package]]
 name = "scenekit-math"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab0131373a2a7fc553040e2128fade4d4425ff00c4956ba98680e3f68cf465ea"
+checksum = "fcf9599d1908f7256cd0a785e13ec47ed6df5721540030df8cb1a2931a2a5af7"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "scenekit-mesh"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13083841afd8427be65bb8fafafcd9859f4176129df58c38b9b259e785c42fe3"
+checksum = "2e939e97fd444b8d7e0645b3a72f5f8ee94589920b71463ac6dde0930d220d7d"
 dependencies = [
  "scenekit-core",
  "scenekit-math",
@@ -7963,9 +7898,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-nodes"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f2e2782c35077f63af937176c76b9a6c0fb0a13abbb23b1e96a9ebe70b8bce4"
+checksum = "f8004945dfc53d132fa3a1b0cf8cc63a41b68b3fad83c95c588299fc46a716a4"
 dependencies = [
  "scenekit-core",
  "scenekit-material",
@@ -7974,9 +7909,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-particles"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b8e327294d70777c6407567718f98244e12ddea4be2ff534f319ae8fe7541e"
+checksum = "5b68289a688bf1c8316757372b84e16b69580f41d77cd96e80f8a8594614ba53"
 dependencies = [
  "scenekit-core",
  "scenekit-math",
@@ -7984,9 +7919,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-physics"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1b512287120138117e0a3e5a0ddd51371f3b28fb0281c10ecc8ec71fec2eff5"
+checksum = "c7630f3d7fea98e7c46ee2aa093d97a67a4afd0b51f9a6fff46da3d3613a370c"
 dependencies = [
  "scenekit-core",
  "scenekit-math",
@@ -7995,22 +7930,22 @@ dependencies = [
 
 [[package]]
 name = "scenekit-post"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f68a4f11184dab3996db36c270b0538c3182d002f28aec092c0f974e3c9d1825"
+checksum = "8febbc1aa55d80cfa34816c409fb57f09e4847b4551e9970d6a2894565522f90"
 dependencies = [
  "bytemuck",
  "scenekit-core",
  "scenekit-math",
  "scenekit-nodes",
- "wgpu 30.0.2",
+ "wgpu",
 ]
 
 [[package]]
 name = "scenekit-raycaster"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d140952cacd4f703ef57991df64043653bdc016ce8b8fe951b403f7c4159b115"
+checksum = "ed8fcc08e6cb66282b80eb8e9713e0239d9619cbf55a5bfd05dbf19e390caab5"
 dependencies = [
  "scenekit-camera",
  "scenekit-core",
@@ -8021,9 +7956,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-renderer"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14b2bd19b95335aeef9540235ee67afafd001c2dd9292da12c1338aa74cda501"
+checksum = "1c3edd035aa44965e5ff11d53c578ee34d2c77e276426b9b19fe41b9763e4b15"
 dependencies = [
  "bytemuck",
  "raw-window-handle",
@@ -8038,14 +7973,14 @@ dependencies = [
  "scenekit-post",
  "scenekit-scene",
  "scenekit-texture",
- "wgpu 30.0.2",
+ "wgpu",
 ]
 
 [[package]]
 name = "scenekit-scene"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "246ba5eb1097f852c0aa5e25d9b2896714f5a24a16a808d25fd29ef3bee361b1"
+checksum = "077a011c4c2148abea61f164a1fe69cfc4d5c197063aaf62211a0dbb8434e4b7"
 dependencies = [
  "scenekit-core",
  "scenekit-math",
@@ -8054,9 +7989,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-sky"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a807d6de8ef3cdd72d64babec8295c8589c9497b07164693157a116280e412a1"
+checksum = "daa679ae48c1397ac1899ecac72f2bc9a23c319e1e9b85ad4ff0a1d338fdf34f"
 dependencies = [
  "scenekit-core",
  "scenekit-light",
@@ -8065,9 +8000,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-terrain"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dc50c5d726d05c40323e67b24bfcb380185170b2f8963226e51dfaa6427ab8a"
+checksum = "c8401b52a13c2c0037169c5988e10ff24cc61bea6491482c3992824ac3ca98ed"
 dependencies = [
  "scenekit-core",
  "scenekit-math",
@@ -8076,9 +8011,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-texture"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1513f1bd735799a00a309f0c8004bbc7943026480d8256abbe2acdfaf0ebf02"
+checksum = "17e461d8ae942de0c956ff1443725ef6b3bb4a23d54054394a70a5bd4a75056a"
 dependencies = [
  "scenekit-core",
  "scenekit-math",
@@ -8086,18 +8021,18 @@ dependencies = [
 
 [[package]]
 name = "scenekit-ui"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d262bd34918f3c1fbc4c570355da9400b9fe5753c5a7028a0d979375166916b"
+checksum = "a69f9e3997b6453236eaf6733260e32f85d02c544064610d4e2544d98ce68101"
 dependencies = [
  "scenekit-math",
 ]
 
 [[package]]
 name = "scenekit-wasm"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f644396586bf6d6553689651f7943582041a90f64d04a9a4fa423d68fd283a1e"
+checksum = "3ef72d8b5541c70b57d522f42ed9eea370e178752f726f8f1c58dbd1f5707081"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
@@ -8122,9 +8057,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-water"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c8de42b1dd3b4492ea5a6aff046786fad885bbd2cd940844f781532b80b2974"
+checksum = "3c690443c68000f5125a6ed6e1ec773184e3ef821532b929239f7e83244be47d"
 dependencies = [
  "scenekit-camera",
  "scenekit-core",
@@ -8134,9 +8069,9 @@ dependencies = [
 
 [[package]]
 name = "scenekit-xr"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0544530859114c85e46dd601e3142195b1cb77f26a9667f5ae0eab30117bdccd"
+checksum = "aa06fc83c10439db4bf29d6481efbd4fe7e28fd8e398991eb4ea80658f166115"
 dependencies = [
  "scenekit-camera",
  "scenekit-core",
@@ -10332,36 +10267,6 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wgpu"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "146fc3d654250e6207921a66c87534c621bc886c70df83dcf466c1d66813810e"
-dependencies = [
- "arrayvec",
- "bitflags 2.13.2",
- "bytemuck",
- "cfg-if",
- "cfg_aliases",
- "document-features",
- "hashbrown 0.17.2",
- "js-sys",
- "log",
- "naga 30.0.2",
- "parking_lot 0.12.5",
- "portable-atomic",
- "profiling",
- "raw-window-handle",
- "smallvec",
- "static_assertions",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "wgpu-core 30.0.2",
- "wgpu-hal 30.0.2",
- "wgpu-types 30.0.2",
-]
-
-[[package]]
-name = "wgpu"
 version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "317ad7329421c30fe5a69a906f730dc07af8a20df6341d9289fcff9af7a9b4cf"
@@ -10376,7 +10281,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "js-sys",
  "log",
- "naga 31.0.1",
+ "naga",
  "profiling",
  "raw-window-handle",
  "smallvec",
@@ -10384,44 +10289,10 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "wgpu-core 31.0.1",
- "wgpu-hal 31.0.1",
+ "wgpu-core",
+ "wgpu-hal",
  "wgpu-sync",
- "wgpu-types 31.0.1",
-]
-
-[[package]]
-name = "wgpu-core"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad661da2ee99f208c30090b585284b2ab5b8bf2358ddf2d2215592808ec62f1a"
-dependencies = [
- "arrayvec",
- "bit-set 0.10.0",
- "bit-vec 0.9.1",
- "bitflags 2.13.2",
- "bytemuck",
- "cfg_aliases",
- "document-features",
- "hashbrown 0.17.2",
- "indexmap",
- "log",
- "naga 30.0.2",
- "naga-types 30.0.2",
- "once_cell",
- "parking_lot 0.12.5",
- "portable-atomic",
- "profiling",
- "raw-window-handle",
- "rustc-hash 1.1.0",
- "smallvec",
- "thiserror 2.0.21",
- "wgpu-core-deps-apple 30.0.2",
- "wgpu-core-deps-emscripten 30.0.2",
- "wgpu-core-deps-windows-linux-android",
- "wgpu-hal 30.0.2",
- "wgpu-naga-bridge 30.0.2",
- "wgpu-types 30.0.2",
+ "wgpu-types",
 ]
 
 [[package]]
@@ -10440,8 +10311,8 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "log",
- "naga 31.0.1",
- "naga-types 31.0.1",
+ "naga",
+ "naga-types",
  "num-traits",
  "profiling",
  "raw-window-handle",
@@ -10449,23 +10320,14 @@ dependencies = [
  "scopeguard",
  "smallvec",
  "thiserror 2.0.21",
- "wgpu-core-deps-apple 31.0.1",
- "wgpu-core-deps-emscripten 31.0.1",
+ "wgpu-core-deps-apple",
+ "wgpu-core-deps-emscripten",
  "wgpu-core-deps-linux-android-bsd",
  "wgpu-core-deps-windows",
- "wgpu-hal 31.0.1",
- "wgpu-naga-bridge 31.0.1",
+ "wgpu-hal",
+ "wgpu-naga-bridge",
  "wgpu-sync",
- "wgpu-types 31.0.1",
-]
-
-[[package]]
-name = "wgpu-core-deps-apple"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d3f2f24aee039ffe9ef527300daf6b7428c58edeefdaa1700f4fa0fd754df16"
-dependencies = [
- "wgpu-hal 30.0.2",
+ "wgpu-types",
 ]
 
 [[package]]
@@ -10474,16 +10336,7 @@ version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7e39e024e1959e515a4f8d25a9b5210e0dc241d9fba1db8d1dd627dfa3f5b58"
 dependencies = [
- "wgpu-hal 31.0.1",
-]
-
-[[package]]
-name = "wgpu-core-deps-emscripten"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55ccf093bd215ae9dc4f96df293e675513ac1f2569f8293a2911cc34ca3505d1"
-dependencies = [
- "wgpu-hal 30.0.2",
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -10492,7 +10345,7 @@ version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dbc2a9ba7de68873a70ed524f73df471bd8feab47c60993cd265a397972f8dee"
 dependencies = [
- "wgpu-hal 31.0.1",
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -10501,7 +10354,7 @@ version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6678f1b473c26671bcf09fe0e751e56e99a474292e5db391d4fbd459840c520b"
 dependencies = [
- "wgpu-hal 31.0.1",
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -10510,72 +10363,7 @@ version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e74fbf1552b6da5fde02f849a941b88f3758e739f1a4d28eef9a5bce03b7a0c9"
 dependencies = [
- "wgpu-hal 31.0.1",
-]
-
-[[package]]
-name = "wgpu-core-deps-windows-linux-android"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1331b08fa2362c5d454eccc4448e6e4f01eccfea569a00e310adbfc4415f2bdc"
-dependencies = [
- "wgpu-hal 30.0.2",
-]
-
-[[package]]
-name = "wgpu-hal"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff"
-dependencies = [
- "android_system_properties",
- "arrayvec",
- "ash",
- "bit-set 0.10.0",
- "bitflags 2.13.2",
- "block2 0.6.2",
- "bytemuck",
- "cfg-if",
- "cfg_aliases",
- "glow 0.17.0",
- "glutin_wgl_sys",
- "gpu-allocator",
- "hashbrown 0.17.2",
- "js-sys",
- "khronos-egl",
- "libc",
- "libloading",
- "log",
- "naga 30.0.2",
- "naga-types 30.0.2",
- "ndk-sys",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "objc2-quartz-core 0.3.2",
- "once_cell",
- "ordered-float",
- "parking_lot 0.12.5",
- "portable-atomic",
- "portable-atomic-util",
- "profiling",
- "range-alloc",
- "raw-window-handle",
- "raw-window-metal",
- "renderdoc-sys",
- "smallvec",
- "static_assertions",
- "thiserror 2.0.21",
- "wasm-bindgen",
- "wayland-sys",
- "web-sys",
- "wgpu-naga-bridge 30.0.2",
- "wgpu-types 30.0.2",
- "windows 0.62.2",
- "windows-core 0.62.2",
- "windows-result 0.4.1",
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -10593,7 +10381,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
- "glow 0.18.0",
+ "glow",
  "glutin_wgl_sys",
  "gpu-allocator",
  "hashbrown 0.17.2",
@@ -10602,8 +10390,8 @@ dependencies = [
  "libc",
  "libloading",
  "log",
- "naga 31.0.1",
- "naga-types 31.0.1",
+ "naga",
+ "naga-types",
  "ndk-sys",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -10624,22 +10412,12 @@ dependencies = [
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
- "wgpu-naga-bridge 31.0.1",
+ "wgpu-naga-bridge",
  "wgpu-sync",
- "wgpu-types 31.0.1",
+ "wgpu-types",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-result 0.4.1",
-]
-
-[[package]]
-name = "wgpu-naga-bridge"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44a62ead68aad7cd40ac9e2cd2b8ec64f32dfbad2765f429b9fb74b8b735869f"
-dependencies = [
- "naga 30.0.2",
- "wgpu-types 30.0.2",
 ]
 
 [[package]]
@@ -10648,8 +10426,8 @@ version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4f06350741a4f03d1e075819766f5424b5fd5dafa7b3d150db2d1bda3901229"
 dependencies = [
- "naga 31.0.1",
- "wgpu-types 31.0.1",
+ "naga",
+ "wgpu-types",
 ]
 
 [[package]]
@@ -10668,22 +10446,6 @@ dependencies = [
 
 [[package]]
 name = "wgpu-types"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9f6ee0bd50f5ab79fb8c25e3f33afb27126f034af4ba5909c7a0967058659e6"
-dependencies = [
- "bitflags 2.13.2",
- "bytemuck",
- "js-sys",
- "log",
- "naga-types 30.0.2",
- "raw-window-handle",
- "static_assertions",
- "web-sys",
-]
-
-[[package]]
-name = "wgpu-types"
 version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0862eb6089dfbf04cf0a669346e700bd80299dba6c523c648b0d3fa57b155878"
@@ -10693,7 +10455,7 @@ dependencies = [
  "js-sys",
  "log",
  "macro_rules_attribute",
- "naga-types 31.0.1",
+ "naga-types",
  "raw-window-handle",
  "static_assertions",
  "web-sys",

@@ -127,13 +127,16 @@ struct VsOut {
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniform;
+// 蒙皮 storage 与 object uniform 同组：WebGPU 默认 maxBindGroups = 4，
+// 不额外占用第 5 个绑定组，确保浏览器与桌面设备都能创建蒙皮管线。
+// object 绑定启用 dynamic offset，仅对 @binding(0) 生效。
 @group(1) @binding(0) var<uniform> object: ObjectUniform;
+@group(1) @binding(1) var<storage> bones: array<mat4x4<f32>>;
+@group(1) @binding(2) var<storage> morph_deltas: array<vec3<f32>>;
+@group(1) @binding(3) var<storage> morph_weights: array<f32>;
 @group(2) @binding(0) var<uniform> material: MaterialUniform;
 @group(3) @binding(0) var albedo_texture: texture_2d<f32>;
 @group(3) @binding(1) var tex_sampler: sampler;
-@group(4) @binding(0) var<storage> bones: array<mat4x4<f32>>;
-@group(4) @binding(1) var<storage> morph_deltas: array<vec3<f32>>;
-@group(4) @binding(2) var<storage> morph_weights: array<f32>;
 
 const SKIN_FLAG_JOINTS: u32 = 1u;
 const SKIN_FLAG_MORPH: u32 = 2u;

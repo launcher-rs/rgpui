@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 
 /// 3D 渲染结果，包含 BGRA 格式像素数据和尺寸
 pub struct RenderResult {
-    /// BGRA 格式像素数据
+    /// BGRA 格式像素数据（需要 RGBA 时调用 [`Self::into_rgba`]）
     pub data: Vec<u8>,
     /// 图像宽度（像素）
     pub width: u32,
@@ -25,26 +25,36 @@ pub struct RenderResult {
 }
 
 impl RenderResult {
+    /// 把 GPU 回读的 BGRA8 像素就地转换为 RGBA8 并返回。
+    ///
+    /// 直接消费 [`Self::data`] 自行合成图像（如叠加骨架、标注）时，必须先调用
+    /// 此方法，否则 red / blue 通道会互换。
+    pub fn into_rgba(mut self) -> Vec<u8> {
+        bgra_to_rgba(&mut self.data);
+        self.data
+    }
+
     /// 转换为 rgpui RenderImage，可直接在窗口中绘制
     ///
     /// 像素缓冲与宽高不匹配（GPU 回读异常）时不再 panic：记一条警告并退回一帧
     /// 1×1 全透明占位图，宁可这一帧画不出内容，也不让整个应用跟着崩掉。
     pub fn into_render_image(self) -> RenderImage {
-        let expected = (self.width as usize)
-            .saturating_mul(self.height as usize)
+        let (width, height) = (self.width, self.height);
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
             .saturating_mul(4);
         let actual = self.data.len();
-        let img_buffer = match image::RgbaImage::from_raw(self.width, self.height, self.data) {
-            Some(buffer) => buffer,
-            None => {
-                log::warn!(
-                    "3D 回读像素尺寸不符：期望 {expected} 字节，实得 {actual} 字节（{}×{}），本帧以透明占位",
-                    self.width,
-                    self.height
-                );
-                image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]))
-            }
-        };
+        let img_buffer = if actual == expected {
+            image::RgbaImage::from_raw(width, height, self.into_rgba())
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            log::warn!(
+                "3D 回读像素尺寸不符：期望 {expected} 字节，实得 {actual} 字节（{width}×{height}），本帧以透明占位",
+            );
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]))
+        });
         let frame = image::Frame::new(img_buffer);
         RenderImage::new(smallvec::smallvec![frame])
     }
@@ -126,8 +136,6 @@ pub struct Scenix3D {
     skin_pipeline_double_sided: wgpu::RenderPipeline,
     skin_pipeline_blend: wgpu::RenderPipeline,
     skin_pipeline_blend_double_sided: wgpu::RenderPipeline,
-    skin_pipeline_layout: wgpu::PipelineLayout,
-    skin_layout: wgpu::BindGroupLayout,
     skinned_meshes: HashMap<MeshId, GpuSkinnedMesh>,
     skins: Vec<SkinData>,
     mesh_to_skin: HashMap<MeshId, usize>,
@@ -140,7 +148,6 @@ pub struct Scenix3D {
     anim_paused: bool,
     bone_buffer: wgpu::Buffer,
     bone_capacity: u32,
-    bone_bg: wgpu::BindGroup,
 
     // Morph target 资源
     morph_meshes: BTreeMap<MeshId, MorphMesh>,
@@ -172,9 +179,10 @@ impl Scenix3D {
     ///
     /// 当启用 `shared-wgpu` feature 且 rgpui 已创建共享 wgpu 上下文时，
     /// 自动复用现有设备/队列，避免创建多个 `wgpu::Instance`。
-    /// 否则创建独立的 wgpu 实例。
+    /// 否则创建独立的 wgpu 实例（wasm 下 `shared_context` 不可用，
+    /// 但 scenekit 0.2.2 与核心窗口同为 wgpu 31，独立设备不会重复导出 wasm-bindgen 绑定）。
     pub async fn new(width: u32, height: u32) -> Result<Self, ScenixError> {
-        #[cfg(feature = "shared-wgpu")]
+        #[cfg(all(feature = "shared-wgpu", not(target_family = "wasm")))]
         if let Some(shared) = rgpui_wgpu::shared_context::try_get() {
             return Self::new_inner(
                 wgpu::Device::clone(&shared.device),
@@ -203,8 +211,9 @@ impl Scenix3D {
                 label: Some("rgpui-3d.device"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits {
-                    // WebGPU 默认上限 maxBindGroups = 4；管线实际只绑定 frame/object/material/texture
-                    // 四组，保持 4 才能同时通过桌面与浏览器设备校验。
+                    // WebGPU 默认上限 maxBindGroups = 4；蒙皮 storage 与 object uniform
+                    // 合并为 @group(1)，全部管线只使用 frame/object/material/texture 四组，
+                    // 同时通过桌面与浏览器设备校验。
                     max_bind_groups: 4,
                     max_texture_dimension_2d: 4096,
                     max_storage_buffers_per_shader_stage: 4,
@@ -269,6 +278,7 @@ impl Scenix3D {
             format: color_format,
             usage: color_usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let resolve_texture = if msaa {
@@ -285,6 +295,7 @@ impl Scenix3D {
                 format: color_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             }))
         } else {
             None
@@ -303,6 +314,7 @@ impl Scenix3D {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -319,18 +331,52 @@ impl Scenix3D {
             }],
         });
 
+        // object uniform 与蒙皮 storage 共用 @group(1)，避免第 5 个绑定组
+        // 超出 WebGPU 默认 maxBindGroups = 4。
         let object_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rgpui-3d.object_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -393,6 +439,7 @@ impl Scenix3D {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -546,143 +593,6 @@ impl Scenix3D {
             mapped_at_creation: false,
         });
 
-        let object_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rgpui-3d.object_bind_group"),
-            layout: &object_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &object_buffer,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<ObjectUniform>() as u64),
-                }),
-            }],
-        });
-
-        let material_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rgpui-3d.material_bind_group"),
-            layout: &material_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &material_buffer,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<MaterialUniform>() as u64),
-                }),
-            }],
-        });
-
-        // 蒙皮管线绑定组布局：骨骼矩阵 + morph 增量 + morph 权重。
-        let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rgpui-3d.skin_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rgpui-3d.skin_shader"),
-            source: wgpu::ShaderSource::Wgsl(SKIN_SHADER_SRC.into()),
-        });
-
-        let skin_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rgpui-3d.skin_pipeline_layout"),
-            bind_group_layouts: &[
-                Some(&frame_layout),
-                Some(&object_layout),
-                Some(&material_layout),
-                Some(&texture_layout),
-                Some(&skin_layout),
-            ],
-            immediate_size: 0,
-        });
-
-        let skin_pipeline = create_render_pipeline(
-            &device,
-            &skin_shader,
-            &skin_pipeline_layout,
-            color_format,
-            msaa_state,
-            "rgpui-3d.skin_pipeline",
-            "vs_skin",
-            "fs_skin",
-            SkinnedVertex::layout(),
-            Some(wgpu::Face::Back),
-            wgpu::BlendState::REPLACE,
-            true,
-        );
-        let skin_pipeline_double_sided = create_render_pipeline(
-            &device,
-            &skin_shader,
-            &skin_pipeline_layout,
-            color_format,
-            msaa_state,
-            "rgpui-3d.skin_pipeline_double_sided",
-            "vs_skin",
-            "fs_skin",
-            SkinnedVertex::layout(),
-            None,
-            wgpu::BlendState::REPLACE,
-            true,
-        );
-        let skin_pipeline_blend = create_render_pipeline(
-            &device,
-            &skin_shader,
-            &skin_pipeline_layout,
-            color_format,
-            msaa_state,
-            "rgpui-3d.skin_pipeline_blend",
-            "vs_skin",
-            "fs_skin",
-            SkinnedVertex::layout(),
-            Some(wgpu::Face::Back),
-            wgpu::BlendState::ALPHA_BLENDING,
-            false,
-        );
-        let skin_pipeline_blend_double_sided = create_render_pipeline(
-            &device,
-            &skin_shader,
-            &skin_pipeline_layout,
-            color_format,
-            msaa_state,
-            "rgpui-3d.skin_pipeline_blend_double_sided",
-            "vs_skin",
-            "fs_skin",
-            SkinnedVertex::layout(),
-            None,
-            wgpu::BlendState::ALPHA_BLENDING,
-            false,
-        );
-
         let bone_capacity = 128u32;
         let bone_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rgpui-3d.bone_buffer"),
@@ -705,12 +615,21 @@ impl Scenix3D {
             mapped_at_creation: false,
         });
 
-        let bone_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rgpui-3d.bone_bg"),
-            layout: &skin_layout,
+        // @group(1)：object uniform（dynamic offset）+ 骨骼/morph storage。
+        let object_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rgpui-3d.object_bind_group"),
+            layout: &object_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &object_buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<ObjectUniform>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &bone_buffer,
                         offset: 0,
@@ -718,7 +637,7 @@ impl Scenix3D {
                     }),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
+                    binding: 2,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &morph_delta_buffer,
                         offset: 0,
@@ -726,7 +645,7 @@ impl Scenix3D {
                     }),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: 3,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &morph_weight_buffer,
                         offset: 0,
@@ -735,6 +654,81 @@ impl Scenix3D {
                 },
             ],
         });
+
+        let material_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rgpui-3d.material_bind_group"),
+            layout: &material_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &material_buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<MaterialUniform>() as u64),
+                }),
+            }],
+        });
+
+        let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rgpui-3d.skin_shader"),
+            source: wgpu::ShaderSource::Wgsl(SKIN_SHADER_SRC.into()),
+        });
+
+        let skin_pipeline = create_render_pipeline(
+            &device,
+            &skin_shader,
+            &pipeline_layout,
+            color_format,
+            msaa_state,
+            "rgpui-3d.skin_pipeline",
+            "vs_skin",
+            "fs_skin",
+            SkinnedVertex::layout(),
+            Some(wgpu::Face::Back),
+            wgpu::BlendState::REPLACE,
+            true,
+        );
+        let skin_pipeline_double_sided = create_render_pipeline(
+            &device,
+            &skin_shader,
+            &pipeline_layout,
+            color_format,
+            msaa_state,
+            "rgpui-3d.skin_pipeline_double_sided",
+            "vs_skin",
+            "fs_skin",
+            SkinnedVertex::layout(),
+            None,
+            wgpu::BlendState::REPLACE,
+            true,
+        );
+        let skin_pipeline_blend = create_render_pipeline(
+            &device,
+            &skin_shader,
+            &pipeline_layout,
+            color_format,
+            msaa_state,
+            "rgpui-3d.skin_pipeline_blend",
+            "vs_skin",
+            "fs_skin",
+            SkinnedVertex::layout(),
+            Some(wgpu::Face::Back),
+            wgpu::BlendState::ALPHA_BLENDING,
+            false,
+        );
+        let skin_pipeline_blend_double_sided = create_render_pipeline(
+            &device,
+            &skin_shader,
+            &pipeline_layout,
+            color_format,
+            msaa_state,
+            "rgpui-3d.skin_pipeline_blend_double_sided",
+            "vs_skin",
+            "fs_skin",
+            SkinnedVertex::layout(),
+            None,
+            wgpu::BlendState::ALPHA_BLENDING,
+            false,
+        );
 
         Ok(Self {
             device,
@@ -773,8 +767,6 @@ impl Scenix3D {
             skin_pipeline_double_sided,
             skin_pipeline_blend,
             skin_pipeline_blend_double_sided,
-            skin_pipeline_layout,
-            skin_layout,
             skinned_meshes: HashMap::new(),
             skins: Vec::new(),
             mesh_to_skin: HashMap::new(),
@@ -787,7 +779,6 @@ impl Scenix3D {
             anim_paused: false,
             bone_buffer,
             bone_capacity,
-            bone_bg,
             morph_meshes: BTreeMap::new(),
             node_to_morph_meshes: HashMap::new(),
             morph_delta_buffer,
@@ -833,6 +824,7 @@ impl Scenix3D {
             format: self.color_format,
             usage: color_usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         if msaa {
             self.resolve_texture = Some(self.device.create_texture(&wgpu::TextureDescriptor {
@@ -848,6 +840,7 @@ impl Scenix3D {
                 format: self.color_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             }));
         } else {
             self.resolve_texture = None;
@@ -865,6 +858,7 @@ impl Scenix3D {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
     }
 
@@ -948,7 +942,7 @@ impl Scenix3D {
         self.skin_pipeline = create_render_pipeline(
             &self.device,
             &skin_shader,
-            &self.skin_pipeline_layout,
+            &self.pipeline_layout,
             self.color_format,
             msaa_state,
             "rgpui-3d.skin_pipeline",
@@ -962,7 +956,7 @@ impl Scenix3D {
         self.skin_pipeline_double_sided = create_render_pipeline(
             &self.device,
             &skin_shader,
-            &self.skin_pipeline_layout,
+            &self.pipeline_layout,
             self.color_format,
             msaa_state,
             "rgpui-3d.skin_pipeline_double_sided",
@@ -976,7 +970,7 @@ impl Scenix3D {
         self.skin_pipeline_blend = create_render_pipeline(
             &self.device,
             &skin_shader,
-            &self.skin_pipeline_layout,
+            &self.pipeline_layout,
             self.color_format,
             msaa_state,
             "rgpui-3d.skin_pipeline_blend",
@@ -990,7 +984,7 @@ impl Scenix3D {
         self.skin_pipeline_blend_double_sided = create_render_pipeline(
             &self.device,
             &skin_shader,
-            &self.skin_pipeline_layout,
+            &self.pipeline_layout,
             self.color_format,
             msaa_state,
             "rgpui-3d.skin_pipeline_blend_double_sided",
@@ -1126,6 +1120,7 @@ impl Scenix3D {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let bytes_per_row = texture.width * 4;
@@ -1818,8 +1813,8 @@ impl Scenix3D {
         }
     }
 
-    /// 剪辑总时长（最后一个关键帧时间）。
-    fn clip_duration(&self, clip_index: usize) -> f32 {
+    /// 指定剪辑的总时长（最后一个关键帧时间）；索引越界返回 0。
+    pub fn clip_duration(&self, clip_index: usize) -> f32 {
         self.anim_clips
             .get(clip_index)
             .map(|clip| {
@@ -2047,7 +2042,7 @@ impl Scenix3D {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.rebuild_skin_bind_group();
+            self.rebuild_object_bind_group();
         }
 
         self.cached_bone_data.clear();
@@ -2674,7 +2669,7 @@ impl Scenix3D {
             bind_group_dirty = true;
         }
         if bind_group_dirty {
-            self.rebuild_skin_bind_group();
+            self.rebuild_object_bind_group();
         }
 
         let mut deltas = vec![[0.0f32; 4]; delta_elems as usize];
@@ -2721,17 +2716,25 @@ impl Scenix3D {
             .write_buffer(&self.morph_weight_buffer, 0, bytemuck::cast_slice(&data));
     }
 
-    /// 用当前的骨骼/morph 缓冲重建蒙皮绑定组。
-    fn rebuild_skin_bind_group(&mut self) {
+    /// 用当前的 object/骨骼/morph 缓冲重建 @group(1) 绑定组。
+    fn rebuild_object_bind_group(&mut self) {
         let bone_size = self.bone_capacity as u64 * 64;
         let delta_size = self.morph_delta_capacity as u64 * 16;
         let weight_size = self.morph_weight_capacity as u64 * 4;
-        self.bone_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rgpui-3d.bone_bg"),
-            layout: &self.skin_layout,
+        self.object_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rgpui-3d.object_bind_group"),
+            layout: &self.object_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.object_buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<ObjectUniform>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &self.bone_buffer,
                         offset: 0,
@@ -2739,7 +2742,7 @@ impl Scenix3D {
                     }),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
+                    binding: 2,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &self.morph_delta_buffer,
                         offset: 0,
@@ -2747,7 +2750,7 @@ impl Scenix3D {
                     }),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: 3,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &self.morph_weight_buffer,
                         offset: 0,
@@ -2998,7 +3001,6 @@ impl Scenix3D {
                 if has_skinned {
                     let mut double_sided = false;
                     pass.set_pipeline(&self.skin_pipeline);
-                    pass.set_bind_group(4, &self.bone_bg, &[]);
 
                     for (i, draw) in all_draws.iter().enumerate() {
                         if !draw_is_skinned[i] || draw.transparent {
@@ -3071,9 +3073,6 @@ impl Scenix3D {
                                 (true, false) => &self.skin_pipeline_blend,
                                 (true, true) => &self.skin_pipeline_blend_double_sided,
                             });
-                            if skinned {
-                                pass.set_bind_group(4, &self.bone_bg, &[]);
-                            }
                             current = Some((skinned, draw_double_sided));
                         }
 
@@ -3273,18 +3272,7 @@ impl Scenix3D {
             mapped_at_creation: false,
         });
 
-        self.object_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rgpui-3d.object_bind_group"),
-            layout: &self.object_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &self.object_buffer,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<ObjectUniform>() as u64),
-                }),
-            }],
-        });
+        self.rebuild_object_bind_group();
         self.material_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rgpui-3d.material_bind_group"),
             layout: &self.material_layout,
@@ -3302,6 +3290,46 @@ impl Scenix3D {
 
 unsafe impl Send for Scenix3D {}
 unsafe impl Sync for Scenix3D {}
+
+/// 把 GPU 回读的 BGRA8 像素就地转为 RGBA8（离屏目标格式 `Bgra8UnormSrgb`）。
+fn bgra_to_rgba(data: &mut [u8]) {
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RenderResult, bgra_to_rgba};
+
+    #[test]
+    fn readback_bgra_converts_to_rgba() {
+        let mut data = vec![10, 20, 30, 255, 40, 50, 60, 128];
+        bgra_to_rgba(&mut data);
+        assert_eq!(data, vec![30, 20, 10, 255, 60, 50, 40, 128]);
+    }
+
+    /// 直接消费像素与转 RenderImage 两条路径都必须是 RGBA，避免示例/调用方红蓝颠倒。
+    #[test]
+    fn render_result_exposes_rgba_pixels() {
+        let data = vec![10, 20, 30, 255, 40, 50, 60, 128];
+        let expected = vec![30, 20, 10, 255, 60, 50, 40, 128];
+        let raw = RenderResult {
+            data: data.clone(),
+            width: 2,
+            height: 1,
+        };
+        assert_eq!(raw.into_rgba(), expected);
+
+        let image = RenderResult {
+            data,
+            width: 2,
+            height: 1,
+        }
+        .into_render_image();
+        assert_eq!(image.as_bytes(0), Some(expected.as_slice()));
+    }
+}
 
 fn material_double_sided(material: &RendererMaterial) -> bool {
     matches!(material, RendererMaterial::Pbr(pbr) if pbr.double_sided)

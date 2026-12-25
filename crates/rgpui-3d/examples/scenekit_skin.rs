@@ -807,7 +807,7 @@ fn main() {
                     let vp = camera.view_projection();
                     let num_joints = ctx.joint_count();
                     let mut joints_info: Vec<JointScreenInfo> = Vec::new();
-                    let mut pixel_data = result.data;
+                    let mut pixel_data = result.into_rgba();
 
                     if show_skeleton {
                         for i in 0..num_joints {

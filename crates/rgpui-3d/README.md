@@ -35,13 +35,13 @@ let mut ctx = Scenix3D::new(500, 400).await?;
 let result = ctx.render_async(&mut asset.scene, &camera).await?;
 ```
 
-Web 端不引入 `smol` 等原生同步依赖。`rgpui_story` 的「3D 渲染（rgpui-3d）」分组在桌面端
-使用后台线程同步渲染；Web 端因核心窗口（wgpu 31）与本 crate 依赖的 scenekit（wgpu 30）同时
-编入 wasm 会触发 wasm-bindgen 重复导出 WebGPU 绑定，暂以平台说明占位，`render_async` 已在
-`wasm32-unknown-unknown` 通过编译检查。
+Web 端不引入 `smol` 等原生同步依赖。scenekit 0.2.2 与核心窗口统一使用 wgpu 31，
+桌面端通过 `shared-wgpu` 默认复用同一设备；Web 端因 `rgpui-wgpu` 的共享上下文不导出到 wasm，
+使用同版本 wgpu 31 的独立设备，不会再触发 wasm-bindgen 重复导出；
+`rgpui_story` 的「glTF 场景（scenekit）」在两端都是实际渲染。
 
 ## 依赖
 
-- `scenekit`（`renderer` / `loader` features：场景图、PBR 渲染、glTF 加载）
-- `wgpu` 30（独立于核心窗口的 `rgpui-wgpu` 31；Web 端使用浏览器 WebGPU）
+- `scenekit` 0.2.2（`renderer` / `loader` features：场景图、PBR 渲染、glTF 加载）
+- `wgpu` 31（与核心窗口 `rgpui-wgpu` 同版本；默认通过 `shared-wgpu` 共享设备）
 - `image`（资产贴图解码）

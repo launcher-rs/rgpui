@@ -8,14 +8,14 @@ edition.workspace = true
 repository = "https://github.com/launcher-rs/rgpui"
 
 [features]
-default = [] # shared-wgpu 暂停：scenekit 0.2.0 固定 wgpu 30，与 workspace wgpu 31 不兼容
+default = ["shared-wgpu"]
 scenekit-renderer = ["scenekit/renderer", "scenekit/loader"]
 shared-wgpu = ["dep:rgpui-wgpu"]
 
 [dependencies]
 rgpui = { workspace = true }
-scenekit = { version = "0.2.0", features = ["renderer", "loader"] }
-wgpu = "30.0.2" # TODO: scenekit 0.2.0 仍依赖 wgpu 30，待 scenekit 升级后跟随 workspace
+scenekit = { version = "0.2.2", features = ["renderer", "loader"] }
+wgpu = { workspace = true }
 image = { workspace = true }
 bytemuck.workspace = true
 log.workspace = true
@@ -23,12 +23,13 @@ gltf = { version = "1.4.1", features = ["extras"] }
 serde_json = { workspace = true }
 smallvec = { workspace = true }
 futures = { workspace = true }
-rgpui-wgpu = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # 同步阻塞入口 `blocking_new` 使用 smol::block_on；wasm 没有线程/阻塞等待，
 # 由调用方通过异步 `new` + `render_async` 驱动。
 smol = { workspace = true }
+# wasm 下 `shared_context` 不可用，只在此目标声明避免 unused dependency 告警。
+rgpui-wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 rgpui-platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
