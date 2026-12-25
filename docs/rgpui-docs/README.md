@@ -68,5 +68,5 @@ MSYS_NO_PATHCONV=1 trunk build --release --dist dist-sub --public-url /rgpui/doc
 
 GitHub Pages 上同时部署 `rgpui-story`（组件与渲染示例大全）到 `/rgpui/story/`，
 由 `.github/workflows/docs.yml` 的 `Build rgpui-story` 步骤构建；文档站顶栏的
-「组件示例」按钮在 WASM 站点内跳转到 `/rgpui/story/`，桌面版则在系统浏览器打开
+「rgpui-story 示例组件」按钮在 WASM 站点内以新标签页打开 `/rgpui/story/`，桌面版则在系统浏览器打开
 `https://launcher-rs.github.io/rgpui/story/`。
