@@ -12,11 +12,17 @@
 //! - [`LottiePlayer`] 提供无系统时钟的确定性播放状态，[`LottieView`] 接入元素树；
 //! - 可选 `lottie-raster` feature 用 `tiny-skia` 与 [`fx`] 合成图层遮罩、效果与混合模式。
 //!
-//! 暂不支持：表达式、虚线描边的实时 dash 动画以外的描边效果、顶点数变化路径的逐点
+//! 属性表达式子集（算术、条件、`Math.*`、`linear`/`ease`/`clamp`、`wiggle`、`loopOut`、
+//! `valueAtTime`、`thisComp.*`、路径表达式 `createPath` / `value.vertices` 等，以及分离维度
+//! 位置的 x/y 独立属性与文本层源文本 `t.d` 的表达式）在解析期编译、按合成帧率与上下文
+//! 确定性求值，失败时回退关键帧。
+//!
+//! 暂不支持：虚线描边的实时 dash 动画以外的描边效果、顶点数变化路径的逐点
 //! 形变（按缓动进度确定性切帧回退）；未知形状项会静默跳过，不影响其它层求值。
 
 mod ease;
 mod eval;
+mod expr;
 mod fx;
 mod geom;
 mod model;
@@ -29,6 +35,7 @@ pub use eval::{
     LottieEffectDraw, LottieFrame, LottieImageDraw, LottieLayerFrame, LottieMaskDraw, LottieShape,
     LottieStrokeStyle, LottieTextDraw, decode_embedded_base64,
 };
+pub use expr::LottieEvalContext;
 pub use fx::{
     apply_effects, blend_straight, box_blur_rgba, composite_premultiplied, drop_shadow_rgba,
     fill_rgba, premultiply, unpremultiply,

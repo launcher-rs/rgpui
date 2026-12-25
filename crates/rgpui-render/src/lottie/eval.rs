@@ -9,17 +9,39 @@ use rgpui::{FillRule, Hsla, LineCap, LineJoin, Rgba, linear_color_stop};
 
 use crate::svg::{ConicGradientSpec, LinearGradientSpec, RadialGradientSpec, SvgPaint};
 
+use super::expr::LottieEvalContext;
 use super::geom::{LottieAffine, LottieBezierPath};
 use super::model::{
     LottieAsset, LottieBlendMode, LottieComposition, LottieDash, LottieEffect, LottieGradient,
-    LottieLayer, LottieLayerKind, LottieMaskMode, LottieShapeItem, LottieTextDocument,
-    LottieTransform,
+    LottieLayer, LottieLayerKind, LottieMaskMode, LottieProperty, LottieShapeItem,
+    LottieTextDocument, LottieTransform, LottieValue,
 };
 
 /// 最大预合成嵌套深度（防御循环 `refId`）。
 const MAX_PRECOMP_DEPTH: usize = 8;
 /// 重复器最大副本数（防御恶意 `c` 值）。
 const MAX_REPEATER_COPIES: usize = 64;
+
+/// 单次求值的时间与合成上下文（帧号 + 帧率/尺寸），统一驱动关键帧与表达式采样。
+#[derive(Clone, Copy)]
+struct EvalTime<'a> {
+    /// 当前合成帧号。
+    frame: f32,
+    /// 当前合成上下文。
+    context: &'a LottieEvalContext,
+}
+
+impl<'a> EvalTime<'a> {
+    /// 绑定帧号与上下文。
+    fn new(frame: f32, context: &'a LottieEvalContext) -> Self {
+        Self { frame, context }
+    }
+
+    /// 按当前帧号与上下文采样属性（含表达式执行）。
+    fn sample(self, property: &LottieProperty) -> LottieValue {
+        property.sample_with_context(self.frame, self.context)
+    }
+}
 
 /// 单条可绘制的 Lottie 形状（已烘焙到合成坐标系）。
 #[derive(Clone, Debug, PartialEq)]
@@ -199,14 +221,16 @@ impl LottieComposition {
             view_box: [0.0, 0.0, self.width, self.height],
             ..Default::default()
         };
-        self.evaluate_layers(frame, LottieAffine::IDENTITY, 1.0, 0, &mut out);
+        let context = self.eval_context();
+        let time = EvalTime::new(frame, &context);
+        self.evaluate_layers(time, LottieAffine::IDENTITY, 1.0, 0, &mut out);
         out
     }
 
     /// 递归求值本合成的图层，并把结果追加到 `out`。
     fn evaluate_layers(
         &self,
-        frame: f32,
+        time: EvalTime<'_>,
         parent_affine: LottieAffine,
         parent_opacity: f32,
         depth: usize,
@@ -214,11 +238,12 @@ impl LottieComposition {
     ) {
         // Lottie 图层索引 0 最靠前，因此反向遍历让底层先绘制。
         for layer in self.layers.iter().rev() {
-            let Some(local_frame) = visible_frame(layer, frame) else {
+            let Some(local_frame) = visible_frame(layer, time.frame) else {
                 continue;
             };
+            let local_time = EvalTime::new(local_frame, time.context);
             let (affine, opacity) =
-                self.layer_transform(layer, local_frame, parent_affine, parent_opacity);
+                self.layer_transform(layer, local_time, parent_affine, parent_opacity);
             let mut layer_frame = LottieLayerFrame {
                 name: layer.name.clone(),
                 ..Default::default()
@@ -228,7 +253,7 @@ impl LottieComposition {
                     let mut state = GroupState::default();
                     eval_items(
                         &layer.shapes,
-                        local_frame,
+                        local_time,
                         affine,
                         opacity,
                         self,
@@ -252,9 +277,11 @@ impl LottieComposition {
                     else {
                         continue;
                     };
-                    // 预合成层的时间按其 `st` 与 `sr` 映射到资源时间轴。
+                    // 预合成层的时间按其 `st` 与 `sr` 映射到资源时间轴，并使用内层合成上下文。
                     let inner_frame = composition.in_point + local_frame / time_stretch.max(1e-3);
-                    composition.evaluate_layers(inner_frame, affine, opacity, depth + 1, out);
+                    let inner_context = composition.eval_context();
+                    let inner_time = EvalTime::new(inner_frame, &inner_context);
+                    composition.evaluate_layers(inner_time, affine, opacity, depth + 1, out);
                     continue;
                 }
                 LottieLayerKind::Image { ref_id } => {
@@ -272,7 +299,7 @@ impl LottieComposition {
                         emit_text(
                             layer,
                             document,
-                            local_frame,
+                            local_time,
                             affine,
                             opacity,
                             &mut layer_frame.texts,
@@ -286,9 +313,9 @@ impl LottieComposition {
             {
                 continue;
             }
-            layer_frame.masks = eval_masks(layer, local_frame, affine);
+            layer_frame.masks = eval_masks(layer, local_time, affine);
             layer_frame.blend_mode = layer.blend_mode;
-            layer_frame.effects = eval_effects(layer, local_frame, opacity);
+            layer_frame.effects = eval_effects(layer, local_time, opacity);
             out.shapes.extend(layer_frame.shapes.iter().cloned());
             out.texts.extend(layer_frame.texts.iter().cloned());
             out.images.extend(layer_frame.images.iter().cloned());
@@ -300,7 +327,7 @@ impl LottieComposition {
     fn layer_transform(
         &self,
         layer: &LottieLayer,
-        frame: f32,
+        time: EvalTime<'_>,
         parent_affine: LottieAffine,
         parent_opacity: f32,
     ) -> (LottieAffine, f32) {
@@ -311,9 +338,9 @@ impl LottieComposition {
             let Some(layer) = current else {
                 break;
             };
-            let local = transform_affine(&layer.transform, frame);
+            let local = transform_affine(&layer.transform, time);
             let local_opacity =
-                (layer.transform.opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+                (time.sample(&layer.transform.opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
             affine = affine.multiply(local);
             opacity *= local_opacity;
             current = layer.parent.and_then(|index| {
@@ -344,13 +371,13 @@ fn visible_frame(layer: &LottieLayer, frame: f32) -> Option<f32> {
 }
 
 /// 由变换属性构造仿射矩阵。
-fn transform_affine(transform: &LottieTransform, frame: f32) -> LottieAffine {
-    let scale = transform.scale.sample(frame).as_vec2([100.0, 100.0]);
+fn transform_affine(transform: &LottieTransform, time: EvalTime<'_>) -> LottieAffine {
+    let scale = time.sample(&transform.scale).as_vec2([100.0, 100.0]);
     LottieAffine::from_parts(
-        transform.position.sample(frame).as_vec2([0.0, 0.0]),
-        transform.anchor.sample(frame).as_vec2([0.0, 0.0]),
+        transform.sample_position(time.frame, time.context),
+        time.sample(&transform.anchor).as_vec2([0.0, 0.0]),
         [scale[0] * 0.01, scale[1] * 0.01],
-        transform.rotation.sample(frame).as_scalar(),
+        time.sample(&transform.rotation).as_scalar(),
     )
 }
 
@@ -387,7 +414,7 @@ fn affine_lerp(a: LottieAffine, b: LottieAffine, t: f32) -> LottieAffine {
 /// 把 Lottie 形状和画刷加入当前组状态。
 fn eval_items(
     items: &[LottieShapeItem],
-    frame: f32,
+    time: EvalTime<'_>,
     affine: LottieAffine,
     opacity: f32,
     comp: &LottieComposition,
@@ -401,13 +428,13 @@ fn eval_items(
                 items,
                 transform,
             } => {
-                let group_affine = affine.multiply(transform_affine(transform, frame));
+                let group_affine = affine.multiply(transform_affine(transform, time));
                 let group_opacity =
-                    opacity * (transform.opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+                    opacity * (time.sample(&transform.opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
                 let mut nested = GroupState::default();
                 eval_items(
                     items,
-                    frame,
+                    time,
                     group_affine,
                     group_opacity,
                     comp,
@@ -418,7 +445,7 @@ fn eval_items(
                 // 嵌套组独立绘制（保持自身的变换与不透明度），不把路径泄漏给父组。
             }
             LottieShapeItem::Path { name, path } => {
-                let sampled = path.sample(frame);
+                let sampled = time.sample(path);
                 let Some(data) = sampled.as_path() else {
                     continue;
                 };
@@ -433,8 +460,8 @@ fn eval_items(
                 position,
                 size,
             } => {
-                let pos = position.sample(frame).as_vec2([0.0, 0.0]);
-                let size = size.sample(frame).as_vec2([0.0, 0.0]);
+                let pos = time.sample(position).as_vec2([0.0, 0.0]);
+                let size = time.sample(size).as_vec2([0.0, 0.0]);
                 let geometry = LottieBezierPath::ellipse(pos, size);
                 if !geometry.is_empty() {
                     state.entries.push((geometry, 1.0));
@@ -447,9 +474,9 @@ fn eval_items(
                 size,
                 radius,
             } => {
-                let pos = position.sample(frame).as_vec2([0.0, 0.0]);
-                let size = size.sample(frame).as_vec2([0.0, 0.0]);
-                let radius = radius.sample(frame).as_scalar();
+                let pos = time.sample(position).as_vec2([0.0, 0.0]);
+                let size = time.sample(size).as_vec2([0.0, 0.0]);
+                let radius = time.sample(radius).as_scalar();
                 let geometry = LottieBezierPath::rounded_rect(pos, size, radius);
                 if !geometry.is_empty() {
                     state.entries.push((geometry, 1.0));
@@ -467,12 +494,12 @@ fn eval_items(
                 ..
             } => {
                 let geometry = LottieBezierPath::polystar(
-                    position.sample(frame).as_vec2([0.0, 0.0]),
+                    time.sample(position).as_vec2([0.0, 0.0]),
                     *kind,
-                    points.sample(frame).as_scalar(),
-                    rotation.sample(frame).as_scalar(),
-                    outer_radius.sample(frame).as_scalar(),
-                    inner_radius.sample(frame).as_scalar(),
+                    time.sample(points).as_scalar(),
+                    time.sample(rotation).as_scalar(),
+                    time.sample(outer_radius).as_scalar(),
+                    time.sample(inner_radius).as_scalar(),
                 );
                 if !geometry.is_empty() {
                     state.entries.push((geometry, 1.0));
@@ -485,16 +512,16 @@ fn eval_items(
                 offset,
                 mode,
             } => {
-                let s = start.sample(frame).as_scalar();
-                let e = end.sample(frame).as_scalar();
-                let o = offset.sample(frame).as_scalar();
+                let s = time.sample(start).as_scalar();
+                let e = time.sample(end).as_scalar();
+                let o = time.sample(offset).as_scalar();
                 for (geometry, _) in &mut state.entries {
                     *geometry = geometry.trim(s, e, o, *mode);
                 }
                 state.entries.retain(|(geometry, _)| !geometry.is_empty());
             }
             LottieShapeItem::RoundCorners { radius } => {
-                let radius = radius.sample(frame).as_scalar().max(0.0);
+                let radius = time.sample(radius).as_scalar().max(0.0);
                 for (geometry, _) in &mut state.entries {
                     *geometry = geometry.round_corners(radius);
                 }
@@ -507,15 +534,15 @@ fn eval_items(
                 end_opacity,
                 ..
             } => {
-                let count = copies
-                    .sample(frame)
+                let count = time
+                    .sample(copies)
                     .as_scalar()
                     .round()
                     .clamp(0.0, MAX_REPEATER_COPIES as f32) as usize;
-                let offset = offset.sample(frame).as_scalar();
-                let delta = transform_affine(transform, frame);
-                let so = (start_opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
-                let eo = (end_opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+                let offset = time.sample(offset).as_scalar();
+                let delta = transform_affine(transform, time);
+                let so = (time.sample(start_opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
+                let eo = (time.sample(end_opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
                 let original = std::mem::take(&mut state.entries);
                 for index in 0..count {
                     let step = affine_pow(delta, offset + index as f32);
@@ -536,9 +563,9 @@ fn eval_items(
                 opacity: fill_opacity,
                 rule,
             } => {
-                let rgba = color.sample(frame).as_color();
+                let rgba = time.sample(color).as_color();
                 let alpha =
-                    opacity * (fill_opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+                    opacity * (time.sample(fill_opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
                 let paint = SvgPaint::solid(rgba_to_hsla(rgba, alpha));
                 let fill_rule = if *rule == 2 {
                     FillRule::EvenOdd
@@ -556,17 +583,17 @@ fn eval_items(
                 miter_limit,
                 dashes,
             } => {
-                let rgba = color.sample(frame).as_color();
+                let rgba = time.sample(color).as_color();
                 let alpha =
-                    opacity * (stroke_opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+                    opacity * (time.sample(stroke_opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
                 let paint = SvgPaint::solid(rgba_to_hsla(rgba, alpha));
                 let style = stroke_style(
-                    width.sample(frame).as_scalar(),
+                    time.sample(width).as_scalar(),
                     *line_cap,
                     *line_join,
                     *miter_limit,
                     dashes,
-                    frame,
+                    time,
                 );
                 state.styles.push(BrushStyle::Stroke(paint, style));
             }
@@ -579,11 +606,11 @@ fn eval_items(
                 rule,
             } => {
                 let alpha =
-                    opacity * (fill_opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+                    opacity * (time.sample(fill_opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
                 let paint = gradient_paint(
                     *kind,
-                    start.sample(frame).as_vec2([0.0, 0.0]),
-                    end.sample(frame).as_vec2([100.0, 0.0]),
+                    time.sample(start).as_vec2([0.0, 0.0]),
+                    time.sample(end).as_vec2([100.0, 0.0]),
                     gradient,
                     alpha,
                     comp,
@@ -608,22 +635,22 @@ fn eval_items(
                 dashes,
             } => {
                 let alpha =
-                    opacity * (stroke_opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+                    opacity * (time.sample(stroke_opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
                 let paint = gradient_paint(
                     *kind,
-                    start.sample(frame).as_vec2([0.0, 0.0]),
-                    end.sample(frame).as_vec2([100.0, 0.0]),
+                    time.sample(start).as_vec2([0.0, 0.0]),
+                    time.sample(end).as_vec2([100.0, 0.0]),
                     gradient,
                     alpha,
                     comp,
                 );
                 let style = stroke_style(
-                    width.sample(frame).as_scalar(),
+                    time.sample(width).as_scalar(),
                     *line_cap,
                     *line_join,
                     *miter_limit,
                     dashes,
-                    frame,
+                    time,
                 );
                 state.styles.push(BrushStyle::Stroke(paint, style));
             }
@@ -847,14 +874,13 @@ fn png_dimensions(bytes: &[u8]) -> Option<[f32; 2]> {
 fn emit_text(
     layer: &LottieLayer,
     document: &LottieTextDocument,
-    frame: f32,
+    time: EvalTime<'_>,
     affine: LottieAffine,
     opacity: f32,
     out: &mut Vec<LottieTextDraw>,
 ) {
-    let text = document
-        .text
-        .sample(frame)
+    let text = time
+        .sample(&document.text)
         .as_text()
         .unwrap_or("")
         .to_owned();
@@ -893,7 +919,11 @@ fn emit_text(
 }
 
 /// 求值图层遮罩路径并烘焙到合成坐标系。
-fn eval_masks(layer: &LottieLayer, frame: f32, affine: LottieAffine) -> Vec<LottieMaskDraw> {
+fn eval_masks(
+    layer: &LottieLayer,
+    time: EvalTime<'_>,
+    affine: LottieAffine,
+) -> Vec<LottieMaskDraw> {
     if layer.masks.is_empty() {
         return Vec::new();
     }
@@ -902,15 +932,15 @@ fn eval_masks(layer: &LottieLayer, frame: f32, affine: LottieAffine) -> Vec<Lott
         if mask.mode == LottieMaskMode::None {
             continue;
         }
-        let sampled = mask.path.sample(frame);
+        let sampled = time.sample(&mask.path);
         let Some(data) = sampled.as_path() else {
             continue;
         };
-        let opacity = (mask.opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+        let opacity = (time.sample(&mask.opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
         if opacity <= 0.0 {
             continue;
         }
-        let expansion = mask.expansion.sample(frame).as_scalar();
+        let expansion = time.sample(&mask.expansion).as_scalar();
         let mut path = LottieBezierPath::from_lottie_path(data).transformed(affine);
         if expansion.abs() > 1e-4 {
             path = expand_path_bounds(&path, expansion);
@@ -972,9 +1002,9 @@ fn stroke_style(
     line_join: u8,
     miter_limit: f32,
     dashes: &[LottieDash],
-    frame: f32,
+    time: EvalTime<'_>,
 ) -> LottieStrokeStyle {
-    let (pattern, dash_offset) = dash_pattern(dashes, frame);
+    let (pattern, dash_offset) = dash_pattern(dashes, time);
     LottieStrokeStyle {
         width: width.max(0.0),
         line_cap: match line_cap {
@@ -994,11 +1024,11 @@ fn stroke_style(
 }
 
 /// 把 Lottie 虚线数组求值成实线/间隔交替的长度序列与相位偏移。
-fn dash_pattern(dashes: &[LottieDash], frame: f32) -> (Vec<f32>, f32) {
+fn dash_pattern(dashes: &[LottieDash], time: EvalTime<'_>) -> (Vec<f32>, f32) {
     let mut pattern = Vec::with_capacity(dashes.len());
     let mut offset = 0.0_f32;
     for item in dashes {
-        let value = item.value.sample(frame).as_scalar().max(0.0);
+        let value = time.sample(&item.value).as_scalar().max(0.0);
         let name = item.name.as_str();
         if name.eq_ignore_ascii_case("o") || name.eq_ignore_ascii_case("offset") {
             offset = value;
@@ -1019,13 +1049,13 @@ fn dash_pattern(dashes: &[LottieDash], frame: f32) -> (Vec<f32>, f32) {
 }
 
 /// 按帧采样图层效果（不透明度已乘图层累计不透明度）。
-fn eval_effects(layer: &LottieLayer, frame: f32, opacity: f32) -> Vec<LottieEffectDraw> {
+fn eval_effects(layer: &LottieLayer, time: EvalTime<'_>, opacity: f32) -> Vec<LottieEffectDraw> {
     layer
         .effects
         .iter()
         .map(|effect| match effect {
             LottieEffect::GaussianBlur { radius } => LottieEffectDraw::GaussianBlur {
-                radius: radius.sample(frame).as_scalar().max(0.0),
+                radius: time.sample(radius).as_scalar().max(0.0),
             },
             LottieEffect::DropShadow {
                 color,
@@ -1035,12 +1065,12 @@ fn eval_effects(layer: &LottieLayer, frame: f32, opacity: f32) -> Vec<LottieEffe
                 softness,
             } => {
                 let alpha =
-                    opacity * (shadow_opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+                    opacity * (time.sample(shadow_opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
                 LottieEffectDraw::DropShadow {
-                    color: rgba_to_hsla(color.sample(frame).as_color(), alpha),
-                    direction: direction.sample(frame).as_scalar(),
-                    distance: distance.sample(frame).as_scalar().max(0.0),
-                    softness: softness.sample(frame).as_scalar().max(0.0),
+                    color: rgba_to_hsla(time.sample(color).as_color(), alpha),
+                    direction: time.sample(direction).as_scalar(),
+                    distance: time.sample(distance).as_scalar().max(0.0),
+                    softness: time.sample(softness).as_scalar().max(0.0),
                 }
             }
             LottieEffect::Fill {
@@ -1048,9 +1078,9 @@ fn eval_effects(layer: &LottieLayer, frame: f32, opacity: f32) -> Vec<LottieEffe
                 opacity: fill_opacity,
             } => {
                 let alpha =
-                    opacity * (fill_opacity.sample(frame).as_scalar() / 100.0).clamp(0.0, 1.0);
+                    opacity * (time.sample(fill_opacity).as_scalar() / 100.0).clamp(0.0, 1.0);
                 LottieEffectDraw::Fill {
-                    color: rgba_to_hsla(color.sample(frame).as_color(), alpha),
+                    color: rgba_to_hsla(time.sample(color).as_color(), alpha),
                 }
             }
         })
@@ -1310,6 +1340,50 @@ mod tests {
         assert_eq!(first.texts[0].origin, [20.0, 40.0]);
     }
 
+    /// 分离维度位置（x 用表达式、y 用关键帧）与文本层源文本表达式都按帧生效。
+    #[test]
+    fn evaluates_separated_position_and_source_text_expressions() {
+        let json = r#"{
+            "fr":10,"ip":0,"op":10,"w":200,"h":100,
+            "layers":[
+                {"ind":1,"ty":4,"nm":"SepRect","ip":0,"op":10,
+                    "ks":{"p":{"s":true,
+                        "x":{"a":0,"k":0,"x":"time * 20"},
+                        "y":{"a":1,"k":[{"t":0,"s":[0]},{"t":10,"s":[50]}]}}},
+                    "shapes":[{"ty":"gr","it":[
+                        {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+                        {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}},
+                        {"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},
+                         "s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}
+                    ]}]},
+                {"ind":2,"ty":5,"nm":"Score","ip":0,"op":10,
+                    "ks":{},
+                    "t":{"d":{
+                        "k":[{"t":0,"s":{"t":"Score","s":20,"j":0,"fc":[1,1,1,1]}}],
+                        "x":"'Score: ' + Math.round(time * 10)"
+                    }}}
+            ]}"#;
+        let comp = LottieComposition::from_json(json).unwrap();
+        let start = comp.evaluate(0.0);
+        let mid = comp.evaluate(5.0);
+        assert_eq!(start.shapes.len(), 1);
+        assert_eq!(mid.shapes.len(), 1);
+        let start_bounds = path_bounds(&start.shapes[0].path);
+        let mid_bounds = path_bounds(&mid.shapes[0].path);
+        // 帧 0：位置 [0, 0]，矩形范围 -5..5。
+        assert!(((start_bounds[0] + start_bounds[2]) * 0.5).abs() < 1e-3);
+        assert!(((start_bounds[1] + start_bounds[3]) * 0.5).abs() < 1e-3);
+        // 帧 5 @ 10fps → time = 0.5s：x = 10；y 关键帧 5/10 → 25。
+        assert!((((mid_bounds[0] + mid_bounds[2]) * 0.5) - 10.0).abs() < 1e-3);
+        assert!((((mid_bounds[1] + mid_bounds[3]) * 0.5) - 25.0).abs() < 1e-3);
+        // 文本层源文本表达式随帧生成文本。
+        assert_eq!(start.texts.len(), 1);
+        assert_eq!(mid.texts.len(), 1);
+        assert_eq!(start.texts[0].text, "Score: 0");
+        assert_eq!(mid.texts[0].text, "Score: 5");
+        assert_eq!(comp.evaluate(5.0), mid);
+    }
+
     /// 图片层与内嵌 PNG 尺寸解析（零解码依赖）。
     #[test]
     fn evaluates_image_layer_and_png_header() {
@@ -1436,5 +1510,134 @@ mod tests {
             frame.layers[0].effects[2],
             LottieEffectDraw::Fill { color } if (color.a - 0.5).abs() < 1e-3
         ));
+    }
+
+    /// 计算路径全部段控制点的包围盒 `[min_x, min_y, max_x, max_y]`。
+    fn path_bounds(path: &LottieBezierPath) -> [f32; 4] {
+        let mut bounds = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for subpath in &path.subpaths {
+            for segment in &subpath.segments {
+                for point in [segment.p0, segment.c1, segment.c2, segment.p3] {
+                    bounds[0] = bounds[0].min(point[0]);
+                    bounds[1] = bounds[1].min(point[1]);
+                    bounds[2] = bounds[2].max(point[0]);
+                    bounds[3] = bounds[3].max(point[1]);
+                }
+            }
+        }
+        bounds
+    }
+
+    /// 属性表达式按合成帧率、尺寸与时间求值：变换位置与矩形尺寸随表达式变化。
+    #[test]
+    fn evaluates_property_expressions_with_composition_context() {
+        let json = r#"{
+            "fr":20,"ip":0,"op":40,"w":200,"h":100,
+            "layers":[{"ind":1,"ty":4,"nm":"Expr","ip":0,"op":40,
+                "ks":{"p":{"a":0,"k":[50,50],
+                    "x":"[thisComp.width / 2 + time * 20, thisComp.height / 2]"}},
+                "shapes":[{"ty":"gr","it":[
+                    {"ty":"rc","p":{"a":0,"k":[0,0]},
+                     "s":{"a":0,"k":[20,20],"x":"[20 + time * 20, 20]"},
+                     "r":{"a":0,"k":0}},
+                    {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}},
+                    {"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},
+                     "s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}
+                ]}]}
+            ]}"#;
+        let comp = LottieComposition::from_json(json).unwrap();
+        let start = comp.evaluate(0.0);
+        let mid = comp.evaluate(10.0);
+        assert_eq!(start.shapes.len(), 1);
+        assert_eq!(mid.shapes.len(), 1);
+        let start_bounds = path_bounds(&start.shapes[0].path);
+        let mid_bounds = path_bounds(&mid.shapes[0].path);
+        // 帧 0：位置 [100, 50]，尺寸 20×20。
+        assert!((start_bounds[2] - start_bounds[0] - 20.0).abs() < 1e-3);
+        assert!((start_bounds[1] - 40.0).abs() < 1e-3);
+        // 帧 10 @ 20fps → time = 0.5s：位置 [110, 50]，尺寸 30×20。
+        assert!((mid_bounds[2] - mid_bounds[0] - 30.0).abs() < 1e-3);
+        assert!(((mid_bounds[0] + mid_bounds[2]) * 0.5 - 110.0).abs() < 1e-3);
+        assert!((mid_bounds[1] - 40.0).abs() < 1e-3);
+        assert!((mid_bounds[3] - 60.0).abs() < 1e-3);
+        // 确定性：同帧重复求值逐 bit 一致。
+        assert_eq!(comp.evaluate(10.0), mid);
+    }
+
+    /// 预合成内表达式使用内层合成的帧率、尺寸与局部帧号。
+    #[test]
+    fn evaluates_expressions_inside_precomp_with_inner_context() {
+        let json = r#"{
+            "fr":30,"ip":0,"op":30,"w":200,"h":100,
+            "assets":[{"id":"inner","w":100,"h":50,"fr":10,"ip":0,"op":30,
+                "layers":[{"ind":1,"ty":4,"nm":"Inner","ip":0,"op":30,
+                    "ks":{"p":{"a":0,"k":[0,0],
+                        "x":"[time * 10, thisComp.height / 2]"}},
+                    "shapes":[{"ty":"gr","it":[
+                        {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+                        {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}},
+                        {"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},
+                         "s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}
+                    ]}]}
+                ]}],
+            "layers":[{"ind":1,"ty":0,"nm":"Pre","refId":"inner","sr":1,"ip":0,"op":30,"ks":{}}]
+        }"#;
+        let comp = LottieComposition::from_json(json).unwrap();
+        let start = comp.evaluate(0.0);
+        let later = comp.evaluate(10.0);
+        assert_eq!(start.shapes.len(), 1);
+        assert_eq!(later.shapes.len(), 1);
+        let start_bounds = path_bounds(&start.shapes[0].path);
+        let later_bounds = path_bounds(&later.shapes[0].path);
+        let start_center = [
+            (start_bounds[0] + start_bounds[2]) * 0.5,
+            (start_bounds[1] + start_bounds[3]) * 0.5,
+        ];
+        let later_center = [
+            (later_bounds[0] + later_bounds[2]) * 0.5,
+            (later_bounds[1] + later_bounds[3]) * 0.5,
+        ];
+        // 内层 fr=10：外层帧 10 → 内层局部帧 10 → time=1s → x=10；高度取内层 50 的一半。
+        assert!((start_center[0]).abs() < 1e-3);
+        assert!((start_center[1] - 25.0).abs() < 1e-3);
+        assert!((later_center[0] - 10.0).abs() < 1e-3);
+        assert!((later_center[1] - 25.0).abs() < 1e-3);
+    }
+
+    /// 路径表达式经 `createPath` 生成随帧变化的路径，并读取基准路径 `value` 的成员。
+    #[test]
+    fn evaluates_path_expressions_with_create_path() {
+        let json = r#"{
+            "fr":10,"ip":0,"op":10,"w":200,"h":100,
+            "layers":[{"ind":1,"ty":4,"nm":"PathExpr","ip":0,"op":10,
+                "ks":{},
+                "shapes":[{"ty":"gr","it":[
+                    {"ty":"sh","ks":{"a":0,
+                        "k":{"v":[[0,0],[10,0],[10,10]],"i":[[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0]],"c":false},
+                        "x":"createPath([[value.vertices[0][0], value.vertices[0][1]], [value.vertices[1][0] + time * 20, value.vertices[1][1]], [value.vertices[2][0] + time * 20, value.vertices[2][1] + time * 10]], value.inTangents, value.outTangents, value.isClosed)"}},
+                    {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}},
+                    {"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},
+                     "s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}
+                ]}]}
+            ]}"#;
+        let comp = LottieComposition::from_json(json).unwrap();
+        let start = comp.evaluate(0.0);
+        let later = comp.evaluate(5.0);
+        assert_eq!(start.shapes.len(), 1);
+        assert_eq!(later.shapes.len(), 1);
+        let start_bounds = path_bounds(&start.shapes[0].path);
+        let later_bounds = path_bounds(&later.shapes[0].path);
+        // 帧 0：基准路径范围 x 0..10、y 0..10。
+        assert!((start_bounds[2] - 10.0).abs() < 1e-3);
+        assert!((start_bounds[3] - 10.0).abs() < 1e-3);
+        // 帧 5 @ 10fps → time = 0.5s：顶点 x 右移 10、y 下移 5。
+        assert!((later_bounds[2] - 20.0).abs() < 1e-3);
+        assert!((later_bounds[3] - 15.0).abs() < 1e-3);
+        assert_eq!(comp.evaluate(5.0), later);
     }
 }

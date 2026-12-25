@@ -4,11 +4,35 @@
 //! `x(u) = t`，再求 `y(u)` 作为插值进度；位置关键帧带 `to`/`ti` 空间切线时，
 //! 用该进度在三次空间贝塞尔上取点。全程不依赖系统时钟，同一帧号求值逐 bit 一致。
 
-use super::model::{BezierEase, LottieKeyframe, LottiePathData, LottieProperty, LottieValue};
+use super::expr::LottieEvalContext;
+use super::model::{
+    BezierEase, LottieKeyframe, LottiePathData, LottieProperty, LottieTransform, LottieValue,
+};
 
 impl LottieProperty {
     /// 在合成帧 `frame` 处求值；超出范围钳制到首尾关键帧。
+    ///
+    /// 表达式按默认 60fps、未知合成尺寸的上下文执行；合成内部求值走
+    /// [`sample_with_context`](Self::sample_with_context) 以获得正确帧率与 `thisComp.*`。
     pub fn sample(&self, frame: f32) -> LottieValue {
+        self.sample_with_context(frame, &LottieEvalContext::default())
+    }
+
+    /// 在指定合成上下文下求值：先按关键帧采样基准值，再执行属性表达式（含路径表达式）。
+    ///
+    /// 表达式求值失败（不支持的语法/函数、非有限结果、类型不兼容）时回退到关键帧值。
+    pub fn sample_with_context(&self, frame: f32, context: &LottieEvalContext) -> LottieValue {
+        let base = self.sample_keyframes(frame);
+        if let Some(expression) = self.expression_node() {
+            if let Some(value) = expression.evaluate(frame, context, &base, self) {
+                return value;
+            }
+        }
+        base
+    }
+
+    /// 仅按关键帧采样，不执行表达式（供表达式内建 `loopOut` / `valueAtTime` 与解析期回退）。
+    pub(crate) fn sample_keyframes(&self, frame: f32) -> LottieValue {
         let keys = self.keyframes();
         if keys.is_empty() {
             return LottieValue::Scalar(0.0);
@@ -26,6 +50,23 @@ impl LottieProperty {
         let start = &keys[index];
         let end = &keys[index + 1];
         interpolate(start, end, frame)
+    }
+}
+
+impl LottieTransform {
+    /// 按帧与合成上下文采样位置：分离维度 `{s: true, x, y}` 分别求值 x/y 标量属性，
+    /// 否则走组合的 [`position`](Self::position) 属性。
+    pub fn sample_position(&self, frame: f32, context: &LottieEvalContext) -> [f32; 2] {
+        match &self.separated_position {
+            Some([x, y]) => [
+                x.sample_with_context(frame, context).as_scalar(),
+                y.sample_with_context(frame, context).as_scalar(),
+            ],
+            None => self
+                .position
+                .sample_with_context(frame, context)
+                .as_vec2([0.0, 0.0]),
+        }
     }
 }
 

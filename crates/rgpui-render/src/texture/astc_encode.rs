@@ -9,11 +9,43 @@
 //! 量化 BISE 索引 → 端点最小二乘重拟合」，跨配置按 4 通道 SSE 择优；1 分区误差较大时
 //! 逐级以分区内方差粗排分区种子评估 2/3/4 分区（共享权重网格、独立端点对）。
 
+use std::sync::OnceLock;
+
 use super::astc::{
     BTQ_BITS, BTQ_QUINTS, BTQ_TRITS, COLOR_SCRAMBLED_OFFSETS, COLOR_SCRAMBLED_TO_UQUANT,
     ISE_DIVISOR, ISE_SCALE, QUANT_MODE_TABLE, TRITS_OF_INTEGER, WEIGHT_UNSCRAMBLE_UNQUANT,
     decimate_weights, decode_block_mode_2d, ise_bitcount, lerp32, select_partition,
 };
+
+/// ASTC 2D 块尺寸上限对应的纹素数（12×12）。
+pub(super) const MAX_TEXELS: usize = 144;
+/// 权重网格单元数上限（不超过块纹素数）。
+const MAX_GRID: usize = MAX_TEXELS;
+/// 端点颜色字符索引上限（4 分区 × 8 字节）。
+const MAX_COLOR_INDICES: usize = 32;
+
+/// 某颜色量化等级的快速查表：8 位目标值 → 最近字符索引与反量化端点值。
+#[derive(Clone, Copy)]
+struct ColorLut {
+    /// `target` → 颜色表中最接近的字符索引（同误差按表中靠前者）。
+    index: [u8; 256],
+    /// `target` → 对应字符的反量化端点值。
+    value: [u8; 256],
+}
+
+/// 某权重量化等级的快速查表：连续权重 0..=64 → 最近权重字符索引。
+#[derive(Clone, Copy)]
+pub(super) struct WeightLut {
+    /// 连续权重 `0..=64` → 权重表中的字符索引。
+    index: [u8; 65],
+}
+
+impl WeightLut {
+    /// 连续权重（`0..=64`）→ 最近权重字符索引。
+    pub(super) fn quantize(&self, continuous: u8) -> u8 {
+        self.index[continuous.min(64) as usize]
+    }
+}
 
 /// 一组确定性 ASTC 块编码配置。
 #[derive(Clone, Copy, Debug)]
@@ -34,10 +66,14 @@ struct Config {
 /// 单个配置下的最优拟合结果。
 struct Fit {
     sse: u64,
-    /// 端点颜色 ISE 字符索引（长度 8 * 分区数）。
-    color_indices: Vec<u8>,
-    /// 权重网格的 ISE 字符索引（长度 weights_x * weights_y）。
-    grid_indices: Vec<u8>,
+    /// 端点颜色 ISE 字符索引（前 `color_len` 项有效，长度 8 * 分区数）。
+    color_indices: [u8; MAX_COLOR_INDICES],
+    /// 有效端点颜色索引长度。
+    color_len: usize,
+    /// 权重网格的 ISE 字符索引（前 `grid_len` 项有效）。
+    grid_indices: [u8; MAX_GRID],
+    /// 有效权重网格长度 `weights_x * weights_y`。
+    grid_len: usize,
 }
 
 /// 取指定量化等级下的权重反量化表（支持纯位与 bits+trit，不含 quint）。
@@ -78,6 +114,69 @@ fn quantize_color(target: u32, table: &[u8]) -> u8 {
     best
 }
 
+/// 全部量化等级的颜色量化查表（首次使用时按与线性扫描完全一致的规则构建）。
+fn color_luts() -> &'static [ColorLut] {
+    static LUTS: OnceLock<Vec<ColorLut>> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        (0..=20)
+            .map(|quant| {
+                let mut lut = ColorLut {
+                    index: [0; 256],
+                    value: [0; 256],
+                };
+                if quant >= 4 {
+                    let (table, _) = color_table(quant);
+                    for target in 0..=255u32 {
+                        let index = quantize_color(target, table);
+                        lut.index[target as usize] = index;
+                        lut.value[target as usize] = table[index as usize];
+                    }
+                }
+                lut
+            })
+            .collect()
+    })
+}
+
+/// 取指定颜色量化等级的查表。
+fn color_lut(quant: usize) -> &'static ColorLut {
+    &color_luts()[quant]
+}
+
+/// 全部量化等级的权重最近索引查表。
+fn weight_luts() -> &'static [WeightLut] {
+    static LUTS: OnceLock<Vec<WeightLut>> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        (0..=20)
+            .map(|quant| {
+                let mut lut = WeightLut { index: [0; 65] };
+                // 权重表仅覆盖量化等级 0..=11（更高等级属于颜色表域）。
+                if quant <= 11 && BTQ_QUINTS[quant] == 0 {
+                    let table = weight_table(quant);
+                    for cont in 0..=64u8 {
+                        let mut best = 0u8;
+                        let mut best_err = i32::MAX;
+                        for (k, &v) in table.iter().enumerate() {
+                            let err = (v as i32 - cont as i32).abs();
+                            if err < best_err {
+                                best_err = err;
+                                best = k as u8;
+                            }
+                        }
+                        lut.index[cont as usize] = best;
+                    }
+                }
+                lut
+            })
+            .collect()
+    })
+}
+
+/// 取指定权重量化等级的查表。
+pub(super) fn weight_lut(quant: usize) -> &'static WeightLut {
+    &weight_luts()[quant]
+}
+
 /// 单个分区量化后的颜色字节与对应解码端点。
 #[derive(Clone, Copy)]
 struct QuantizedEndpoints {
@@ -86,8 +185,9 @@ struct QuantizedEndpoints {
 }
 
 /// 按配置把连续端点打包为颜色整数字节，再经指定颜色量化表求真实解码端点。
-fn quantize_region(cont: &[[u32; 4]; 2], config: Config, colors: &[u8]) -> QuantizedEndpoints {
-    let q = |v: u32| colors[quantize_color(v, colors) as usize];
+fn quantize_region(cont: &[[u32; 4]; 2], config: Config) -> QuantizedEndpoints {
+    let lut = color_lut(config.color_quant);
+    let q = |v: u32| lut.value[v as usize];
     if config.format == 12 {
         let mut ep = [[0u8; 4]; 2];
         for c in 0..4 {
@@ -269,27 +369,70 @@ fn candidate_modes(block_x: u32, block_y: u32) -> Vec<Config> {
     out
 }
 
-/// 计算每个纹素所属的分区以及各分区的纹素下标列表。
-fn partition_members(config: Config, block_x: u32, block_y: u32) -> ([Vec<usize>; 4], Vec<usize>) {
-    let texels = (block_x * block_y) as usize;
-    let small_block = texels < 32;
-    let mut members: [Vec<usize>; 4] = [vec![], vec![], vec![], vec![]];
-    let mut part_of = vec![0usize; texels];
-    for y in 0..block_y {
-        for x in 0..block_x {
-            let p = select_partition(config.partition_index, x, y, config.partitions, small_block)
-                as usize;
-            let t = (y * block_x + x) as usize;
-            part_of[t] = p;
-            members[p].push(t);
-        }
-    }
-    (members, part_of)
+/// 单个分区的纹素下标集合（栈上定长，避免每次评估配置时分配）。
+#[derive(Clone, Copy)]
+pub(super) struct MemberList {
+    items: [usize; MAX_TEXELS],
+    len: usize,
 }
 
-/// 按给定纹素下标收集像素。
-fn collect_pixels(pixels: &[[u8; 4]], members: &[usize]) -> Vec<[u8; 4]> {
-    members.iter().map(|&i| pixels[i]).collect()
+impl MemberList {
+    /// 空集合。
+    fn new() -> Self {
+        Self {
+            items: [0; MAX_TEXELS],
+            len: 0,
+        }
+    }
+
+    /// 追加一个纹素下标。
+    fn push(&mut self, index: usize) {
+        debug_assert!(self.len < MAX_TEXELS);
+        self.items[self.len] = index;
+        self.len += 1;
+    }
+
+    /// 已追加的纹素下标切片。
+    pub(super) fn as_slice(&self) -> &[usize] {
+        &self.items[..self.len]
+    }
+
+    /// 是否为空分区。
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// 预计算的分区布局：各分区成员与每个纹素归属（同一分区种子下跨配置复用）。
+#[derive(Clone, Copy)]
+pub(super) struct PartitionLayout {
+    pub(super) members: [MemberList; 4],
+    pub(super) part_of: [usize; MAX_TEXELS],
+}
+
+/// 按分区种子构建分区布局。
+pub(super) fn partition_layout(
+    seed: u32,
+    partitions: u32,
+    block_x: u32,
+    block_y: u32,
+) -> PartitionLayout {
+    let texels = (block_x * block_y) as usize;
+    debug_assert!(texels <= MAX_TEXELS);
+    let small_block = texels < 32;
+    let mut layout = PartitionLayout {
+        members: [MemberList::new(); 4],
+        part_of: [0; MAX_TEXELS],
+    };
+    for y in 0..block_y {
+        for x in 0..block_x {
+            let p = select_partition(seed, x, y, partitions, small_block) as usize;
+            let t = (y * block_x + x) as usize;
+            layout.part_of[t] = p;
+            layout.members[p].push(t);
+        }
+    }
+    layout
 }
 
 /// 生成通道 min/max 与最远像素对两组初始连续端点。
@@ -328,6 +471,16 @@ fn initial_endpoints(pixels: &[[u8; 4]]) -> [[[u32; 4]; 2]; 2] {
     [[lo, hi], farthest]
 }
 
+/// 对分区成员子集计算两组初始端点（避免为每次配置评估复制像素 `Vec`）。
+fn initial_endpoints_subset(pixels: &[[u8; 4]], members: &[usize]) -> [[[u32; 4]; 2]; 2] {
+    let mut subset = [[0u8; 4]; MAX_TEXELS];
+    let len = members.len().min(MAX_TEXELS);
+    for (slot, &index) in subset.iter_mut().zip(members.iter().take(len)) {
+        *slot = pixels[index];
+    }
+    initial_endpoints(&subset[..len])
+}
+
 /// 给定量化端点与像素，求 0..=64 范围内 4 通道 SSE 最小的连续权重。
 fn best_texel_weight(e0: &[u8; 4], e1: &[u8; 4], pixel: &[u8; 4]) -> i32 {
     let mut num = 0i64;
@@ -350,19 +503,24 @@ fn project_weights(
     weights_y: u32,
     block_x: u32,
     block_y: u32,
-    table: &[u8],
-) -> Vec<u8> {
+    lut: &WeightLut,
+    indices: &mut [u8],
+) {
     let grid_len = (weights_x * weights_y) as usize;
-    let mut acc = vec![0i64; grid_len];
-    let mut sum = vec![0i64; grid_len];
+    debug_assert!(target.len() >= (block_x * block_y) as usize);
+    debug_assert!(indices.len() >= grid_len);
+    let mut acc = [0i64; MAX_GRID];
+    let mut sum = [0i64; MAX_GRID];
+    let x_step = ((1024 + block_x / 2) / (block_x - 1)) * (weights_x - 1);
+    let y_step = ((1024 + block_y / 2) / (block_y - 1)) * (weights_y - 1);
     for y in 0..block_y {
+        let yw = (y_step * y + 32) >> 6;
+        let yf = yw & 0xF;
+        let yi = yw >> 4;
         for x in 0..block_x {
-            let xw = (((1024 + block_x / 2) / (block_x - 1)) * x * (weights_x - 1) + 32) >> 6;
-            let yw = (((1024 + block_y / 2) / (block_y - 1)) * y * (weights_y - 1) + 32) >> 6;
+            let xw = (x_step * x + 32) >> 6;
             let xf = xw & 0xF;
-            let yf = yw & 0xF;
             let xi = xw >> 4;
-            let yi = yw >> 4;
             let w3 = (xf * yf + 8) >> 4;
             let w1 = xf - w3;
             let w2 = yf - w3;
@@ -383,38 +541,28 @@ fn project_weights(
             }
         }
     }
-    let mut indices = Vec::with_capacity(grid_len);
     for g in 0..grid_len {
         let cont = if sum[g] > 0 {
             ((acc[g] + sum[g] / 2) / sum[g]).clamp(0, 64) as u8
         } else {
             32
         };
-        let mut best = 0usize;
-        let mut best_err = i32::MAX;
-        for (k, &v) in table.iter().enumerate() {
-            let err = (v as i32 - cont as i32).abs();
-            if err < best_err {
-                best_err = err;
-                best = k;
-            }
-        }
-        indices.push(best as u8);
+        indices[g] = lut.index[cont as usize];
     }
-    indices
 }
 
 /// 按分区端点与纹素权重计算真实解码 4 通道 SSE。
 fn score(
     endpoints: &[[[u8; 4]; 2]; 4],
-    members: &[Vec<usize>; 4],
+    layout: &PartitionLayout,
     texel_weights: &[u8],
     pixels: &[[u8; 4]],
+    partitions: usize,
 ) -> u64 {
     let mut sse = 0u64;
-    for p in 0..4 {
+    for p in 0..partitions {
         let [e0, e1] = endpoints[p];
-        for &t in &members[p] {
+        for &t in layout.members[p].as_slice() {
             let w = texel_weights[t];
             for c in 0..4 {
                 let v = lerp32(e0[c] as i32, e1[c] as i32, w);
@@ -470,68 +618,89 @@ fn evaluate_config(
     block_y: u32,
     pixels: &[[u8; 4]],
     initial: &[[[u32; 4]; 2]; 4],
+    layout: &PartitionLayout,
 ) -> Fit {
     let texels = (block_x * block_y) as usize;
+    debug_assert!(texels <= MAX_TEXELS);
+    let grid_len = (config.weights_x * config.weights_y) as usize;
+    debug_assert!(grid_len <= MAX_GRID);
+    let partitions = config.partitions as usize;
     let table = weight_table(config.weight_quant);
-    let (colors, _) = color_table(config.color_quant);
-    let (members, part_of) = partition_members(config, block_x, block_y);
+    let wlut = weight_lut(config.weight_quant);
+    let clut = color_lut(config.color_quant);
+    let color_len = config.color_bytes * partitions;
+    debug_assert!(color_len <= MAX_COLOR_INDICES);
     let mut endpoints = [[[0u8; 4]; 2]; 4];
     let mut quantized = [QuantizedEndpoints {
         bytes: [0u8; 8],
         ep: [[0u8; 4]; 2],
     }; 4];
-    for p in 0..config.partitions as usize {
-        quantized[p] = quantize_region(&initial[p], config, colors);
+    for p in 0..partitions {
+        quantized[p] = quantize_region(&initial[p], config);
         endpoints[p] = quantized[p].ep;
     }
-    let mut grid_weights = vec![0u8; (config.weights_x * config.weights_y) as usize];
-    let mut texel_weights = vec![0u8; texels];
+    let mut grid_weights = [0u8; MAX_GRID];
+    let mut texel_weights = [0u8; MAX_TEXELS];
+    let mut target = [0i32; MAX_TEXELS];
+    let mut grid_indices = [0u8; MAX_GRID];
     let mut best: Option<Fit> = None;
     for _ in 0..3 {
-        let target: Vec<i32> = (0..texels)
-            .map(|t| {
-                let ep = endpoints[part_of[t]];
-                best_texel_weight(&ep[0], &ep[1], &pixels[t])
-            })
-            .collect();
-        let grid_indices = project_weights(
-            &target,
+        for (t, slot) in target.iter_mut().enumerate().take(texels) {
+            let ep = endpoints[layout.part_of[t]];
+            *slot = best_texel_weight(&ep[0], &ep[1], &pixels[t]);
+        }
+        project_weights(
+            &target[..texels],
             config.weights_x,
             config.weights_y,
             block_x,
             block_y,
-            table,
+            wlut,
+            &mut grid_indices[..grid_len],
         );
-        debug_assert_eq!(grid_indices.len(), grid_weights.len());
-        for (g, &k) in grid_indices.iter().enumerate() {
-            grid_weights[g] = table[k as usize];
+        for g in 0..grid_len {
+            grid_weights[g] = table[grid_indices[g] as usize];
         }
         decimate_weights(
             block_x,
             block_y,
             config.weights_x,
             config.weights_y,
-            &grid_weights,
-            &mut texel_weights,
+            &grid_weights[..grid_len],
+            &mut texel_weights[..texels],
             0,
         );
-        let sse = score(&endpoints, &members, &texel_weights, pixels);
-        let mut color_indices = Vec::with_capacity(config.color_bytes * config.partitions as usize);
-        for p in 0..config.partitions as usize {
+        let sse = score(
+            &endpoints,
+            layout,
+            &texel_weights[..texels],
+            pixels,
+            partitions,
+        );
+        let mut color_indices = [0u8; MAX_COLOR_INDICES];
+        let mut cursor = 0usize;
+        for p in 0..partitions {
             for &v in &quantized[p].bytes[..config.color_bytes] {
-                color_indices.push(quantize_color(v as u32, colors));
+                color_indices[cursor] = clut.index[v as usize];
+                cursor += 1;
             }
         }
         if best.as_ref().is_none_or(|prev| sse < prev.sse) {
             best = Some(Fit {
                 sse,
                 color_indices,
+                color_len,
                 grid_indices,
+                grid_len,
             });
         }
-        for p in 0..config.partitions as usize {
-            let refined = refit_region(&members[p], &texel_weights, pixels);
-            quantized[p] = quantize_region(&refined, config, colors);
+        for p in 0..partitions {
+            let refined = refit_region(
+                layout.members[p].as_slice(),
+                &texel_weights[..texels],
+                pixels,
+            );
+            quantized[p] = quantize_region(&refined, config);
             endpoints[p] = quantized[p].ep;
         }
     }
@@ -601,7 +770,7 @@ fn pack(config: Config, fit: &Fit) -> [u8; 16] {
     let mut pcb = [0u8; 16];
     write_bits(&mut pcb, 0, 11, config.block_mode as u128);
     write_bits(&mut pcb, 11, 2, (config.partitions - 1) as u128);
-    let (stream, bits) = encode_ise(&fit.color_indices, config.color_quant);
+    let (stream, bits) = encode_ise(&fit.color_indices[..fit.color_len], config.color_quant);
     debug_assert_eq!(
         bits,
         expected_ise_bits(
@@ -641,7 +810,8 @@ fn pack(config: Config, fit: &Fit) -> [u8; 16] {
         }
         write_bits(&mut pcb, 29, bits, stream);
     }
-    let (weight_stream, weight_bits) = encode_ise(&fit.grid_indices, config.weight_quant);
+    let (weight_stream, weight_bits) =
+        encode_ise(&fit.grid_indices[..fit.grid_len], config.weight_quant);
     debug_assert_eq!(
         weight_bits,
         ise_bitcount(config.weights_x * config.weights_y, config.weight_quant)
@@ -666,23 +836,31 @@ fn try_multi_partition(
     best: &mut Option<(u64, Config, Fit)>,
 ) {
     let seeds = rank_partition_seeds(pixels, block_x, block_y, partitions, seed_limit);
+    // 分区布局与初始端点只依赖种子，跨配置复用，避免逐配置重复计算与分配。
+    let mut prepared = Vec::with_capacity(seeds.len());
+    for &seed in &seeds {
+        let layout = partition_layout(seed, partitions, block_x, block_y);
+        if layout.members[..partitions as usize]
+            .iter()
+            .any(|m| m.is_empty())
+        {
+            continue;
+        }
+        let mut initial = [[[0u32; 4]; 2]; 4];
+        for p in 0..partitions as usize {
+            initial[p] = initial_endpoints_subset(pixels, layout.members[p].as_slice())[0];
+        }
+        prepared.push((seed, layout, initial));
+    }
     for config in candidates
         .iter()
         .copied()
         .filter(|c| c.partitions == partitions)
     {
-        for &seed in &seeds {
+        for &(seed, ref layout, ref initial) in &prepared {
             let mut cfg = config;
             cfg.partition_index = seed;
-            let (members, _) = partition_members(cfg, block_x, block_y);
-            let mut initial = [[[0u32; 4]; 2]; 4];
-            if members[..partitions as usize].iter().any(|m| m.is_empty()) {
-                continue;
-            }
-            for (p, m) in members.iter().enumerate().take(partitions as usize) {
-                initial[p] = initial_endpoints(&collect_pixels(pixels, m))[0];
-            }
-            let fit = evaluate_config(cfg, block_x, block_y, pixels, &initial);
+            let fit = evaluate_config(cfg, block_x, block_y, pixels, initial, layout);
             if is_better(fit.sse, cfg, best) {
                 *best = Some((fit.sse, cfg, fit));
             }
@@ -697,6 +875,7 @@ pub(super) fn encode_astc_block(pixels: &[[u8; 4]], block_x: u32, block_y: u32) 
     let candidates = candidate_modes(block_x, block_y);
     let mut best: Option<(u64, Config, Fit)> = None;
     let whole_init = initial_endpoints(pixels);
+    let single_layout = partition_layout(0, 1, block_x, block_y);
     for config in candidates.iter().copied().filter(|c| c.partitions == 1) {
         for candidate in whole_init {
             let initial = [
@@ -705,7 +884,7 @@ pub(super) fn encode_astc_block(pixels: &[[u8; 4]], block_x: u32, block_y: u32) 
                 [[0; 4]; 2],
                 [[0; 4]; 2],
             ];
-            let fit = evaluate_config(config, block_x, block_y, pixels, &initial);
+            let fit = evaluate_config(config, block_x, block_y, pixels, &initial, &single_layout);
             if is_better(fit.sse, config, &best) {
                 best = Some((fit.sse, config, fit));
             }
@@ -717,13 +896,18 @@ pub(super) fn encode_astc_block(pixels: &[[u8; 4]], block_x: u32, block_y: u32) 
         .is_none_or(|(sse, _, _)| *sse > texels as u64 * 64)
     {
         let seeds = rank_partition_seeds(pixels, block_x, block_y, 2, 3);
+        // 预计算每种子的分区布局与两组初始端点，跨配置复用。
+        let mut prepared = Vec::with_capacity(seeds.len());
+        for &seed in &seeds {
+            let layout = partition_layout(seed, 2, block_x, block_y);
+            let init0 = initial_endpoints_subset(pixels, layout.members[0].as_slice());
+            let init1 = initial_endpoints_subset(pixels, layout.members[1].as_slice());
+            prepared.push((seed, layout, init0, init1));
+        }
         for config in candidates.iter().copied().filter(|c| c.partitions == 2) {
-            for seed in &seeds {
+            for &(seed, ref layout, ref init0, ref init1) in &prepared {
                 let mut cfg = config;
-                cfg.partition_index = *seed;
-                let (members, _) = partition_members(cfg, block_x, block_y);
-                let init0 = initial_endpoints(&collect_pixels(pixels, &members[0]));
-                let init1 = initial_endpoints(&collect_pixels(pixels, &members[1]));
+                cfg.partition_index = seed;
                 for a in 0..2 {
                     for b in 0..2 {
                         let initial = [
@@ -732,7 +916,7 @@ pub(super) fn encode_astc_block(pixels: &[[u8; 4]], block_x: u32, block_y: u32) 
                             [[0; 4]; 2],
                             [[0; 4]; 2],
                         ];
-                        let fit = evaluate_config(cfg, block_x, block_y, pixels, &initial);
+                        let fit = evaluate_config(cfg, block_x, block_y, pixels, &initial, layout);
                         if is_better(fit.sse, cfg, &best) {
                             best = Some((fit.sse, cfg, fit));
                         }
@@ -973,12 +1157,12 @@ mod tests {
             assert_eq!(cfg.format, 6);
             let mut cfg = cfg;
             cfg.partition_index = 288;
-            let (members, _) = partition_members(cfg, bx, by);
+            let layout = partition_layout(288, partitions, bx, by);
             let mut initial = [[[0u32; 4]; 2]; 4];
             for p in 0..partitions as usize {
-                initial[p] = initial_endpoints(&collect_pixels(&four, &members[p]))[0];
+                initial[p] = initial_endpoints_subset(&four, layout.members[p].as_slice())[0];
             }
-            let fit = evaluate_config(cfg, bx, by, &four, &initial);
+            let fit = evaluate_config(cfg, bx, by, &four, &initial, &layout);
             let block = pack(cfg, &fit);
             let mut decoded = vec![0u8; (bx * by * 4) as usize];
             super::super::astc::decode_astc_block(&block, &mut decoded, bx, by, false);
@@ -1000,6 +1184,47 @@ mod tests {
                 real_sse < 2_000_000,
                 "{partitions} 分区打包与拟合应一致：{real_sse}"
             );
+        }
+    }
+
+    /// 颜色/权重快速查表必须与逐项线性扫描结果逐项一致（含同误差取靠前项）。
+    #[test]
+    fn astc_luts_match_linear_quantization() {
+        for quant in 0..=20usize {
+            if quant >= 4 {
+                let (table, _) = color_table(quant);
+                let lut = color_lut(quant);
+                for target in 0..=255u32 {
+                    let index = quantize_color(target, table);
+                    assert_eq!(
+                        lut.index[target as usize], index,
+                        "颜色索引 LUT 不一致：quant {quant}, target {target}"
+                    );
+                    assert_eq!(
+                        lut.value[target as usize], table[index as usize],
+                        "颜色端点 LUT 不一致：quant {quant}, target {target}"
+                    );
+                }
+            }
+            if quant <= 11 && BTQ_QUINTS[quant] == 0 {
+                let table = weight_table(quant);
+                let lut = weight_lut(quant);
+                for cont in 0..=64u8 {
+                    let mut best = 0usize;
+                    let mut best_err = i32::MAX;
+                    for (k, &v) in table.iter().enumerate() {
+                        let err = (v as i32 - cont as i32).abs();
+                        if err < best_err {
+                            best_err = err;
+                            best = k;
+                        }
+                    }
+                    assert_eq!(
+                        lut.index[cont as usize], best as u8,
+                        "权重 LUT 不一致：quant {quant}, cont {cont}"
+                    );
+                }
+            }
         }
     }
 }

@@ -71,14 +71,14 @@ pub use gpu::{GpuContext, GpuTexture};
 pub use lottie::decode_lottie_image;
 pub use lottie::{
     BezierEase, CubicSegment, LottieAffine, LottieAsset, LottieBezierPath, LottieBlendMode,
-    LottieComposition, LottieDash, LottieEffect, LottieEffectDraw, LottieError, LottieFont,
-    LottieFrame, LottieGradient, LottieGradientStop, LottieImageDraw, LottieImageResolver,
-    LottieKeyframe, LottieLayer, LottieLayerFrame, LottieLayerKind, LottieMask, LottieMaskDraw,
-    LottieMaskMode, LottiePathData, LottiePlayer, LottieProperty, LottieShape, LottieShapeItem,
-    LottieStrokeStyle, LottieSubpath, LottieTextDocument, LottieTextDraw, LottieTransform,
-    LottieValue, LottieView, apply_effects, blend_straight, box_blur_rgba, composite_premultiplied,
-    cubic_bezier_ease, decode_embedded_base64, drop_shadow_rgba, fill_rgba, premultiply,
-    unpremultiply,
+    LottieComposition, LottieDash, LottieEffect, LottieEffectDraw, LottieError, LottieEvalContext,
+    LottieFont, LottieFrame, LottieGradient, LottieGradientStop, LottieImageDraw,
+    LottieImageResolver, LottieKeyframe, LottieLayer, LottieLayerFrame, LottieLayerKind,
+    LottieMask, LottieMaskDraw, LottieMaskMode, LottiePathData, LottiePlayer, LottieProperty,
+    LottieShape, LottieShapeItem, LottieStrokeStyle, LottieSubpath, LottieTextDocument,
+    LottieTextDraw, LottieTransform, LottieValue, LottieView, apply_effects, blend_straight,
+    box_blur_rgba, composite_premultiplied, cubic_bezier_ease, decode_embedded_base64,
+    drop_shadow_rgba, fill_rgba, premultiply, unpremultiply,
 };
 #[cfg(feature = "gpu")]
 pub use particle::ParticleSurface;

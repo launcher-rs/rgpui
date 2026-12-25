@@ -11,6 +11,8 @@ use std::fmt;
 
 use serde_json::Value;
 
+use super::expr::{LottieEvalContext, LottieExpression};
+
 /// Lottie 解析错误。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LottieError {
@@ -187,6 +189,8 @@ pub struct LottieKeyframe {
 pub struct LottieProperty {
     /// 按时间升序排列的关键帧。
     keyframes: Vec<LottieKeyframe>,
+    /// 可选表达式（JSON 中的 `x` 字段，解析失败时忽略）。
+    expression: Option<LottieExpression>,
 }
 
 impl LottieProperty {
@@ -202,6 +206,7 @@ impl LottieProperty {
                 spatial_out: None,
                 spatial_in: None,
             }],
+            expression: None,
         }
     }
 
@@ -213,7 +218,10 @@ impl LottieProperty {
         if keyframes.windows(2).any(|pair| pair[1].time < pair[0].time) {
             return Err(LottieError::InvalidKeyframes("关键帧时间必须非递减".into()));
         }
-        Ok(Self { keyframes })
+        Ok(Self {
+            keyframes,
+            expression: None,
+        })
     }
 
     /// 关键帧列表。
@@ -224,6 +232,16 @@ impl LottieProperty {
     /// 是否包含动画关键帧。
     pub fn is_animated(&self) -> bool {
         self.keyframes.len() > 1
+    }
+
+    /// 表达式源码（`x` 字段）；未提供、为空或语法不在子集内时返回 `None`。
+    pub fn expression(&self) -> Option<&str> {
+        self.expression.as_ref().map(LottieExpression::source)
+    }
+
+    /// 内部访问已解析表达式（供属性求值使用）。
+    pub(crate) fn expression_node(&self) -> Option<&LottieExpression> {
+        self.expression.as_ref()
     }
 }
 
@@ -421,8 +439,12 @@ pub struct LottieTransform {
     pub opacity: LottieProperty,
     /// 旋转角（度，顺时针）。
     pub rotation: LottieProperty,
-    /// 位置（合成坐标）。
+    /// 位置（合成坐标）；分离维度时仅保存其关键帧在帧 0 的静态合成值，
+    /// 实时采样请用 [`sample_position`](Self::sample_position)。
     pub position: LottieProperty,
+    /// 分离维度位置 `{s: true, x, y}`：分别保存 x/y 标量属性（可各自动画与带表达式）；
+    /// `None` 表示使用组合的 [`position`](Self::position)。
+    pub separated_position: Option<[LottieProperty; 2]>,
     /// 锚点（局部坐标）。
     pub anchor: LottieProperty,
     /// 缩放百分比 `[100, 100]`。
@@ -435,6 +457,7 @@ impl Default for LottieTransform {
             opacity: LottieProperty::constant(LottieValue::Scalar(100.0)),
             rotation: LottieProperty::constant(LottieValue::Scalar(0.0)),
             position: LottieProperty::constant(LottieValue::Vec(vec![0.0, 0.0])),
+            separated_position: None,
             anchor: LottieProperty::constant(LottieValue::Vec(vec![0.0, 0.0])),
             scale: LottieProperty::constant(LottieValue::Vec(vec![100.0, 100.0])),
         }
@@ -848,6 +871,17 @@ impl LottieComposition {
     pub fn duration_secs(&self) -> f32 {
         self.duration_frames() / self.frame_rate
     }
+
+    /// 属性表达式求值上下文（帧率、尺寸与帧区间）。
+    pub fn eval_context(&self) -> LottieEvalContext {
+        LottieEvalContext {
+            frame_rate: self.frame_rate,
+            width: self.width,
+            height: self.height,
+            in_point: self.in_point,
+            out_point: self.out_point,
+        }
+    }
 }
 
 /// 读取对象字段并报统一错误。
@@ -1196,7 +1230,7 @@ fn parse_text_document(value: &Value) -> Result<LottieTextDocument, LottieError>
             spatial_in: None,
         });
     }
-    let text = if keyframes.len() <= 1 {
+    let mut text = if keyframes.len() <= 1 {
         LottieProperty::constant(
             first_doc
                 .and_then(|doc| doc.get("t"))
@@ -1209,6 +1243,10 @@ fn parse_text_document(value: &Value) -> Result<LottieTextDocument, LottieError>
     } else {
         LottieProperty::animated(keyframes)?
     };
+    // 源文本属性 `t.d` 的 `x` 表达式：按帧生成文本（如字幕、计数器）。
+    if let Some(source_expression) = source.get("x").and_then(Value::as_str) {
+        text.expression = LottieExpression::parse(source_expression);
+    }
     let doc = first_doc.unwrap_or(&Value::Null);
     Ok(LottieTextDocument {
         text,
@@ -1247,15 +1285,19 @@ fn parse_transform(value: Option<&Value>) -> Result<LottieTransform, LottieError
     let Some(value) = value else {
         return Ok(LottieTransform::default());
     };
-    // 位置支持分离维度对象 `{s: true, x: ..., y: ...}`。
+    // 位置支持分离维度对象 `{s: true, x: ..., y: ...}`：保留 x/y 两个属性（含各自动画与表达式），
+    // 同时把帧 0 的关键帧值合并进 `position` 供只读该字段的调用方使用。
+    let mut separated_position = None;
     let position = match value.get("p") {
         Some(pos) if pos.get("s").and_then(Value::as_bool) == Some(true) => {
-            let x = field(pos, "x")?;
-            let y = field(pos, "y")?;
-            LottieProperty::constant(LottieValue::Vec(vec![
-                parse_property(x)?.sample(0.0).as_scalar(),
-                parse_property(y)?.sample(0.0).as_scalar(),
-            ]))
+            let x = parse_property(field(pos, "x")?)?;
+            let y = parse_property(field(pos, "y")?)?;
+            let combined = LottieProperty::constant(LottieValue::Vec(vec![
+                x.sample_keyframes(0.0).as_scalar(),
+                y.sample_keyframes(0.0).as_scalar(),
+            ]));
+            separated_position = Some([x, y]);
+            combined
         }
         Some(pos) => parse_property(pos)?,
         None => LottieTransform::default().position,
@@ -1264,6 +1306,7 @@ fn parse_transform(value: Option<&Value>) -> Result<LottieTransform, LottieError
         opacity: parse_property_or(value, "o", LottieTransform::default().opacity)?,
         rotation: parse_property_or(value, "r", LottieTransform::default().rotation)?,
         position,
+        separated_position,
         anchor: parse_property_or(value, "a", LottieTransform::default().anchor)?,
         scale: parse_property_or(value, "s", LottieTransform::default().scale)?,
     })
@@ -1352,45 +1395,50 @@ fn parse_keyframe_value(value: &Value) -> Result<LottieValue, LottieError> {
     parse_value(value)
 }
 
-/// 解析静态或动画属性。
+/// 解析静态或动画属性；可选的 `x` 表达式解析失败时静默回退关键帧求值。
 pub fn parse_property(value: &Value) -> Result<LottieProperty, LottieError> {
     let animated = value.get("a").and_then(as_f32).unwrap_or(0.0) >= 0.5;
     let data = field(value, "k")?;
-    if !animated {
-        return Ok(LottieProperty::constant(parse_keyframe_value(data)?));
+    let mut property = if !animated {
+        LottieProperty::constant(parse_keyframe_value(data)?)
+    } else {
+        let array = data
+            .as_array()
+            .ok_or_else(|| LottieError::InvalidKeyframes("动画属性 k 必须为数组".into()))?;
+        let mut keyframes = Vec::with_capacity(array.len());
+        for item in array {
+            let time = as_f32(field(item, "t")?)
+                .ok_or_else(|| LottieError::InvalidKeyframes("关键帧 t 非法".into()))?;
+            let raw_value = item.get("s").unwrap_or(item);
+            let parsed = parse_keyframe_value(raw_value)?;
+            let end_value = match item.get("e") {
+                Some(end) => Some(parse_keyframe_value(end)?),
+                None => None,
+            };
+            let spatial_out = item
+                .get("to")
+                .and_then(parse_vec)
+                .and_then(|v| (v.len() >= 2).then_some([v[0], v[1]]));
+            let spatial_in = item
+                .get("ti")
+                .and_then(parse_vec)
+                .and_then(|v| (v.len() >= 2).then_some([v[0], v[1]]));
+            keyframes.push(LottieKeyframe {
+                time,
+                value: parsed,
+                end_value,
+                ease: BezierEase::parse(item.get("o"), item.get("i"))?,
+                hold: item.get("h").and_then(as_f32).unwrap_or(0.0) >= 0.5,
+                spatial_out,
+                spatial_in,
+            });
+        }
+        LottieProperty::animated(keyframes)?
+    };
+    if let Some(source) = value.get("x").and_then(Value::as_str) {
+        property.expression = LottieExpression::parse(source);
     }
-    let array = data
-        .as_array()
-        .ok_or_else(|| LottieError::InvalidKeyframes("动画属性 k 必须为数组".into()))?;
-    let mut keyframes = Vec::with_capacity(array.len());
-    for item in array {
-        let time = as_f32(field(item, "t")?)
-            .ok_or_else(|| LottieError::InvalidKeyframes("关键帧 t 非法".into()))?;
-        let raw_value = item.get("s").unwrap_or(item);
-        let parsed = parse_keyframe_value(raw_value)?;
-        let end_value = match item.get("e") {
-            Some(end) => Some(parse_keyframe_value(end)?),
-            None => None,
-        };
-        let spatial_out = item
-            .get("to")
-            .and_then(parse_vec)
-            .and_then(|v| (v.len() >= 2).then_some([v[0], v[1]]));
-        let spatial_in = item
-            .get("ti")
-            .and_then(parse_vec)
-            .and_then(|v| (v.len() >= 2).then_some([v[0], v[1]]));
-        keyframes.push(LottieKeyframe {
-            time,
-            value: parsed,
-            end_value,
-            ease: BezierEase::parse(item.get("o"), item.get("i"))?,
-            hold: item.get("h").and_then(as_f32).unwrap_or(0.0) >= 0.5,
-            spatial_out,
-            spatial_in,
-        });
-    }
-    LottieProperty::animated(keyframes)
+    Ok(property)
 }
 
 /// 解析渐变对象 `{p, k}`。
@@ -1734,6 +1782,35 @@ mod tests {
         );
         assert!(matches!(items[0], LottieShapeItem::Ellipse { .. }));
         assert!(matches!(items[1], LottieShapeItem::Fill { .. }));
+    }
+
+    /// 分离维度位置 `{s: true, x, y}` 保留两个独立属性：各自的关键帧与表达式都按帧求值。
+    #[test]
+    fn parses_separated_position_properties() {
+        let json = r#"{
+            "fr":30,"ip":0,"op":30,"w":100,"h":100,
+            "layers":[{"ind":1,"ty":3,"nm":"Sep","ip":0,"op":30,
+                "ks":{"p":{"s":true,
+                    "x":{"a":0,"k":10,"x":"value + time * 20"},
+                    "y":{"a":1,"k":[{"t":0,"s":[0]},{"t":10,"s":[50]}]}}}}
+            ]}"#;
+        let comp = LottieComposition::from_json(json).unwrap();
+        let transform = &comp.layers[0].transform;
+        let separated = transform
+            .separated_position
+            .as_ref()
+            .expect("应解析分离维度位置");
+        assert_eq!(separated[0].expression(), Some("value + time * 20"));
+        assert_eq!(separated[1].expression(), None);
+        // 兼容字段 position 保留帧 0 的静态合成值。
+        assert_eq!(
+            transform.position.sample(0.0),
+            LottieValue::Vec(vec![10.0, 0.0])
+        );
+        let context = crate::lottie::LottieEvalContext::new(30.0);
+        // 帧 30（time = 1s）：x = 10 + 20 = 30；y 关键帧 10 已过 → 50。
+        assert_eq!(transform.sample_position(30.0, &context), [30.0, 50.0]);
+        assert_eq!(transform.sample_position(0.0, &context), [10.0, 0.0]);
     }
 
     /// 动画属性解析：关键帧时间、缓动、保持与空间切线。

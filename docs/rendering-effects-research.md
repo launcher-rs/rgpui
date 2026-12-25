@@ -167,6 +167,35 @@
 3. 发光层数是冷构建与 GPU overdraw 的主要线性因子，7 项里 `GlowQuality` 降档（12→4 层）可直接按比例省构建与填充率，适合小尺寸/批量元素。
 4. 尚未覆盖：真实 GPU 帧时间、20 个同屏动画元素压力、静态 `Svg` 对照与 TUI，待后续补充。
 
+### 5.5 `rgpui-render` 综合基准（`benches/render.rs`）
+
+运行方式：`cargo bench -p rgpui-render --bench render --offline`。环境：Windows x64、release profile、短时测量（10 samples，数字仅用于提交间纵向对比，受短时采样抖动影响）；全部输入程序化生成、结果确定，不依赖窗口、GPU 设备或外部资源文件，**不包含真实 GPU 光栅化与呈现时间**。
+
+| 基准 | 实测（约） | 说明 |
+|------|-----------|------|
+| `effects/blur/256x192` | 5.6 ms | 可分离盒式近似高斯，`BlurQuality::Balanced` |
+| `effects/bloom/256x192` | 7.1 ms | 亮部提取 + 模糊 + 叠加 |
+| `effects/dissolve/256x192` | 0.47 ms | 确定性噪点溶解转场 + 边缘发光带 |
+| `effects/chain/bloom_grade_tonemap_vignette` | 19 ms | Bloom + 色差 + 调色 + 锐化 + ACES 色调映射 + 暗角整链 |
+| `sprite/build/1000` | 82 µs | 1000 个旋转/缩放/着色精灵合批、剔除与 z 排序 |
+| `sprite/rasterize/640x360_1000` | 41 ms | 同批精灵 CPU 逐像素光栅化到 640×360 RGBA8 |
+| `particle/step/2000` | 0.10–0.23 ms | 2000 粒子单步 1/120s 模拟 |
+| `particle/instances/2000` | 11 µs | 2000 粒子实例数组构建 |
+| `lottie/evaluate/animated_shapes` | 36–41 µs | 路径形变 + 渐变描边 + 修剪 + 重复器 + 父层旋转 + 遮罩 + 纯色底逐帧求值 |
+| `lottie/player/advance_60fps` | 36–41 µs | `LottiePlayer` 推进 1/60s 并求值当前帧 |
+| `texture/encode/ktx2_bc1_64x64` | 0.36–0.44 ms | 64×64 伪随机纹理 BC1 RGB 编码并封装 KTX2 |
+| `texture/encode/ktx2_etc2_64x64` | 1.73 ms | 64×64 伪随机纹理 ETC2 RGB 编码并封装 KTX2 |
+| `texture/encode/ktx2_astc4x4_block` | 5.0–5.3 ms | 单个 4×4 块 ASTC LDR 编码（查表量化 + 定长缓冲 + 分区布局复用；优化前 ~29 ms，约 6× 提升） |
+| `texture/encode/ktx2_astc4x4_hdr_block` | 5.7–6.1 ms | 单个 4×4 块 ASTC HDR（SFLOAT）编码（64K LNS/UNORM 查表 + 按块尺寸缓存的候选计划与 2 分区种子归属表 + 增量权重网格下降 + 位域内联重建；优化前 ~20.4 ms，约 3.5× 提升） |
+
+读数结论：
+
+1. `SpriteBatch::build` 的合批/剔除/排序在 1000 精灵规模只有 ~82 µs，瓶颈完全落在 CPU 光栅化（~41 ms）；实时场景应走 `paint_batch` 的 GPU 实例化路径，CPU 光栅化用于离线导出与确定性校验。
+2. 256×192（约 5 万像素）下模糊类效果单次 5–7 ms、六效果整链约 19 ms，开销随像素数线性增长；后处理链在 1080p 全屏逐帧使用时必须控制效果数量与模糊半径，并印证大半径发光切换 GPU/RTT 与原生 Shader 效果槽的优先级。
+3. 2000 粒子单步模拟 0.1–0.2 ms，10,000 粒子仍在单帧 CPU 预算内，`instances` 构建仅 ~11 µs；Lottie 复杂形状逐帧约 36–41 µs，60fps 下每帧开销可忽略。
+4. ASTC CPU 编码经查表、定长栈缓冲、候选计划/反采样系数与分区布局跨配置复用、增量权重网格下降与位域内联重建后，单块 LDR 约 5.0–5.3 ms（优化前 ~29 ms，约 6×）、HDR 约 5.7–6.1 ms（优化前 ~20.4 ms，约 3.5×；64×64 按单块推算约 1.3–1.6 s），仍远慢于 BC1/ETC2，瓶颈在逐块穷举候选配置、双端点域与 1–2/3–4 分区搜索；适合离线资源管线（`rgpui assets ktx2`），不应进入运行时热路径，后续可继续做候选配置剪枝、按块并行与快速近似档位。
+5. 仍待补：真实 GPU 帧时间 HUD、20 个同屏动画元素压力、静态 `Svg` 对照与 TUI；本套基准只刻画 CPU 侧代价。
+
 ## 6. 路线图建议
 
 - **已完成（本分支）**：独立扩展库 `rgpui-render`：`svg::{SvgPath, SvgGlow, GlowQuality, SvgPaint, LinearGradientSpec, RadialGradientSpec, ConicGradientSpec, AnimatedSvg, SvgTransform}` 实现渐变（含 >4 停止点分段、径向、锥形）/ 描边 / 发光 / 单路径合并与流光 / 呼吸 / 扫光 / 仿射变换；静态元素跨元素 LRU 缓存；`criterion` 基准；APNG 接入核心 `img()`；`gpu::{GpuContext, GpuTexture}` 借窗口设备 + 离屏纹理 + `surface()` 呈现（Windows D3D11 实机示例、Linux/Android wgpu 实现与单测，Windows 共享纹理 `gpu-tests` 54 项通过）；`anim::{Timeline, Track, Tween, Easing, TimelinePlayer, TimelineBind}` 关键帧时间轴（含事件与序列/并行）；`effects::{EffectChain, EffectSurface, Effect, BlurQuality, EffectError}` 离屏 RTT 后处理链（缓冲池、可分离盒式近似高斯模糊、Bloom、色差、调色、噪点/溶解、暗角，示例 `examples/effects_showcase.rs` 实机截图确认）；`sprite::{Atlas, SpriteSheet, Camera2D, SpriteBatch, SpriteSurface, paint_batch}` 2D 精灵批渲染（图集、正交相机、z 排序/裁剪、核心 GPU 实例化 + CPU 光栅化双路径，示例 `examples/sprite_batch.rs` 实机截图确认）；核心新增 `Window::paint_atlas_sprites` / `AtlasSprite` 与 `PolychromeSprite.tint` 并同步三端着色器，另修复 `SVGRenderer` 立方贝塞尔首控制点；示例、扩展库编写指南与文档。

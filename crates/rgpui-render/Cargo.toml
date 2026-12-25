@@ -76,6 +76,11 @@ path = "examples/effects_showcase.rs"
 required-features = ["gpu"]
 
 [[example]]
+name = "fireworks"
+path = "examples/fireworks.rs"
+required-features = ["gpu"]
+
+[[example]]
 name = "sprite_batch"
 path = "examples/sprite_batch.rs"
 required-features = ["gpu"]
@@ -149,3 +154,7 @@ required-features = ["atlas-cli"]
 name = "svg"
 harness = false
 required-features = ["bench-internals"]
+
+[[bench]]
+name = "render"
+harness = false
