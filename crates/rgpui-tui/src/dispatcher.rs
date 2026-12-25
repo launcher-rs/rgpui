@@ -7,11 +7,7 @@ use rgpui::{PlatformDispatcher, Priority, RunnableVariant};
 use std::{
     cmp::Ordering,
     collections::BinaryHeap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
-        mpsc,
-    },
+    sync::{Arc, atomic::AtomicBool, atomic::Ordering as AtomicOrdering, mpsc},
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
@@ -202,7 +198,7 @@ impl PlatformDispatcher for TuiDispatcher {
 mod tests {
     use super::*;
     use rgpui::BackgroundExecutor;
-    use std::sync::Mutex as StdMutex;
+    use std::sync::{Mutex as StdMutex, atomic::AtomicUsize};
 
     /// 构造一套与生产一致的运行时：后台 worker 线程 + 前台待 pump 的接收端。
     /// `timer()` 只在 `BackgroundExecutor` 上，且定时完成 runnable 会被送回前台队列。
