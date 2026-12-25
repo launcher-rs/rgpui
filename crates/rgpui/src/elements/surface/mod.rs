@@ -121,6 +121,16 @@ impl DmaBufFrame {
     }
 }
 
+/// 类型擦除的 `wgpu::Texture` 句柄包装。
+///
+/// 原生平台要求 `Send + Sync`（渲染器可能跨线程使用）；wasm 上 `wgpu::Texture`
+/// 基于浏览器对象、自身不是 `Send + Sync`，因此放宽为 `Arc<dyn Any>`。
+#[cfg(not(target_family = "wasm"))]
+pub type WgpuTextureHandle = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+/// 类型擦除的 `wgpu::Texture` 句柄包装（wasm 版本，见 [`WgpuTextureHandle`] 的平台说明）。
+#[cfg(target_family = "wasm")]
+pub type WgpuTextureHandle = std::sync::Arc<dyn std::any::Any>;
+
 /// 同设备 wgpu 纹理帧（rgpui-wgpu 渲染器的 S2/S3 快路径）。
 ///
 /// `texture` 是 `wgpu::Texture` 的类型擦除句柄：生产者在 paint 期借到
@@ -133,7 +143,7 @@ impl DmaBufFrame {
 #[derive(Clone)]
 pub struct WgpuTextureFrame {
     /// 类型擦除的 `wgpu::Texture`（具体类型为 `wgpu::Texture`）。
-    pub texture: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    pub texture: WgpuTextureHandle,
     /// 画面尺寸（物理像素）。
     pub size: Size<DevicePixels>,
     /// 像素格式类别。默认 `Unknown` 按 RGBA8 直通处理。
@@ -164,10 +174,7 @@ impl PartialEq for WgpuTextureFrame {
 
 impl WgpuTextureFrame {
     /// 构造一帧同设备 wgpu 纹理。`texture` 必须是 `wgpu::Texture`。
-    pub fn new(
-        texture: std::sync::Arc<dyn std::any::Any + Send + Sync>,
-        size: Size<DevicePixels>,
-    ) -> Self {
+    pub fn new(texture: WgpuTextureHandle, size: Size<DevicePixels>) -> Self {
         Self {
             texture,
             size,

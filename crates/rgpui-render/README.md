@@ -308,6 +308,7 @@ if matches!(end, LoopTick::Render { dropped, .. }) && dropped > 0.0 {
 - **组件表**：`play::{ComponentTable, ComponentWorld}` 以 `NodeId` 为键、按 `TypeId` 分表挂载任意 `'static` 组件，按 `NodeId` 升序确定性迭代，支持 `insert` / `remove` / `retain` / `iter_mut`、双组件 `query2` 交集查询与 `remove_entity` / `retain` 清理；不内置完整 ECS（系统调度、archetype），需要时可在外部接 `hecs`。
 - **场景转场**：`SceneTransition` 显式状态机 `Idle → Outgoing → Incoming → Idle`，支持 `TransitionKind::Fade`（遮罩 `overlay_alpha` 0→1→0）与 `TransitionKind::Slide(SlideDirection::{Left,Right,Up,Down})`（`outgoing_offset` / `incoming_offset` 视口归一化偏移）；`step(dt)` 返回 `TransitionFrame`，`switched` 标记跨入 Incoming 的那一步（此时调用方切换 `SceneStack` 内容），`completed` 标记转场结束，单步大步长可直接完成。
 - **输入映射**：`ActionMap` 把核心 `Keystroke` / `MouseButton` 与手柄/虚拟按钮槽位映射为 `ActionId`，提供 `JustPressed` / `Held` / `JustReleased` 边沿、二维轴、重绑定与失焦清键；`InputRecorder` / `InputReplay` 按固定步序号录制与回放输入。
+- **手柄输入抽象**（`play::gamepad`，零新依赖）：`GamepadButton` 语义按钮枚举（South/East/West/North、肩键、扳机、DPad、Start/Select、摇杆按下，稳定槽位数值可持久化重绑定）与 `GamepadAxis` 模拟轴（左右摇杆 XY、扳机）解耦「语义」与「槽位」，调用方不再背裸 `u32`；`GamepadSnapshot` 是单设备状态（按钮 `BTreeSet` + 轴 `[f32;6]`），`GamepadDevice` trait 定义同步 `poll() -> Option<GamepadSnapshot>`（返回 `None` 即设备断开）；`StubGamepad` 无设备降级恒空快照；`GamepadManager` 聚合多设备（按钮取并集、轴取绝对值最大者），`poll_devices()` + `sync_actions(&mut ActionMap, &snapshot)` 在每帧开头把按下/释放边沿与键鼠/触屏在同一帧合并，死区裁剪由 `axis_value` 完成。真实后端（`gilrs` 等）作为独立 feature 由未来 crate 实现，不进默认编译、不塞 OS 原生绑定到本库。示例 `breakout`（DPad 移动 / A 发球）与 `tilemap_explorer`（DPad 移动 / A 跳跃，与虚拟触屏按钮共用 South 槽位）已接入。
 - **虚拟触屏控件**：`play::touch` 提供 `VirtualStick`（中心/半径/死区，`axis_for` 死区外线性重映射并钳制到满量程、`knob_for` 旋钮偏移钳制）、`VirtualButton`（圆形命中区，对应 `InputKey::Gamepad(slot)` 槽位）与 `TouchControls`（`handle_touch(TouchId, TouchPhase, [x, y])` 多指捕获：按下即捕获、滑出按钮不误释放、抬起/取消才释放；`sync_actions` 把按下/释放边沿同步进 `ActionMap`，`clear` 在失焦/暂停时防粘键）。示例 `tilemap_explorer` 用 `paint_quad` 绘制左下摇杆与右下跳跃按钮 overlay（按下高亮），鼠标按下/拖动/抬起换算到画布坐标后复用同一套触控状态机。
 - **碰撞**：`Shape::{Aabb, Circle, Obb}`、`intersect` 返回由 a 指向 b 的分离法线与穿透深度；`contact_manifold` / `ContactManifold` / `ContactPoint` 在矩形面接触时经 SAT + 参考面/入射面裁剪生成 1~2 个接触点（按切线升序，圆与角接触退化为单点），`CollisionWorld::contact_manifolds` 批量查询多点流形；`raycast` 支持三类形状；`CollisionWorld` 用 `SpatialGrid<Id = ColliderId>` 均匀网格做宽相，按 `layer` / `mask` 双向过滤后报告接触对，只负责窄相检测，不强制冲量解算。
 - **刚体动力学**：`play::{DynamicsWorld, RigidBody, RigidBodyId, DynamicsOutcome}` 在 `collision` 多点窄相之上解算带质量与转动惯量的刚体响应：`RigidBody::new(shape, mass)` 自动推导圆盘 `0.5·m·r²` / 矩形 `m·(w²+h²)/12` 惯量，带 `position` / `angle` / `velocity` / `angular_velocity` 与恢复系数、摩擦、阻尼、重力缩放、层掩码和传感器标记；`world_shape()` 在非零角度下以 `Shape::Obb` 参与碰撞。`DynamicsWorld::step(dt)` 按「半隐式欧拉积分 → 宽相/窄相收集接触点 → 顺序冲量迭代（法向弹性 + 库仑摩擦，含角冲量；双点接触各自解算提供抗倾覆力矩）→ 穿透位置修正（同流形均分权重防过冲）→ 世界边界钳制」推进一个固定步，`DynamicsOutcome` 回报本步 `contacts`（接触点数）、`manifolds`（接触对数）与边界命中数供音效/粒子触发。`SpatialGrid` 泛化为 `SpatialGrid<Id>`，动力学以 `RigidBodyId` 复用同一宽相；零新依赖、无系统时钟，相同输入序列逐 bit 可复现（见 `play::dynamics` 单测）。
@@ -478,6 +479,8 @@ batch.push(Sprite::new(AtlasRegion { x: 0, y: 0, width: image.width, height: ima
 
 ## 示例与研究
 
+### 视觉与渲染
+
 ```bash
 cargo run -p rgpui-render --example svg_effects
 cargo run -p rgpui-render --example gpu_checkerboard
@@ -496,6 +499,38 @@ cargo run -p rgpui-render --example asset_preview
 cargo run -p rgpui-render --features atlas-cli --bin atlas-pack -- --help
 cargo run -p rgpui-render --features shader-lab --example shader_cross_compile
 ```
+
+### 小游戏运行时（`play`）
+
+```bash
+# 弹球：固定步长主循环 + 场景树 + 动作映射 + 分层碰撞 + GPU 实例化精灵批
+# 键鼠：←/→ 或 A/D 移动挡板，空格/左键发球，P 暂停，R 重开
+# 手柄：DPad ←/→ 移动，A（South）发球，X（West）暂停，B（East）重开
+cargo run -p rgpui-render --example breakout
+
+# 瓦片平台跳跃：Tiled 地图 + 平台物理 + 虚拟摇杆/触屏按钮 + 相机跟随 + 存档
+# 键鼠：←/→ 或 A/D 移动，空格跳跃，P 暂停，R 重开，S 存档，L 读档
+# 触屏：左下摇杆移动，右下按钮跳跃（鼠标按下/拖动复用同一触控状态机）
+# 手柄：DPad ←/→ 移动，A（South）跳跃（与虚拟按钮共用槽位）
+cargo run -p rgpui-render --example tilemap_explorer
+
+# 刚体动力学：双点接触流形、箱子堆叠、倾斜落平、圆盘滚动 + 确定性回放调试器
+cargo run -p rgpui-render --example dynamics_demo
+```
+
+> **手柄接入说明**：以上游戏示例默认预置 `GamepadManager::with_stub()`——没有真实手柄时 stub 恒空快照，键鼠/触屏路径完全不受影响。要接真实手柄，未来由独立 feature crate 实现 `GamepadDevice` trait 后通过 `GamepadManager::add_device(Box::new(...))` 注入即可，示例游戏逻辑零改动。手柄抽象本身（`play::gamepad`）是纯逻辑、零依赖、与平台无关的，不引入 `gilrs` 或 OS 原生绑定。
+
+### 平台支持矩阵
+
+| 平台 | `rgpui-render` 库编译 | GPU 呈现（`GpuContext::from_window`） | play 示例运行 |
+|------|----------------------|--------------------------------------|---------------|
+| Windows | ✅ 完整 | ✅ D3D11（`rgpui-windows`） | ✅ 完整可玩 |
+| Linux | ✅ 完整 | ✅ wgpu（`rgpui-wgpu`） | ✅ 完整可玩 |
+| Android | ✅ 完整 | ✅ wgpu（`rgpui-wgpu`） | ⚠️ `examples/*.rs` 是桌面 bin，宿主需独立 NDK 子 crate |
+| macOS | ✅ 完整 | ⚠️ 无后端 → 空后端，返回 `None` 降级 | ⚠️ 能编译，GPU 呈现降级为空画面 |
+| wasm32 | ✅ 编译通过（含默认 `gpu`） | ✅ 已接通 wgpu 后端（编译通过，未浏览器实机验证） | ⚠️ 逻辑可编译；需 Web 宿主子 crate + trunk |
+
+> **平台说明**：`play::gamepad` 等纯逻辑模块没有任何平台 `cfg`——纯逻辑、零依赖、不碰 GPU 也不碰 OS，全平台可编译。`gpu` feature 的平台后端覆盖 Windows（D3D11）与 Linux / Android / Web（wgpu），其余平台（macOS / iOS / TUI）落到 `gpu::backend` 的空后端（`GpuContext::from_window` 返回 `None`，调用方降级）。**wasm32 已接通**：zstd 按平台拆分（原生 `zstd` / wasm 纯 Rust `ruzstd`，避免 `zstd-sys` 的 C 构建）；`rgpui-web` 实现 `with_render_device` 借出 `WgpuRenderDevice`；`rgpui-render` 的 wgpu 后端与 `rgpui-wgpu` 的 `WgpuTexture` 采样分支均覆盖 wasm；核心 `WgpuTextureFrame` 的句柄类型在 wasm 上放宽为 `Arc<dyn Any>`（浏览器 `wgpu::Texture` 不是 `Send + Sync`）。**尚未在浏览器实机验证渲染结果**——这是下一步。真实手柄后端（`gilrs` 等）作为独立 feature crate 按平台选择性编译（Windows XInput / Linux evdev / macOS GameController / Web Gamepad API / Android NDK），不进默认编译、不污染主库依赖。
 
 WGSL 效果槽三端交叉编译验证与阻塞点见 [`docs/shader-effects-research.md`](../../docs/shader-effects-research.md)；技术路线与性能评估（Glow / Blur / Shader / 粒子 / Lottie 等 SVG 之外的图片动画技术对比）见仓库 `docs/rendering-effects-research.md`；第三方增强库编写指南见 `docs/extension-crates-guide.md`；**生态调查、小游戏支持与长期 TODO** 见 [`docs/rgpui-render-roadmap.md`](../../docs/rgpui-render-roadmap.md)。
 

@@ -5,7 +5,7 @@
 //! 这一层是 [`gpu`] 之上的纯像素管线，不引入新依赖，也不修改 `rgpui` 核心渲染管线：
 //! - 无 `gpu` feature 时仍可使用 [`EffectChain`] 处理任意 RGBA8 缓冲（含无头测试）；
 //! - 开启 `gpu` feature（默认）后可用 [`EffectSurface`] 直接把后处理结果呈现到窗口；
-//! - 不支持 `with_render_device` 的平台（macOS / iOS / Web / TUI）由调用方降级为静态
+//! - 不支持 `with_render_device` 的平台（macOS / iOS / TUI）由调用方降级为静态
 //!   CPU 图元或 [`SvgPath`] 的普通发光路径，不会 panic。
 //!
 //! # 当前实现与边界

@@ -879,6 +879,24 @@ impl PlatformWindow for WebWindow {
         Some(self.inner.state.borrow().renderer.gpu_specs())
     }
 
+    /// 借出窗口当前使用的 wgpu 设备与队列，供外部渲染器复用同一 GPU 设备。
+    ///
+    /// 绘制阶段窗口状态可能已被占用，用 `try_borrow` 把「设备忙」转成可恢复错误，
+    /// 与 Windows / X11 / Android 后端的契约一致。
+    fn with_render_device(
+        &self,
+        callback: &mut dyn FnMut(&mut dyn std::any::Any),
+    ) -> anyhow::Result<()> {
+        let state = self
+            .inner
+            .state
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("Web 渲染设备当前忙（窗口状态被占用）"))?;
+        let mut handle = state.renderer.borrowed_render_device()?;
+        callback(&mut handle as &mut dyn std::any::Any);
+        Ok(())
+    }
+
     /// 把隐藏的 IME input 移到插入点，让中文等输入法的候选窗口跟随光标出现。
     /// `bounds` 是画布内的逻辑像素坐标，加上画布在视口中的偏移即为 CSS 坐标。
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {

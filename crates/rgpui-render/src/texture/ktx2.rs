@@ -1279,8 +1279,7 @@ impl Ktx2Reader {
                 self.check_uncompressed(level, out)
             }
             Ktx2Supercompression::Zstandard => {
-                let out = zstd::stream::decode_all(raw.as_slice())
-                    .map_err(|err| Ktx2Error::Decompress(err.to_string()))?;
+                let out = zstd_decode(raw.as_slice()).map_err(Ktx2Error::Decompress)?;
                 self.check_uncompressed(level, out)
             }
         }
@@ -1372,6 +1371,25 @@ impl Ktx2Reader {
 /// mip 级尺寸（每级减半，最小 1）。
 pub(super) fn mip_dimension(base: u32, level: u32) -> u32 {
     base.saturating_div(1u32 << level.min(31)).max(1)
+}
+
+/// 解码 Zstandard 超压缩字节（原生平台用 C 实现的 zstd）。
+#[cfg(not(target_family = "wasm"))]
+fn zstd_decode(raw: &[u8]) -> Result<Vec<u8>, String> {
+    zstd::stream::decode_all(raw).map_err(|err| err.to_string())
+}
+
+/// 解码 Zstandard 超压缩字节（wasm 上走纯 Rust 的 ruzstd，避免 zstd-sys 的 C 构建）。
+#[cfg(target_family = "wasm")]
+fn zstd_decode(raw: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut decoder =
+        ruzstd::decoding::StreamingDecoder::new(raw).map_err(|err| err.to_string())?;
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|err| err.to_string())?;
+    Ok(out)
 }
 
 /// 按块大小向上取整的块数。

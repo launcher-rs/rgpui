@@ -8,8 +8,8 @@
 //! | 平台 | 后端 | 借出的设备类型 | 离屏纹理 |
 //! |------|------|----------------|----------|
 //! | Windows | D3D11 | `rgpui_windows::WindowsRenderDevice` | 同设备 `B8G8R8A8` 本地纹理（C18 快路径，`new_local_texture`） |
-//! | Linux / Android | wgpu | `rgpui_wgpu::WgpuRenderDevice` | 同设备 `Rgba8Unorm` 纹理（`SurfaceSource::WgpuTexture`） |
-//! | macOS / iOS / Web / TUI | 无 | — | [`GpuContext::from_window`] 返回 `None`，调用方降级 |
+//! | Linux / Android / Web(wgpu) | wgpu | `rgpui_wgpu::WgpuRenderDevice` | 同设备 `Rgba8Unorm` 纹理（`SurfaceSource::WgpuTexture`） |
+//! | macOS / iOS / TUI | 无 | — | [`GpuContext::from_window`] 返回 `None`，调用方降级 |
 //!
 //! 各后端差异被封装在本模块内，调用方只看到统一的 [`GpuContext`] 与 [`GpuTexture`]；
 //! 不认识或被停用的后端一律安全返回 `None` / 错误，不 panic。
@@ -37,7 +37,7 @@
 //!
 //! fn paint_offscreen(window: &mut Window, bounds: Bounds<Pixels>) {
 //!     let Some(gpu) = GpuContext::from_window(window) else {
-//!         return; // 当前后端不支持（macOS / Web / TUI）或设备忙：降级显示占位图
+//!         return; // 当前后端不支持（macOS / TUI）或设备忙：降级显示占位图
 //!     };
 //!     let texture = gpu.create_texture(320, 240).expect("创建离屏纹理");
 //!     gpu.upload_rgba(&texture, &pixels_rgba).expect("上传 RGBA8 像素");
@@ -59,7 +59,7 @@ use backend as imp;
 ///
 /// 通过 [`GpuContext::from_window`] 在绘制阶段从窗口探测并借用当前渲染设备（保存的是
 /// 设备句柄的引用计数克隆，回调结束后仍然有效），用它创建同设备的离屏纹理并上传像素。
-/// 当前不支持的平台（macOS / iOS / Web / TUI）上类型仍然存在，但无法构造。
+/// 当前不支持的平台（macOS / iOS / TUI）上类型仍然存在，但无法构造。
 #[derive(Clone)]
 pub struct GpuContext {
     inner: imp::Context,
@@ -71,7 +71,7 @@ impl GpuContext {
     /// 只能在元素的绘制阶段（`Element::paint`）调用，与
     /// `Window::with_render_device` 的调用时机约束一致。以下情况返回 `None`，调用方
     /// 应降级（占位图 / CPU 路径 / 静态呈现），不要 panic：
-    /// - 当前平台没有可借出的渲染设备（macOS / iOS / Web / TUI / 无头测试窗口）；
+    /// - 当前平台没有可借出的渲染设备（macOS / iOS / TUI / 无头测试窗口）；
     /// - 设备当前正被占用（设备忙）；
     /// - 借出的句柄类型不是本库认识的后端句柄。
     pub fn from_window(window: &mut Window) -> Option<Self> {

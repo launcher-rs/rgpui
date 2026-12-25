@@ -11,7 +11,7 @@ use super::{Atlas, Camera2D, ClipRect, SpriteBatch, SpriteError};
 /// 借窗口 GPU 设备的精灵批呈现面。
 ///
 /// 内部持有同设备纹理与 RGBA8 帧缓冲，跨帧复用；目标尺寸变化时自动重建纹理。
-/// 不支持 `with_render_device` 的平台（macOS / iOS / Web / TUI）返回 `None`，
+/// 不支持 `with_render_device` 的平台（macOS / iOS / TUI）返回 `None`，
 /// 调用方应降级为静态占位图或普通核心图元。
 pub struct SpriteSurface {
     gpu: GpuContext,

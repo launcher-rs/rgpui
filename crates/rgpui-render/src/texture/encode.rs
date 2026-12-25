@@ -1079,8 +1079,18 @@ fn zlib_compress(bytes: &[u8]) -> Result<Vec<u8>, Ktx2Error> {
 }
 
 /// 使用 Zstandard 压缩单个 mip 级。
+#[cfg(not(target_family = "wasm"))]
 fn zstd_compress(bytes: &[u8]) -> Result<Vec<u8>, Ktx2Error> {
     zstd::stream::encode_all(bytes, 0).map_err(|err| Ktx2Error::Decompress(err.to_string()))
+}
+
+/// 使用 Zstandard 压缩单个 mip 级（wasm 上走纯 Rust 的 ruzstd，避免 zstd-sys 的 C 构建）。
+#[cfg(target_family = "wasm")]
+fn zstd_compress(bytes: &[u8]) -> Result<Vec<u8>, Ktx2Error> {
+    Ok(ruzstd::encoding::compress_to_vec(
+        bytes,
+        ruzstd::encoding::CompressionLevel::Fastest,
+    ))
 }
 
 #[cfg(test)]

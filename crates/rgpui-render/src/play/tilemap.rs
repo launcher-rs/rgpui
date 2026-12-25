@@ -1901,13 +1901,32 @@ fn decompress_tile_bytes(
                 })?;
             Ok(out)
         }
-        "zstd" => zstd::stream::decode_all(bytes.as_slice()).map_err(|error| {
+        "zstd" => zstd_decode_tile_bytes(bytes.as_slice()).map_err(|error| {
             TileMapError::InvalidField(format!("tilelayer.data zstd 解压失败：{error}"))
         }),
         other => Err(TileMapError::UnsupportedFeature(format!(
             "base64 压缩数据 ({other})"
         ))),
     }
+}
+
+/// 解码 Zstandard 压缩的瓦片数据（原生平台用 C 实现的 zstd）。
+#[cfg(not(target_family = "wasm"))]
+fn zstd_decode_tile_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    zstd::stream::decode_all(raw).map_err(|error| error.to_string())
+}
+
+/// 解码 Zstandard 压缩的瓦片数据（wasm 上走纯 Rust 的 ruzstd，避免 zstd-sys 的 C 构建）。
+#[cfg(target_family = "wasm")]
+fn zstd_decode_tile_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut decoder =
+        ruzstd::decoding::StreamingDecoder::new(raw).map_err(|error| error.to_string())?;
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|error| error.to_string())?;
+    Ok(out)
 }
 
 /// 解码 base64（可带 zlib / gzip 压缩）GID 数据为小端 u32 列表。

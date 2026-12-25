@@ -1,4 +1,4 @@
-//! 平台后端实现：Windows D3D11 与 Linux / Android wgpu，其它平台为不可构造的空后端。
+//! 平台后端实现：Windows D3D11 与 Linux / Android / Web(wgpu) 后端，其它平台为不可构造的空后端。
 
 #[cfg(target_os = "windows")]
 mod platform {
@@ -255,7 +255,7 @@ mod platform {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_family = "wasm"))]
 mod platform {
     use std::any::Any;
     use std::sync::Arc;
@@ -356,14 +356,19 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "android",
+    target_family = "wasm"
+)))]
 mod platform {
     use std::any::Any;
 
     use anyhow::Result;
     use rgpui::{DevicePixels, Size, SurfaceSource};
 
-    /// 当前平台没有可借出的窗口渲染设备（macOS / iOS / Web / TUI），类型不可构造。
+    /// 当前平台没有可借出的窗口渲染设备（macOS / iOS / TUI），类型不可构造。
     #[derive(Clone)]
     pub(crate) enum Context {}
 

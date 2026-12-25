@@ -35,7 +35,6 @@ quick-xml = { workspace = true }
 flate2 = { workspace = true }
 ron = { workspace = true }
 postcard = { workspace = true }
-zstd = { workspace = true }
 image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 naga = { version = "31.0.1", optional = true, features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
@@ -45,11 +44,20 @@ ttf-parser = { workspace = true }
 # KTX2 纹理容器解析（0.4.0 已在 lock 中，零新版本；仅容器/DFD/KVD）。
 ktx2 = { version = "0.4.0", default-features = false }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# zstd 压缩（Tiled 压缩 base64 瓦片数据、KTX2 超压缩）：原生平台用 C 实现。
+zstd = { workspace = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# 纯 Rust zstd（0.8.3 已在 Cargo.lock 中，由 object 引入），避免 wasm32 上
+# zstd-sys 的 C 源码构建（需要带 wasm target 的 clang）。
+ruzstd = "0.8.3"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 rgpui-windows = { workspace = true, optional = true }
 windows = { workspace = true, optional = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android", target_family = "wasm"))'.dependencies]
 rgpui-wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
