@@ -5,6 +5,7 @@
 
 use rgpui::prelude::*;
 use rgpui::{ActiveTheme, Context, Render, Window, div, px, v_flex};
+use rgpui_markdown::Markdown;
 
 use super::pages::code_block;
 use super::{Page, Section};
@@ -107,6 +108,98 @@ impl Render for GuidePage {
     }
 }
 
+/// 一份直接内嵌展示的技能参考文件。
+pub(super) struct SkillFile {
+    path: &'static str,
+    content: &'static str,
+}
+
+/// 技能索引页：直接渲染 `skills/rgpui` 下的 Markdown 原文。
+pub(super) struct SkillPage {
+    title: &'static str,
+    summary: &'static str,
+    files: &'static [SkillFile],
+}
+
+impl SkillPage {
+    pub(super) fn new(
+        title: &'static str,
+        summary: &'static str,
+        files: &'static [SkillFile],
+    ) -> Self {
+        Self {
+            title,
+            summary,
+            files,
+        }
+    }
+}
+
+/// 去掉 Markdown 开头的 YAML front matter，避免在正文里显示成多余段落。
+fn strip_front_matter(source: &str) -> &str {
+    let Some(rest) = source.strip_prefix("---\n") else {
+        return source;
+    };
+    let Some(end) = rest.find("\n---\n") else {
+        return source;
+    };
+    &rest[end + 5..]
+}
+
+impl Render for SkillPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let mut page = v_flex()
+            .id(self.title)
+            .w_full()
+            .min_w_0()
+            .gap(px(18.0))
+            .child(
+                div()
+                    .text_size(px(28.0))
+                    .text_color(theme.foreground)
+                    .child(self.title),
+            )
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .text_color(theme.muted_foreground)
+                    .child(self.summary),
+            );
+
+        for file in self.files {
+            page = page.child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("源文件：{}", file.path)),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(16.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .child(
+                                Markdown::new(strip_front_matter(file.content))
+                                    .base_font_size(px(14.0)),
+                            ),
+                    ),
+            );
+        }
+
+        page.into_any_element()
+    }
+}
+
 /// 用字面量生成无捕获闭包，才能赋给 `Page::build` 这个函数指针。
 macro_rules! guide {
     ($title:expr, $summary:expr, $source:expr, $blocks:expr) => {
@@ -115,6 +208,24 @@ macro_rules! guide {
             build: |_, cx| {
                 cx.new(|_| GuidePage::new($title, $summary, $source, $blocks))
                     .into()
+            },
+        }
+    };
+}
+
+/// 技能参考页：把 `skills/rgpui` 下的 Markdown 文件原文内嵌到二进制并直接渲染。
+macro_rules! skill_page {
+    ($title:expr, $summary:expr, [$($file:literal),* $(,)?] $(,)?) => {
+        Page {
+            title: $title,
+            build: |_, cx| {
+                static FILES: &[SkillFile] = &[
+                    $(SkillFile {
+                        path: concat!("skills/rgpui/", $file),
+                        content: include_str!(concat!("../../../../skills/rgpui/", $file)),
+                    }),*
+                ];
+                cx.new(|_| SkillPage::new($title, $summary, FILES)).into()
             },
         }
     };
@@ -300,133 +411,119 @@ pub(super) fn skill_sections() -> Vec<Section> {
                     ),
                 ]
             ),
-            guide!(
+            skill_page!(
                 "输入与表单",
-                "对应 input.md / form.md / editor.md：从 InputState 到表单布局。",
-                "skills/rgpui/references/input.md、form.md、editor.md",
-                &[
-                    block(
-                        "状态与视图分离",
-                        "InputState 是实体，Input 只是它的渲染视图；把 InputState 存在页面结构体里，才能读取值、设置值和跨帧保持光标位置。",
-                    ),
-                    block(
-                        "表单布局",
-                        "Form / Field 提供标签宽度与对齐；字段校验失败时用 Field 的错误态，不要自己拼一个红色文本。",
-                    ),
-                ]
+                "直接展示 input.md / form.md / editor.md 原文：从 InputState 到表单布局与编辑器。",
+                [
+                    "references/input.md",
+                    "references/form.md",
+                    "references/editor.md"
+                ],
             ),
-            guide!(
+            skill_page!(
                 "列表、表格与标签页",
-                "对应 list-table-tabs.md：大数据量默认虚拟化。",
-                "skills/rgpui/references/list-table-tabs.md",
-                &[
-                    block(
-                        "虚拟化是默认选择",
-                        "长列表用 VirtualList / uniform_list，DataTable 走表格自身的虚拟化路径；逐行 v_flex 全量渲染在几百行时就会卡顿。固定行高能让虚拟列表更稳。",
-                    ),
-                    block(
-                        "页签",
-                        "TabBar 用于页面级切换，Tabs 用于静态内容，Accordion 用于纵向分组；工具条式切换可用 TabVariant::Pill 或 Segmented。",
-                    ),
-                ]
+                "直接展示 list-table-tabs.md 原文：List / VirtualList / DataTable / TabBar / Accordion。",
+                ["references/list-table-tabs.md"],
             ),
-            guide!(
+            skill_page!(
                 "菜单、对话框与浮层",
-                "对应 menu.md / dialog.md：弹出层与焦点陷阱。",
-                "skills/rgpui/references/menu.md、dialog.md",
-                &[
-                    block(
-                        "先注册再使用",
-                        "PopupMenu、ContextMenu、DropdownMenu、Popover 依赖 menu::init 注册的全局状态；漏掉时点击没有反应且通常没有报错。",
-                    ),
-                    block(
-                        "焦点与关闭",
-                        "Dialog 有焦点陷阱，Esc 关闭由 KeyContext 里的动作处理；浮层定位要传 anchor 和窗口，不要自己算屏幕坐标。",
-                    ),
-                ]
+                "直接展示 menu.md / dialog.md 原文：弹出层、菜单与焦点陷阱。",
+                ["references/menu.md", "references/dialog.md"],
             ),
-            guide!(
+            skill_page!(
                 "滚动与长列表",
-                "对应 scroll.md：ScrollHandle、滚动事件与虚拟化。",
-                "skills/rgpui/references/scroll.md",
-                &[
-                    block(
-                        "拿句柄而不是猜坐标",
-                        "需要「回到顶部 / 跳到某行」时用 ScrollHandle，容器 track_scroll(&handle)，再 scroll_to_item(index)。",
-                    ),
-                    block(
-                        "容器高度",
-                        "滚动容器必须有确定高度，通常配 flex_1 + min_h_0；否则内容会撑开外层，滚动条永远不出现。",
-                    ),
-                ]
+                "直接展示 scroll.md 原文：ScrollHandle、滚动事件与虚拟化。",
+                ["references/scroll.md"],
             ),
-            guide!(
+            skill_page!(
                 "动画与手势",
-                "对应 animation.md / anim-timeline.md：Animation、Spring、GestureDetector。",
-                "skills/rgpui/references/animation.md、anim-timeline.md",
-                &[
-                    block(
-                        "声明式动画",
-                        "Animation / Transition 描述状态变化，Spring 用于物理感较强的位移；动画只改视觉属性，不替代状态管理。",
-                    ),
-                    block(
-                        "手势",
-                        "GestureDetector 识别点击与拖动；拖动阈值与取消要自己定义，避免和滚动容器的手势抢占。",
-                    ),
-                ]
+                "直接展示 animation.md / anim-timeline.md 原文：Animation、Spring、GestureDetector 与时间线。",
+                ["references/animation.md", "references/anim-timeline.md"],
             ),
-            guide!(
+            skill_page!(
                 "测试与检查器",
-                "对应 test.md / inspector.md：逻辑测试与视觉回归。",
-                "skills/rgpui/references/test.md、inspector.md",
-                &[
-                    block(
-                        "两层验证",
-                        "#[rgpui::test] + TestAppContext 验证状态与事件；VisualTestContext 做截图对比。逻辑测试不要依赖真实字体与 GPU。",
-                    ),
-                    block(
-                        "文档站也是测试",
-                        "交互文档里每个页面都会被真实渲染，新增组件页等价于一次最小冒烟测试；WASM release 构建能顺带验证子路径资源。",
-                    ),
-                ]
+                "直接展示 test.md / inspector.md 原文：逻辑测试、视觉回归与元素检查器。",
+                ["references/test.md", "references/inspector.md"],
             ),
-            guide!(
+            skill_page!(
                 "平台与功能开关",
-                "对应 platform.md / feature-components.md / windows.md。",
-                "skills/rgpui/references/platform.md、feature-components.md、windows.md",
-                &[
-                    block(
-                        "能力差异",
-                        "托盘、鼠标穿透、Mica 等是平台专属能力；Linux 部分 API 是 no-op，跨平台代码要允许静默降级。",
-                    ),
-                    block(
-                        "feature 清单",
-                        "charts、qr-code、diff、effects、webview、dom-backend 按需开启。WASM 构建时要检查 feature 组合，避免引入不可用后端。",
-                    ),
-                ]
+                "直接展示 platform.md / feature-components.md / windows.md 原文。",
+                [
+                    "references/platform.md",
+                    "references/feature-components.md",
+                    "references/windows.md",
+                ],
             ),
-            guide!(
+            skill_page!(
+                "基础概念与元素",
+                "直接展示 action / async / context / entity / event / focus-handle / global / layout-style / element / element-id / widgets / keymap / theme / i18n 原文。",
+                [
+                    "references/action.md",
+                    "references/async.md",
+                    "references/context.md",
+                    "references/entity.md",
+                    "references/event.md",
+                    "references/focus-handle.md",
+                    "references/global.md",
+                    "references/layout-style.md",
+                    "references/element.md",
+                    "references/element-id.md",
+                    "references/widgets.md",
+                    "references/keymap.md",
+                    "references/theme.md",
+                    "references/i18n.md",
+                ],
+            ),
+            skill_page!(
+                "元素与实体进阶",
+                "直接展示 element 系列与 entity 系列的完整 API、模式、示例、最佳实践与进阶用法原文。",
+                [
+                    "references/element-api.md",
+                    "references/element-patterns.md",
+                    "references/element-examples.md",
+                    "references/element-best-practices.md",
+                    "references/element-advanced.md",
+                    "references/entity-api.md",
+                    "references/entity-patterns.md",
+                    "references/entity-best-practices.md",
+                    "references/entity-advanced.md",
+                ],
+            ),
+            skill_page!(
+                "组件与文档能力",
+                "直接展示 components / commands-ribbon-viewport / rich-text / ink / sorter / mdi / task-pane / canvas-a11y / text-direction / title-bar / chat / fps-hud / markdown / terminal / diff 原文。",
+                [
+                    "references/components.md",
+                    "references/commands-ribbon-viewport.md",
+                    "references/rich-text.md",
+                    "references/ink.md",
+                    "references/sorter.md",
+                    "references/mdi.md",
+                    "references/task-pane.md",
+                    "references/canvas-a11y.md",
+                    "references/text-direction.md",
+                    "references/title-bar.md",
+                    "references/chat.md",
+                    "references/fps-hud.md",
+                    "references/markdown.md",
+                    "references/terminal.md",
+                    "references/diff.md",
+                ],
+            ),
+            skill_page!(
+                "测试与工具扩展",
+                "直接展示 test-examples / test-reference / tooling / tray 原文。",
+                [
+                    "references/test-examples.md",
+                    "references/test-reference.md",
+                    "references/tooling.md",
+                    "references/tray.md",
+                ],
+            ),
+            skill_page!(
                 "完整技能索引",
-                "skills/rgpui/SKILL.md 是路由表：按主题指向 references 下的 54 篇文档。",
-                "skills/rgpui/SKILL.md",
-                &[
-                    block(
-                        "基础概念",
-                        "action、async、context、entity、event、focus-handle、global、keymap、layout-style、element-id、element 系列、widgets、theme、i18n、test。",
-                    ),
-                    block(
-                        "组件与场景",
-                        "input、form、editor、menu、dialog、list-table-tabs、components、feature-components、chat、markdown、terminal、rich-text、ink、sorter、anim-timeline、mdi、task-pane、commands-ribbon-viewport。",
-                    ),
-                    block(
-                        "平台与质量",
-                        "platform、windows、tray、title-bar、inspector、fps-hud、canvas-a11y、text-direction、scroll、diff、test-examples、test-reference。",
-                    ),
-                    block(
-                        "怎么查",
-                        "实现具体功能前先在 SKILL.md 表里按关键词找到 reference，再按 reference 里的模式写代码；本交互文档只做摘要，细节以 reference 和源码为准。",
-                    ),
-                ]
+                "直接展示 skills/rgpui/SKILL.md 原文：按主题路由到 references 下的全部参考文档。",
+                ["SKILL.md"],
             ),
         ],
     }]

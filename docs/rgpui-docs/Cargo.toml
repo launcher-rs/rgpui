@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 # 文档站只依赖核心 + 平台入口；关闭默认特性，避免把桌面端专用依赖带进 wasm。
 rgpui = { path = "../../crates/rgpui", default-features = false, features = ["dom-backend", "charts", "qr-code", "diff"] }
+# 技能索引页直接渲染 skills/rgpui 下的 Markdown 原文。
+rgpui-markdown = { path = "../../crates/rgpui-markdown" }
 # This app registers its own compact font subset; omit the platform's full bundled fonts.
 serde = { version = "1", features = ["derive"] }
 

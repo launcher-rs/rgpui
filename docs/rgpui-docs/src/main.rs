@@ -473,7 +473,7 @@ fn header(
             .label(if is_narrow { "MD" } else { "Markdown 文档" })
             .on_click(cx.listener(|_, _, _, _| {
                 if let Some(window) = web_sys::window() {
-                    let _ = window.location().set_href("/rgpui/book/");
+                    let _ = window.open_with_url_and_target("/rgpui/book/", "_blank");
                 }
             })),
     );
