@@ -588,10 +588,54 @@ mod tests {
             context.CopySubresourceRegion(&shared, 0, 0, 0, 0, &staging, 0, None);
             context.Flush();
         }
+        // 跨设备 legacy shared handle 不随 Flush 立即保证 GPU 拷贝已完成：CI 硬件卡上
+        // 设备 B 可能在拷贝落地前读回全 0。插入事件查询并等待设备 A 执行到该点，
+        // 把测试从「WDDM 调度竞态」变成确定性断言。
+        wait_for_device_idle(device, context);
         let dxgi: IDXGIResource = shared.cast().expect("共享纹理应能转 IDXGIResource");
         // SAFETY: shared 持有 D3D11_RESOURCE_MISC_SHARED，GetSharedHandle 返回其 legacy 句柄。
         let handle = unsafe { dxgi.GetSharedHandle() }.expect("应能导出共享句柄");
         (shared, handle)
+    }
+
+    /// 等待设备已提交命令在 GPU 上执行完成（事件查询 + 自旋获取数据，不依赖墙钟睡眠）。
+    fn wait_for_device_idle(device: &ID3D11Device, context: &ID3D11DeviceContext) {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_QUERY_DESC, D3D11_QUERY_EVENT, ID3D11Asynchronous, ID3D11Query,
+        };
+
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut query: Option<ID3D11Query> = None;
+        // SAFETY: desc 是合法的事件查询描述，query 输出参数由调用方持有。
+        unsafe { device.CreateQuery(&desc, Some(&mut query)) }.expect("应能创建事件查询");
+        let query: ID3D11Query = query.expect("事件查询非空");
+        let async_query: ID3D11Asynchronous = query.cast().expect("查询应能转为异步接口");
+        // SAFETY: End 提交事件标记；随后 Flush 将命令送入 GPU。
+        unsafe {
+            context.End(&async_query);
+            context.Flush();
+        }
+
+        let mut completed = 0u32;
+        loop {
+            // SAFETY: completed 是 4 字节 BOOL 存储，GetData 在事件未完成时返回 S_FALSE
+            // 且不写或写 0；只有 S_OK 时才是已完成标记。
+            let result = unsafe {
+                context.GetData(
+                    &async_query,
+                    Some((&mut completed as *mut u32).cast()),
+                    std::mem::size_of::<u32>() as u32,
+                    0,
+                )
+            };
+            if result.is_ok() && completed != 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// 从纹理读回 (x, y) 处 BGRA 像素。
