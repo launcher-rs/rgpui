@@ -828,4 +828,423 @@ mod tests {
             px(10.)
         );
     }
+
+    /// 触摸拖动应派发带 `dragging()` 的 MouseMove，放手为 click_count=0 且不触发点击。
+    #[crate::test]
+    fn touch_drag_emits_dragging_mouse_move_and_releases_without_click(cx: &mut TestAppContext) {
+        use crate::{MouseButton, MouseMoveEvent, MouseUpEvent, StatefulInteractiveElement};
+        use std::{cell::RefCell, rc::Rc};
+
+        struct TouchDragTest {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for TouchDragTest {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let log_down = Rc::clone(&self.log);
+                let log_move = Rc::clone(&self.log);
+                let log_up = Rc::clone(&self.log);
+                let log_click = Rc::clone(&self.log);
+                div()
+                    .id("touch-drag-test")
+                    .w(px(100.))
+                    .h(px(100.))
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        log_down.borrow_mut().push("down".to_string());
+                    })
+                    .on_mouse_move(move |event: &MouseMoveEvent, _, _| {
+                        if event.dragging() {
+                            log_move
+                                .borrow_mut()
+                                .push(format!("move:{:.0}", f32::from(event.position.y)));
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, move |event: &MouseUpEvent, _, _| {
+                        log_up
+                            .borrow_mut()
+                            .push(format!("up:{}", event.click_count));
+                    })
+                    .on_click(move |_, _, _| {
+                        log_click.borrow_mut().push("click".to_string());
+                    })
+            }
+        }
+
+        cx.update(crate::theme::init);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let state_log = Rc::clone(&log);
+        let (_, cx) = cx.add_window_view(move |_, _| TouchDragTest { log: state_log });
+        let cx: &mut VisualTestContext = cx;
+        draw(cx);
+
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Started,
+            position: point(px(50.), px(80.)),
+            force: None,
+        });
+        // 首段位移超过 8px 抖动阈值后进入拖动。
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Moved,
+            position: point(px(50.), px(60.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Moved,
+            position: point(px(50.), px(30.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Ended,
+            position: point(px(50.), px(30.)),
+            force: None,
+        });
+        draw(cx);
+
+        let entries = log.borrow();
+        assert_eq!(
+            *entries,
+            vec![
+                "down".to_string(),
+                "move:60".to_string(),
+                "move:30".to_string(),
+                "up:0".to_string(),
+            ],
+            "触摸拖动应派发拖动 MouseMove，并以 click_count=0 释放且不触发点击"
+        );
+    }
+
+    /// 多指场景：第二根手指的按下/移动/抬起不得干扰主触摸的滚动与点击。
+    #[crate::test]
+    fn second_finger_does_not_disturb_active_touch_drag(cx: &mut TestAppContext) {
+        struct MultiTouchScrollTest;
+        impl Render for MultiTouchScrollTest {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(100.))
+                    .h(px(100.))
+                    .overflow_y_scrollbar()
+                    .children((0..4).map(|ix| {
+                        div().h(px(50.)).flex_shrink_0().when(ix == 3, |this| {
+                            this.debug_selector(|| "multi-touch-last-row".to_string())
+                        })
+                    }))
+            }
+        }
+
+        cx.update(crate::theme::init);
+        let (_, cx) = cx.add_window_view(|_, _| MultiTouchScrollTest);
+        let cx: &mut VisualTestContext = cx;
+        draw(cx);
+        let initial_y = cx.debug_bounds("multi-touch-last-row").unwrap().origin.y;
+
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Started,
+            position: point(px(50.), px(80.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Moved,
+            position: point(px(50.), px(60.)),
+            force: None,
+        });
+        draw(cx);
+        let after_first = cx.debug_bounds("multi-touch-last-row").unwrap().origin.y;
+        assert_eq!(after_first, initial_y - px(20.));
+
+        // 第二指落下并大幅移动：进入双指捏合，不应驱动滚动或重置拖动状态。
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Started,
+            position: point(px(10.), px(10.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Moved,
+            position: point(px(90.), px(90.)),
+            force: None,
+        });
+        draw(cx);
+        let after_second = cx.debug_bounds("multi-touch-last-row").unwrap().origin.y;
+        assert_eq!(
+            after_second, after_first,
+            "第二指移动不应驱动滚动或破坏主指拖动状态"
+        );
+
+        // 双指捏合期间主指移动也只产生捏合增量，不滚动页面。
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Moved,
+            position: point(px(50.), px(50.)),
+            force: None,
+        });
+        draw(cx);
+        assert_eq!(
+            cx.debug_bounds("multi-touch-last-row").unwrap().origin.y,
+            after_second,
+            "捏合期间主指移动不应同时滚动页面"
+        );
+
+        // 第二指抬起结束捏合；主指继续移动 30px 才恢复滚动，且不产生跳变。
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Ended,
+            position: point(px(90.), px(90.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Moved,
+            position: point(px(50.), px(20.)),
+            force: None,
+        });
+        draw(cx);
+        assert_eq!(
+            cx.debug_bounds("multi-touch-last-row").unwrap().origin.y,
+            initial_y - px(50.),
+            "捏合结束后剩余手指继续拖动应恢复滚动"
+        );
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Ended,
+            position: point(px(50.), px(20.)),
+            force: None,
+        });
+        draw(cx);
+        assert_eq!(
+            cx.debug_bounds("multi-touch-last-row").unwrap().origin.y,
+            initial_y - px(50.)
+        );
+    }
+
+    /// 双指捏合应派发 PinchEvent（Started/Moved/Ended）并正确折算缩放增量。
+    #[crate::test]
+    fn two_finger_pinch_dispatches_pinch_events(cx: &mut TestAppContext) {
+        use crate::PinchEvent;
+        use std::{cell::RefCell, rc::Rc};
+
+        struct PinchTest {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for PinchTest {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let log = Rc::clone(&self.log);
+                div().id("pinch-test").w(px(200.)).h(px(200.)).on_pinch(
+                    move |event: &PinchEvent, _, _| {
+                        log.borrow_mut()
+                            .push(format!("{:?}:{:+.2}", event.phase, event.delta));
+                    },
+                )
+            }
+        }
+
+        cx.update(crate::theme::init);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let state_log = Rc::clone(&log);
+        let (_, cx) = cx.add_window_view(move |_, _| PinchTest { log: state_log });
+        let cx: &mut VisualTestContext = cx;
+        draw(cx);
+
+        // 两指初始间距 100px。
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Started,
+            position: point(px(100.), px(50.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Started,
+            position: point(px(100.), px(150.)),
+            force: None,
+        });
+        // 拉开到 160px：缩放增量应为 +0.6。
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Moved,
+            position: point(px(100.), px(20.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Moved,
+            position: point(px(100.), px(180.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Ended,
+            position: point(px(100.), px(180.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Ended,
+            position: point(px(100.), px(20.)),
+            force: None,
+        });
+        draw(cx);
+
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "Started:+0.00".to_string(),
+                "Moved:+0.30".to_string(),
+                "Moved:+0.23".to_string(),
+                "Ended:+0.00".to_string(),
+            ],
+            "双指拉开应派发 Started/Moved/Ended 捏合事件，增量按间距比折算"
+        );
+    }
+
+    /// 系统取消触摸也要以 drag 语义通知释放，让应用层拖拽状态收尾且不触发点击。
+    #[crate::test]
+    fn touch_cancel_dispatches_drag_release(cx: &mut TestAppContext) {
+        use crate::{MouseButton, MouseUpEvent, StatefulInteractiveElement};
+        use std::{cell::RefCell, rc::Rc};
+
+        struct TouchCancelTest {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for TouchCancelTest {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let log_down = Rc::clone(&self.log);
+                let log_up = Rc::clone(&self.log);
+                let log_click = Rc::clone(&self.log);
+                div()
+                    .id("touch-cancel-test")
+                    .w(px(100.))
+                    .h(px(100.))
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        log_down.borrow_mut().push("down".to_string());
+                    })
+                    .on_mouse_up(MouseButton::Left, move |event: &MouseUpEvent, _, _| {
+                        log_up.borrow_mut().push(format!(
+                            "up:{}:{:.0}",
+                            event.click_count,
+                            f32::from(event.position.y)
+                        ));
+                    })
+                    .on_click(move |_, _, _| {
+                        log_click.borrow_mut().push("click".to_string());
+                    })
+            }
+        }
+
+        cx.update(crate::theme::init);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let state_log = Rc::clone(&log);
+        let (_, cx) = cx.add_window_view(move |_, _| TouchCancelTest { log: state_log });
+        let cx: &mut VisualTestContext = cx;
+        draw(cx);
+
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Started,
+            position: point(px(50.), px(80.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Moved,
+            position: point(px(50.), px(40.)),
+            force: None,
+        });
+        cx.simulate_event(TouchEvent {
+            id: TouchId(0),
+            phase: TouchPhase::Cancelled,
+            position: point(px(50.), px(40.)),
+            force: None,
+        });
+        draw(cx);
+
+        assert_eq!(
+            *log.borrow(),
+            vec!["down".to_string(), "up:0:40".to_string()],
+            "取消应以 click_count=0 在最后位置派发一次释放且不触发点击"
+        );
+    }
+
+    /// 触摸连续轻点合成双击 click_count，超过间隔后重新从 1 开始。
+    #[crate::test]
+    fn touch_taps_increment_click_count_and_reset_after_interval(cx: &mut TestAppContext) {
+        use crate::MouseButton;
+        use std::{cell::RefCell, rc::Rc, time::Duration};
+
+        struct TouchTapTest {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for TouchTapTest {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let log_down = Rc::clone(&self.log);
+                let log_up = Rc::clone(&self.log);
+                div()
+                    .w(px(100.))
+                    .h(px(100.))
+                    .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                        log_down
+                            .borrow_mut()
+                            .push(format!("down:{}", event.click_count));
+                    })
+                    .on_mouse_up(MouseButton::Left, move |event, _, _| {
+                        log_up
+                            .borrow_mut()
+                            .push(format!("up:{}", event.click_count));
+                    })
+            }
+        }
+
+        cx.update(crate::theme::init);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let state_log = Rc::clone(&log);
+        let (_, cx) = cx.add_window_view(move |_, _| TouchTapTest { log: state_log });
+        let cx: &mut VisualTestContext = cx;
+        draw(cx);
+
+        let tap = |cx: &mut VisualTestContext| {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(0),
+                phase: TouchPhase::Started,
+                position: point(px(50.), px(50.)),
+                force: None,
+            });
+            cx.simulate_event(TouchEvent {
+                id: TouchId(0),
+                phase: TouchPhase::Ended,
+                position: point(px(50.), px(50.)),
+                force: None,
+            });
+        };
+
+        tap(cx);
+        cx.background_executor
+            .advance_clock(Duration::from_millis(100));
+        tap(cx);
+        cx.background_executor
+            .advance_clock(Duration::from_millis(600));
+        tap(cx);
+        draw(cx);
+
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "down:1".to_string(),
+                "up:1".to_string(),
+                "down:2".to_string(),
+                "up:2".to_string(),
+                "down:1".to_string(),
+                "up:1".to_string(),
+            ],
+            "间隔内的第二次轻点应累计为 click_count=2，超时后重置"
+        );
+    }
 }

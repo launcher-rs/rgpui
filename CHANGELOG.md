@@ -9,6 +9,8 @@
 - **Android 系统字体发现与 Emoji 兜底**：解析 `/system/etc/fonts.xml`（含 system_ext / product / vendor 分区）发现 UI 族与 CJK 字体，替代原先硬编码的十几个字体路径；按字体表过滤当前渲染栈（swash 0.2）无法渲染的纯 COLR v1 彩色 Emoji 字体，避免其抢占码点后 Emoji 静默空白；系统没有可渲染的 Emoji 字体时继续回退 APK `assets/fonts/NotoColorEmoji.ttf`（CBDT 位图）。新增 `fonts` 模块与主机单测覆盖 fonts.xml 解析、去重与字体表可渲染性判断。
 - **自绘提示（prompt）异步弹出不出帧**：`Window::build_custom_prompt` 登记提示后主动调用 `request_frame()`，修复后台任务完成后弹提示在 Android 等按需帧源上一直不显示的问题；新增 `prompt_requests_a_frame` 回归测试。
 - **Android 软键盘高度竞态**：模板 `RgpuiInputActivity.hideKeyboard` 不再立即回传高度 0，改由 `OnGlobalLayoutListener` 按真实布局变化回传，避免连续切焦点时 hide/show 与高度清零竞态导致界面误判键盘已收起；同步更新示例工程。
+- **触摸拖动输入模型修复**：单指拖动在派发合成 `ScrollWheelEvent` 的同时派发带 `dragging()` 的 `MouseMoveEvent`（拖拽控件/滑块/分栏可用），释放仍以 `click_count=0` 结束且不触发点击；`TouchPhase::Cancelled` 会补发拖动释放让应用层收起拖拽状态；连续轻点会按 400ms / 16px 合成 `click_count`（双击/三击组件在触摸端可用）。拖动期间仍保持 hover 计数清零，避免滚动时内容行误高亮。
+- **多指触摸隔离与双指捏合**：核心按 `TouchId` 只让主触摸驱动鼠标/滚动，第二指落下转入双指捏合并派发 `PinchEvent`（Started / Moved / Ended / Cancelled，增量按间距比折算），捏合期间抑制滚动，结束后剩余手指重新累计拖动阈值，避免多指串扰导致滚动跳变；移除 `rgpui-android` 中依赖旧识别器的 `FlingGuard` 合成触摸（核心没有该识别器时它会给滑动后的首次触摸多插一次无配对的 MouseDown），并过滤静止指针重复的 Move 事件。
 
 ## [1.9.3] - 2026-12-26
 

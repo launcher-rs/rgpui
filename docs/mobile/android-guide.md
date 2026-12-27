@@ -102,7 +102,7 @@ fn android_main(app: android_activity::AndroidApp) {
 模块位置（都在 `crates/rgpui-android/src/`）：`bridge.rs`（入口/循环/JNI）、
 `window.rs`（surface 三态 + 输入桥）、`dispatcher.rs`（ALooper 双队列）、
 `frame_source.rs` + `frame_pacer.rs`（vsync 按需帧）、`display.rs`、
-`keyboard.rs`、`fling_guard.rs`、`platform.rs`。
+`keyboard.rs`、`platform.rs`。
 
 ## 4. `AndroidManifest.xml` 全解
 

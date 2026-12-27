@@ -30,7 +30,6 @@ use std::sync::Arc;
 #[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::fling_guard::FlingGuard;
 use super::keyboard::{AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP, android_key_to_keystroke};
 use super::{AndroidKeyEvent, TouchPoint};
 
@@ -1307,20 +1306,16 @@ impl PlatformWindow for AndroidPlatformWindow {
         let shared = Arc::clone(&self.input_callback);
 
         // 触摸扇出：Android 指针 id 会复用，转单调 `TouchId`；
-        // 多指 DOWN/UP 只派受影响的那根；过守卫防惯性轴锁定。
+        // 多指 DOWN/UP 只派受影响的那根；静止指针的重复 Move 去重，
+        // 避免多指场景把未移动手指的位置反复送给核心。
         {
             let shared = Arc::clone(&shared);
             let window = Arc::downgrade(&self.window);
             // 单调 id 发号器（Android 指针 id 会复用；`Cell` 避 move 语义坑）。
             let next_touch_id = std::cell::Cell::new(0u64);
             let mut live_touches = HashMap::new();
-            let mut fling_guard = FlingGuard::new();
+            let mut last_positions: HashMap<i32, (f32, f32)> = HashMap::new();
             self.window.on_touch(Box::new(move |touch: TouchPoint| {
-                let alloc_id = || {
-                    let id = TouchId(next_touch_id.get());
-                    next_touch_id.set(next_touch_id.get().checked_add(1).expect("触摸 id 耗尽"));
-                    id
-                };
                 let phase = match touch.action {
                     0 => TouchPhase::Started,
                     1 => TouchPhase::Ended,
@@ -1329,7 +1324,8 @@ impl PlatformWindow for AndroidPlatformWindow {
                     _ => return,
                 };
                 let id = if phase == TouchPhase::Started {
-                    let id = alloc_id();
+                    let id = TouchId(next_touch_id.get());
+                    next_touch_id.set(next_touch_id.get().checked_add(1).expect("触摸 id 耗尽"));
                     live_touches.insert(touch.id, id);
                     id
                 } else {
@@ -1338,6 +1334,12 @@ impl PlatformWindow for AndroidPlatformWindow {
                         None => return,
                     }
                 };
+                if phase == TouchPhase::Moved
+                    && last_positions.get(&touch.id) == Some(&(touch.x, touch.y))
+                {
+                    return;
+                }
+                last_positions.insert(touch.id, (touch.x, touch.y));
                 let Some(window) = window.upgrade() else {
                     return;
                 };
@@ -1348,12 +1350,11 @@ impl PlatformWindow for AndroidPlatformWindow {
                     position: point(px(touch.x / scale), px(touch.y / scale)),
                     force: None,
                 };
-                let mut guard = shared.lock();
-                fling_guard.relay(event, alloc_id, |event| {
-                    guard(PlatformInput::Touch(event));
-                });
+                let mut callback = shared.lock();
+                callback(PlatformInput::Touch(event));
                 if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
                     live_touches.remove(&touch.id);
+                    last_positions.remove(&touch.id);
                 }
             }));
         }

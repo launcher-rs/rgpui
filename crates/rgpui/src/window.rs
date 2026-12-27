@@ -44,7 +44,7 @@ use crate::{
     SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
     SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab, SystemWindowTabController,
     TabStopMap, TaffyLayoutEngine, Task, TextRenderingMode, TextStyle, TextStyleRefinement,
-    TouchPhase, TransformationMatrix, Underline, UnderlineStyle, WindowAppearance,
+    TouchId, TouchPhase, TransformationMatrix, Underline, UnderlineStyle, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
     WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, profiler, px, root::Root,
     size, transparent_black,
@@ -706,6 +706,22 @@ pub(crate) struct HitTest {
     pub(crate) hover_hitbox_count: usize,
 }
 
+/// 连续轻点累计为双击的最大间隔（与 `GestureTuning` 默认值一致）。
+const TOUCH_MULTI_TAP_INTERVAL: Duration = Duration::from_millis(400);
+/// 连续轻点累计时允许的最大位置偏移。
+const TOUCH_MULTI_TAP_SLOP: Pixels = px(16.);
+
+/// 最近一次触摸轻点，用于在无平台 click_count 的触摸端合成双击计数。
+#[derive(Clone, Copy)]
+struct TouchTap {
+    /// 上一次轻点抬手的时刻。
+    time: Instant,
+    /// 上一次轻点抬手的位置。
+    position: Point<Pixels>,
+    /// 截止上一次轻点的累计点击次数。
+    count: usize,
+}
+
 /// 对应平台窗口的窗口控制区域类型。
 ///
 /// **平台限制（重要）**：这个标记目前只对 Windows 与 Web 后端生效——只有它们会读取
@@ -785,6 +801,15 @@ impl HitboxId {
             }
         }
         false
+    }
+
+    /// 命中链里是否包含此 hitbox（忽略 hover 计数）。
+    ///
+    /// 触摸拖动期间 hover 计数被清零以避免悬停高亮，但拖动目标仍需要按手指
+    /// 位置判断是否落在自身范围内；`is_hovered` 依赖的 `hover_hitbox_count`
+    /// 会排除这些命中，所以拖动/释放阶段的监听器改用此方法。
+    pub(crate) fn is_under_pointer(self, window: &Window) -> bool {
+        window.captured_hitbox == Some(self) || window.mouse_hit_test.ids.contains(&self)
     }
 
     /// 检查此 ID 的 hitbox 是否包含鼠标并应处理滚动事件。
@@ -1304,6 +1329,17 @@ pub struct Window {
     /// 上一次触摸移动的位置：`mouse_position` 在拖动期间被移到 (-1,-1) 以隐藏
     /// hover，不能用来算相邻移动的滚动增量。
     touch_drag_last_position: Option<Point<Pixels>>,
+    /// 当前驱动鼠标/滚动的主触摸 id。多指时只有首指作为主触摸，其余手指被忽略，
+    /// 避免第二指重置拖动基准、重复派发 MouseDown 或串扰位移增量。
+    touch_primary_id: Option<TouchId>,
+    /// 主触摸本次按下计算出的点击计数（用于把连续轻点合成为 `click_count`）。
+    touch_tap_count: usize,
+    /// 最近一次未拖动的触摸轻点，用于累计连续点击计数。
+    last_touch_tap: Option<TouchTap>,
+    /// 当前按下的所有触摸位置（首指在前），用于识别双指捏合。
+    active_touches: Vec<(TouchId, Point<Pixels>)>,
+    /// 双指捏合中上一次两指间距（像素）；`None` 表示当前未处于捏合。
+    touch_pinch_distance: Option<f32>,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -2357,6 +2393,11 @@ impl Window {
             touch_drag_active: false,
             touch_drag_start: None,
             touch_drag_last_position: None,
+            touch_primary_id: None,
+            touch_tap_count: 1,
+            last_touch_tap: None,
+            active_touches: Vec::new(),
+            touch_pinch_distance: None,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -3457,6 +3498,21 @@ impl Window {
     /// 鼠标相对于窗口的位置。
     pub fn mouse_position(&self) -> Point<Pixels> {
         self.mouse_position
+    }
+
+    /// 双指捏合的中点与两指间距；活跃触摸不足两根时返回 `None`。
+    fn touch_pinch_metrics(&self) -> Option<(Point<Pixels>, f32)> {
+        let [(_, first), (_, second), ..] = self.active_touches.as_slice() else {
+            return None;
+        };
+        let dx = f32::from(first.x - second.x);
+        let dy = f32::from(first.y - second.y);
+        let distance = (dx * dx + dy * dy).sqrt().max(1.0);
+        let midpoint = point(
+            px((f32::from(first.x) + f32::from(second.x)) * 0.5),
+            px((f32::from(first.y) + f32::from(second.y)) * 0.5),
+        );
+        Some((midpoint, distance))
     }
 
     /// 为给定的 hitbox 捕获指针。捕获期间，所有鼠标移动和鼠标释放
@@ -6407,142 +6463,412 @@ impl Window {
             self.dispatch_ime_event(ime_event, cx);
         } else if let Some(touch_event) = event.touch_event() {
             // 触摸转鼠标：让 on_click 等鼠标监听器在触摸设备上也能响应。
-            // 移动端额外把单指拖动转换为滚动事件，避免内容只能点不能滑。
+            // 单指拖动同时派发拖动 MouseMove（滑块/分栏/选区等拖拽交互可用）
+            // 与合成 ScrollWheel（可滚动容器滚动），多指时只跟踪首指。
             let position = touch_event.position;
+            let touch_id = touch_event.id;
             match touch_event.phase {
                 TouchPhase::Started => {
-                    self.touch_drag_active = false;
-                    self.touch_drag_start = Some(position);
-                    self.touch_drag_last_position = Some(position);
-                    // 移动端：点按先失去当前输入焦点（收软键盘），若点中输入框，
-                    // 后续 mouse_down 会重新聚焦并拉起键盘。不能把焦点清成空：
-                    // 按钮等控件会 `prevent_default()` 抑制聚焦，窗口无焦点后
-                    // 硬件键（Android 返回键）只剩合成根节点路径，应用根节点上的
-                    // `on_key_down` 收不到事件就会被系统直接退出。因此优先把焦点
-                    // 降级到最外层可聚焦祖先（应用根容器），只有当前焦点本身就是
-                    // 最外层（无祖先可退）且软键盘展开时才真正 blur。
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    if !self.touch_keeps_soft_keyboard(position)
-                        && let Some(focus_id) = self.focus
-                    {
-                        let root_focus = {
-                            let path = self.rendered_frame.dispatch_tree.focus_path(focus_id);
-                            (path.len() > 1).then(|| path[0])
-                        };
-                        if let Some(root_focus) = root_focus {
-                            if let Some(handle) = FocusHandle::for_id(root_focus, &cx.focus_handles)
+                    self.active_touches.push((touch_id, position));
+                    if self.touch_primary_id.is_none() {
+                        self.touch_primary_id = Some(touch_id);
+                        self.touch_drag_active = false;
+                        self.touch_drag_start = Some(position);
+                        self.touch_drag_last_position = Some(position);
+                        let click_count = match self.last_touch_tap {
+                            Some(last)
+                                if cx
+                                    .background_executor()
+                                    .now()
+                                    .saturating_duration_since(last.time)
+                                    <= TOUCH_MULTI_TAP_INTERVAL
+                                    && (position - last.position).magnitude()
+                                        <= f64::from(TOUCH_MULTI_TAP_SLOP) =>
                             {
-                                self.focus(&handle, cx);
-                            } else {
+                                last.count.saturating_add(1).min(3)
+                            }
+                            _ => 1,
+                        };
+                        self.touch_tap_count = click_count;
+                        // 移动端：点按先失去当前输入焦点（收软键盘），若点中输入框，
+                        // 后续 mouse_down 会重新聚焦并拉起键盘。不能把焦点清成空：
+                        // 按钮等控件会 `prevent_default()` 抑制聚焦，窗口无焦点后
+                        // 硬件键（Android 返回键）只剩合成根节点路径，应用根节点上的
+                        // `on_key_down` 收不到事件就会被系统直接退出。因此优先把焦点
+                        // 降级到最外层可聚焦祖先（应用根容器），只有当前焦点本身就是
+                        // 最外层（无祖先可退）且软键盘展开时才真正 blur。
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        if !self.touch_keeps_soft_keyboard(position)
+                            && let Some(focus_id) = self.focus
+                        {
+                            let root_focus = {
+                                let path = self.rendered_frame.dispatch_tree.focus_path(focus_id);
+                                (path.len() > 1).then(|| path[0])
+                            };
+                            if let Some(root_focus) = root_focus {
+                                if let Some(handle) =
+                                    FocusHandle::for_id(root_focus, &cx.focus_handles)
+                                {
+                                    self.focus(&handle, cx);
+                                } else {
+                                    self.blur();
+                                }
+                            } else if self.soft_keyboard_visible {
                                 self.blur();
                             }
-                        } else if self.soft_keyboard_visible {
-                            self.blur();
+                            if self.soft_keyboard_visible {
+                                self.platform_window.hide_soft_keyboard();
+                                self.soft_keyboard_visible = false;
+                            }
                         }
-                        if self.soft_keyboard_visible {
-                            self.platform_window.hide_soft_keyboard();
-                            self.soft_keyboard_visible = false;
-                        }
-                    }
-                    let mouse_down = MouseDownEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
-                        first_mouse: false,
-                    };
-                    self.mouse_position = position;
-                    self.dispatch_mouse_event(
-                        &mouse_down,
-                        cx,
-                        dom_keys_for_hit_test,
-                        dom_layout_offset,
-                    );
-                }
-                TouchPhase::Moved => {
-                    let previous = self.touch_drag_last_position.unwrap_or(self.mouse_position);
-                    self.touch_drag_last_position = Some(position);
-                    let delta = point(position.x - previous.x, position.y - previous.y);
-                    if !self.touch_drag_active {
-                        let start = self.touch_drag_start.unwrap_or(previous);
-                        let total_dx = f32::from(position.x - start.x).abs();
-                        let total_dy = f32::from(position.y - start.y).abs();
-                        // 触摸手抖阈值：小位移仍视为点击，避免按钮/列表项点按无反应。
-                        if total_dx > 8.0 || total_dy > 8.0 {
-                            self.touch_drag_active = true;
-                        }
-                    }
-                    if self.touch_drag_active {
-                        // 拖动滚动时把 hover 命中位置移出内容区，避免手指划过时行背景高亮；
-                        // 滚动事件的命中测试改按事件位置计算（见 `dispatch_mouse_event`），
-                        // 否则可滚动容器拿不到 `should_handle_scroll` 而无法滚动。
-                        self.mouse_position = point(px(-1.), px(-1.));
-                        let scroll = crate::ScrollWheelEvent {
+                        let mouse_down = MouseDownEvent {
+                            button: MouseButton::Left,
                             position,
-                            delta: crate::ScrollDelta::Pixels(delta),
                             modifiers: Modifiers::default(),
-                            touch_phase: TouchPhase::Moved,
+                            click_count,
+                            first_mouse: false,
                         };
+                        self.mouse_position = position;
                         self.dispatch_mouse_event(
-                            &scroll,
+                            &mouse_down,
                             cx,
                             dom_keys_for_hit_test,
                             dom_layout_offset,
                         );
-                    } else {
-                        // 未进入拖动前保持位置跟踪（用于点击判定）。
-                        self.mouse_position = position;
+                    } else if self.touch_pinch_distance.is_none() {
+                        // 第二指落下：进入双指捏合。无论主指此前是否已进入拖动，
+                        // 都以拖动释放语义中止它的按下/拖动会话（不触发点击），
+                        // 并把主指拖动基准重置到当前主指位置，捏合结束后不跳变。
+                        let primary_position = self.touch_drag_last_position.unwrap_or(position);
+                        self.mouse_position = point(px(-1.), px(-1.));
+                        let mouse_up = MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: primary_position,
+                            modifiers: Modifiers::default(),
+                            click_count: 0,
+                        };
+                        self.dispatch_mouse_event(
+                            &mouse_up,
+                            cx,
+                            dom_keys_for_hit_test,
+                            dom_layout_offset,
+                        );
+                        self.touch_drag_active = false;
+                        self.touch_tap_count = 0;
+                        self.last_touch_tap = None;
+                        if let Some(primary_position) = self.active_touches.first().map(|(_, p)| *p)
+                        {
+                            self.touch_drag_start = Some(primary_position);
+                            self.touch_drag_last_position = Some(primary_position);
+                        }
+                        if let Some((midpoint, distance)) = self.touch_pinch_metrics() {
+                            self.touch_pinch_distance = Some(distance);
+                            self.mouse_position = point(px(-1.), px(-1.));
+                            let pinch = crate::PinchEvent {
+                                position: midpoint,
+                                delta: 0.0,
+                                modifiers: Modifiers::default(),
+                                phase: TouchPhase::Started,
+                            };
+                            self.dispatch_mouse_event(
+                                &pinch,
+                                cx,
+                                dom_keys_for_hit_test,
+                                dom_layout_offset,
+                            );
+                        }
+                    }
+                }
+                TouchPhase::Moved => {
+                    if let Some(entry) = self
+                        .active_touches
+                        .iter_mut()
+                        .find(|(id, _)| *id == touch_id)
+                    {
+                        entry.1 = position;
+                    }
+                    if let Some(last_distance) = self.touch_pinch_distance {
+                        // 双指捏合中：任意一根参与捏合的手指移动都折算成缩放增量，
+                        // 并抑制主指滚动/拖拽。
+                        if let Some((midpoint, distance)) = self.touch_pinch_metrics() {
+                            let delta = distance / last_distance - 1.0;
+                            if delta.abs() > f32::EPSILON {
+                                self.touch_pinch_distance = Some(distance);
+                                self.mouse_position = point(px(-1.), px(-1.));
+                                let pinch = crate::PinchEvent {
+                                    position: midpoint,
+                                    delta,
+                                    modifiers: Modifiers::default(),
+                                    phase: TouchPhase::Moved,
+                                };
+                                self.dispatch_mouse_event(
+                                    &pinch,
+                                    cx,
+                                    dom_keys_for_hit_test,
+                                    dom_layout_offset,
+                                );
+                            }
+                        }
+                    } else if self.touch_primary_id == Some(touch_id) {
+                        let previous = self.touch_drag_last_position.unwrap_or(self.mouse_position);
+                        self.touch_drag_last_position = Some(position);
+                        let delta = point(position.x - previous.x, position.y - previous.y);
+                        if !self.touch_drag_active {
+                            let start = self.touch_drag_start.unwrap_or(previous);
+                            let total_dx = f32::from(position.x - start.x).abs();
+                            let total_dy = f32::from(position.y - start.y).abs();
+                            // 触摸手抖阈值：小位移仍视为点击，避免按钮/列表项点按无反应。
+                            if total_dx > 8.0 || total_dy > 8.0 {
+                                self.touch_drag_active = true;
+                            }
+                        }
+                        if self.touch_drag_active {
+                            // 拖动滚动时把 hover 命中位置移出内容区，避免手指划过时行背景高亮；
+                            // 拖动/滚动事件的命中测试改按事件位置计算（见 `dispatch_mouse_event`），
+                            // 否则可滚动容器拿不到 `should_handle_scroll` 而无法滚动。
+                            self.mouse_position = point(px(-1.), px(-1.));
+                            // 先派发拖动 MouseMove：滑块/分栏/图片缩放等拖拽交互依赖它。
+                            let mouse_move = MouseMoveEvent {
+                                position,
+                                pressed_button: Some(MouseButton::Left),
+                                modifiers: Modifiers::default(),
+                            };
+                            self.dispatch_mouse_event(
+                                &mouse_move,
+                                cx,
+                                dom_keys_for_hit_test,
+                                dom_layout_offset,
+                            );
+                            // 拖拽监听器消费了移动事件就不再滚动页面，避免拖动控件时内容跟着滑。
+                            if cx.propagate_event {
+                                let scroll = crate::ScrollWheelEvent {
+                                    position,
+                                    delta: crate::ScrollDelta::Pixels(delta),
+                                    modifiers: Modifiers::default(),
+                                    touch_phase: TouchPhase::Moved,
+                                };
+                                self.dispatch_mouse_event(
+                                    &scroll,
+                                    cx,
+                                    dom_keys_for_hit_test,
+                                    dom_layout_offset,
+                                );
+                            }
+                        } else {
+                            // 未进入拖动前保持位置跟踪（用于点击判定）。
+                            self.mouse_position = position;
+                        }
                     }
                 }
                 TouchPhase::Ended => {
-                    // 拖动滚动后抬手不应触发点击（避免移动端滚动误触）。
-                    let was_drag = self.touch_drag_active;
-                    let click_count = if was_drag { 0 } else { 1 };
-                    self.touch_drag_active = false;
-                    self.touch_drag_start = None;
-                    self.touch_drag_last_position = None;
-                    let mouse_up = MouseUpEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers: Modifiers::default(),
-                        click_count,
-                    };
-                    // 拖动结束后也不要把 hover 落回手指下的行，避免松手瞬间闪白。
-                    self.mouse_position = if was_drag {
-                        point(px(-1.), px(-1.))
+                    // 捏合期间只有参与捏合的两根手指抬起才结束，多余手指抬起忽略。
+                    let pinch_active = self.touch_pinch_distance.is_some();
+                    let in_pinch_pair = self
+                        .active_touches
+                        .iter()
+                        .take(2)
+                        .any(|(id, _)| *id == touch_id);
+                    if pinch_active && !in_pinch_pair {
+                        self.active_touches.retain(|(id, _)| *id != touch_id);
+                    } else {
+                        let pinch_end_position = if pinch_active {
+                            self.touch_pinch_metrics()
+                                .map(|(midpoint, _)| midpoint)
+                                .unwrap_or(position)
+                        } else {
+                            position
+                        };
+                        self.active_touches.retain(|(id, _)| *id != touch_id);
+                        if self.touch_pinch_distance.take().is_some() {
+                            self.mouse_position = point(px(-1.), px(-1.));
+                            let pinch = crate::PinchEvent {
+                                position: pinch_end_position,
+                                delta: 0.0,
+                                modifiers: Modifiers::default(),
+                                phase: TouchPhase::Ended,
+                            };
+                            self.dispatch_mouse_event(
+                                &pinch,
+                                cx,
+                                dom_keys_for_hit_test,
+                                dom_layout_offset,
+                            );
+                            // 捏合结束后重置单指拖动基准；剩余手指需重新移动超过
+                            // 手抖阈值才会再次滚动，避免抬起瞬间跳变，也不再触发点击。
+                            self.touch_drag_active = false;
+                            self.touch_tap_count = 0;
+                            self.last_touch_tap = None;
+                            if self.touch_primary_id == Some(touch_id) {
+                                if let Some((next_id, next_position)) =
+                                    self.active_touches.first().copied()
+                                {
+                                    self.touch_primary_id = Some(next_id);
+                                    self.touch_drag_start = Some(next_position);
+                                    self.touch_drag_last_position = Some(next_position);
+                                } else {
+                                    self.touch_primary_id = None;
+                                    self.touch_drag_start = None;
+                                    self.touch_drag_last_position = None;
+                                }
+                            } else if let Some(primary_position) = self
+                                .active_touches
+                                .iter()
+                                .find(|(id, _)| Some(*id) == self.touch_primary_id)
+                                .map(|(_, p)| *p)
+                            {
+                                self.touch_drag_start = Some(primary_position);
+                                self.touch_drag_last_position = Some(primary_position);
+                            }
+                        } else if self.touch_primary_id == Some(touch_id) {
+                            self.touch_primary_id = None;
+                            // 拖动滚动/捏合参与过的触摸抬手不应触发点击（避免移动端误触）。
+                            let was_drag = self.touch_drag_active || self.touch_tap_count == 0;
+                            let click_count = if was_drag { 0 } else { self.touch_tap_count };
+                            self.touch_drag_active = false;
+                            self.touch_drag_start = None;
+                            self.touch_drag_last_position = None;
+                            if was_drag {
+                                self.last_touch_tap = None;
+                            } else {
+                                self.last_touch_tap = Some(TouchTap {
+                                    time: cx.background_executor().now(),
+                                    position,
+                                    count: click_count,
+                                });
+                            }
+                            let mouse_up = MouseUpEvent {
+                                button: MouseButton::Left,
+                                position,
+                                modifiers: Modifiers::default(),
+                                click_count,
+                            };
+                            // 拖动结束后也不要把 hover 落回手指下的行，避免松手瞬间闪白。
+                            self.mouse_position = if was_drag {
+                                point(px(-1.), px(-1.))
+                            } else {
+                                position
+                            };
+                            self.dispatch_mouse_event(
+                                &mouse_up,
+                                cx,
+                                dom_keys_for_hit_test,
+                                dom_layout_offset,
+                            );
+                            // 触摸屏没有悬停：抬手后把指针移出内容区并补一次移动事件，
+                            // 让 `.hover(...)` 样式与 tooltip 立刻退场——否则点过的元素会一直
+                            // 停在 hover 态（桌面端靠指针移开自动退场，触摸没有这个动作）。
+                            #[cfg(any(target_os = "android", target_os = "ios"))]
+                            {
+                                let away = point(px(-1.), px(-1.));
+                                self.mouse_position = away;
+                                let mouse_move = MouseMoveEvent {
+                                    position: away,
+                                    pressed_button: None,
+                                    modifiers: Modifiers::default(),
+                                };
+                                self.dispatch_mouse_event(
+                                    &mouse_move,
+                                    cx,
+                                    dom_keys_for_hit_test,
+                                    dom_layout_offset,
+                                );
+                            }
+                        }
+                    }
+                }
+                TouchPhase::Cancelled => {
+                    let pinch_active = self.touch_pinch_distance.is_some();
+                    let in_pinch_pair = self
+                        .active_touches
+                        .iter()
+                        .take(2)
+                        .any(|(id, _)| *id == touch_id);
+                    let pinch_end_position = if pinch_active {
+                        self.touch_pinch_metrics()
+                            .map(|(midpoint, _)| midpoint)
+                            .unwrap_or(position)
                     } else {
                         position
                     };
-                    self.dispatch_mouse_event(
-                        &mouse_up,
-                        cx,
-                        dom_keys_for_hit_test,
-                        dom_layout_offset,
-                    );
-                    // 触摸屏没有悬停：抬手后把指针移出内容区并补一次移动事件，
-                    // 让 `.hover(...)` 样式与 tooltip 立刻退场——否则点过的元素会一直
-                    // 停在 hover 态（桌面端靠指针移开自动退场，触摸没有这个动作）。
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    {
-                        let away = point(px(-1.), px(-1.));
-                        self.mouse_position = away;
-                        let mouse_move = MouseMoveEvent {
-                            position: away,
-                            pressed_button: None,
+                    self.active_touches.retain(|(id, _)| *id != touch_id);
+                    if pinch_active && in_pinch_pair {
+                        self.touch_pinch_distance = None;
+                        self.mouse_position = point(px(-1.), px(-1.));
+                        let pinch = crate::PinchEvent {
+                            position: pinch_end_position,
+                            delta: 0.0,
                             modifiers: Modifiers::default(),
+                            phase: TouchPhase::Cancelled,
                         };
                         self.dispatch_mouse_event(
-                            &mouse_move,
+                            &pinch,
                             cx,
                             dom_keys_for_hit_test,
                             dom_layout_offset,
                         );
+                        self.touch_drag_active = false;
+                        self.touch_tap_count = 0;
+                        self.last_touch_tap = None;
+                        if self.touch_primary_id == Some(touch_id) {
+                            if let Some((next_id, next_position)) =
+                                self.active_touches.first().copied()
+                            {
+                                self.touch_primary_id = Some(next_id);
+                                self.touch_drag_start = Some(next_position);
+                                self.touch_drag_last_position = Some(next_position);
+                            } else {
+                                self.touch_primary_id = None;
+                                self.touch_drag_start = None;
+                                self.touch_drag_last_position = None;
+                            }
+                        } else if let Some(primary_position) = self
+                            .active_touches
+                            .iter()
+                            .find(|(id, _)| Some(*id) == self.touch_primary_id)
+                            .map(|(_, p)| *p)
+                        {
+                            self.touch_drag_start = Some(primary_position);
+                            self.touch_drag_last_position = Some(primary_position);
+                        }
+                    } else if self.touch_primary_id == Some(touch_id) {
+                        self.touch_primary_id = None;
+                        let last_position = self.touch_drag_last_position.unwrap_or(position);
+                        self.touch_drag_active = false;
+                        self.touch_drag_start = None;
+                        self.touch_drag_last_position = None;
+                        self.touch_tap_count = 1;
+                        self.last_touch_tap = None;
+                        // 系统取消也要让应用层拖拽会话收尾：补一次
+                        // `click_count == 0` 的释放（拖动语义，不触发点击）。
+                        self.mouse_position = point(px(-1.), px(-1.));
+                        let mouse_up = MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: last_position,
+                            modifiers: Modifiers::default(),
+                            click_count: 0,
+                        };
+                        self.dispatch_mouse_event(
+                            &mouse_up,
+                            cx,
+                            dom_keys_for_hit_test,
+                            dom_layout_offset,
+                        );
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        {
+                            let away = point(px(-1.), px(-1.));
+                            let mouse_move = MouseMoveEvent {
+                                position: away,
+                                pressed_button: None,
+                                modifiers: Modifiers::default(),
+                            };
+                            self.dispatch_mouse_event(
+                                &mouse_move,
+                                cx,
+                                dom_keys_for_hit_test,
+                                dom_layout_offset,
+                            );
+                        }
                     }
-                }
-                TouchPhase::Cancelled => {
-                    self.touch_drag_active = false;
-                    self.touch_drag_start = None;
-                    self.touch_drag_last_position = None;
                 }
             }
         }
@@ -6591,14 +6917,31 @@ impl Window {
         dom_keys: Option<&[crate::DomNodeKey]>,
         dom_layout_offset: Point<Pixels>,
     ) {
-        // 滚轮/触摸滚动事件按事件位置做命中测试：触摸拖动时 `mouse_position` 被移到
+        // 滚轮/触摸事件按事件位置做命中测试：触摸拖动时 `mouse_position` 被移到
         // (-1,-1) 以免内容区悬停高亮，若仍按 `mouse_position` 命中测试会得到空结果，
-        // 可滚动容器的 `should_handle_scroll` 全部为 false。命中后把 hover 计数清零，
-        // 让 `is_hovered` 保持 false（不触发悬停样式），仅 `should_handle_scroll` 生效。
+        // 可滚动容器的 `should_handle_scroll` 全部为 false。
+        // 触摸拖动派发的 MouseMove（pressed_button=Left）和拖动释放（click_count=0）
+        // 同样按事件位置命中；命中后把 hover 计数清零，让 `is_hovered` 保持 false
+        // （不触发悬停样式），拖动监听器改用 `is_under_pointer` 判断是否在元素内。
         let scroll_position = event
             .downcast_ref::<crate::ScrollWheelEvent>()
             .map(|scroll| scroll.position);
-        let hit_test_position = scroll_position.unwrap_or_else(|| self.mouse_position());
+        let drag_move_position = event
+            .downcast_ref::<MouseMoveEvent>()
+            .filter(|mouse_move| mouse_move.dragging())
+            .map(|mouse_move| mouse_move.position);
+        let drag_release_position = event
+            .downcast_ref::<MouseUpEvent>()
+            .filter(|mouse_up| mouse_up.click_count == 0)
+            .map(|mouse_up| mouse_up.position);
+        let pinch_position = event
+            .downcast_ref::<crate::PinchEvent>()
+            .map(|pinch| pinch.position);
+        let event_position = scroll_position
+            .or(drag_move_position)
+            .or(drag_release_position)
+            .or(pinch_position);
+        let hit_test_position = event_position.unwrap_or_else(|| self.mouse_position());
         let mut hit_test = {
             #[cfg(feature = "dom-backend")]
             {
@@ -6613,7 +6956,7 @@ impl Window {
                 self.rendered_frame.hit_test(hit_test_position)
             }
         };
-        if scroll_position.is_some() && hit_test_position != self.mouse_position() {
+        if event_position.is_some() && hit_test_position != self.mouse_position() {
             hit_test.hover_hitbox_count = 0;
         }
         if hit_test != self.mouse_hit_test {

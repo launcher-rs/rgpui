@@ -222,7 +222,8 @@ impl Interactivity {
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && event.button == button
-                    && hitbox.is_hovered(window)
+                    && (hitbox.is_hovered(window)
+                        || (event.click_count == 0 && hitbox.id.is_under_pointer(window)))
                 {
                     (listener)(event, window, cx)
                 }
@@ -239,7 +240,10 @@ impl Interactivity {
     ) {
         self.mouse_up_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
+                if phase == DispatchPhase::Capture
+                    && (hitbox.is_hovered(window)
+                        || (event.click_count == 0 && hitbox.id.is_under_pointer(window)))
+                {
                     (listener)(event, window, cx)
                 }
             }));
@@ -255,7 +259,10 @@ impl Interactivity {
     ) {
         self.mouse_up_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                if phase == DispatchPhase::Bubble
+                    && (hitbox.is_hovered(window)
+                        || (event.click_count == 0 && hitbox.id.is_under_pointer(window)))
+                {
                     (listener)(event, window, cx)
                 }
             }));
@@ -307,7 +314,10 @@ impl Interactivity {
     ) {
         self.mouse_move_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                if phase == DispatchPhase::Bubble
+                    && (hitbox.is_hovered(window)
+                        || (event.dragging() && hitbox.id.is_under_pointer(window)))
+                {
                     (listener)(event, window, cx);
                 }
             }));
@@ -384,7 +394,9 @@ impl Interactivity {
     pub fn on_pinch(&mut self, listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static) {
         self.pinch_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                if phase == DispatchPhase::Bubble
+                    && (hitbox.is_hovered(window) || hitbox.id.is_under_pointer(window))
+                {
                     (listener)(event, window, cx);
                 }
             }));
