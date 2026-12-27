@@ -6941,6 +6941,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "parking_lot 0.13.0",
+ "quick-xml",
  "raw-window-handle",
  "rgpui",
  "rgpui-wgpu",

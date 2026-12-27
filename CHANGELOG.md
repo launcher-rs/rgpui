@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 修复
+
+- **Android 系统字体发现与 Emoji 兜底**：解析 `/system/etc/fonts.xml`（含 system_ext / product / vendor 分区）发现 UI 族与 CJK 字体，替代原先硬编码的十几个字体路径；按字体表过滤当前渲染栈（swash 0.2）无法渲染的纯 COLR v1 彩色 Emoji 字体，避免其抢占码点后 Emoji 静默空白；系统没有可渲染的 Emoji 字体时继续回退 APK `assets/fonts/NotoColorEmoji.ttf`（CBDT 位图）。新增 `fonts` 模块与主机单测覆盖 fonts.xml 解析、去重与字体表可渲染性判断。
+- **自绘提示（prompt）异步弹出不出帧**：`Window::build_custom_prompt` 登记提示后主动调用 `request_frame()`，修复后台任务完成后弹提示在 Android 等按需帧源上一直不显示的问题；新增 `prompt_requests_a_frame` 回归测试。
+- **Android 软键盘高度竞态**：模板 `RgpuiInputActivity.hideKeyboard` 不再立即回传高度 0，改由 `OnGlobalLayoutListener` 按真实布局变化回传，避免连续切焦点时 hide/show 与高度清零竞态导致界面误判键盘已收起；同步更新示例工程。
+
 ## [1.9.3] - 2026-12-26
 
 仅独立发布 `rgpui-3d` 补丁版本，其余 crate 仍为 1.9.2，无需重新发布。

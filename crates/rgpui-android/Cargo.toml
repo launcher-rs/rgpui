@@ -24,6 +24,8 @@ futures.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 raw-window-handle.workspace = true
+# 解析 `/system/etc/fonts.xml` 发现 Android 系统字体（workspace 已有依赖，离线可用）。
+quick-xml.workspace = true
 # 无障碍树类型（`TreeUpdate` / handler trait）：`PlatformWindow::a11y_*` 签名引用，
 # 主机与 Android 都要编译（核心已是通用依赖，无额外成本）。
 accesskit.workspace = true

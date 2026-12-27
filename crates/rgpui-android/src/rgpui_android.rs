@@ -10,6 +10,9 @@ pub mod dispatcher;
 pub mod display;
 pub mod document_picker;
 pub mod fling_guard;
+/// Android 系统字体发现与可渲染性判断（真机加载 + 主机单测）。
+#[cfg(any(target_os = "android", test))]
+pub mod fonts;
 pub mod gestures;
 pub mod image_picker;
 #[cfg(target_os = "android")]

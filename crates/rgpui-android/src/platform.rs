@@ -269,71 +269,68 @@ impl AndroidPlatform {
         *self.preferred_backend.lock() = backend;
     }
 
-    /// 装系统字体 + Emoji（仅 Android：读 `/system/fonts` 与 APK assets）。
+    /// 装系统字体 + Emoji（仅 Android：解析 `fonts.xml` 读 `/system/fonts` 与 APK assets）。
     #[cfg(target_os = "android")]
     fn load_system_fonts(&self) {
-        const FONT_PATHS: &[&str] = &[
-            "/system/fonts/Roboto-Regular.ttf",
-            "/system/fonts/Roboto-Bold.ttf",
-            "/system/fonts/Roboto-Italic.ttf",
-            "/system/fonts/Roboto-BoldItalic.ttf",
-            "/system/fonts/Roboto-Medium.ttf",
-            "/system/fonts/Roboto-Light.ttf",
-            "/system/fonts/DroidSans.ttf",
-            "/system/fonts/DroidSans-Bold.ttf",
-            "/system/fonts/DroidSansMono.ttf",
-            "/system/fonts/NotoSans-Regular.ttf",
-            "/system/fonts/NotoSans-Bold.ttf",
-            "/system/fonts/NotoSansCJK-Regular.ttc",
-            "/system/fonts/NotoSerif-Regular.ttf",
-            "/system/fonts/NotoSerif-Bold.ttf",
-            // 旗帜 Emoji（CBDT 位图，swash 可渲）。
-            "/system/fonts/NotoColorEmojiFlags.ttf",
-        ];
+        let mut xml_docs = Vec::new();
+        for path in super::fonts::FONTS_XML_PATHS {
+            match std::fs::read_to_string(path) {
+                Ok(xml) => xml_docs.push(xml),
+                Err(error) => log::debug!("跳过字体配置 {path}：{error}"),
+            }
+        }
+        let files = super::fonts::collect_font_files(&xml_docs);
         let mut data: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
-        for path in FONT_PATHS {
-            match std::fs::read(path) {
+        let mut emoji_ready = false;
+        for file in &files {
+            let path = super::fonts::font_file_path(file);
+            match std::fs::read(&path) {
                 Ok(bytes) => {
-                    log::info!("系统字体：{path}（{} 字节）", bytes.len());
+                    if !super::fonts::font_is_renderable(&bytes) {
+                        log::warn!(
+                            "跳过当前渲染栈不支持的字体 {}（如纯 COLR v1 彩色 Emoji）",
+                            path.display()
+                        );
+                        continue;
+                    }
+                    if super::fonts::is_emoji_font_file(file) {
+                        emoji_ready = true;
+                    }
+                    log::info!("系统字体：{}（{} 字节）", path.display(), bytes.len());
                     data.push(std::borrow::Cow::Owned(bytes));
                 }
-                Err(error) => log::debug!("跳过系统字体 {path}：{error}"),
+                Err(error) => log::debug!("跳过系统字体 {}：{error}", path.display()),
             }
         }
-        // Emoji：系统 NotoColorEmoji 在 API 33+ 是 swash 渲不动的 COLR v1，
-        // 有 CBDT 表才用系统版，否则读 APK assets 里带的位图版。
-        let mut emoji_ready = false;
-        if let Ok(system_emoji) = std::fs::read("/system/fonts/NotoColorEmoji.ttf") {
-            if has_cbdt_tables(&system_emoji) {
-                log::info!("系统 Emoji 含 CBDT，直接用");
-                data.push(std::borrow::Cow::Owned(system_emoji));
-                emoji_ready = true;
-            } else {
-                log::info!("系统 Emoji 是 COLR v1，找 APK 内兜底");
-            }
-        }
-        if !emoji_ready {
-            if let Some(app) = super::bridge::android_app() {
-                let manager = app.asset_manager();
-                let path =
-                    std::ffi::CString::new("fonts/NotoColorEmoji.ttf").expect("资源路径转 C 串");
-                match manager.open(&path) {
-                    Some(mut asset) => match asset.buffer() {
-                        Ok(buffer) => {
+        // 系统没有可渲染的 Emoji 字体时，回退到 APK assets 里的位图版（CBDT）。
+        if !emoji_ready && let Some(app) = super::bridge::android_app() {
+            let manager = app.asset_manager();
+            let path = std::ffi::CString::new("fonts/NotoColorEmoji.ttf").expect("资源路径转 C 串");
+            match manager.open(&path) {
+                Some(mut asset) => match asset.buffer() {
+                    Ok(buffer) => {
+                        if super::fonts::font_is_renderable(buffer) {
                             log::info!("APK 内 Emoji（{} 字节）", buffer.len());
                             data.push(std::borrow::Cow::Owned(buffer.to_vec()));
                             emoji_ready = true;
+                        } else {
+                            log::warn!(
+                                "APK 内 Emoji 字体当前渲染栈不支持（需 CBDT/sbix 位图或 COLR v0）"
+                            );
                         }
-                        Err(error) => {
-                            log::warn!("APK Emoji 读缓冲失败：{error}")
-                        }
-                    },
-                    None => log::debug!("APK 内无 fonts/NotoColorEmoji.ttf"),
-                }
+                    }
+                    Err(error) => {
+                        log::warn!("APK Emoji 读缓冲失败：{error}")
+                    }
+                },
+                None => log::debug!("APK 内无 fonts/NotoColorEmoji.ttf"),
             }
         }
         if !emoji_ready {
-            log::warn!("无可用 Emoji 字体，表情可能显示豆腐块");
+            log::warn!(
+                "无可渲染的 Emoji 字体：Emoji 可能显示空白或豆腐块（可在 APK 内置 CBDT 位图版 \
+                 assets/fonts/NotoColorEmoji.ttf）"
+            );
         }
         if data.is_empty() {
             log::warn!("/system/fonts 下无可用字体");
@@ -341,22 +338,6 @@ impl AndroidPlatform {
             log::warn!("系统字体装载失败：{error:#}");
         }
     }
-}
-
-/// 字体文件是否含 CBDT（位图 Emoji）表（COLR v1 的 swash 渲不动）。
-#[cfg(target_os = "android")]
-fn has_cbdt_tables(data: &[u8]) -> bool {
-    if data.len() < 12 {
-        return false;
-    }
-    let table_count = u16::from_be_bytes([data[4], data[5]]) as usize;
-    if data.len() < 12 + table_count * 16 {
-        return false;
-    }
-    (0..table_count).any(|index| {
-        let offset = 12 + index * 16;
-        &data[offset..offset + 4] == b"CBDT"
-    })
 }
 
 /// `Arc<AndroidPlatform>` 的 `Rc` 兼容包装（交 `Application::with_platform`）。

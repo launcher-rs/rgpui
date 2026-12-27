@@ -236,7 +236,7 @@ impl Deref for PromptBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Modifiers, TestAppContext, point, px};
+    use crate::{Modifiers, TestAppContext, point, px, size};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -293,5 +293,45 @@ mod tests {
         cx.simulate_click(point(px(10.), px(10.)), Modifiers::default());
         cx.run_until_parked();
         assert_eq!(captured.get(), 0, "提示层遮罩应拦住下层视图的鼠标事件");
+    }
+
+    struct PromptHost;
+
+    impl Render for PromptHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// 自绘提示创建后必须主动向平台续帧：异步回调里弹提示时不在绘制栈上，
+    /// Android 这类按需帧源若收不到请求，提示永远不会显示。
+    #[rgpui::test]
+    fn prompt_requests_a_frame(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(200.), px(200.)), |_, _| PromptHost);
+        cx.run_until_parked();
+        cx.update(|cx| cx.set_prompt_builder(fallback_prompt_renderer));
+
+        let before = cx.test_window(window.any_handle).frame_requests();
+        window
+            .update(cx, |_, window, cx| {
+                let _ = window.prompt(
+                    PromptLevel::Info,
+                    "标题",
+                    Some("详情"),
+                    &[PromptButton::ok("确定")],
+                    cx,
+                );
+            })
+            .unwrap();
+
+        assert!(
+            cx.test_window(window.any_handle).frame_requests() > before,
+            "自绘提示出现后必须请求平台续帧，否则按需帧源不会显示提示"
+        );
+        window
+            .update(cx, |_, window, _| {
+                assert!(window.has_active_prompt());
+            })
+            .unwrap();
     }
 }

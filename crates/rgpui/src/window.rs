@@ -7303,6 +7303,9 @@ impl Window {
         let handle = PromptHandle::new(sender);
         let handle = (prompt_builder)(level, message, detail, answers, handle, self, cx);
         self.prompt = Some(handle);
+        // 提示可能来自异步回调（如后台任务完成后弹窗）：此时不在绘制栈上，
+        // 只登记 prompt 不会让按需帧源（Android）再出一帧，提示会一直不显示。
+        self.request_frame();
         receiver
     }
 

@@ -138,7 +138,9 @@ public class RgpuiInputActivity extends NativeActivity {
                         imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
                     }
                     view.clearFocus();
-                    nativeKeyboardHeight(0f);
+                    // 不在这里直接回传 0：切焦点时 hide/show 会连续发生，提前清零会与
+                    // 仍在显示的输入法竞态（界面误判键盘已收起）。高度由
+                    // keyboardLayoutListener 按真实布局变化回传。
                 });
     }
 
