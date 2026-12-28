@@ -280,14 +280,14 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 | M1 文字渲染 | `font-kit` 特性已启用，`hello_world` / `rgpui_story` 中文正常显示 | ✅ |
 | M2 `set_tray` | 调用成功，菜单栏出现状态项 | ✅ |
 | M3 `applicationShouldHandleReopen` | 签名 `return=c arg3=Some(B) args=4`；经 ObjC 触发 `hasVisibleWindows=false` 后 `m3_reopen_callback=fired`、`m3_reopen_return=0`（NO） | ✅ |
-| M4 `focused_window_info` | 返回 app_name / bundle_id / pid；`window_title` 为空（Accessibility=Denied） | ⚠️ 需辅助功能授权才能读标题 |
+| M4 `focused_window_info` | 授权辅助功能后点击探针窗口：`app_name: "macos_probe", window_title: "rgpui M7 probe", bundle_id: None, pid: Some(9321)`（无 bundle 命令行进程 `bundle_id` 为 `None` 属正常） | ✅（已修 nil 崩溃 + 授权） |
 | M5 权限查询 | Accessibility / ScreenCapture / InputMonitoring 均为 `Denied` | ✅ 三类独立返回，未互相借用状态 |
 | M7 关闭询问嵌套 | `m7_nested_should_close=0`、`m7_nested_calls=1`、`m7_window_still_open=true` | ✅（已修重入） |
 | M8 `mouse_passthrough` | 建窗 `ignoresMouseEvents=true`；运行时 `set_mouse_passthrough(false)` → `false` | ✅ |
 | M9 `hide` / `set_position` | 异步生效；修复 y 翻转后坐标精确 | ✅（已修） |
 | M10 `request_attention` | 调用无崩溃 | ✅ |
 | M11 `is_maximized` / `window_bounds` | 初始 `false`；`zoom_window()` 后 `is_maximized=true`、`Maximized(Bounds { origin: (0,31), size: 1920×959 })` | ✅ |
-| M12 `button_layout` | `Some(left: [Close, Minimize, Maximize])` | ✅ |
+| M12 `button_layout` | `Some(left: [Close, Minimize, Maximize])`；人工点绿按钮进入全屏后 `bounds=Fullscreen(...)`、`is_maximized=false`、`button_layout` 仍为 `[Close, Minimize, Maximize]`（平台实现为静态列表） | ✅ 全屏切换生效；布局回调待核对 |
 | M13 `window_stack` / `active_window` | 建窗回调内 `stack=1`、`active=false`；延迟 1.2 s 后 `active=true` | ✅ 时序差异，非缺陷 |
 | M14 原生通知 | guest 原生 UserNotifications API 崩溃；已迁移现代 API 待真 Mac 验收 | ⚠️ 环境限制 |
 | M15 `is_auto_launch_enabled` | `false` | ✅ |
@@ -299,7 +299,9 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 | M21 `displays` | 1 块，`DisplayId(836014528)`，1920×1080 | ✅ |
 | M22 `network_status` | `Connected` | ✅ |
 
-未覆盖项：M6 标题栏拖动（需真实键鼠）、M4 窗口标题（需辅助功能授权）、M12 全屏切换时 `button_layout_changed` 回调、M14 通知（需真实 Mac）、M16 已授权后的显示器/窗口列表与窗口帧流（guest 无 `scap` 离线缓存且 TCC=Denied）。
+人工实测补充（2026-12-28 14:40）：**M6 标题栏拖动**已通过，连续拖动中 `bounds` 的 origin 从 `(770,420)` 依次变为 `(762,391)` → `(727,297)` → `(556,312)` → `(637,314)` → `(333,301)` → `(742,281)`，窗口跟随鼠标且中文渲染正常。
+
+未覆盖项：M12 全屏切换时 `button_layout_changed` 回调是否按预期触发、M14 通知（需真实 Mac）、M16 已授权后的显示器/窗口列表与窗口帧流（guest 无 `scap` 离线缓存且 TCC=Denied）。
 
 ## 11. 人工手动验收清单
 
@@ -318,7 +320,7 @@ RGPUI_PROBE_INTERACTIVE=1 $HOME/rgpui/target/debug/macos_probe
 会打开 3 个窗口：`rgpui M7 probe`（420×312 主窗口）、`rgpui M8 probe`（含中文输入框）、`rgpui M19 tab B`。按序操作：
 
 1. **M6 标题栏拖动**：按住 `rgpui M7 probe` 的标题栏拖到别处 → `manual_state` 中 `bounds` 的 `origin` 应随鼠标变化，窗口跟随。
-2. **M12 全屏切换**：点左上角绿色按钮 → `maximized=true`，`button_layout` 随全屏状态变化；再点一次还原 `maximized=false`。
+2. **M12 全屏 / 最大化切换**：macOS 绿按钮**直接点 = 进入原生全屏**（`bounds=Fullscreen(...)`，此时标题栏与菜单栏自动隐藏，不是 `maximized=true`）；**按住 Option 再点 = 窗口最大化**（`is_maximized=true`）。退出全屏按 `⌘ + Ctrl + F`（WSM 中通常是 `Win + Ctrl + F`），或把鼠标移到屏幕最上边缘唤出菜单栏再点绿色按钮。
 3. **M19 原生标签页合并**：macOS 菜单「窗口 → 合并窗口」（或把 `rgpui M19 tab B` 拖到 `rgpui M7 probe` 的标签栏）→ `tabs=Some(2)`；随后按 `⌘⇧]` / `⌘⇧[` 切换标签，不应崩溃。
 4. **M4 窗口标题（需辅助功能授权）**：先点一下探针窗口使其成为前台，再读 `manual_state` 的 `focused=Some(FocusedWindowInfo { ... })`，`window_title` 应为 `"rgpui M7 probe"` 而不是空串。
 
