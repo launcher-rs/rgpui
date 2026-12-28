@@ -265,12 +265,13 @@ cd ~/rgpui-test/tools/macos-probe
 CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 ```
 
-### 10.1 探针抓到并修复的四个真实缺陷
+### 10.1 探针抓到并修复的五个真实缺陷
 
 1. **M20 `tray_icon_bounds()` SIGSEGV（退出码 139）**：`crates/rgpui-macos/src/tray.rs` 的 `icon_bounds()` 把 `convertRectToScreen:`（NSWindow 方法）直接发给 `NSButton`，x86_64 上结构体返回 ABI 崩溃。修复为先用 `convertRect:toView: nil` 转到窗口坐标，再由 `[button window]` 的 `convertRectToScreen:` 转屏幕坐标。修复后返回 `Some(Bounds { origin: (1618, 1054), size: 32×29 })`，进程正常退出（0）。
 2. **M9 `set_position()` y 坐标翻转**：`crates/rgpui-macos/src/window.rs` 的 `set_position()` 把左上原点 y 直接传给 Cocoa 左下原点的 `setFrameTopLeftPoint:`，而建窗路径（890 行）做了翻转。实测请求移动到 `(770, 420)`，实际落到 `(770, 660)`（`1080 - 420`）。修复为按所在屏幕高度翻转 y 并加屏幕 origin；复验后精确落到 `(770, 420)`。
 3. **M14 通知投递崩溃（退出码 134）**：`crates/rgpui-macos/src/notifications.rs` 原用已废弃的 `NSUserNotificationCenter`，macOS 26 上 `defaultUserNotificationCenter` 返回 nil，直接 `msg_send![center, deliverNotification:]` 触发 `null reference produced` panic。迁移到 `UNUserNotificationCenter`（显式 `#[link(name = "UserNotifications", kind = "framework")]`、校验中心/内容/请求对象非空、异步回调记录授权与投递错误）。**环境限制**：WSM guest 的 UserNotifications 子系统本身不完整，原生 Objective-C `[UNUserNotificationCenter currentNotificationCenter]` 同样 SIGSEGV（已用 `/tmp/unc_test.m` 复现），故探针默认跳过 M14 实调；真实 Mac 上可设 `RGPUI_PROBE_NOTIFICATION=1` 验证。
 4. **M7 关闭回调重入崩溃（退出码 134）**：`crates/rgpui-macos/src/window.rs` 的 `close_window` 在 AppKit 回调里同步调用 `close_callback`，当 App 正处于借用中（重入路径）会触发 `RefCell already borrowed` panic，且 `extern "C"` 不可 unwind 导致进程 abort。改为把回调推迟到前台执行器；核心 `crates/rgpui/src/window.rs` 的 `on_window_should_close` 由 `unwrap_or(true)` 改为 `unwrap_or(false)`（无法取得 App 借用时按「不允许关闭」处理）。复验：嵌套 `windowShouldClose:` 返回 `0`（NO），`performClose:` 后 `window_stack` 仍含该窗口，进程退出码 0。
+5. **M4 点击窗口后聚焦信息崩溃（`focused_window.rs:39` `null reference produced`）**：交互模式人工点击探针窗口时，前台应用切换为独立的 `macos_probe` 命令行进程，其 `NSRunningApplication.bundleIdentifier` 为 `nil`（已用 ObjC 实测 `before bundleIdentifier=(null)`）。`crates/rgpui-macos/src/focused_window.rs` 直接向 `bundleIdentifier`（以及 `localizedName`）发 `UTF8String`，触发 objc 层不可 unwind 的 panic 并 abort。已抽出 `nsstring_to_string()` 统一判 `nil` 与空指针，并给 `keyboard.rs` 的 `TISGetInputSourceProperty` 两处同类调用补空值保护；新增回归单测 `nil_nsstring_returns_none_without_panic`，破坏 nil 判断后该单测以完全相同的 `null reference produced` 失败（已验证），还原后 12/12 通过。
 
 ### 10.2 其余可观测项实测值（macOS 26.7.5 / 1920×1080 / WSM）
 
@@ -303,6 +304,8 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 ## 11. 人工手动验收清单
 
 VM 已恢复 `ready` 且已关闭空闲自动暂停（宿主侧 `POST /api/settings/idle-shutdown` 传裸文本 `off`）。打开 `C:/macos/WSM/bin/WsmManager.exe` 的 macOS 显示窗口即可看到 guest 桌面；下面命令都在 guest 终端里执行。
+
+> 2026-12-28 14:33 人工点击探针窗口触发的 `focused_window.rs:39` 崩溃已修复并重新编译到 `$HOME/rgpui/target/debug/macos_probe`，可直接重新执行第一步。
 
 ### 11.1 交互模式探针（覆盖 M4 / M6 / M12 / M19）
 
