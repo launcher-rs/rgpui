@@ -10,29 +10,52 @@ use crate::background::PaintBackground;
 use rgpui::{Bounds, Rgba, ScaledPixels, Scene};
 
 pub(crate) struct Framebuffer {
+    /// 逻辑全屏尺寸；所有 draw_* 仍以全屏坐标工作。
     pub width: usize,
     pub height: usize,
+    /// 实际分配并存储的矩形（逻辑坐标）。裁剪模式下只存这块区域。
+    clip: (usize, usize, usize, usize),
+    stride: usize,
     pub rgba: Vec<u8>,
 }
 
 impl Framebuffer {
+    #[cfg(test)]
     pub(crate) fn new(width: usize, height: usize, bg: [u8; 4]) -> Self {
-        let mut rgba = vec![0u8; width * height * 4];
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&bg);
-        }
+        Self::new_clipped(width, height, (0, 0, width, height), bg)
+    }
+
+    /// 只分配 `clip` 区域的紧凑 RGBA，逻辑坐标仍按 `width × height` 解释。
+    pub(crate) fn new_clipped(
+        width: usize,
+        height: usize,
+        clip: (usize, usize, usize, usize),
+        bg: [u8; 4],
+    ) -> Self {
+        let (x0, y0, x1, y1) = clip;
+        let stride = x1.saturating_sub(x0);
+        let rows = y1.saturating_sub(y0);
         Self {
             width,
             height,
-            rgba,
+            clip,
+            stride,
+            rgba: bg.repeat(stride * rows),
         }
     }
 
-    fn blend(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: u8) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
+    fn pixel_index(&self, x: i32, y: i32) -> Option<usize> {
+        let (x0, y0, x1, y1) = self.clip;
+        if x < x0 as i32 || y < y0 as i32 || x >= x1 as i32 || y >= y1 as i32 {
+            return None;
         }
-        let idx = (y as usize * self.width + x as usize) * 4;
+        Some(((y as usize - y0) * self.stride + (x as usize - x0)) * 4)
+    }
+
+    fn blend(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: u8) {
+        let Some(idx) = self.pixel_index(x, y) else {
+            return;
+        };
         let src_a = alpha as f32 / 255.0;
         let dst = &mut self.rgba[idx..idx + 4];
         for c in 0..3 {
@@ -42,10 +65,9 @@ impl Framebuffer {
     }
 
     fn blend_with_mode(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: u8, mode: u32) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+        let Some(idx) = self.pixel_index(x, y) else {
             return;
-        }
-        let idx = (y as usize * self.width + x as usize) * 4;
+        };
         let src_a = alpha as f32 / 255.0;
         let dst = &mut self.rgba[idx..idx + 4];
         for c in 0..3 {
@@ -86,10 +108,9 @@ impl Framebuffer {
     /// 前景/背景权重。这是 subpixel 渲染提升水平分辨率的关键——相邻子像素能
     /// 独立调亮，等效 3 倍水平采样密度。
     fn blend_subpixel(&mut self, x: i32, y: i32, rgb: [u8; 3], coverage: [u8; 3]) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+        let Some(idx) = self.pixel_index(x, y) else {
             return;
-        }
-        let idx = (y as usize * self.width + x as usize) * 4;
+        };
         let dst = &mut self.rgba[idx..idx + 4];
         for c in 0..3 {
             let a = coverage[c] as f32 / 255.0;
@@ -98,11 +119,22 @@ impl Framebuffer {
         dst[3] = 255;
     }
 
+    fn clip_rect(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32, i32, i32) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        (
+            x0.max(cx0 as i32),
+            y0.max(cy0 as i32),
+            x1.min(cx1 as i32),
+            y1.min(cy1 as i32),
+        )
+    }
+
     fn fill_rect_with_alpha(&mut self, bounds: &Bounds<ScaledPixels>, rgb: [u8; 3], alpha: u8) {
         let x0 = bounds.origin.x.as_f32().round() as i32;
         let y0 = bounds.origin.y.as_f32().round() as i32;
         let x1 = x0 + bounds.size.width.as_f32().round() as i32;
         let y1 = y0 + bounds.size.height.as_f32().round() as i32;
+        let (x0, y0, x1, y1) = self.clip_rect(x0, y0, x1, y1);
         for y in y0..y1 {
             for x in x0..x1 {
                 self.blend(x, y, rgb, alpha);
@@ -141,7 +173,7 @@ pub(crate) fn rasterize(
     width: usize,
     height: usize,
 ) -> Framebuffer {
-    rasterize_inner(scene, atlas, width, height, true)
+    rasterize_inner(scene, atlas, width, height, true, None)
 }
 
 /// 只栅格化图形层（Hybrid 模式）：跳过能反查成终端字符的字形 sprite，
@@ -152,7 +184,114 @@ pub(crate) fn rasterize_graphics(
     width: usize,
     height: usize,
 ) -> Framebuffer {
-    rasterize_inner(scene, atlas, width, height, false)
+    rasterize_inner(scene, atlas, width, height, false, None)
+}
+
+/// 仅栅格化 `clip` 矩形内的图形层，返回紧凑 RGBA（宽 = x1-x0，高 = y1-y0）。
+/// Sixel Hybrid 只需要图片区域的像素，避免每帧为全屏背景做数百万次混合。
+pub(crate) fn rasterize_graphics_clipped(
+    scene: &Scene,
+    atlas: &TuiAtlas,
+    width: usize,
+    height: usize,
+    clip: (usize, usize, usize, usize),
+) -> Framebuffer {
+    rasterize_inner(scene, atlas, width, height, false, Some(clip))
+}
+
+/// 计算与 `clip` 相交的图元签名，用于缓存静止图片区域的 RGBA。
+/// 编辑文字时若未触及图片区域，签名保持不变，可跳过整块图片光栅化。
+pub(crate) fn image_clip_signature(scene: &Scene, clip: (usize, usize, usize, usize)) -> u64 {
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h = (*h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    fn intersects(bounds: &Bounds<ScaledPixels>, clip: (usize, usize, usize, usize)) -> bool {
+        let x0 = bounds.origin.x.as_f32();
+        let y0 = bounds.origin.y.as_f32();
+        let x1 = x0 + bounds.size.width.as_f32();
+        let y1 = y0 + bounds.size.height.as_f32();
+        x1 > clip.0 as f32 && x0 < clip.2 as f32 && y1 > clip.1 as f32 && y0 < clip.3 as f32
+    }
+    fn screen_bounds(
+        bounds: Bounds<ScaledPixels>,
+        t: &rgpui::TransformationMatrix,
+    ) -> Bounds<ScaledPixels> {
+        if is_identity_transform(t) {
+            bounds
+        } else {
+            transformed_bounds(bounds, t)
+        }
+    }
+
+    let mut h = 0xcbf29ce484222325u64;
+    for v in [clip.0, clip.1, clip.2, clip.3] {
+        mix(&mut h, &v.to_le_bytes());
+    }
+    for batch in scene.batches() {
+        match batch {
+            rgpui::PrimitiveBatch::Quads(range) => {
+                for quad in &scene.quads[range] {
+                    if intersects(&screen_bounds(quad.bounds, &quad.transform), clip) {
+                        mix(&mut h, b"quad");
+                        mix(&mut h, format!("{quad:?}").as_bytes());
+                    }
+                }
+            }
+            rgpui::PrimitiveBatch::MonochromeSprites { range, .. } => {
+                for sprite in &scene.monochrome_sprites[range] {
+                    if intersects(&screen_bounds(sprite.bounds, &sprite.transformation), clip) {
+                        mix(&mut h, b"mono");
+                        mix(&mut h, format!("{sprite:?}").as_bytes());
+                    }
+                }
+            }
+            rgpui::PrimitiveBatch::SubpixelSprites { range, .. } => {
+                for sprite in &scene.subpixel_sprites[range] {
+                    if intersects(&screen_bounds(sprite.bounds, &sprite.transformation), clip) {
+                        mix(&mut h, b"sub");
+                        mix(&mut h, format!("{sprite:?}").as_bytes());
+                    }
+                }
+            }
+            rgpui::PrimitiveBatch::PolychromeSprites { range, .. } => {
+                for sprite in &scene.polychrome_sprites[range] {
+                    if intersects(&screen_bounds(sprite.bounds, &sprite.transformation), clip) {
+                        mix(&mut h, b"poly");
+                        mix(&mut h, format!("{sprite:?}").as_bytes());
+                        mix(&mut h, &sprite.tile.tile_id.0.to_le_bytes());
+                    }
+                }
+            }
+            rgpui::PrimitiveBatch::Underlines(range) => {
+                for underline in &scene.underlines[range] {
+                    if intersects(&underline.bounds, clip) {
+                        mix(&mut h, b"underline");
+                        mix(&mut h, format!("{underline:?}").as_bytes());
+                    }
+                }
+            }
+            rgpui::PrimitiveBatch::Paths(range) => {
+                for path in &scene.paths[range] {
+                    if intersects(&path.bounds(), clip) {
+                        mix(&mut h, b"path");
+                        mix(&mut h, format!("{path:?}").as_bytes());
+                    }
+                }
+            }
+            rgpui::PrimitiveBatch::Shadows(range) => {
+                for shadow in &scene.shadows[range] {
+                    if intersects(&shadow.bounds, clip) {
+                        mix(&mut h, b"shadow");
+                        mix(&mut h, format!("{shadow:?}").as_bytes());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    h
 }
 
 fn rasterize_inner(
@@ -161,8 +300,14 @@ fn rasterize_inner(
     width: usize,
     height: usize,
     include_glyphs: bool,
+    clip: Option<(usize, usize, usize, usize)>,
 ) -> Framebuffer {
-    let mut fb = Framebuffer::new(width, height, [16, 18, 24, 255]);
+    let mut fb = Framebuffer::new_clipped(
+        width,
+        height,
+        clip.unwrap_or((0, 0, width, height)),
+        [16, 18, 24, 255],
+    );
 
     for batch in scene.batches() {
         match batch {
@@ -526,10 +671,11 @@ fn draw_quad(fb: &mut Framebuffer, quad: &rgpui::Quad) {
     let top = clipped.origin.y.as_f32();
     let right = left + clipped.size.width.as_f32();
     let bottom = top + clipped.size.height.as_f32();
-    let x0 = (left.floor() as i32).max(0);
-    let y0 = (top.floor() as i32).max(0);
-    let x1 = (right.ceil() as i32).min(fb.width as i32);
-    let y1 = (bottom.ceil() as i32).min(fb.height as i32);
+    let (cx0, cy0, cx1, cy1) = fb.clip;
+    let x0 = (left.floor() as i32).max(cx0 as i32);
+    let y0 = (top.floor() as i32).max(cy0 as i32);
+    let x1 = (right.ceil() as i32).min(cx1 as i32);
+    let y1 = (bottom.ceil() as i32).min(cy1 as i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -731,10 +877,11 @@ fn draw_underline(fb: &mut Framebuffer, underline: &rgpui::Underline) {
     let top = clipped.origin.y.as_f32();
     let right = left + clipped.size.width.as_f32();
     let bottom = top + clipped.size.height.as_f32();
-    let x0 = (left.floor() as i32).max(0);
-    let y0 = (top.floor() as i32).max(0);
-    let x1 = (right.ceil() as i32).min(fb.width as i32);
-    let y1 = (bottom.ceil() as i32).min(fb.height as i32);
+    let (cx0, cy0, cx1, cy1) = fb.clip;
+    let x0 = (left.floor() as i32).max(cx0 as i32);
+    let y0 = (top.floor() as i32).max(cy0 as i32);
+    let x1 = (right.ceil() as i32).min(cx1 as i32);
+    let y1 = (bottom.ceil() as i32).min(cy1 as i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -817,10 +964,11 @@ fn draw_path(fb: &mut Framebuffer, path: &rgpui::PaintedPath) {
             right = right.min(mask.origin.x.as_f32() + mask.size.width.as_f32());
             bottom = bottom.min(mask.origin.y.as_f32() + mask.size.height.as_f32());
         }
-        let x0 = (left.floor() as i32).max(0);
-        let y0 = (top.floor() as i32).max(0);
-        let x1 = (right.ceil() as i32).min(fb.width as i32);
-        let y1 = (bottom.ceil() as i32).min(fb.height as i32);
+        let (cx0, cy0, cx1, cy1) = fb.clip;
+        let x0 = (left.floor() as i32).max(cx0 as i32);
+        let y0 = (top.floor() as i32).max(cy0 as i32);
+        let x1 = (right.ceil() as i32).min(cx1 as i32);
+        let y1 = (bottom.ceil() as i32).min(cy1 as i32);
         if x0 >= x1 || y0 >= y1 {
             continue;
         }
@@ -1097,10 +1245,11 @@ fn draw_shadow(fb: &mut Framebuffer, shadow: &rgpui::Shadow) {
     let top = clipped.origin.y.as_f32();
     let right = left + clipped.size.width.as_f32();
     let bottom = top + clipped.size.height.as_f32();
-    let x0 = (left.floor() as i32).max(0);
-    let y0 = (top.floor() as i32).max(0);
-    let x1 = (right.ceil() as i32).min(fb.width as i32);
-    let y1 = (bottom.ceil() as i32).min(fb.height as i32);
+    let (cx0, cy0, cx1, cy1) = fb.clip;
+    let x0 = (left.floor() as i32).max(cx0 as i32);
+    let y0 = (top.floor() as i32).max(cy0 as i32);
+    let x1 = (right.ceil() as i32).min(cx1 as i32);
+    let y1 = (bottom.ceil() as i32).min(cy1 as i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -1196,15 +1345,16 @@ fn draw_polychrome_sprite(
         let y0 = bounds.origin.y.as_f32().round() as i32;
         let target_w = bounds.size.width.as_f32().round().max(1.0) as i32;
         let target_h = bounds.size.height.as_f32().round().max(1.0) as i32;
-        for dy in 0..target_h {
-            let py = y0 + dy;
+        let (px0, py0, px1, py1) = fb.clip_rect(x0, y0, x0 + target_w, y0 + target_h);
+        for py in py0..py1 {
+            let dy = py - y0;
             let center_y = py as f32 + 0.5;
             let sy = (dy as f32 / target_h as f32 * h as f32) as usize;
             if sy >= h {
                 continue;
             }
-            for dx in 0..target_w {
-                let px = x0 + dx;
+            for px in px0..px1 {
+                let dx = px - x0;
                 let center_x = px as f32 + 0.5;
                 if !in_mask(mask, center_x, center_y) {
                     continue;
@@ -1237,10 +1387,11 @@ fn draw_polychrome_sprite(
     let top = clipped.origin.y.as_f32();
     let right = left + clipped.size.width.as_f32();
     let bottom = top + clipped.size.height.as_f32();
-    let x0 = (left.floor() as i32).max(0);
-    let y0 = (top.floor() as i32).max(0);
-    let x1 = (right.ceil() as i32).min(fb.width as i32);
-    let y1 = (bottom.ceil() as i32).min(fb.height as i32);
+    let (cx0, cy0, cx1, cy1) = fb.clip;
+    let x0 = (left.floor() as i32).max(cx0 as i32);
+    let y0 = (top.floor() as i32).max(cy0 as i32);
+    let x1 = (right.ceil() as i32).min(cx1 as i32);
+    let y1 = (bottom.ceil() as i32).min(cy1 as i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -1345,10 +1496,11 @@ fn draw_sprite(fb: &mut Framebuffer, atlas: &TuiAtlas, sprite: &rgpui::Monochrom
     let top = clipped.origin.y.as_f32();
     let right = left + clipped.size.width.as_f32();
     let bottom = top + clipped.size.height.as_f32();
-    let x0 = (left.floor() as i32).max(0);
-    let y0 = (top.floor() as i32).max(0);
-    let x1 = (right.ceil() as i32).min(fb.width as i32);
-    let y1 = (bottom.ceil() as i32).min(fb.height as i32);
+    let (cx0, cy0, cx1, cy1) = fb.clip;
+    let x0 = (left.floor() as i32).max(cx0 as i32);
+    let y0 = (top.floor() as i32).max(cy0 as i32);
+    let x1 = (right.ceil() as i32).min(cx1 as i32);
+    let y1 = (bottom.ceil() as i32).min(cy1 as i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -1452,10 +1604,11 @@ fn draw_subpixel_sprite(fb: &mut Framebuffer, atlas: &TuiAtlas, sprite: &rgpui::
     let top = clipped.origin.y.as_f32();
     let right = left + clipped.size.width.as_f32();
     let bottom = top + clipped.size.height.as_f32();
-    let x0 = (left.floor() as i32).max(0);
-    let y0 = (top.floor() as i32).max(0);
-    let x1 = (right.ceil() as i32).min(fb.width as i32);
-    let y1 = (bottom.ceil() as i32).min(fb.height as i32);
+    let (cx0, cy0, cx1, cy1) = fb.clip;
+    let x0 = (left.floor() as i32).max(cx0 as i32);
+    let y0 = (top.floor() as i32).max(cy0 as i32);
+    let x1 = (right.ceil() as i32).min(cx1 as i32);
+    let y1 = (bottom.ceil() as i32).min(cy1 as i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -2191,5 +2344,58 @@ mod tests {
         let hit = pixel(&fb, 8, 8);
         assert!(hit[0] > 200, "stroke should paint red, got {hit:?}");
         assert_eq!(pixel(&fb, 8, 1), [0, 0, 0]);
+    }
+
+    #[test]
+    fn clipped_framebuffer_stores_only_the_clip_rect_in_logical_coordinates() {
+        // Sixel Hybrid 的图片区域紧凑缓冲：逻辑尺寸 8×6，只存 (2,1)..(6,5)。
+        let mut fb = Framebuffer::new_clipped(8, 6, (2, 1, 6, 5), [0, 0, 0, 255]);
+        assert_eq!(fb.rgba.len(), 4 * 4 * 4);
+        assert_eq!(fb.pixel_index(1, 1), None);
+        assert_eq!(fb.pixel_index(2, 0), None);
+        assert_eq!(fb.pixel_index(6, 4), None);
+        assert_eq!(fb.pixel_index(2, 5), None);
+        assert_eq!(fb.pixel_index(2, 1), Some(0));
+        assert_eq!(fb.pixel_index(5, 4), Some((3 * 4 + 3) * 4));
+        assert_eq!(fb.clip_rect(0, 0, 8, 6), (2, 1, 6, 5));
+
+        fb.blend(2, 1, [255, 0, 0], 255);
+        fb.blend(5, 4, [0, 255, 0], 255);
+        assert_eq!(&fb.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&fb.rgba[60..64], &[0, 255, 0, 255]);
+        assert!(
+            fb.rgba[4..60]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px == &[0, 0, 0, 255])
+        );
+    }
+
+    #[test]
+    fn rasterize_graphics_clipped_keeps_quad_outside_clip_untouched() {
+        let mut scene = rgpui::Scene::default();
+        scene.insert_primitive(test_quad(
+            scaled_rect(8.0, 6.0),
+            Default::default(),
+            Default::default(),
+            rgpui::hsla(0.0, 0.0, 0.0, 0.0),
+            rgpui::Background::from(rgpui::rgb(0xFF0000)),
+            rgpui::ContentMask {
+                bounds: scaled_rect(8.0, 6.0),
+            },
+            rgpui::TransformationMatrix::unit(),
+        ));
+        let atlas = TuiAtlas::new();
+        let fb = rasterize_graphics_clipped(&scene, &atlas, 8, 6, (2, 1, 6, 5));
+        assert_eq!(fb.rgba.len(), 4 * 4 * 4);
+        // 裁剪区内的每格都应是纯红，紧凑缓冲没有越界写到其它逻辑坐标。
+        assert!(
+            fb.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px == &[255, 0, 0, 255])
+        );
     }
 }

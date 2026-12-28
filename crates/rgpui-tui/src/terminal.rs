@@ -15,7 +15,7 @@ use crate::metrics::TerminalMetrics;
 use base64::Engine as _;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    execute,
+    execute, queue,
     style::{Attribute, Color, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{Clear, ClearType},
 };
@@ -60,6 +60,9 @@ pub enum RenderMode {
     Iterm2,
     /// Sixel：RGBA 帧量化为调色板后编码成 DCS 序列，兼容传统像素终端。
     Sixel,
+    /// Sixel Hybrid：正文/菜单/状态栏走终端真字符（编辑流畅、光标与鼠标命中准确），
+    /// 仅图片区域用 Sixel 像素输出，兼顾图片保真与编辑体验。
+    SixelHybrid,
     /// 纯真字符模式：Scene 字形反查为终端真字符（可选中/复制），
     /// 背景色走 ANSI；没有像素图形层。
     Text,
@@ -74,6 +77,7 @@ impl RenderMode {
             Self::Hybrid => "hybrid",
             Self::Iterm2 => "iterm2",
             Self::Sixel => "sixel",
+            Self::SixelHybrid => "sixel-hybrid",
             Self::Text => "text",
             Self::Ansi => "ansi",
         }
@@ -82,12 +86,15 @@ impl RenderMode {
 
 /// 探测终端输出模式。
 ///
-/// 优先级：显式环境变量 `RGPUI_TUI_MODE` > 终端环境推断。图形协议受编译期
-/// feature 门控：未启用 `kgp` / `iterm2` / `sixel` 时，对应的探测结果会自动
-/// 退化为 `Text` 真字符，不会把未编译的像素路径选出来。
+/// 优先级：显式环境变量 `RGPUI_TUI_MODE` > stdio 主动能力探测 > 终端环境推断。
+/// 图形协议受编译期 feature 门控：未启用 `kgp` / `iterm2` / `sixel` 时，对应的
+/// 探测结果会自动退化为 `Text` 真字符，不会把未编译的像素路径选出来。
 ///
-/// iTerm2 3.6.9+ 支持 KGP，旧版走 OSC 1337；mlterm/foot/Contour 等走 Sixel；
-/// 探测拿不准（Windows Terminal、tmux、未知终端）走 `Text` 真字符：
+/// 主动探测通过 DA1 / Kitty graphics 查询拿到终端真实应答（见 `capabilities`），
+/// 使 Windows Terminal 1.22+ 的 Sixel 等无可靠环境变量的像素协议也能自动启用；
+/// 命中 Sixel 时选 `SixelHybrid`（正文真字符 + 仅图片区域 Sixel），避免整屏像素化
+/// 拖慢编辑、隐藏光标或让菜单/状态栏被终端缩放裁切；可用 `RGPUI_TUI_MODE=sixel`
+/// 强制整屏 Sixel。探测不到应答（tmux、非 TTY、旧终端）时退回环境推断，默认 `Text` 真字符：
 /// 它只用 SGR 颜色和普通字符，任何终端都能显示，文字还是终端原生字形，
 /// 不会被半块采样放大成色块。Ansi 只在显式 `RGPUI_TUI_MODE=ansi` 时启用。
 pub(crate) fn detect_render_mode() -> RenderMode {
@@ -98,13 +105,28 @@ pub(crate) fn detect_render_mode() -> RenderMode {
             return RenderMode::Iterm2;
         }
         Ok("sixel" | "six") if cfg!(feature = "sixel") => return RenderMode::Sixel,
+        Ok("sixel-hybrid" | "sixel_hybrid") if cfg!(feature = "sixel") => {
+            return RenderMode::SixelHybrid;
+        }
         Ok("text" | "chars") => return RenderMode::Text,
         Ok("ansi" | "halfblock") => return RenderMode::Ansi,
         _ => {}
     }
 
-    // tmux / screen 的图形协议 passthrough 不通用；Windows Terminal 不支持 KGP。
-    // 三者都用真字符：无需 passthrough，文字保持终端原生字形且可选中。
+    // 主动能力探测优先于 WT_SESSION 等猜测：Windows Terminal 的 Sixel 应答可靠，
+    // 而它不支持 KGP，因此不会误选图形层。
+    #[cfg(any(feature = "kgp", feature = "sixel"))]
+    if let Some(caps) = crate::capabilities::probe() {
+        if caps.kitty && cfg!(feature = "kgp") {
+            return RenderMode::Hybrid;
+        }
+        if caps.sixel && cfg!(feature = "sixel") {
+            return RenderMode::SixelHybrid;
+        }
+    }
+
+    // tmux / screen 的图形协议 passthrough 不通用；Windows Terminal 探测不到
+    // 图形协议时走真字符：无需 passthrough，文字保持终端原生字形且可选中。
     if std::env::var_os("TMUX").is_some()
         || std::env::var_os("STY").is_some()
         || std::env::var_os("WT_SESSION").is_some()
@@ -206,6 +228,29 @@ pub(crate) enum FrameMsg {
         cols: u16,
         rows: u16,
     },
+    /// Sixel Hybrid 帧：真字符层 + 仅图片区域的紧凑 RGBA 与字符格矩形。
+    SixelHybrid {
+        cells: Vec<CellChar>,
+        /// 逻辑全屏尺寸（用于换算 cell 像素尺寸）。
+        width: usize,
+        height: usize,
+        cols: u16,
+        rows: u16,
+        /// 图片区域紧凑 RGBA（逻辑原点 `clip_origin`，尺寸 `clip_size`）。
+        image_rgba: std::sync::Arc<Vec<u8>>,
+        clip_origin: (usize, usize),
+        clip_size: (usize, usize),
+        image_rects: Vec<ImageRect>,
+    },
+}
+
+/// 以字符格为单位的图片区域 `(x0, y0, x1, y1)`，右/下开区间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ImageRect {
+    pub(crate) x0: u16,
+    pub(crate) y0: u16,
+    pub(crate) x1: u16,
+    pub(crate) y1: u16,
 }
 
 /// 从平台主循环接收帧的通道。
@@ -244,6 +289,10 @@ impl FrameSink {
                 RenderMode::Sixel => sixel_loop(rx),
                 #[cfg(not(feature = "sixel"))]
                 RenderMode::Sixel => ansi_loop(rx),
+                #[cfg(feature = "sixel")]
+                RenderMode::SixelHybrid => sixel_hybrid_loop(rx),
+                #[cfg(not(feature = "sixel"))]
+                RenderMode::SixelHybrid => text_loop(rx),
                 RenderMode::Text => text_loop(rx),
                 RenderMode::Ansi => ansi_loop(rx),
             })
@@ -894,6 +943,134 @@ fn sixel_loop(rx: mpsc::Receiver<FrameMsg>) {
     });
 }
 
+/// Sixel Hybrid 模式：正文/菜单/状态栏由终端真字符输出（编辑流畅、文字清晰、
+/// 鼠标命中准确），仅图片区域用 Sixel 描绘真实位图。
+///
+/// 每帧先用相邻背景色把图片格刷成空格（顺带擦掉旧 Sixel），再按脏格输出字符层；
+/// 最后只重编码内容发生变化的图片矩形，静止图片零 Sixel 输出。
+#[cfg(feature = "sixel")]
+fn sixel_hybrid_loop(rx: mpsc::Receiver<FrameMsg>) {
+    let mut stdout = io::stdout();
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Hide);
+    });
+    let debug = std::env::var_os("RGPUI_TUI_DEBUG").is_some();
+    let mut char_state = CharFrameState::default();
+    let mut prev_images: Vec<(ImageRect, Vec<u8>)> = Vec::new();
+
+    for msg in rx {
+        let FrameMsg::SixelHybrid {
+            image_rgba,
+            width,
+            height,
+            mut cells,
+            cols,
+            rows,
+            clip_origin: (clip_x0, clip_y0),
+            clip_size: (clip_w, clip_h),
+            image_rects,
+        } = msg
+        else {
+            continue;
+        };
+        let cols = cols as usize;
+        let rows = rows as usize;
+        if cols == 0 || rows == 0 || width == 0 || height == 0 || cells.len() < cols * rows {
+            continue;
+        }
+        let cell_w = width / cols;
+        let cell_h = height / rows;
+        if cell_w == 0 || cell_h == 0 {
+            continue;
+        }
+        if !image_rects.is_empty()
+            && (clip_w == 0 || clip_h == 0 || image_rgba.len() < clip_w * clip_h * 4)
+        {
+            continue;
+        }
+
+        // 取最近的非图片格背景色，图片格刷空格以清掉旧 Sixel、露出底色。
+        let bg = background_near_images(&cells, &image_rects, cols, rows);
+        for rect in &image_rects {
+            for y in rect.y0 as usize..(rect.y1 as usize).min(rows) {
+                for x in rect.x0 as usize..(rect.x1 as usize).min(cols) {
+                    cells[y * cols + x] = CellChar::with_background(bg);
+                }
+            }
+        }
+
+        let _guard = stdout_guard();
+        let _ = render_char_frame(&mut stdout, &mut char_state, &cells, cols, rows, false);
+
+        let mut next_images = Vec::with_capacity(image_rects.len());
+        for rect in image_rects {
+            // 图片区域是紧凑裁剪缓冲，先把 cell 矩形换算到其中的像素坐标。
+            let (gx0, gy0) = (rect.x0 as usize * cell_w, rect.y0 as usize * cell_h);
+            let (gx1, gy1) = (
+                (rect.x1 as usize * cell_w).min(width),
+                (rect.y1 as usize * cell_h).min(height),
+            );
+            let x0 = gx0.saturating_sub(clip_x0).min(clip_w);
+            let y0 = gy0.saturating_sub(clip_y0).min(clip_h);
+            let x1 = gx1.saturating_sub(clip_x0).min(clip_w);
+            let y1 = gy1.saturating_sub(clip_y0).min(clip_h);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let row_bytes = (x1 - x0) * 4;
+            let mut pixels = Vec::with_capacity(row_bytes * (y1 - y0));
+            for y in y0..y1 {
+                let start = (y * clip_w + x0) * 4;
+                pixels.extend_from_slice(&image_rgba[start..start + row_bytes]);
+            }
+            if !prev_images
+                .iter()
+                .any(|(prev_rect, prev_pixels)| *prev_rect == rect && *prev_pixels == pixels)
+            {
+                let image = SixelImage::from_rgba(pixels.clone(), x1 - x0, y1 - y0);
+                match image.encode() {
+                    Ok(seq) => {
+                        let _ = queue!(stdout, MoveTo(rect.x0, rect.y0));
+                        let _ = stdout.write_all(seq.as_bytes());
+                    }
+                    Err(error) if debug => eprintln!("[sixel-hybrid] encode failed: {error}"),
+                    Err(_) => {}
+                }
+            }
+            next_images.push((rect, pixels));
+        }
+        let _ = stdout.flush();
+        prev_images = next_images;
+    }
+
+    with_stdout_lock(|| {
+        let _ = execute!(stdout, Show);
+    });
+}
+
+/// 找第一个不在图片矩形内的字符格背景色，作为图片格的底色。
+#[cfg(feature = "sixel")]
+fn background_near_images(
+    cells: &[CellChar],
+    rects: &[ImageRect],
+    cols: usize,
+    rows: usize,
+) -> [u8; 3] {
+    let covered = |x: usize, y: usize| {
+        rects.iter().any(|r| {
+            x >= r.x0 as usize && x < r.x1 as usize && y >= r.y0 as usize && y < r.y1 as usize
+        })
+    };
+    for y in 0..rows {
+        for x in 0..cols {
+            if !covered(x, y) {
+                return cells[y * cols + x].bg;
+            }
+        }
+    }
+    [255, 255, 255]
+}
+
 #[derive(Default)]
 struct CharFrameState {
     cells: Vec<CellChar>,
@@ -912,7 +1089,7 @@ fn render_char_frame<W: Write>(
         return Ok(());
     }
     if state.size != Some((cols, rows)) {
-        execute!(output, MoveTo(0, 0), Clear(ClearType::FromCursorDown))?;
+        queue!(output, MoveTo(0, 0), Clear(ClearType::FromCursorDown))?;
         state.cells = vec![CellChar::default(); cols * rows];
         state.size = Some((cols, rows));
     }
@@ -930,7 +1107,7 @@ fn render_char_frame<W: Write>(
             let cell = &cells[index];
             if cell.is_continuation() {
                 if cell != &state.cells[index] {
-                    execute!(output, MoveTo(col as u16, row as u16))?;
+                    queue!(output, MoveTo(col as u16, row as u16))?;
                     let fg = to_color(cell.fg);
                     let bg = if hybrid {
                         Color::Reset
@@ -938,11 +1115,11 @@ fn render_char_frame<W: Write>(
                         to_color(cell.bg)
                     };
                     if last_fg != Some(fg) {
-                        execute!(output, SetForegroundColor(fg))?;
+                        queue!(output, SetForegroundColor(fg))?;
                         last_fg = Some(fg);
                     }
                     if last_bg != Some(bg) {
-                        execute!(output, SetBackgroundColor(bg))?;
+                        queue!(output, SetBackgroundColor(bg))?;
                         last_bg = Some(bg);
                     }
                     if last_underline != Some(cell.underline) {
@@ -951,16 +1128,16 @@ fn render_char_frame<W: Write>(
                         } else {
                             Attribute::NoUnderline
                         };
-                        execute!(output, SetAttribute(attribute))?;
+                        queue!(output, SetAttribute(attribute))?;
                         last_underline = Some(cell.underline);
                     }
                     // continuation 格的样式恒为默认，切换回来避免串味到下一格。
                     if last_bold != Some(false) {
-                        execute!(output, SetAttribute(Attribute::NormalIntensity))?;
+                        queue!(output, SetAttribute(Attribute::NormalIntensity))?;
                         last_bold = Some(false);
                     }
                     if last_italic != Some(false) {
-                        execute!(output, SetAttribute(Attribute::NoItalic))?;
+                        queue!(output, SetAttribute(Attribute::NoItalic))?;
                         last_italic = Some(false);
                     }
                     write!(output, " ")?;
@@ -974,7 +1151,7 @@ fn render_char_frame<W: Write>(
                 continue;
             }
 
-            execute!(output, MoveTo(col as u16, row as u16))?;
+            queue!(output, MoveTo(col as u16, row as u16))?;
             let anchor = &cells[index];
             let (underline, bold, italic) = (anchor.underline, anchor.bold, anchor.italic);
             while col < cols {
@@ -995,11 +1172,11 @@ fn render_char_frame<W: Write>(
                     to_color(cell.bg)
                 };
                 if last_fg != Some(fg) {
-                    execute!(output, SetForegroundColor(fg))?;
+                    queue!(output, SetForegroundColor(fg))?;
                     last_fg = Some(fg);
                 }
                 if last_bg != Some(bg) {
-                    execute!(output, SetBackgroundColor(bg))?;
+                    queue!(output, SetBackgroundColor(bg))?;
                     last_bg = Some(bg);
                 }
                 if last_underline != Some(cell.underline) {
@@ -1008,7 +1185,7 @@ fn render_char_frame<W: Write>(
                     } else {
                         Attribute::NoUnderline
                     };
-                    execute!(output, SetAttribute(attribute))?;
+                    queue!(output, SetAttribute(attribute))?;
                     last_underline = Some(cell.underline);
                 }
                 if last_bold != Some(cell.bold) {
@@ -1017,7 +1194,7 @@ fn render_char_frame<W: Write>(
                     } else {
                         Attribute::NormalIntensity
                     };
-                    execute!(output, SetAttribute(attribute))?;
+                    queue!(output, SetAttribute(attribute))?;
                     last_bold = Some(cell.bold);
                 }
                 if last_italic != Some(cell.italic) {
@@ -1026,7 +1203,7 @@ fn render_char_frame<W: Write>(
                     } else {
                         Attribute::NoItalic
                     };
-                    execute!(output, SetAttribute(attribute))?;
+                    queue!(output, SetAttribute(attribute))?;
                     last_italic = Some(cell.italic);
                 }
                 cell.write_text(output)?;
@@ -1036,7 +1213,7 @@ fn render_char_frame<W: Write>(
         }
     }
     if wrote_any {
-        execute!(
+        queue!(
             output,
             SetForegroundColor(Color::Reset),
             SetBackgroundColor(Color::Reset),
@@ -1212,6 +1389,10 @@ fn text_loop(rx: mpsc::Receiver<FrameMsg>) {
                 let _ = (rgba, width, height);
                 (cells, cols, rows)
             }
+            #[cfg(not(feature = "sixel"))]
+            FrameMsg::SixelHybrid {
+                cells, cols, rows, ..
+            } => (cells, cols, rows),
             _ => continue,
         };
         let _guard = stdout_guard();

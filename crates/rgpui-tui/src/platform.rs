@@ -39,6 +39,10 @@ type Runnable = (rgpui::Priority, rgpui::RunnableVariant);
 type LastClick = (rgpui::MouseButton, u16, u16, std::time::Instant, usize);
 
 pub(crate) struct TuiPlatform {
+    /// 终端 raw mode / 鼠标捕获的 RAII 守卫。必须在 `FrameSink::spawn` 之前开启：
+    /// 能力探测在 spawn 内发送终端查询并读取应答，若此时仍是 cooked 模式，
+    /// Windows 控制台会等待 Enter，表现为「启动后要回车一下才进 TUI」。
+    _input: TerminalInput,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     foreground_rx: RefCell<mpsc::Receiver<Runnable>>,
@@ -71,6 +75,8 @@ pub(crate) struct TuiPlatform {
 
 impl TuiPlatform {
     pub(crate) fn new(cols: u16, rows: u16) -> Rc<Self> {
+        install_panic_hook();
+        let _input = TerminalInput::enable();
         let (fg_tx, fg_rx) = mpsc::channel();
         let (bg_tx, bg_rx): (mpsc::Sender<Runnable>, mpsc::Receiver<Runnable>) = mpsc::channel();
 
@@ -104,6 +110,7 @@ impl TuiPlatform {
         );
 
         Rc::new(Self {
+            _input,
             background_executor,
             foreground_executor,
             foreground_rx: RefCell::new(fg_rx),
@@ -119,7 +126,9 @@ impl TuiPlatform {
                 1.0,
                 matches!(
                     frame_sink.mode,
-                    crate::terminal::RenderMode::Text | crate::terminal::RenderMode::Hybrid
+                    crate::terminal::RenderMode::Text
+                        | crate::terminal::RenderMode::Hybrid
+                        | crate::terminal::RenderMode::SixelHybrid
                 )
                 .then_some(metrics.cell_w),
             )),
@@ -215,6 +224,12 @@ impl TuiPlatform {
                 Some(rgpui::PlatformInput::KeyUp(rgpui::KeyUpEvent { keystroke }))
             }
             Event::Mouse(mouse) => {
+                if std::env::var_os("RGPUI_TUI_MOUSE_DEBUG").is_some() {
+                    eprintln!(
+                        "[tui-mouse] {:?} col={} row={}",
+                        mouse.kind, mouse.column, mouse.row
+                    );
+                }
                 // `hide_cursor_until_mouse_moves()` 的语义：任何指针移动都恢复。
                 if matches!(
                     mouse.kind,
@@ -463,11 +478,8 @@ impl Platform for TuiPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        install_panic_hook();
-        // 终端输入 RAII：raw mode + 鼠标捕获 + bracketed paste 同时在退出时还原。
-        // 没有这一步，crossterm 收不到按键明细和鼠标事件（之前的 showcase 只能靠
-        // 行缓冲输入，鼠标点击完全无效）。
-        let _input = TerminalInput::enable();
+        // raw mode / 鼠标捕获 / bracketed paste 已在 `TuiPlatform::new` 中开启
+        // 并由 `_input` 字段持有到进程退出，保证启动期主动探测也在 raw mode 下运行。
         on_finish_launching();
         // 终端没有 WM_PAINT / Wayland frame callback 这类系统帧源，`cx.notify()`
         // 只能把窗口 invalidator 标脏，不会主动请求一帧。平台必须在主循环里
@@ -477,8 +489,27 @@ impl Platform for TuiPlatform {
         // 30fps 足够终端交互；终端渲染线程有帧级 diff，静止帧零输出，
         // 所以这里请求帧不会产生实际终端 I/O。
         const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+        const MAX_EVENTS_PER_FRAME: usize = 64;
         let mut last_frame = std::time::Instant::now();
+        let mut events = Vec::with_capacity(MAX_EVENTS_PER_FRAME);
         while !*self.quit.borrow() {
+            // 先排空已到达的输入：连续按键/鼠标移动合并到同一帧，避免每个事件
+            // 都触发一次完整 Scene 重建与终端输出，显著降低快速输入时的卡顿。
+            events.clear();
+            if crossterm::event::poll(Duration::from_millis(8)).unwrap_or(false)
+                && let Ok(event) = crossterm::event::read()
+            {
+                events.push(event);
+                while events.len() < MAX_EVENTS_PER_FRAME
+                    && crossterm::event::poll(Duration::from_millis(0)).unwrap_or(false)
+                    && let Ok(event) = crossterm::event::read()
+                {
+                    events.push(event);
+                }
+            }
+            for event in events.drain(..) {
+                self.dispatch_crossterm_event(event);
+            }
             self.pump_foreground();
             let now = std::time::Instant::now();
             if now.duration_since(last_frame) >= FRAME_INTERVAL {
@@ -487,13 +518,10 @@ impl Platform for TuiPlatform {
                     window.schedule_frame();
                 }
             }
-            if let Some(window) = self.active_window.borrow().clone() {
-                window.pump_frame();
-            }
-            if crossterm::event::poll(Duration::from_millis(8)).unwrap_or(false)
-                && let Ok(event) = crossterm::event::read()
+            if !*self.quit.borrow()
+                && let Some(window) = self.active_window.borrow().clone()
             {
-                self.dispatch_crossterm_event(event);
+                window.pump_frame();
             }
         }
         self.drain_quit_callback();

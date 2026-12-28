@@ -2,23 +2,26 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [1.9.3] - 2026-12-28
+
+分批独立补丁发布：`rgpui-3d` 于 2026-12-26 单独发布，本批 `rgpui`、`rgpui-macos`、`rgpui-android`、`rgpui-tui`、`rgpui-cli` 随后发布；其余 crate 维持 `1.9.2` 不重发，避免未修改 crate 的重复发布。发布顺序为先 `rgpui` 再消费方。
+
+### 新增
+
+- **`rgpui-tui` Text 模式图片显示**：用 ▀ 双色半块字符显示位图与 SVG 精灵，半块采样改为区域平均消除彩色噪点，Braille 点阵输出改为可选；文字保持终端原生字形、可选中复制。
+- **`rgpui-tui` 终端能力主动探测与 Sixel Hybrid**：启动期在 raw mode 下向 stdio 发送 Kitty graphics 查询、DA1、`CSI 16 t` 与 DSR（150ms 超时，`RGPUI_TUI_PROBE=0` 可关闭），按真实应答自动选择 Hybrid / SixelHybrid 与字符格像素尺寸，使 Windows Terminal 1.22+ 的 Sixel 无需手设 `RGPUI_TUI_MODE` 即可启用；新增 `sixel-hybrid` 模式——正文/菜单/状态栏走终端真字符，仅位图精灵覆盖的字符格矩形裁剪成紧凑 RGBA 后以 Sixel 输出，配合图元签名缓存与像素 diff 跳过静止图片的重复光栅化/编码；`Framebuffer` 支持裁剪紧凑缓冲，避免每帧全屏混合。同步补 CJK 回退字体（`RGPUI_TUI_CJK_FONT` 可指定，像素模式中文不再成方框）、主循环输入事件合批（每帧最多 64 个）与 `RGPUI_TUI_PROFILE` / `RGPUI_TUI_DEBUG` / `RGPUI_TUI_MOUSE_DEBUG` 诊断开关；新增裁剪缓冲、图片区域识别合并及 DA1/字体尺寸解析单测。
+- **命令引用与统一状态**（`970805cd`）：新增 `CommandRef{id, params}` 与 `CommandStatus{enabled, checked, disabled_reason}`，`CommandRegistry` 支持进程级 `CommandStatusProvider` 并经 `status(id)` 统一评估；`App::dispatch_command_ref` 先校验状态再透传参数，`CommandPalette` 条目继承状态与默认参数、展示勾选态/禁用原因并拒绝执行禁用命令。
+- **Ribbon 上下文回落与交互回调**（`f37c0cdd`）：`RibbonState::sync_tabs` 按标签 id 追踪常驻页签，上下文页签消失后回落到此前选中的常驻页签；`Ribbon::on_item_context_menu` 挂载宿主右键菜单，`RibbonGalleryItem::on_hover` 提供库项悬停回调。
 
 ### 修复
 
+- **`rgpui-3d` 回读通道顺序（2026-12-26 单独发布）**：移除 1.9.2 发布包中 `RenderResult::into_render_image` 多余的 BGRA→RGBA 通道交换（核心 `RenderImage` 期望 BGRA 字节，图集上传时按目标纹理格式换序），修复 1.glb 等场景画面红蓝颠倒；同步移除 `into_rgba()` 并回退示例直接消费 `result.data`，新增回归测试。
+- **macOS WSM 真机验证发现的 6 处缺陷**（PR #108 与 `bb58600f`）：`tray_icon_bounds()` 误向 NSButton 发 NSWindow 的 `convertRectToScreen:` 导致 SIGSEGV；`set_position()` 漏了左上原点→Cocoa 左下原点翻转；`NSUserNotificationCenter` 在 macOS 26 返回 nil 触发 panic，迁移到 `UNUserNotificationCenter` 并补空值保护；`close_window` 在 AppKit 回调内同步触发 `close_callback` 造成重入崩溃，改为推迟到前台执行器且核心 `on_window_should_close` 默认 fail-closed；`focused_window.rs` / `keyboard.rs` 对 `nil` NSString 直接发 `UTF8String` 崩溃，统一判空并补回归测试；arm64 `BOOL` 为 `bool` 导致 `== 0` 编译失败，改为 `== NO`。
 - **Android 系统字体发现与 Emoji 兜底**：解析 `/system/etc/fonts.xml`（含 system_ext / product / vendor 分区）发现 UI 族与 CJK 字体，替代原先硬编码的十几个字体路径；按字体表过滤当前渲染栈（swash 0.2）无法渲染的纯 COLR v1 彩色 Emoji 字体，避免其抢占码点后 Emoji 静默空白；系统没有可渲染的 Emoji 字体时继续回退 APK `assets/fonts/NotoColorEmoji.ttf`（CBDT 位图）。新增 `fonts` 模块与主机单测覆盖 fonts.xml 解析、去重与字体表可渲染性判断。
 - **自绘提示（prompt）异步弹出不出帧**：`Window::build_custom_prompt` 登记提示后主动调用 `request_frame()`，修复后台任务完成后弹提示在 Android 等按需帧源上一直不显示的问题；新增 `prompt_requests_a_frame` 回归测试。
 - **Android 软键盘高度竞态**：模板 `RgpuiInputActivity.hideKeyboard` 不再立即回传高度 0，改由 `OnGlobalLayoutListener` 按真实布局变化回传，避免连续切焦点时 hide/show 与高度清零竞态导致界面误判键盘已收起；同步更新示例工程。
 - **触摸拖动输入模型修复**：单指拖动在派发合成 `ScrollWheelEvent` 的同时派发带 `dragging()` 的 `MouseMoveEvent`（拖拽控件/滑块/分栏可用），释放仍以 `click_count=0` 结束且不触发点击；`TouchPhase::Cancelled` 会补发拖动释放让应用层收起拖拽状态；连续轻点会按 400ms / 16px 合成 `click_count`（双击/三击组件在触摸端可用）。拖动期间仍保持 hover 计数清零，避免滚动时内容行误高亮。
 - **多指触摸隔离与双指捏合**：核心按 `TouchId` 只让主触摸驱动鼠标/滚动，第二指落下转入双指捏合并派发 `PinchEvent`（Started / Moved / Ended / Cancelled，增量按间距比折算），捏合期间抑制滚动，结束后剩余手指重新累计拖动阈值，避免多指串扰导致滚动跳变；移除 `rgpui-android` 中依赖旧识别器的 `FlingGuard` 合成触摸（核心没有该识别器时它会给滑动后的首次触摸多插一次无配对的 MouseDown），并过滤静止指针重复的 Move 事件。
-
-## [1.9.3] - 2026-12-26
-
-仅独立发布 `rgpui-3d` 补丁版本，其余 crate 仍为 1.9.2，无需重新发布。
-
-### 修复
-
-- **`rgpui-3d` 回读通道顺序**：移除 1.9.2 发布包中 `RenderResult::into_render_image` 多余的 BGRA→RGBA 通道交换（核心 `RenderImage` 期望 BGRA 字节，图集上传时按目标纹理格式换序），修复 1.glb 等场景画面红蓝颠倒；同步移除 `into_rgba()` 并回退示例直接消费 `result.data`，新增回归测试。
 
 ## [1.9.2] - 2026-12-25
 

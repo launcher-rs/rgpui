@@ -9,6 +9,7 @@
 
 mod atlas;
 mod background;
+mod capabilities;
 mod dispatcher;
 mod metrics;
 mod platform;

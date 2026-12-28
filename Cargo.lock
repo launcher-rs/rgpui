@@ -6751,7 +6751,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -6927,7 +6927,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-android"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -6958,7 +6958,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-cli"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -7081,7 +7081,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-macos"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -7221,7 +7221,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-tui"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "ab_glyph",
  "anyhow",

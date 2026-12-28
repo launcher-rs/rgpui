@@ -64,7 +64,12 @@ fn detect_cell_pixels() -> (usize, usize) {
         }
     }
 
-    // 2. KGP TIOCGWINSZ ioctl —— Unix 上非阻塞，但多数终端不填 xpixel/ypixel，
+    // 2. 终端主动探测的 `CSI 16 t` 字体像素尺寸，比 ioctl 更通用（含 Windows Terminal）。
+    if let Some((w, h)) = crate::capabilities::probed_font_size() {
+        return (w, h);
+    }
+
+    // 3. KGP TIOCGWINSZ ioctl —— Unix 上非阻塞，但多数终端不填 xpixel/ypixel，
     //    只有值合理时才采信。纯文本构建不带 KGP 依赖，直接走保守默认。
     #[cfg(feature = "kgp")]
     if let Ok(ws) = kitty_graphics_protocol::get_window_size() {

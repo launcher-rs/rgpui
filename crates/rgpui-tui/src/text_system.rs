@@ -114,6 +114,11 @@ const FONT5X7: &[(char, [u8; 7])] = &[
 
 pub(crate) struct TuiTextSystem {
     font: Option<FontArc>,
+    /// 系统等宽字体缺字时的 CJK 回退字体（如 Windows 微软雅黑 / macOS 苹方 / Linux Noto CJK）。
+    /// 像素模式（Sixel/KGP/iTerm2/Ansi）按 TTF 轮廓栅格化，没有它中文会显示成方框。
+    fallback_font: Option<FontArc>,
+    /// 哪些 GlyphId 实际由 CJK 回退字体栅格化。
+    fallback_glyphs: Mutex<HashMap<u32, ()>>,
     /// 逻辑 px → 物理 px 的字体缩放：cell_h / 2（ANSI=1，KGP≈10）。
     /// 应用用 text_xl() 等预设字号时，两种模式的视觉比例保持一致。
     font_scale: f32,
@@ -162,6 +167,7 @@ struct RegisteredFont {
 impl TuiTextSystem {
     pub(crate) fn new(font_scale: f32, grid_cell: Option<usize>) -> Self {
         let font = load_font();
+        let fallback_font = load_fallback_font();
         // 显式 `0` / `false` / `off` / 空串视为关闭；`1` / `rgb` / `bgr` 等开启。
         let setting = std::env::var("RGPUI_TUI_SUBPIXEL").unwrap_or_default();
         let subpixel = !matches!(
@@ -186,6 +192,8 @@ impl TuiTextSystem {
         }
         Self {
             font,
+            fallback_font,
+            fallback_glyphs: Mutex::new(HashMap::new()),
             font_scale: font_scale.max(1.0),
             grid_cell,
             subpixel,
@@ -236,6 +244,14 @@ impl TuiTextSystem {
                 .and_then(|fonts| fonts.get(index).map(|font| font.font.clone()))
         {
             return Some(font);
+        }
+        if self
+            .fallback_glyphs
+            .lock()
+            .ok()
+            .is_some_and(|glyphs| glyphs.contains_key(&glyph_id.0))
+        {
+            return self.fallback_font.clone();
         }
         self.font.clone()
     }
@@ -493,6 +509,52 @@ fn load_font() -> Option<FontArc> {
     None
 }
 
+/// 系统等宽字体缺字时的 CJK 回退字体路径。
+fn cjk_font_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(path) = std::env::var("RGPUI_TUI_CJK_FONT") {
+        paths.push(PathBuf::from(path));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        paths.push(PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"));
+        paths.push(PathBuf::from(r"C:\Windows\Fonts\simhei.ttf"));
+        paths.push(PathBuf::from(r"C:\Windows\Fonts\Deng.ttf"));
+        paths.push(PathBuf::from(r"C:\Windows\Fonts\simsun.ttc"));
+        paths.push(PathBuf::from(r"C:\Windows\Fonts\NotoSansSC-VF.ttf"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        paths.push(PathBuf::from("/System/Library/Fonts/PingFang.ttc"));
+        paths.push(PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"));
+        paths.push(PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        paths.push(PathBuf::from(
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ));
+        paths.push(PathBuf::from(
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ));
+        paths.push(PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc"));
+    }
+    paths
+}
+
+/// 加载 CJK 回退字体（TTC 集合取 index 0，即微软雅黑/苹方/Noto Sans CJK 常规体）。
+fn load_fallback_font() -> Option<FontArc> {
+    for path in cjk_font_paths() {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(font) = FontArc::try_from_vec(bytes)
+            && font.glyph_id('中') != ab_glyph::GlyphId(0)
+        {
+            return Some(font);
+        }
+    }
+    None
+}
+
 fn font_family_from_face(face: &ttf_parser::Face<'_>) -> Option<String> {
     let mut candidates = Vec::new();
     for name in face.names() {
@@ -680,23 +742,51 @@ impl PlatformTextSystem for TuiTextSystem {
         });
         let mut glyph_font_index = None;
         let mut ab_glyph = None;
+        let mut use_fallback = false;
         if let Some(font) = registered_font {
             let glyph = font.glyph_id(ch);
             if glyph != ab_glyph::GlyphId(0) {
                 ab_glyph = Some(glyph);
                 glyph_font_index = selected;
             } else if let Some(system) = self.font.as_ref() {
-                ab_glyph = Some(system.glyph_id(ch));
+                let system_glyph = system.glyph_id(ch);
+                if system_glyph != ab_glyph::GlyphId(0) {
+                    ab_glyph = Some(system_glyph);
+                } else if let Some(cjk) = self.fallback_font.as_ref() {
+                    let cjk_glyph = cjk.glyph_id(ch);
+                    if cjk_glyph != ab_glyph::GlyphId(0) {
+                        ab_glyph = Some(cjk_glyph);
+                        use_fallback = true;
+                    }
+                }
             } else {
                 ab_glyph = Some(glyph);
             }
         } else if let Some(system) = self.font.as_ref() {
-            ab_glyph = Some(system.glyph_id(ch));
+            let system_glyph = system.glyph_id(ch);
+            if system_glyph != ab_glyph::GlyphId(0) {
+                ab_glyph = Some(system_glyph);
+            } else if let Some(cjk) = self.fallback_font.as_ref() {
+                let cjk_glyph = cjk.glyph_id(ch);
+                if cjk_glyph != ab_glyph::GlyphId(0) {
+                    ab_glyph = Some(cjk_glyph);
+                    use_fallback = true;
+                }
+            }
+        } else if let Some(cjk) = self.fallback_font.as_ref() {
+            let cjk_glyph = cjk.glyph_id(ch);
+            if cjk_glyph != ab_glyph::GlyphId(0) {
+                ab_glyph = Some(cjk_glyph);
+                use_fallback = true;
+            }
         }
         if let Some(ab_id) = ab_glyph
             && let Ok(mut map) = self.glyph_map.lock()
         {
             map.insert(id, ab_id);
+        }
+        if use_fallback && let Ok(mut map) = self.fallback_glyphs.lock() {
+            map.insert(id, ());
         }
         if let Some(index) = glyph_font_index
             && let Ok(mut map) = self.glyph_fonts.lock()
@@ -1028,6 +1118,36 @@ mod tests {
         let a = ts.glyph_for_char(FontId(1), 'A').unwrap();
         let advance = ts.advance_at(a, 16.0);
         assert!(advance > 0.0 && advance < 16.0, "像素模式应使用真实字距");
+    }
+
+    #[test]
+    fn cjk_fallback_rasterizes_chinese_glyphs() {
+        let ts = TuiTextSystem::new(1.0, None);
+        let Some(cjk) = ts.fallback_font.as_ref() else {
+            return;
+        };
+        assert_ne!(cjk.glyph_id('中'), ab_glyph::GlyphId(0));
+        let glyph = ts.glyph_for_char(FontId(1), '中').unwrap();
+        assert!(ts.fallback_glyphs.lock().unwrap().contains_key(&glyph.0));
+        let font = ts.glyph_font(glyph).expect("CJK fallback font");
+        assert_ne!(font.glyph_id('中'), ab_glyph::GlyphId(0));
+        let params = RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: glyph,
+            font_size: rgpui::px(20.0),
+            subpixel_variant: Point::new(0, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(DevicePixels(0), DevicePixels(0)),
+        };
+        let (size, alpha) = ts.rasterize_glyph(&params, bounds).unwrap();
+        assert!(size.width.0 > 0 && size.height.0 > 0);
+        assert!(alpha.iter().any(|&a| a > 0), "中文应栅格化出笔画");
     }
 
     #[test]

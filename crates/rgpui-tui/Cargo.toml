@@ -1,6 +1,7 @@
 [package]
 name = "rgpui-tui"
-version.workspace = true
+# 1.9.2 后有 Text 模式图片显示与终端能力探测/SixelHybrid 等改动；独立升 1.9.3。
+version = "1.9.3"
 edition.workspace = true
 publish = true
 description = "rgpui 终端平台后端：把终端当帧缓冲，通过 KGP / iTerm2 / Sixel / 真字符输出运行 rgpui 应用"
@@ -41,7 +42,9 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows.workspace = true
+# Win32_System_Console：启动期用 PeekConsoleInputW/ReadConsoleInputW 非阻塞读取
+# 终端查询应答（不用 crossterm 的按键解析，避免 ESC vt 序列被键盘映射吞掉）。
+windows = { workspace = true, features = ["Win32_System_Console"] }
 
 [lints]
 workspace = true

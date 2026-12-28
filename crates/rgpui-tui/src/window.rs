@@ -52,6 +52,8 @@ pub(crate) struct TuiWindowState {
     active: Cell<bool>,
     pub(crate) needs_render: RefCell<bool>,
     pending_frame: RefCell<Option<RequestFrameOptions>>,
+    /// Sixel Hybrid 图片区域缓存：(图元签名, clip 尺寸, 紧凑 RGBA)。
+    image_cache: RefCell<Option<(u64, (usize, usize), std::sync::Arc<Vec<u8>>)>>,
     /// 终端渲染器：接收 RGBA 帧并推送到终端。
     pub(crate) terminal_tx: std::sync::mpsc::Sender<FrameMsg>,
     pub(crate) pixel_size: (usize, usize),
@@ -95,6 +97,7 @@ impl TuiWindow {
             active: Cell::new(true),
             needs_render: RefCell::new(true),
             pending_frame: RefCell::new(None),
+            image_cache: RefCell::new(None),
             terminal_tx: terminal.tx,
             pixel_size: terminal.pixel_size,
             cell_size: terminal.cell_size,
@@ -422,10 +425,15 @@ impl PlatformWindow for TuiWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        let profile = std::env::var_os("RGPUI_TUI_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
         let state = self.0.borrow();
         let (cols, rows) = grid_dimensions(state.pixel_size, state.cell_size);
 
-        let msg = if state.mode == RenderMode::Text || state.mode == RenderMode::Hybrid {
+        let msg = if matches!(
+            state.mode,
+            RenderMode::Text | RenderMode::Hybrid | RenderMode::SixelHybrid
+        ) {
             let grid = text_grid::rasterize_text(
                 scene,
                 &state.atlas,
@@ -435,12 +443,83 @@ impl PlatformWindow for TuiWindow {
                     rows: rows as usize,
                     cell_w: state.cell_size.0,
                     cell_h: state.cell_size.1,
-                    include_underlines: state.mode == RenderMode::Text,
-                    include_borders: state.mode == RenderMode::Text,
-                    include_shadows: state.mode == RenderMode::Text,
+                    include_underlines: state.mode == RenderMode::Text
+                        || state.mode == RenderMode::SixelHybrid,
+                    include_borders: state.mode == RenderMode::Text
+                        || state.mode == RenderMode::SixelHybrid,
+                    include_shadows: state.mode == RenderMode::Text
+                        || state.mode == RenderMode::SixelHybrid,
                 },
             );
-            if state.mode == RenderMode::Hybrid {
+            if state.mode == RenderMode::SixelHybrid {
+                let image_rects = text_grid::image_sprite_rects(
+                    scene,
+                    &state.atlas,
+                    cols as usize,
+                    rows as usize,
+                    state.cell_size.0,
+                    state.cell_size.1,
+                );
+                // 只光栅化图片矩形的并集区域：编辑文字时无需每帧重画全屏背景，
+                // 静止图片则由渲染线程按像素 diff 跳过 Sixel 重编码。
+                let (pixel_w, pixel_h) = state.pixel_size;
+                let cell_w = pixel_w / cols.max(1) as usize;
+                let cell_h = pixel_h / rows.max(1) as usize;
+                let mut clip = (usize::MAX, usize::MAX, 0usize, 0usize);
+                for rect in &image_rects {
+                    let x0 = rect.x0 as usize * cell_w;
+                    let y0 = rect.y0 as usize * cell_h;
+                    let x1 = (rect.x1 as usize * cell_w).min(pixel_w);
+                    let y1 = (rect.y1 as usize * cell_h).min(pixel_h);
+                    if x1 > x0 && y1 > y0 {
+                        clip.0 = clip.0.min(x0);
+                        clip.1 = clip.1.min(y0);
+                        clip.2 = clip.2.max(x1);
+                        clip.3 = clip.3.max(y1);
+                    }
+                }
+                let (image_rgba, clip_origin, clip_size) = if clip.0 < clip.2 && clip.1 < clip.3 {
+                    let size = (clip.2 - clip.0, clip.3 - clip.1);
+                    let sig = raster::image_clip_signature(scene, clip);
+                    let hit = state
+                        .image_cache
+                        .borrow()
+                        .as_ref()
+                        .filter(|(cached_sig, cached_size, _)| {
+                            *cached_sig == sig && *cached_size == size
+                        })
+                        .map(|(_, _, rgba)| rgba.clone());
+                    let rgba = match hit {
+                        Some(rgba) => rgba,
+                        None => {
+                            let fb = raster::rasterize_graphics_clipped(
+                                scene,
+                                &state.atlas,
+                                pixel_w,
+                                pixel_h,
+                                clip,
+                            );
+                            let rgba = std::sync::Arc::new(fb.rgba);
+                            *state.image_cache.borrow_mut() = Some((sig, size, rgba.clone()));
+                            rgba
+                        }
+                    };
+                    (rgba, (clip.0, clip.1), size)
+                } else {
+                    (std::sync::Arc::new(Vec::new()), (0, 0), (0, 0))
+                };
+                FrameMsg::SixelHybrid {
+                    image_rgba,
+                    width: pixel_w,
+                    height: pixel_h,
+                    cells: grid.cells,
+                    cols,
+                    rows,
+                    clip_origin,
+                    clip_size,
+                    image_rects,
+                }
+            } else if state.mode == RenderMode::Hybrid {
                 // 图形层跳过字形 sprite，文字层输出真字符，两者 z-order 合成。
                 let fb = raster::rasterize_graphics(
                     scene,
@@ -473,10 +552,22 @@ impl PlatformWindow for TuiWindow {
                 rows,
             }
         };
+        let t1 = std::time::Instant::now();
         if state.terminal_tx.send(msg).is_err() {
             // 终端渲染线程已退出，忽略。
         }
         *state.needs_render.borrow_mut() = false;
+        if profile {
+            eprintln!(
+                "[profile] draw total={:.2}ms scene={} quads={} mono={} sub={} poly={}",
+                t1.duration_since(t0).as_secs_f64() * 1000.0,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                scene.quads.len(),
+                scene.monochrome_sprites.len(),
+                scene.subpixel_sprites.len(),
+                scene.polychrome_sprites.len()
+            );
+        }
     }
 
     fn request_frame(&self) {
@@ -549,6 +640,7 @@ mod tests {
             active: Cell::new(true),
             needs_render: RefCell::new(true),
             pending_frame: RefCell::new(None),
+            image_cache: RefCell::new(None),
             terminal_tx: tx,
             pixel_size: (80, 24),
             cell_size: (10, 20),

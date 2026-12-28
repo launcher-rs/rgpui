@@ -1,6 +1,7 @@
 [package]
 name = "rgpui-cli"
-version.workspace = true
+# 1.9.2 后 Android 模板的软键盘高度回传修复；独立升 1.9.3。
+version = "1.9.3"
 edition.workspace = true
 publish = true
 description = "rgpui 统一开发 CLI：多平台构建/部署 + 热更新"

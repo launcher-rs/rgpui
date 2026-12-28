@@ -32,7 +32,7 @@ pub(crate) struct CellChar {
 }
 
 impl CellChar {
-    fn with_background(bg: [u8; 3]) -> Self {
+    pub(crate) fn with_background(bg: [u8; 3]) -> Self {
         Self {
             ch: ' ',
             trailing: None,
@@ -329,34 +329,83 @@ fn sample_sprite_rect(
     let sy1 = ((rect_bottom - top) / bh * h as f32)
         .ceil()
         .clamp(sy0.saturating_add(1) as f32, h as f32) as usize;
-    // 大图/高缩放时均匀跳采，把每半格的开销限制在 8×8 以内。
-    let step_x = ((sx1 - sx0) / 8).max(1);
-    let step_y = ((sy1 - sy0) / 8).max(1);
+    // 大图/高缩放时均匀跳采，把每半格的开销限制在 8×8 以内；
+    // 以区域平均为底色、混入中心区域的轻度反锐化，近似 ratatui-image 的
+    // Triangle 重采样锐度，既保留渐变平滑又不把边缘抹平（纯色区域无变化）。
+    let span_x = (sx1 - sx0).max(1) as f32;
+    let span_y = (sy1 - sy0).max(1) as f32;
+    let step_x = (span_x / 8.0).max(1.0);
+    let step_y = (span_y / 8.0).max(1.0);
     let mut sum_rgb = [0.0f32; 3];
     let mut sum_alpha = 0.0f32;
-    let mut count = 0usize;
-    for sy in (sy0..sy1).step_by(step_y) {
-        for sx in (sx0..sx1).step_by(step_x) {
+    let mut sum_weight = 0.0f32;
+    let mut core_rgb = [0.0f32; 3];
+    let mut core_alpha = 0.0f32;
+    let mut sy_f = sy0 as f32;
+    while sy_f < sy1 as f32 {
+        let fy = (sy_f + 0.5 - sy0 as f32) / span_y;
+        let wy = triangle_weight(fy);
+        let sy = (sy_f as usize).min(sy1 - 1);
+        let mut sx_f = sx0 as f32;
+        while sx_f < sx1 as f32 {
+            let fx = (sx_f + 0.5 - sx0 as f32) / span_x;
+            let wx = triangle_weight(fx);
+            let weight = (0.2 + 0.8 * wx) * (0.2 + 0.8 * wy);
+            let sx = (sx_f as usize).min(sx1 - 1);
             let idx = (sy * w + sx) * 4;
             let a = pixels[idx + 3] as f32 / 255.0;
+            let is_core = fx > 0.25 && fx < 0.75 && fy > 0.25 && fy < 0.75;
             for ch in 0..3 {
-                sum_rgb[ch] += pixels[idx + ch] as f32 * a;
+                let c = pixels[idx + ch] as f32 * a;
+                sum_rgb[ch] += c * weight;
+                if is_core {
+                    core_rgb[ch] += c;
+                }
             }
-            sum_alpha += a;
-            count += 1;
+            sum_alpha += a * weight;
+            sum_weight += weight;
+            if is_core {
+                core_alpha += a;
+            }
+            sx_f += step_x;
         }
+        sy_f += step_y;
     }
-    let count = count.max(1) as f32;
     let rgb = if sum_alpha > 0.0 {
-        [
+        let avg = [
             sum_rgb[0] / sum_alpha,
             sum_rgb[1] / sum_alpha,
             sum_rgb[2] / sum_alpha,
-        ]
+        ];
+        if core_alpha > 0.0 {
+            let core = [
+                core_rgb[0] / core_alpha,
+                core_rgb[1] / core_alpha,
+                core_rgb[2] / core_alpha,
+            ];
+            // 轻度反锐化（0.55），纯色区域 avg == core 不受影响。
+            [
+                (avg[0] + 0.55 * (core[0] - avg[0])).clamp(0.0, 255.0),
+                (avg[1] + 0.55 * (core[1] - avg[1])).clamp(0.0, 255.0),
+                (avg[2] + 0.55 * (core[2] - avg[2])).clamp(0.0, 255.0),
+            ]
+        } else {
+            avg
+        }
     } else {
         [0.0; 3]
     };
-    apply_sprite_tint(rgb, sum_alpha / count, grayscale, tint)
+    apply_sprite_tint(
+        rgb,
+        sum_alpha / sum_weight.max(f32::EPSILON),
+        grayscale,
+        tint,
+    )
+}
+
+/// 归一化位置 `t ∈ [0, 1]` 上的三角核权重：中心 1、边缘 0。
+fn triangle_weight(t: f32) -> f32 {
+    (1.0 - (t * 2.0 - 1.0).abs()).clamp(0.0, 1.0)
 }
 
 fn luminance(rgb: [u8; 3]) -> f32 {
@@ -566,6 +615,90 @@ fn cell_range(origin: f32, size: f32, cell: usize, limit: usize) -> (usize, usiz
         .div_ceil(cell)
         .min(limit);
     (start, end.max(start))
+}
+
+/// Sixel Hybrid 模式：收集场景中所有位图精灵（非字形、轴对齐、可见）的字符格矩形，
+/// 合并重叠/相邻区域，供 Sixel 输出只重绘图片区域。
+pub(crate) fn image_sprite_rects(
+    scene: &rgpui::Scene,
+    atlas: &TuiAtlas,
+    cols: usize,
+    rows: usize,
+    cell_w: usize,
+    cell_h: usize,
+) -> Vec<crate::terminal::ImageRect> {
+    use crate::terminal::ImageRect;
+
+    let mut rects = Vec::new();
+    for batch in scene.batches() {
+        let rgpui::PrimitiveBatch::PolychromeSprites { range, .. } = batch else {
+            continue;
+        };
+        for sprite in &scene.polychrome_sprites[range] {
+            if sprite.opacity <= 0.0
+                || !crate::raster::is_identity_transform(&sprite.transformation)
+            {
+                continue;
+            }
+            if atlas.glyph_for_tile(&sprite.tile).is_some() {
+                continue;
+            }
+            let bounds = sprite.bounds;
+            let left = bounds.origin.x.as_f32();
+            let top = bounds.origin.y.as_f32();
+            let bw = bounds.size.width.as_f32();
+            let bh = bounds.size.height.as_f32();
+            if bw <= 0.0 || bh <= 0.0 {
+                continue;
+            }
+            let (mut vl, mut vt, mut vr, mut vb) = (left, top, left + bw, top + bh);
+            if let Some((ml, mt, mr, mb)) = visible_mask(&sprite.content_mask) {
+                vl = vl.max(ml);
+                vt = vt.max(mt);
+                vr = vr.min(mr);
+                vb = vb.min(mb);
+                if vr <= vl || vb <= vt {
+                    continue;
+                }
+            }
+            let (x0, x1) = cell_range(vl, vr - vl, cell_w, cols);
+            let (y0, y1) = cell_range(vt, vb - vt, cell_h, rows);
+            if x1 > x0 && y1 > y0 {
+                rects.push(ImageRect {
+                    x0: x0 as u16,
+                    y0: y0 as u16,
+                    x1: x1 as u16,
+                    y1: y1 as u16,
+                });
+            }
+        }
+    }
+
+    // 合并重叠或紧邻的矩形，避免多次 Sixel 覆盖产生接缝。
+    let mut changed = true;
+    while changed {
+        changed = false;
+        'outer: for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                if a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1 {
+                    let merged = ImageRect {
+                        x0: a.x0.min(b.x0),
+                        y0: a.y0.min(b.y0),
+                        x1: a.x1.max(b.x1),
+                        y1: a.y1.max(b.y1),
+                    };
+                    rects.remove(j);
+                    rects[i] = merged;
+                    changed = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    rects.sort_by_key(|r| (r.y0, r.x0));
+    rects
 }
 
 #[cfg(test)]
@@ -1649,6 +1782,96 @@ mod tests {
             &pixels, 4, 2, &bounds, 0.0, 10.0, 10.0, 20.0, false, [1.0; 4],
         );
         assert_eq!(bottom, [217, 83, 79]);
+    }
+
+    #[test]
+    fn image_sprite_rects_merges_adjacent_images_and_skips_glyphs_and_invisible() {
+        use rgpui::{AtlasKey, DevicePixels, FontId, PlatformAtlas as _, PlatformTextSystem as _};
+        use std::borrow::Cow;
+
+        let atlas = TuiAtlas::new();
+        let image_tile = |image_id: usize| {
+            let mut build = || {
+                Ok(Some((
+                    rgpui::size(rgpui::DevicePixels(1), rgpui::DevicePixels(1)),
+                    Cow::Owned(vec![255u8; 4]),
+                )))
+            };
+            atlas
+                .get_or_insert_with(
+                    &rgpui::AtlasKey::Image(rgpui::RenderImageParams {
+                        image_id: rgpui::ImageId(image_id),
+                        frame_index: 0,
+                    }),
+                    &mut build,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let sprite = |x: f32, y: f32, w: f32, h: f32, opacity: f32, tile| rgpui::PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: false,
+            opacity,
+            bounds: rgpui::Bounds {
+                origin: rgpui::Point::new(rgpui::ScaledPixels(x), rgpui::ScaledPixels(y)),
+                size: rgpui::size(rgpui::ScaledPixels(w), rgpui::ScaledPixels(h)),
+            },
+            content_mask: text_grid_mask(100.0, 60.0),
+            corner_radii: Default::default(),
+            tile,
+            transformation: rgpui::TransformationMatrix::unit(),
+            tint_padding: [0; 2],
+            tint: [1.0; 4],
+        };
+
+        let mut scene = rgpui::Scene::default();
+        // 两张相邻图片 (0,0)..(20,20) 与 (20,0)..(40,20) 应合并成一个区域。
+        scene.insert_primitive(sprite(0.0, 0.0, 20.0, 20.0, 1.0, image_tile(1)));
+        scene.insert_primitive(sprite(20.0, 0.0, 20.0, 20.0, 1.0, image_tile(2)));
+        // 完全透明的图片不参与 Sixel 输出。
+        scene.insert_primitive(sprite(0.0, 40.0, 10.0, 10.0, 0.0, image_tile(3)));
+
+        // 字形精灵应交给字符层，不能圈进图片区域。
+        let text_system = TuiTextSystem::new(1.0, Some(10));
+        let glyph = text_system.glyph_for_char(FontId(1), '🚀').unwrap();
+        let params = rgpui::RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: glyph,
+            font_size: rgpui::px(16.0),
+            subpixel_variant: rgpui::Point::new(0, 0),
+            scale_factor: 1.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let raster_bounds = rgpui::Bounds {
+            origin: rgpui::Point::new(DevicePixels(0), DevicePixels(0)),
+            size: rgpui::size(DevicePixels(4), DevicePixels(4)),
+        };
+        text_system.rasterize_glyph(&params, raster_bounds).unwrap();
+        let glyph_tile = atlas
+            .get_or_insert_with(&AtlasKey::Glyph(params), &mut || {
+                Ok(Some((
+                    rgpui::size(DevicePixels(4), DevicePixels(4)),
+                    Cow::Owned(vec![255u8; 16]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        scene.insert_primitive(sprite(60.0, 0.0, 10.0, 20.0, 1.0, glyph_tile));
+
+        let rects = image_sprite_rects(&scene, &atlas, 10, 3, 10, 20);
+        assert_eq!(rects.len(), 1, "相邻图片应合并成一个 Sixel 区域");
+        assert_eq!(
+            rects[0],
+            crate::terminal::ImageRect {
+                x0: 0,
+                y0: 0,
+                x1: 4,
+                y1: 1
+            }
+        );
     }
 }
 
