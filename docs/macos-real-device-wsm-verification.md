@@ -299,7 +299,10 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 | M21 `displays` | 1 块，`DisplayId(836014528)`，1920×1080 | ✅ |
 | M22 `network_status` | `Connected` | ✅ |
 
-人工实测补充（2026-12-28 14:40）：**M6 标题栏拖动**已通过，连续拖动中 `bounds` 的 origin 从 `(770,420)` 依次变为 `(762,391)` → `(727,297)` → `(556,312)` → `(637,314)` → `(333,301)` → `(742,281)`，窗口跟随鼠标且中文渲染正常。
+人工 / QMP 实测补充：
+
+- 2026-12-28 14:40 人工拖动：**M6 标题栏拖动**通过，origin 从 `(770,420)` 依次变为 `(762,391)` → `(727,297)` → `(556,312)` → `(637,314)` → `(333,301)` → `(742,281)`，窗口跟随鼠标且中文渲染正常。
+- 2026-12-28 14:55 单窗口交互模式 + QMP 硬件键鼠：`M6` 拖动 `(770,420)` → `(489,326)`；`M12` Alt+绿按钮最大化 `Maximized(origin (0,31), size 1920×959)` 且标题栏保留、Alt+绿按钮还原回 `Windowed(origin (489,326), size 420×312)`；直接点绿按钮进入全屏后 1.5 s 自动还原兜底生效；`M4` 授权后读到 `window_title: "rgpui 手动验收"`。详见第 11.6 节。
 
 未覆盖项：M12 全屏切换时 `button_layout_changed` 回调是否按预期触发、M14 通知（需真实 Mac）、M16 已授权后的显示器/窗口列表与窗口帧流（guest 无 `scap` 离线缓存且 TCC=Denied）。
 
@@ -309,23 +312,22 @@ VM 已恢复 `ready` 且已关闭空闲自动暂停（宿主侧 `POST /api/setti
 
 > 2026-12-28 14:33 人工点击探针窗口触发的 `focused_window.rs:39` 崩溃已修复并重新编译到 `$HOME/rgpui/target/debug/macos_probe`，可直接重新执行第一步。
 
-### 11.1 交互模式探针（覆盖 M4 / M6 / M12 / M19）
+### 11.1 交互模式探针（单窗口，覆盖 M4 / M6 / M12）
 
-测试分支在 `tools/macos-probe` 增加了 `RGPUI_PROBE_INTERACTIVE=1`：窗口常驻，每 0.5 秒仅在状态变化时向 `/tmp/rgpui-macos-probe.txt` 追加一行 `PROBE manual_state=...`（含 `bounds`、`maximized`、`button_layout`、`tabs`、`focused`）。
+测试分支在 `tools/macos-probe` 增加了 `RGPUI_PROBE_INTERACTIVE=1`：**只开一个 420×312 窗口**（标题 `rgpui 手动验收`，不再开 M8 / M19 附属窗口，避免多窗口互相遮挡），常驻并每 0.5 秒仅在状态变化时向 `/tmp/rgpui-macos-probe.txt` 追加一行 `PROBE manual_state=...`（含 `bounds`、`maximized`、`button_layout`、`tabs`、`focused`）。M8 / M17 / M19 仍由自动模式（不带该环境变量）覆盖。
 
 ```bash
 RGPUI_PROBE_INTERACTIVE=1 $HOME/rgpui/target/debug/macos_probe
 ```
 
-会打开 3 个窗口：`rgpui M7 probe`（420×312 主窗口）、`rgpui M8 probe`（含中文输入框）、`rgpui M19 tab B`。按序操作：
+按序操作：
 
-1. **M6 标题栏拖动**：按住 `rgpui M7 probe` 的标题栏拖到别处 → `manual_state` 中 `bounds` 的 `origin` 应随鼠标变化，窗口跟随。
+1. **M6 标题栏拖动**：按住标题栏拖到别处 → `manual_state` 中 `bounds` 的 `origin` 应随鼠标变化，窗口跟随。
 2. **M12 全屏 / 最大化切换**：macOS 绿按钮**直接点 = 进入原生全屏**（`bounds=Fullscreen(...)`，此时标题栏与菜单栏自动隐藏，不是 `maximized=true`）；**按住 Option 再点 = 窗口最大化**（`is_maximized=true`，底层调 `NSWindow.zoom_(nil)`，铺满 `visibleFrame` 即菜单栏下方到 Dock 上方，**标题栏与红黄绿按钮都保留**，不会消失）。WSM guest 中建议用 Option + 点绿按钮测最大化，避免进入退不出的全屏。
-   - **WSM 已知限制**：guest 全屏时既收不到 `⌘ + Ctrl + F`（会被 Windows 宿主截获），鼠标移到顶边也不会唤出菜单栏，无法手动退出全屏。交互模式探针已加兜底：检测到 `bounds=Fullscreen` 后 1.5 秒自动调 `toggleFullScreen: nil` 还原并写 `manual_fullscreen_auto_exit=sent`，若未退出会继续重试；实在卡住可在 guest 执行 `pkill -TERM -f macos_probe` 结束探针。
-3. **M19 原生标签页合并**：macOS 菜单「窗口 → 合并窗口」（或把 `rgpui M19 tab B` 拖到 `rgpui M7 probe` 的标签栏）→ `tabs=Some(2)`；随后按 `⌘⇧]` / `⌘⇧[` 切换标签，不应崩溃。
-4. **M4 窗口标题（需辅助功能授权）**：先点一下探针窗口使其成为前台，再读 `manual_state` 的 `focused=Some(FocusedWindowInfo { ... })`，`window_title` 应为 `"rgpui M7 probe"` 而不是空串。
+   - **WSM 已知限制**：guest 全屏时既收不到 `⌘ + Ctrl + F`（会被 Windows 宿主截获），鼠标移到顶边也不会唤出菜单栏，无法手动退出全屏。交互模式探针已加兜底：检测到 `bounds=Fullscreen` 后 1.5 秒自动调 `toggleFullScreen: nil` 还原并写 `manual_fullscreen_auto_exit=sent`；实在卡住可在 guest 执行 `pkill -TERM -f macos_probe` 结束探针。
+3. **M4 窗口标题（需辅助功能授权）**：点击窗口使其成为前台，再读 `manual_state` 的 `focused=Some(FocusedWindowInfo { ... })`，`window_title` 应为 `"rgpui 手动验收"` 而不是空串。
 
-关掉全部 3 个窗口后探针自动退出，日志末尾出现 `interactive_mode=all_windows_closed`。
+关掉该窗口后探针自动退出，日志末尾出现 `interactive_mode=all_windows_closed`。
 
 ### 11.2 系统授权（覆盖 M5 / M4 / M16）
 
@@ -365,3 +367,32 @@ RGPUI_PROBE_NOTIFICATION=1 $HOME/rgpui/target/debug/macos_probe
 
 1. `/tmp/rgpui-macos-probe.txt` 全文；
 2. 关键画面截图（宿主侧：`WSM_ROOT='C:/macos/WSM' /c/macos/WSM/bin/wsm.exe qmp-dump C:/macos/shot.bmp`）。
+
+### 11.6 QMP 硬件级键鼠驱动（可代替人工操作）
+
+guest 内用 `CGEventPost` 合成键鼠会被 TCC（InputMonitoring=Denied）拦截，`osascript` 发按键也报 1002；但 WSM 暴露了 QEMU QMP Unix socket `C:\macos\WSM\runtime\reims-ctl\vms\wsm-default\qmp.sock`，可通过 `input-send-event` 直接向 `usb-tablet` / `usb-kbd` 注入硬件级事件，等价于真实键鼠，不受 macOS 授权限制。
+
+测试分支提供 `tools/wsm-input.ps1`（PowerShell 7，需按宿主分辨率换算绝对坐标：`value = round(px * 32767 / 宽)` / `round(py * 32767 / 高)`，1920×1080 已内置）：
+
+```powershell
+# 拖动标题栏（M6）
+.\tools\wsm-input.ps1 -Action drag -X 980 -Y 341 -X2 700 -Y2 300
+# Alt + 点绿按钮最大化（M12）
+.\tools\wsm-input.ps1 -Action events -EventsJson '[{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"alt"}}}]'
+.\tools\wsm-input.ps1 -Action click -X 550 -Y 341
+.\tools\wsm-input.ps1 -Action events -EventsJson '[{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"alt"}}}]'
+# 普通键组合（如 Cmd+W）
+.\tools\wsm-input.ps1 -Action key -Qcode w -Mods meta_l
+```
+
+已用该通道在单窗口交互模式下完成真机实测：
+
+| 操作 | QMP 输入 | 实测结果 |
+|---|---|---|
+| M4 窗口标题 | 点击标题栏 `(980,434)` | `focused=Some(FocusedWindowInfo { app_name: "macos_probe", window_title: "rgpui 手动验收", bundle_id: None, pid: Some(9612) })` ✅ |
+| M6 标题栏拖动 | `(980,434)` → `(700,340)` | `origin` 从 `(770,420)` 跟到 `(489,326)`，增量与鼠标一致 ✅ |
+| M12 Alt+绿按钮最大化 | Alt + 点 `(550,341)` | `bounds=Maximized(origin (0,31), size 1920×959)`、`maximized=true`，标题栏与红黄绿按钮保留 ✅ |
+| M12 还原 | Alt + 点 `(61,46)` | 回到 `Windowed(origin (489,326), size 420×312)`、`maximized=false` ✅ |
+| M12 全屏兜底 | 直接点绿按钮 `(550,341)` | 先 `bounds=Fullscreen(...)`，1.5 s 后 `manual_fullscreen_auto_exit=sent` 并回到 `Windowed(...)` ✅ |
+
+> 注意：全屏自动还原后，WSM guest 的 `CGWindowList` 仍可能报告一条 1920×1080 的残留条目、合成器画面停在旧帧，此时后续鼠标输入不再送达该窗口，属 WSM guest 全屏合成限制。因此 M12 验收优先用 **Alt + 点绿按钮**（最大化 / 还原），不要依赖退出原生全屏。

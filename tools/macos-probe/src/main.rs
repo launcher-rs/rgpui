@@ -104,8 +104,14 @@ fn main() {
     let _ = std::fs::write("/tmp/rgpui-macos-probe.txt", "");
     probe("m1_text_system=font-kit-enabled");
 
-    // RGPUI_PROBE_INTERACTIVE=1：保持窗口常驻，记录人工键鼠操作引起的状态变化。
+    // RGPUI_PROBE_INTERACTIVE=1：只开一个窗口并常驻，记录人工键鼠操作引起的状态变化；
+    // 自动模式仍开 3 个窗口以覆盖 M8 / M17 / M19。
     let interactive = std::env::var("RGPUI_PROBE_INTERACTIVE").is_ok();
+    let main_title = if interactive {
+        "rgpui 手动验收"
+    } else {
+        "rgpui M7 probe"
+    };
     let app = application();
     app.on_reopen(|_| probe("m3_reopen_callback=fired"));
     app.run(move |cx: &mut App| {
@@ -187,7 +193,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("rgpui M7 probe".into()),
+                        title: Some(main_title.into()),
                         ..Default::default()
                     }),
                     tabbing_identifier: Some("rgpui.probe.tabs".into()),
@@ -217,7 +223,7 @@ fn main() {
                         }
                         if M7_NESTED_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                             unsafe {
-                                if let Some(native) = ns_window_with_title("rgpui M7 probe") {
+                                if let Some(native) = ns_window_with_title(main_title) {
                                     let nested: BOOL = msg_send![native, windowShouldClose: nil];
                                     probe(&format!("m7_nested_should_close={nested}"));
                                 } else {
@@ -249,9 +255,10 @@ fn main() {
 
         // M8 / M17：mouse_passthrough 建窗字段 + set_mouse_passthrough 运行时切换，
         // 以及带 InputContentType 的输入框渲染（触发 set_text_content_type）。
-        let passthrough_bounds = Bounds::centered(None, size(px(300.), px(180.)), cx);
-        let passthrough_handle = cx
-            .open_window(
+        // 交互模式只保留一个窗口，避免多个窗口互相遮挡导致操作混淆。
+        let passthrough_handle = if !interactive {
+            let passthrough_bounds = Bounds::centered(None, size(px(300.), px(180.)), cx);
+            cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(passthrough_bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -294,12 +301,15 @@ fn main() {
                     cx.new(|_| ProbeInputView { input })
                 },
             )
-            .ok();
+            .ok()
+        } else {
+            None
+        };
 
-        // M19：两个相同 tabbing_identifier 的窗口，验证原生标签页与 selectNextTab:
-        let tab_bounds = Bounds::centered(None, size(px(320.), px(200.)), cx);
-        let tab_handle = cx
-            .open_window(
+        // M19：两个相同 tabbing_identifier 的窗口，验证原生标签页与 selectNextTab:。
+        let tab_handle = if !interactive {
+            let tab_bounds = Bounds::centered(None, size(px(320.), px(200.)), cx);
+            cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(tab_bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -311,7 +321,10 @@ fn main() {
                 },
                 |_window, cx| cx.new(|_| ProbeView { title: "M19 tab B".into() }),
             )
-            .ok();
+            .ok()
+        } else {
+            None
+        };
 
         cx.spawn(move |cx: &mut rgpui::AsyncApp| {
             let cx = cx.clone();
@@ -402,7 +415,7 @@ fn main() {
 
                 if interactive {
                     probe("interactive_mode=ready");
-                    probe("manual_hint=拖动标题栏(M6) | 点绿按钮全屏(M12) | 窗口菜单合并标签页(M19) | 授权辅助功能(M4)与屏幕录制(M16) | 关掉全部窗口结束");
+                    probe("manual_hint=单窗口模式 | 拖动标题栏(M6) | Alt+点绿按钮最大化(M12) | 授权辅助功能(M4) | 点红按钮关闭窗口结束");
                     let mut last = String::new();
                     let mut fullscreen_since: Option<std::time::Instant> = None;
                     loop {
@@ -436,7 +449,7 @@ fn main() {
                                     let entered = fullscreen_since.get_or_insert_with(std::time::Instant::now);
                                     if entered.elapsed() >= Duration::from_millis(1500) {
                                         unsafe {
-                                            if let Some(native) = ns_window_with_title("rgpui M7 probe") {
+                                            if let Some(native) = ns_window_with_title(main_title) {
                                                 let _: () = msg_send![native, toggleFullScreen: nil];
                                                 probe("manual_fullscreen_auto_exit=sent");
                                             }
