@@ -290,7 +290,7 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 | M13 `window_stack` / `active_window` | 建窗回调内 `stack=1`、`active=false`；延迟 1.2 s 后 `active=true` | ✅ 时序差异，非缺陷 |
 | M14 原生通知 | guest 原生 UserNotifications API 崩溃；已迁移现代 API 待真 Mac 验收 | ⚠️ 环境限制 |
 | M15 `is_auto_launch_enabled` | `false` | ✅ |
-| M16 屏幕捕获源 | 探针未启用 `screen-capture` feature（guest 无 `scap` 离线缓存） | ⚠️ 待授权 + feature 验收 |
+| M16 屏幕捕获源 | 已改用 `getShareableContentWithCompletionHandler:` 同时枚举显示器与可见窗口，窗口源用 `SCContentFilter initWithDesktopIndependentWindow:`；单测在 TCC 拒绝时返回 `Screen share failed: "用户拒绝了应用程序、窗口、显示器捕捉的TCC"`，无崩溃/挂起 | ✅ 代码完成；真机列表待 TCC 授权 |
 | M17 `set_text_content_type` | 渲染 `InputContentType::Name` 输入框并移除窗口，`dealloc_view` 清理无崩溃 | ✅ 调用链通过 |
 | M18 `gpu_specs` | `Some(AMD - GeForce RTX 4060, Metal)` | ✅ |
 | M19 原生 tab | 同 `tabbing_identifier` 两窗 `tabbed_windows=None`，发送 `selectNextTab:` 无崩溃；原生 ObjC 同样不会自动成组（需用户合并窗口） | ✅ 非缺陷 |
@@ -298,4 +298,4 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 | M21 `displays` | 1 块，`DisplayId(836014528)`，1920×1080 | ✅ |
 | M22 `network_status` | `Connected` | ✅ |
 
-未覆盖项：M6 标题栏拖动（需真实键鼠）、M4 窗口标题（需辅助功能授权）、M12 全屏切换时 `button_layout_changed` 回调、M14 通知（需真实 Mac）、M16 屏幕捕获窗口源枚举（SCWindow + ContentFilter，需 `screen-capture` feature 与授权）。
+未覆盖项：M6 标题栏拖动（需真实键鼠）、M4 窗口标题（需辅助功能授权）、M12 全屏切换时 `button_layout_changed` 回调、M14 通知（需真实 Mac）、M16 已授权后的显示器/窗口列表与窗口帧流（guest 无 `scap` 离线缓存且 TCC=Denied）。

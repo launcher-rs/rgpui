@@ -3,13 +3,16 @@ use crate::ns_string;
 use anyhow::{Result, anyhow};
 use block::ConcreteBlock;
 use cocoa::{
-    base::{YES, id, nil},
+    base::{BOOL, id, nil},
     foundation::NSArray,
 };
 use core_foundation::base::TCFType;
-use core_graphics::display::{
-    CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayModeGetPixelHeight,
-    CGDisplayModeGetPixelWidth, CGDisplayModeRelease,
+use core_graphics::{
+    display::{
+        CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayModeGetPixelHeight,
+        CGDisplayModeGetPixelWidth, CGDisplayModeRelease,
+    },
+    geometry::CGRect,
 };
 use ctor::ctor;
 use futures::channel::oneshot;
@@ -30,9 +33,28 @@ use std::{cell::RefCell, ffi::c_void, mem, ptr, rc::Rc};
 
 use crate::NSStringExt;
 
+// 显式链接 ScreenCaptureKit，避免仅凭 objc_getClass 拿到未加载的共享缓存类指针。
+#[link(name = "ScreenCaptureKit", kind = "framework")]
+unsafe extern "C" {}
+
+/// 捕获源底层对象：显示器（SCDisplay）或独立窗口（SCWindow）。
+#[derive(Clone)]
+enum CaptureObject {
+    Display(id),
+    Window(id),
+}
+
+impl CaptureObject {
+    fn as_ptr(&self) -> id {
+        match self {
+            Self::Display(ptr) | Self::Window(ptr) => *ptr,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MacScreenCaptureSource {
-    sc_display: id,
+    object: CaptureObject,
     meta: Option<ScreenMeta>,
 }
 
@@ -51,30 +73,43 @@ const SCStreamOutputTypeScreen: NSInteger = 0;
 
 impl ScreenCaptureSource for MacScreenCaptureSource {
     fn metadata(&self) -> Result<SourceMetadata> {
-        let (display_id, size) = unsafe {
-            let display_id: CGDirectDisplayID = msg_send![self.sc_display, displayID];
-            let display_mode_ref = CGDisplayCopyDisplayMode(display_id);
-            let width = CGDisplayModeGetPixelWidth(display_mode_ref);
-            let height = CGDisplayModeGetPixelHeight(display_mode_ref);
-            CGDisplayModeRelease(display_mode_ref);
+        unsafe {
+            match self.object {
+                CaptureObject::Display(sc_display) => {
+                    let display_id: CGDirectDisplayID = msg_send![sc_display, displayID];
+                    let display_mode_ref = CGDisplayCopyDisplayMode(display_id);
+                    let width = CGDisplayModeGetPixelWidth(display_mode_ref);
+                    let height = CGDisplayModeGetPixelHeight(display_mode_ref);
+                    CGDisplayModeRelease(display_mode_ref);
 
-            (
-                display_id,
-                size(DevicePixels(width as i32), DevicePixels(height as i32)),
-            )
-        };
-        let (label, is_main) = self
-            .meta
-            .clone()
-            .map(|meta| (meta.label, meta.is_main))
-            .unzip();
+                    let (label, is_main) = self
+                        .meta
+                        .clone()
+                        .map(|meta| (meta.label, meta.is_main))
+                        .unzip();
 
-        Ok(SourceMetadata {
-            id: display_id as u64,
-            label,
-            is_main,
-            resolution: size,
-        })
+                    Ok(SourceMetadata {
+                        id: display_id as u64,
+                        label,
+                        is_main,
+                        resolution: size(DevicePixels(width as i32), DevicePixels(height as i32)),
+                    })
+                }
+                CaptureObject::Window(sc_window) => {
+                    let window_id: u32 = msg_send![sc_window, windowID];
+                    let frame: CGRect = msg_send![sc_window, frame];
+                    Ok(SourceMetadata {
+                        id: window_id as u64,
+                        label: self.meta.as_ref().map(|meta| meta.label.clone()),
+                        is_main: None,
+                        resolution: size(
+                            DevicePixels(frame.size.width as i32),
+                            DevicePixels(frame.size.height as i32),
+                        ),
+                    })
+                }
+            }
+        }
     }
 
     fn stream(
@@ -83,19 +118,33 @@ impl ScreenCaptureSource for MacScreenCaptureSource {
         frame_callback: Box<dyn Fn(ScreenCaptureFrame) + Send>,
     ) -> oneshot::Receiver<Result<Box<dyn ScreenCaptureStream>>> {
         unsafe {
+            let (tx, rx) = oneshot::channel();
             let stream: id = msg_send![class!(SCStream), alloc];
             let filter: id = msg_send![class!(SCContentFilter), alloc];
             let configuration: id = msg_send![class!(SCStreamConfiguration), alloc];
             let delegate: id = msg_send![DELEGATE_CLASS, alloc];
             let output: id = msg_send![OUTPUT_CLASS, alloc];
 
-            let excluded_windows = NSArray::array(nil);
-            let filter: id = msg_send![filter, initWithDisplay:self.sc_display excludingWindows:excluded_windows];
+            let filter: id = match self.object {
+                CaptureObject::Display(display) => {
+                    let excluded_windows = NSArray::array(nil);
+                    msg_send![filter, initWithDisplay:display excludingWindows:excluded_windows]
+                }
+                CaptureObject::Window(window) => {
+                    msg_send![filter, initWithDesktopIndependentWindow:window]
+                }
+            };
+            if filter.is_null() {
+                let _: () = msg_send![stream, release];
+                let _: () = msg_send![configuration, release];
+                let _: () = msg_send![delegate, release];
+                let _: () = msg_send![output, release];
+                tx.send(Err(anyhow!("创建 SCContentFilter 失败"))).ok();
+                return rx;
+            }
             let configuration: id = msg_send![configuration, init];
             let _: id = msg_send![configuration, setScalesToFit: true];
             let _: id = msg_send![configuration, setPixelFormat: 0x42475241];
-            // let _: id = msg_send![configuration, setShowsCursor: false];
-            // let _: id = msg_send![configuration, setCaptureResolution: 3];
             let delegate: id = msg_send![delegate, init];
             let output: id = msg_send![output, init];
 
@@ -104,7 +153,18 @@ impl ScreenCaptureSource for MacScreenCaptureSource {
                 Box::into_raw(Box::new(frame_callback)) as *mut c_void,
             );
 
-            let meta = self.metadata().unwrap();
+            let meta = match self.metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    let _: () = msg_send![filter, release];
+                    let _: () = msg_send![stream, release];
+                    let _: () = msg_send![configuration, release];
+                    let _: () = msg_send![delegate, release];
+                    let _: () = msg_send![output, release];
+                    tx.send(Err(e)).ok();
+                    return rx;
+                }
+            };
             let _: id = msg_send![configuration, setWidth: meta.resolution.width.0 as i64];
             let _: id = msg_send![configuration, setHeight: meta.resolution.height.0 as i64];
             let stream: id = msg_send![stream, initWithFilter:filter configuration:configuration delegate:delegate];
@@ -114,8 +174,6 @@ impl ScreenCaptureSource for MacScreenCaptureSource {
             let _: () = msg_send![filter, release];
             let _: () = msg_send![configuration, release];
             let _: () = msg_send![delegate, release];
-
-            let (tx, rx) = oneshot::channel();
 
             let mut error: id = nil;
             let _: () = msg_send![stream, addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:0 error:&mut error as *mut id];
@@ -159,7 +217,7 @@ impl ScreenCaptureSource for MacScreenCaptureSource {
 impl Drop for MacScreenCaptureSource {
     fn drop(&mut self) {
         unsafe {
-            let _: () = msg_send![self.sc_display, release];
+            let _: () = msg_send![self.object.as_ptr(), release];
         }
     }
 }
@@ -222,16 +280,10 @@ unsafe fn screen_id_to_human_label() -> HashMap<CGDirectDisplayID, ScreenMeta> {
 
         let name: id = msg_send![screen, localizedName];
         if name != nil {
-            let cstr: *const std::os::raw::c_char = msg_send![name, UTF8String];
-            let rust_str = unsafe {
-                std::ffi::CStr::from_ptr(cstr)
-                    .to_string_lossy()
-                    .into_owned()
-            };
             map.insert(
                 screen_id,
                 ScreenMeta {
-                    label: rust_str.into(),
+                    label: SharedString::from(unsafe { name.to_str() }),
                     is_main: i == 0,
                 },
             );
@@ -240,6 +292,34 @@ unsafe fn screen_id_to_human_label() -> HashMap<CGDirectDisplayID, ScreenMeta> {
     map
 }
 
+/// 读取窗口捕获源的显示名称（优先窗口标题，回退到所属应用名）。
+unsafe fn window_label(window: id, window_id: u32) -> SharedString {
+    let title: id = msg_send![window, title];
+    if title != nil {
+        let text = unsafe { title.to_str() };
+        if !text.is_empty() {
+            return SharedString::from(text);
+        }
+    }
+    let app: id = msg_send![window, owningApplication];
+    if app != nil {
+        let app_name: id = msg_send![app, applicationName];
+        if app_name != nil {
+            let text = unsafe { app_name.to_str() };
+            if !text.is_empty() {
+                return SharedString::from(text);
+            }
+        }
+    }
+    format!("窗口 {window_id}").into()
+}
+
+/// 枚举屏幕可捕获源：显示器在前、可见窗口在后。
+///
+/// 使用 macOS 12.3+ 的 `getShareableContentWithCompletionHandler:`
+/// 一次拿到 displays 与 windows；旧接口
+/// `getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:`
+/// 不返回窗口源，已废弃。
 pub(crate) fn get_sources() -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
     unsafe {
         let (tx, rx) = oneshot::channel();
@@ -251,15 +331,36 @@ pub(crate) fn get_sources() -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCapture
             };
 
             let result = if error == nil {
-                let displays: id = msg_send![shareable_content, displays];
                 let mut result = Vec::new();
+                let displays: id = msg_send![shareable_content, displays];
                 for i in 0..displays.count() {
                     let display = displays.objectAtIndex(i);
-                    let id: CGDirectDisplayID = msg_send![display, displayID];
-                    let meta = screen_id_to_label.get(&id).cloned();
+                    let display_id: CGDirectDisplayID = msg_send![display, displayID];
+                    let meta = screen_id_to_label.get(&display_id).cloned();
                     let source = MacScreenCaptureSource {
-                        sc_display: msg_send![display, retain],
+                        object: CaptureObject::Display(msg_send![display, retain]),
                         meta,
+                    };
+                    result.push(Rc::new(source) as Rc<dyn ScreenCaptureSource>);
+                }
+                let windows: id = msg_send![shareable_content, windows];
+                for i in 0..windows.count() {
+                    let window = windows.objectAtIndex(i);
+                    let on_screen: BOOL = msg_send![window, isOnScreen];
+                    if on_screen == 0 {
+                        continue;
+                    }
+                    let frame: CGRect = msg_send![window, frame];
+                    if frame.size.width <= 0.0 || frame.size.height <= 0.0 {
+                        continue;
+                    }
+                    let window_id: u32 = msg_send![window, windowID];
+                    let source = MacScreenCaptureSource {
+                        object: CaptureObject::Window(msg_send![window, retain]),
+                        meta: Some(ScreenMeta {
+                            label: window_label(window, window_id),
+                            is_main: false,
+                        }),
                     };
                     result.push(Rc::new(source) as Rc<dyn ScreenCaptureSource>);
                 }
@@ -277,9 +378,8 @@ pub(crate) fn get_sources() -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCapture
 
         let _: () = msg_send![
             class!(SCShareableContent),
-            getShareableContentExcludingDesktopWindows:YES
-                                   onScreenWindowsOnly:YES
-                                     completionHandler:block];
+            getShareableContentWithCompletionHandler:block
+        ];
         rx
     }
 }
@@ -318,7 +418,7 @@ extern "C" fn output_video_effect_did_start_for_stream(_this: &Object, _: Sel, _
 
 extern "C" fn output_video_effect_did_stop_for_stream(_this: &Object, _: Sel, _stream: id) {}
 
-extern "C" fn stream_did_stop_with_error(_this: &Object, _: Sel, _stream: id, error: id) {
+extern "C" fn stream_did_stop_with_error(_this: &Object, _: Sel, _: id, error: id) {
     // 流中途失败（授权被撤、显示器断开等）此前完全静默，帧直接停住且无从排查
     unsafe {
         let desc: id = msg_send![error, localizedDescription];
@@ -350,6 +450,41 @@ extern "C" fn stream_did_output_sample_buffer_of_type(
                 Box::from_raw(*this.get_ivar::<*mut c_void>(FRAME_CALLBACK_IVAR) as *mut _);
             callback(ScreenCaptureFrame(buffer));
             mem::forget(callback);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// 屏幕捕获权限未授予时 `get_sources()` 必须返回错误而不是崩溃或永久挂起。
+    #[test]
+    fn get_sources_handles_tcc_denied_without_panic() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = match futures::executor::block_on(get_sources()) {
+                Ok(Ok(sources)) => {
+                    let mut ok = !sources.is_empty();
+                    for source in sources {
+                        ok &= source.metadata().is_ok();
+                    }
+                    if ok {
+                        "sources_ok".to_string()
+                    } else {
+                        "empty_or_invalid_metadata".to_string()
+                    }
+                }
+                Ok(Err(error)) => format!("tcc_denied: {error}"),
+                Err(_) => "channel_dropped".to_string(),
+            };
+            let _ = done_tx.send(outcome);
+        });
+        match done_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(outcome) if outcome == "sources_ok" => {}
+            Ok(outcome) => eprintln!("屏幕捕获源枚举: {outcome}"),
+            Err(_) => panic!("get_sources 超时未返回"),
         }
     }
 }
