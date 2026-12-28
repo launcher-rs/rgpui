@@ -433,7 +433,9 @@ guest 内用 `CGEventPost` 合成键鼠会被 TCC（InputMonitoring=Denied）拦
 
 ## 13. M12 / M14 / M16 手动专项验收步骤
 
-**一键执行**：`.\tools\run-macos-wsm-manual-checks.ps1`（可加 `-Only M14|M16|M12`）。脚本自动完成 bundle 包装、探针运行、QMP 点绿按钮、日志采集与 PASS/FAIL 输出，结果存 `tools/wsm-test-results/manual-checks.log`；下方为展开说明，供排查时对照。
+**一键执行**：
+- **在 macOS guest 内（推荐，无需 PowerShell）**：`bash ~/rgpui-test/tools/macos-wsm-manual-checks.sh`（可加 `m14` / `m16` / `m12`），M12 阶段提示你点绿按钮后按回车；结果存 `~/wsm-manual-checks.log`。
+- **在 Windows 宿主侧（PowerShell 7）**：`.\tools\run-macos-wsm-manual-checks.ps1`（可加 `-Only M14|M16|M12`），全自动含 QMP 点绿按钮；结果存 `tools/wsm-test-results/manual-checks.log`。
 
 探针本轮新增的可观测点：
 
