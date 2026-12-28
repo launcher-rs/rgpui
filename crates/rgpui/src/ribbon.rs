@@ -790,6 +790,58 @@ impl From<RibbonSplitButton> for RibbonItem {
 /// 库项悬停回调：参数为绑定的命令 id 与是否进入悬停。
 pub type RibbonGalleryHover = Rc<dyn Fn(&SharedString, bool, &mut Window, &mut App)>;
 
+/// 库项的文字排版样式，用于按真实字体/字号/字重呈现预览（如样式库）。
+#[derive(Clone, Debug)]
+pub struct RibbonGalleryTextStyle {
+    /// 字号（px）。
+    pub font_size: f32,
+    /// 是否粗体。
+    pub bold: bool,
+    /// 是否斜体。
+    pub italic: bool,
+    /// 字体族；为空时沿用主题默认字体。
+    pub font_family: Option<SharedString>,
+    /// 文字颜色；为空时沿用主题前景色。
+    pub color: Option<Hsla>,
+}
+
+impl RibbonGalleryTextStyle {
+    /// 创建指定字号的文字排版样式。
+    pub fn new(font_size: f32) -> Self {
+        Self {
+            font_size,
+            bold: false,
+            italic: false,
+            font_family: None,
+            color: None,
+        }
+    }
+
+    /// 设为粗体。
+    pub fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+
+    /// 设为斜体。
+    pub fn italic(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+
+    /// 指定字体族。
+    pub fn font_family(mut self, family: impl Into<SharedString>) -> Self {
+        self.font_family = Some(family.into());
+        self
+    }
+
+    /// 指定文字颜色。
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
 /// 库中的一项（图标 + 标签，可标记选中）。
 pub struct RibbonGalleryItem {
     command: SharedString,
@@ -797,6 +849,7 @@ pub struct RibbonGalleryItem {
     icon: Option<IconName>,
     selected: bool,
     on_hover: Option<RibbonGalleryHover>,
+    text_style: Option<RibbonGalleryTextStyle>,
 }
 
 impl RibbonGalleryItem {
@@ -808,6 +861,7 @@ impl RibbonGalleryItem {
             icon: None,
             selected: false,
             on_hover: None,
+            text_style: None,
         }
     }
 
@@ -837,6 +891,12 @@ impl RibbonGalleryItem {
         self.on_hover = Some(Rc::new(handler));
         self
     }
+
+    /// 设置库项标签的排版样式，用于按真实外观呈现样式预览。
+    pub fn text_style(mut self, style: RibbonGalleryTextStyle) -> Self {
+        self.text_style = Some(style);
+        self
+    }
 }
 
 /// 库：触发按钮展开一个图标网格，点击任一项派发其命令。
@@ -850,6 +910,8 @@ pub struct RibbonGallery {
     columns: usize,
     large: bool,
     keytip: Option<SharedString>,
+    tile_width: f32,
+    menu_width: f32,
 }
 
 impl RibbonGallery {
@@ -862,6 +924,8 @@ impl RibbonGallery {
             columns: 4,
             large: false,
             keytip: None,
+            tile_width: 72.0,
+            menu_width: 320.0,
         }
     }
 
@@ -892,6 +956,18 @@ impl RibbonGallery {
     /// 覆盖按键提示（默认从标签派生，命中时执行首个库项）。
     pub fn keytip(mut self, keytip: impl Into<SharedString>) -> Self {
         self.keytip = Some(keytip.into());
+        self
+    }
+
+    /// 设置网格单元格宽度（默认 72px）；展示真实样式预览时可调宽以免截断。
+    pub fn tile_width(mut self, width: f32) -> Self {
+        self.tile_width = width.max(48.0);
+        self
+    }
+
+    /// 设置弹出菜单最大宽度（默认 320px），需与列数 × 单元格宽度匹配。
+    pub fn menu_width(mut self, width: f32) -> Self {
+        self.menu_width = width.max(160.0);
         self
     }
 }
@@ -1739,6 +1815,8 @@ fn render_gallery(
     let badge = gallery_keytip(gallery)
         .and_then(|keytip| keytip_badge(&keytip, pending, show_keytips, None));
     let columns = gallery.columns;
+    let tile_width = gallery.tile_width;
+    let menu_width = gallery.menu_width;
     let items: std::rc::Rc<Vec<GalleryEntry>> = std::rc::Rc::new(
         gallery
             .items
@@ -1749,6 +1827,7 @@ fn render_gallery(
                 icon: item.icon.clone(),
                 selected: item.selected,
                 on_hover: item.on_hover.clone(),
+                text_style: item.text_style.clone(),
             })
             .collect(),
     );
@@ -1765,9 +1844,9 @@ fn render_gallery(
 
     let trigger = trigger.dropdown_menu(move |menu, _window, _cx| {
         let items = items.clone();
-        menu.max_w(px(320.0))
+        menu.max_w(px(menu_width))
             .item(crate::PopupMenuItem::element(move |_window, cx| {
-                gallery_grid(&items, columns, cx)
+                gallery_grid(&items, columns, tile_width, cx)
             }))
     });
 
@@ -1785,10 +1864,16 @@ struct GalleryEntry {
     icon: Option<IconName>,
     selected: bool,
     on_hover: Option<RibbonGalleryHover>,
+    text_style: Option<RibbonGalleryTextStyle>,
 }
 
 /// 构建库的图标网格（点击单元格派发对应命令，并冒泡到弹出项以关闭弹层）。
-fn gallery_grid(items: &[GalleryEntry], columns: usize, cx: &App) -> crate::AnyElement {
+fn gallery_grid(
+    items: &[GalleryEntry],
+    columns: usize,
+    tile_width: f32,
+    cx: &App,
+) -> crate::AnyElement {
     let theme = cx.theme();
     let mut grid = v_flex().gap(px(4.0));
 
@@ -1798,7 +1883,7 @@ fn gallery_grid(items: &[GalleryEntry], columns: usize, cx: &App) -> crate::AnyE
             let command = entry.command.clone();
             let mut cell = v_flex()
                 .id(entry.command.clone())
-                .w(px(72.0))
+                .w(px(tile_width))
                 .items_center()
                 .gap(px(2.0))
                 .p(px(4.0))
@@ -1811,12 +1896,26 @@ fn gallery_grid(items: &[GalleryEntry], columns: usize, cx: &App) -> crate::AnyE
             if let Some(icon) = entry.icon.clone() {
                 cell = cell.child(Icon::new(icon).with_size(px(20.0)));
             }
-            cell = cell.child(
-                div()
-                    .text_size(px(10.0))
-                    .text_center()
-                    .child(entry.label.clone()),
-            );
+            let mut label = div()
+                .text_size(px(10.0))
+                .text_center()
+                .child(entry.label.clone());
+            if let Some(style) = entry.text_style.clone() {
+                label = label.text_size(px(style.font_size));
+                if style.bold {
+                    label = label.font_weight(crate::FontWeight::BOLD);
+                }
+                if style.italic {
+                    label = label.italic();
+                }
+                if let Some(family) = style.font_family {
+                    label = label.font_family(family);
+                }
+                if let Some(color) = style.color {
+                    label = label.text_color(color);
+                }
+            }
+            cell = cell.child(label);
             let hover_command = entry.command.clone();
             cell = cell.when_some(entry.on_hover.clone(), |this, on_hover| {
                 this.on_hover(move |hovered, window, cx| {
@@ -1893,8 +1992,9 @@ fn render_combo(
 mod tests {
     // 注：不能 `use super::*`——本模块的 glob 会把 `crate::test` 带进来遮蔽内置 `#[test]`。
     use super::{
-        Ribbon, RibbonComboBox, RibbonComboBoxItem, RibbonGallery, RibbonGalleryItem, RibbonGroup,
-        RibbonItem, RibbonSplitButton, RibbonState, RibbonTab, command_label,
+        Ribbon, RibbonComboBox, RibbonComboBoxItem, RibbonGallery, RibbonGalleryItem,
+        RibbonGalleryTextStyle, RibbonGroup, RibbonItem, RibbonSplitButton, RibbonState, RibbonTab,
+        command_label,
     };
     use crate::keytips::KeyTipScope;
     use crate::{AppContext as _, Context, Entity, IntoElement, Render, SharedString, Window};
@@ -2157,6 +2257,55 @@ mod tests {
             _ = window.draw(cx);
         });
         assert_eq!(hovered.get(), 0);
+    }
+
+    /// 样式库支持按真实排版渲染文字预览，并自定义单元格/菜单宽度。
+    #[rgpui::test]
+    fn gallery_text_style_and_tile_width_render(cx: &mut crate::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_window, cx| {
+            let state = cx.new(|cx| RibbonState::new(cx));
+            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+            struct GalleryProbe {
+                state: Entity<RibbonState>,
+            }
+            impl Render for GalleryProbe {
+                fn render(
+                    &mut self,
+                    _window: &mut Window,
+                    _cx: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    Ribbon::new(
+                        &self.state,
+                        vec![
+                            RibbonTab::new("home", "开始").group(
+                                RibbonGroup::new("样式").item(
+                                    RibbonItem::gallery("样式")
+                                        .columns(3)
+                                        .tile_width(112.0)
+                                        .menu_width(360.0)
+                                        .item(
+                                            RibbonGalleryItem::new("rgpui_test::Heading1")
+                                                .label("标题 1")
+                                                .text_style(
+                                                    RibbonGalleryTextStyle::new(17.0)
+                                                        .bold()
+                                                        .font_family("宋体")
+                                                        .color(crate::Hsla::default()),
+                                                ),
+                                        ),
+                                ),
+                            ),
+                        ],
+                    )
+                }
+            }
+            GalleryProbe { state }
+        });
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+        let state = view.read_with(cx, |probe, _| probe.state.clone());
+        assert_eq!(state.read_with(cx, |state, _| state.active_tab()), 0);
     }
 
     /// 按键提示：默认隐藏，`Alt`/`F10` 进入选项层，逐层按键选择选项卡并派发命令。
