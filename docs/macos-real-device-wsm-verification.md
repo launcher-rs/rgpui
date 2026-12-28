@@ -299,3 +299,63 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 | M22 `network_status` | `Connected` | ✅ |
 
 未覆盖项：M6 标题栏拖动（需真实键鼠）、M4 窗口标题（需辅助功能授权）、M12 全屏切换时 `button_layout_changed` 回调、M14 通知（需真实 Mac）、M16 已授权后的显示器/窗口列表与窗口帧流（guest 无 `scap` 离线缓存且 TCC=Denied）。
+
+## 11. 人工手动验收清单
+
+VM 已恢复 `ready` 且已关闭空闲自动暂停（宿主侧 `POST /api/settings/idle-shutdown` 传裸文本 `off`）。打开 `C:/macos/WSM/bin/WsmManager.exe` 的 macOS 显示窗口即可看到 guest 桌面；下面命令都在 guest 终端里执行。
+
+### 11.1 交互模式探针（覆盖 M4 / M6 / M12 / M19）
+
+测试分支在 `tools/macos-probe` 增加了 `RGPUI_PROBE_INTERACTIVE=1`：窗口常驻，每 0.5 秒仅在状态变化时向 `/tmp/rgpui-macos-probe.txt` 追加一行 `PROBE manual_state=...`（含 `bounds`、`maximized`、`button_layout`、`tabs`、`focused`）。
+
+```bash
+RGPUI_PROBE_INTERACTIVE=1 $HOME/rgpui/target/debug/macos_probe
+```
+
+会打开 3 个窗口：`rgpui M7 probe`（420×312 主窗口）、`rgpui M8 probe`（含中文输入框）、`rgpui M19 tab B`。按序操作：
+
+1. **M6 标题栏拖动**：按住 `rgpui M7 probe` 的标题栏拖到别处 → `manual_state` 中 `bounds` 的 `origin` 应随鼠标变化，窗口跟随。
+2. **M12 全屏切换**：点左上角绿色按钮 → `maximized=true`，`button_layout` 随全屏状态变化；再点一次还原 `maximized=false`。
+3. **M19 原生标签页合并**：macOS 菜单「窗口 → 合并窗口」（或把 `rgpui M19 tab B` 拖到 `rgpui M7 probe` 的标签栏）→ `tabs=Some(2)`；随后按 `⌘⇧]` / `⌘⇧[` 切换标签，不应崩溃。
+4. **M4 窗口标题（需辅助功能授权）**：先点一下探针窗口使其成为前台，再读 `manual_state` 的 `focused=Some(FocusedWindowInfo { ... })`，`window_title` 应为 `"rgpui M7 probe"` 而不是空串。
+
+关掉全部 3 个窗口后探针自动退出，日志末尾出现 `interactive_mode=all_windows_closed`。
+
+### 11.2 系统授权（覆盖 M5 / M4 / M16）
+
+guest「系统设置 → 隐私与安全性」：
+
+- **辅助功能**：勾选 `终端`（Terminal.app）→ 重跑 11.1，`m5_permission_Accessibility=Authorized` 且 M4 能读到 `window_title`。
+- **屏幕与系统录音（屏幕录制）**：勾选 `终端` → 执行 `/tmp/sc_test`，授权后预期输出 `displays=1 windows=N`（N>0，含可见窗口标题）；重跑自动探针 `$HOME/rgpui/target/debug/macos_probe` 可见 `m5_permission_ScreenCapture=Authorized`。
+
+> 注：探针未启用 `screen-capture` feature（guest 无 `scap` 离线缓存），其 `m16_screen_capture_sources` 会报 `compiled without the screen-capture feature`。用 `/tmp/sc_test` 验证 TCC 授权后系统侧的真实窗口源；rgpui 的 `screen_capture.rs` 代码路径已由单测与 TCC 拒绝路径验证。
+
+### 11.3 GUI 示例视觉回归（M1 / M2 / M8 / M17）
+
+guest 已编译好以下二进制，直接运行观察：
+
+```bash
+$HOME/rgpui/target/debug/rgpui_story              # 综合故事板：中文、卡片、交互控件
+$HOME/rgpui/target/debug/core_gallery hello_world # 基础文字渲染
+$HOME/rgpui/target/debug/tray                     # 菜单栏托盘图标与菜单
+$HOME/rgpui/target/debug/desktop_pet              # 桌面透明宠物（鼠标穿透）
+```
+
+观察点：中文显示正常、托盘图标出现且可点、动画与拖动流畅、无白屏或崩溃。
+
+### 11.4 M14 原生通知（仅真实 Mac）
+
+WSM guest 的 UserNotifications 子系统不完整（原生 ObjC `[UNUserNotificationCenter currentNotificationCenter]` 亦 SIGSEGV），只能在真实 Mac 上验证：
+
+```bash
+RGPUI_PROBE_NOTIFICATION=1 $HOME/rgpui/target/debug/macos_probe
+```
+
+预期 `m14_show_notification=Ok(())`，屏幕右上角出现通知横幅。
+
+### 11.5 结果回报
+
+把以下两项发回即可核对并补进实测表：
+
+1. `/tmp/rgpui-macos-probe.txt` 全文；
+2. 关键画面截图（宿主侧：`WSM_ROOT='C:/macos/WSM' /c/macos/WSM/bin/wsm.exe qmp-dump C:/macos/shot.bmp`）。

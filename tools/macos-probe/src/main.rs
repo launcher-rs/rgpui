@@ -104,9 +104,11 @@ fn main() {
     let _ = std::fs::write("/tmp/rgpui-macos-probe.txt", "");
     probe("m1_text_system=font-kit-enabled");
 
+    // RGPUI_PROBE_INTERACTIVE=1：保持窗口常驻，记录人工键鼠操作引起的状态变化。
+    let interactive = std::env::var("RGPUI_PROBE_INTERACTIVE").is_ok();
     let app = application();
     app.on_reopen(|_| probe("m3_reopen_callback=fired"));
-    app.run(|cx: &mut App| {
+    app.run(move |cx: &mut App| {
         cx.set_keep_alive_without_windows(true);
 
         for kind in [
@@ -208,7 +210,11 @@ fn main() {
 
                     // M7：在 should_close 询问期间触发一次嵌套的 windowShouldClose:，
                     // 平台层必须返回 NO（禁止关闭），且不能吞掉/重入回调。
-                    window.on_window_should_close(&*cx, |_, _| {
+                    window.on_window_should_close(&*cx, move |_, _| {
+                        if interactive {
+                            // 手动验收时允许通过红按钮关闭窗口。
+                            return true;
+                        }
                         if M7_NESTED_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                             unsafe {
                                 if let Some(native) = ns_window_with_title("rgpui M7 probe") {
@@ -357,8 +363,10 @@ fn main() {
                                 "m19_tabbed_windows={:?}",
                                 window.tabbed_windows().map(|t| t.len())
                             ));
-                            window.zoom_window();
-                            probe("m11_zoom_requested=called");
+                            if !interactive {
+                                window.zoom_window();
+                                probe("m11_zoom_requested=called");
+                            }
                         });
                     }
                     if let Some(handle) = tab_handle {
@@ -390,6 +398,45 @@ fn main() {
                     let delegate: id = msg_send![app, delegate];
                     let ret: BOOL = msg_send![delegate, applicationShouldHandleReopen: nil hasVisibleWindows: false];
                     probe(&format!("m3_reopen_return={ret}"));
+                }
+
+                if interactive {
+                    probe("interactive_mode=ready");
+                    probe("manual_hint=拖动标题栏(M6) | 点绿按钮全屏(M12) | 窗口菜单合并标签页(M19) | 授权辅助功能(M4)与屏幕录制(M16) | 关掉全部窗口结束");
+                    let mut last = String::new();
+                    loop {
+                        smol::Timer::after(Duration::from_millis(500)).await;
+                        let state = cx.update(|app: &mut App| -> Option<String> {
+                            if app.window_stack().unwrap_or_default().is_empty() {
+                                return None;
+                            }
+                            let handle = window_handle?;
+                            app.update_window(*handle, |_, window, cx| {
+                                format!(
+                                    "bounds={:?} maximized={} button_layout={:?} tabs={:?} focused={:?}",
+                                    window.window_bounds(),
+                                    window.is_maximized(),
+                                    cx.button_layout(),
+                                    window.tabbed_windows().map(|t| t.len()),
+                                    cx.focused_window_info()
+                                )
+                            })
+                            .ok()
+                        });
+                        match state {
+                            Some(s) if s != last => {
+                                probe(&format!("manual_state={s}"));
+                                last = s;
+                            }
+                            Some(_) => {}
+                            None => {
+                                probe("interactive_mode=all_windows_closed");
+                                break;
+                            }
+                        }
+                    }
+                    cx.update(|app: &mut App| app.quit());
+                    return;
                 }
 
                 // M11 / M19：等待 zoom 动画与原生标签页切换完成
