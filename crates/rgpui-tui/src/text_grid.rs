@@ -11,6 +11,7 @@
 use crate::{
     atlas::TuiAtlas,
     background::PaintBackground,
+    raster::{in_mask, is_identity_transform, quad_sdf, saturate},
     text_system::{GlyphStyle, TuiTextSystem},
 };
 use rgpui::{Rgba, Scene};
@@ -42,6 +43,18 @@ impl CellChar {
             italic: false,
             continuation: false,
         }
+    }
+
+    /// Text 模式半块像素：上半格用前景色、下半格用背景色。
+    fn set_halfblock(&mut self, top: [u8; 3], bottom: [u8; 3]) {
+        self.ch = '▀';
+        self.trailing = None;
+        self.fg = top;
+        self.bg = bottom;
+        self.underline = false;
+        self.bold = false;
+        self.italic = false;
+        self.continuation = false;
     }
 
     #[cfg(test)]
@@ -255,6 +268,137 @@ fn blend_cell_bg(
     cell.bg = blended;
 }
 
+/// 采样 RGBA 精灵中的单个像素，应用灰度、tint 与 alpha。
+fn sample_sprite_rgba(
+    pixels: &[u8],
+    x: usize,
+    y: usize,
+    width: usize,
+    grayscale: bool,
+    tint: [f32; 4],
+) -> ([u8; 3], f32) {
+    let idx = (y * width + x) * 4;
+    let src_alpha = pixels[idx + 3] as f32 / 255.0;
+    let mut rgb = [pixels[idx], pixels[idx + 1], pixels[idx + 2]];
+    if grayscale {
+        let gray = (0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        rgb = [gray; 3];
+    }
+    let rgb = [
+        (rgb[0] as f32 * tint[0]).round().clamp(0.0, 255.0) as u8,
+        (rgb[1] as f32 * tint[1]).round().clamp(0.0, 255.0) as u8,
+        (rgb[2] as f32 * tint[2]).round().clamp(0.0, 255.0) as u8,
+    ];
+    (rgb, (src_alpha * tint[3]).clamp(0.0, 1.0))
+}
+
+/// Text 模式下的位图/SVG 半块近似：每格一个 `▀`，上半格前景色、下半格背景色，
+/// 与 `ratatui-image` 的 Halfblocks 等价；字形在之后绘制，上层文字仍可覆盖图片。
+///
+/// 仅处理轴对齐精灵（带变换的精灵仍由像素模式表现），并按 `content_mask`、
+/// 圆角 SDF、不透明 Quad 遮挡顺序裁剪，避免图片溢出滚动区域或盖住上层面板。
+fn paint_halfblock_sprites(
+    grid: &mut CharGrid,
+    scene: &rgpui::Scene,
+    atlas: &TuiAtlas,
+    occluders: &[Option<rgpui::DrawOrder>],
+    cols: usize,
+    rows: usize,
+    cell_w: usize,
+    cell_h: usize,
+) {
+    let cell_w_f = cell_w.max(1) as f32;
+    let cell_h_f = cell_h.max(1) as f32;
+    for batch in scene.batches() {
+        let rgpui::PrimitiveBatch::PolychromeSprites { range, .. } = batch else {
+            continue;
+        };
+        for sprite in &scene.polychrome_sprites[range] {
+            let opacity = sprite.opacity.clamp(0.0, 1.0);
+            if opacity <= 0.0 || !is_identity_transform(&sprite.transformation) {
+                continue;
+            }
+            // 带 GlyphId 的多色精灵是 emoji 等字形，由后续字符层输出原字符，
+            // 不能当作位图采样成 ▀（否则背景色会污染 emoji 所在格）。
+            if atlas.glyph_for_tile(&sprite.tile).is_some() {
+                continue;
+            }
+            let Some(pixels) = atlas.pixels_for(&sprite.tile) else {
+                continue;
+            };
+            let w = sprite.tile.bounds.size.width.0 as usize;
+            let h = sprite.tile.bounds.size.height.0 as usize;
+            if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+                continue;
+            }
+            let bounds = sprite.bounds;
+            let left = bounds.origin.x.as_f32();
+            let top = bounds.origin.y.as_f32();
+            let bw = bounds.size.width.as_f32();
+            let bh = bounds.size.height.as_f32();
+            if bw <= 0.0 || bh <= 0.0 {
+                continue;
+            }
+            let mask = visible_mask(&sprite.content_mask).map(|(l, t, r, b)| [l, t, r, b]);
+            let mut vis_left = left;
+            let mut vis_top = top;
+            let mut vis_right = left + bw;
+            let mut vis_bottom = top + bh;
+            if let Some([ml, mt, mr, mb]) = mask {
+                vis_left = vis_left.max(ml);
+                vis_top = vis_top.max(mt);
+                vis_right = vis_right.min(mr);
+                vis_bottom = vis_bottom.min(mb);
+                if vis_right <= vis_left || vis_bottom <= vis_top {
+                    continue;
+                }
+            }
+            let (x0, x1) = cell_range(vis_left, vis_right - vis_left, cell_w, cols);
+            let (y0, y1) = cell_range(vis_top, vis_bottom - vis_top, cell_h, rows);
+            let sample_at = |cx: f32, py: f32| -> ([u8; 3], f32) {
+                let sx = (((cx - left) / bw * w as f32).floor() as isize).clamp(0, w as isize - 1)
+                    as usize;
+                let sy = (((py - top) / bh * h as f32).floor() as isize).clamp(0, h as isize - 1)
+                    as usize;
+                sample_sprite_rgba(&pixels, sx, sy, w, sprite.grayscale, sprite.tint)
+            };
+            for row in y0..y1 {
+                let cell_top = row as f32 * cell_h_f;
+                for col in x0..x1 {
+                    if is_occluded(occluders, cols, row, col, sprite.order) {
+                        continue;
+                    }
+                    let cx = col as f32 * cell_w_f + cell_w_f * 0.5;
+                    let cy = cell_top + cell_h_f * 0.5;
+                    if !in_mask(mask, cx, cy) {
+                        continue;
+                    }
+                    let corner_alpha =
+                        saturate(0.5 - quad_sdf([cx, cy], &bounds, &sprite.corner_radii));
+                    let alpha = opacity * corner_alpha;
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let (top_rgb, top_alpha) = sample_at(cx, cell_top + cell_h_f * 0.25);
+                    let (bottom_rgb, bottom_alpha) = sample_at(cx, cell_top + cell_h_f * 0.75);
+                    let top_alpha = top_alpha * alpha;
+                    let bottom_alpha = bottom_alpha * alpha;
+                    if top_alpha <= 0.0 && bottom_alpha <= 0.0 {
+                        continue;
+                    }
+                    let cell = &mut grid.cells[row * cols + col];
+                    let bg = cell.bg;
+                    let fg = blend_rgb(top_rgb, bg, top_alpha);
+                    let bottom = blend_rgb(bottom_rgb, bg, bottom_alpha);
+                    cell.set_halfblock(fg, bottom);
+                }
+            }
+        }
+    }
+}
+
 /// 把 `[origin, origin + size)` 的像素区间换算成终端格子范围 `[start, end)`。
 ///
 /// 终端一格是不可再分的最小单位：只要 Quad 碰到格子（哪怕只覆盖 1px），
@@ -273,6 +417,8 @@ fn cell_range(origin: f32, size: f32, cell: usize, limit: usize) -> (usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgpui::{DevicePixels, PlatformAtlas as _};
+    use std::borrow::Cow;
 
     #[test]
     fn quad_shorter_than_one_cell_stills_fills_a_cell() {
@@ -1240,6 +1386,88 @@ mod tests {
         );
         assert!(grid.cells.iter().all(|cell| cell.text() == " "));
     }
+
+    #[test]
+    fn polychrome_sprites_render_as_halfblocks_in_text_mode() {
+        let atlas = TuiAtlas::new();
+        let tile = atlas
+            .get_or_insert_with(
+                &rgpui::AtlasKey::Image(rgpui::RenderImageParams {
+                    image_id: rgpui::ImageId(7),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    // 2×4 BGRA：上两行红、下两行蓝。
+                    let mut bytes = Vec::new();
+                    for _ in 0..2 {
+                        bytes.extend_from_slice(&[0, 0, 255, 255, 0, 0, 255, 255]);
+                    }
+                    for _ in 0..2 {
+                        bytes.extend_from_slice(&[255, 0, 0, 255, 255, 0, 0, 255]);
+                    }
+                    Ok(Some((
+                        rgpui::size(DevicePixels(2), DevicePixels(4)),
+                        Cow::Owned(bytes),
+                    )))
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let mut scene = rgpui::Scene::default();
+        scene.insert_primitive(rgpui::PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: false,
+            opacity: 1.0,
+            bounds: rgpui::Bounds {
+                origin: rgpui::Point::default(),
+                size: rgpui::size(rgpui::ScaledPixels(20.0), rgpui::ScaledPixels(20.0)),
+            },
+            content_mask: text_grid_mask(20.0, 20.0),
+            corner_radii: Default::default(),
+            tile,
+            transformation: rgpui::TransformationMatrix::unit(),
+            tint_padding: [0; 2],
+            tint: [1.0; 4],
+        });
+        let text_system = TuiTextSystem::new(1.0, Some(10));
+        let grid = rasterize_text(
+            &scene,
+            &atlas,
+            &text_system,
+            TextGridConfig {
+                cols: 2,
+                rows: 1,
+                cell_w: 10,
+                cell_h: 20,
+                include_underlines: true,
+                include_borders: true,
+                include_shadows: true,
+            },
+        );
+        // 精灵覆盖 2×1 个字符格；每格上半采样到红、下半采样到蓝：▀ + 红前景 + 蓝背景。
+        for cell in &grid.cells {
+            assert_eq!(cell.text(), "▀");
+            assert_eq!(cell.fg, [255, 0, 0]);
+            assert_eq!(cell.bg, [0, 0, 255]);
+        }
+        // Hybrid 模式由图形层绘制真实像素，字符层不重复输出 ▀。
+        let hybrid = rasterize_text(
+            &scene,
+            &atlas,
+            &text_system,
+            TextGridConfig {
+                cols: 2,
+                rows: 1,
+                cell_w: 10,
+                cell_h: 20,
+                include_underlines: false,
+                include_borders: false,
+                include_shadows: false,
+            },
+        );
+        assert!(hybrid.cells.iter().all(|cell| cell.text() == " "));
+    }
 }
 
 /// 待放置的字形（已反查出字符）。
@@ -2154,6 +2382,11 @@ pub(crate) fn rasterize_text(
                 grid.put_text(col, row, text, fg, GlyphStyle::default());
             }
         }
+        // 1b'. 位图/SVG 精灵按半块字符近似落在边框之上、字形之下：
+        //      边框仍清晰，后续文字层也能正常覆盖图片。
+        paint_halfblock_sprites(
+            &mut grid, scene, atlas, &occluders, cols, rows, cell_w, cell_h,
+        );
     }
 
     // 1c. Underline 图元：Text 模式没有像素层，必须在字符层用 SGR 4 表达；

@@ -221,7 +221,7 @@ fn rasterize_inner(
     fb
 }
 
-fn is_identity_transform(t: &rgpui::TransformationMatrix) -> bool {
+pub(crate) fn is_identity_transform(t: &rgpui::TransformationMatrix) -> bool {
     t.rotation_scale == [[1.0, 0.0], [0.0, 1.0]] && t.translation == [0.0, 0.0]
 }
 
@@ -971,7 +971,7 @@ fn path_coverage(
     coverage
 }
 
-fn saturate(value: f32) -> f32 {
+pub(crate) fn saturate(value: f32) -> f32 {
     value.clamp(0.0, 1.0)
 }
 
@@ -986,7 +986,7 @@ fn pick_corner_radius(center_to_point: [f32; 2], radii: &rgpui::Corners<ScaledPi
     }
 }
 
-fn quad_sdf(
+pub(crate) fn quad_sdf(
     point: [f32; 2],
     bounds: &Bounds<ScaledPixels>,
     radii: &rgpui::Corners<ScaledPixels>,
@@ -1136,7 +1136,7 @@ fn mask_rect(mask: &Bounds<ScaledPixels>) -> Option<[f32; 4]> {
     Some([left, top, left + width, top + height])
 }
 
-fn in_mask(mask: Option<[f32; 4]>, x: f32, y: f32) -> bool {
+pub(crate) fn in_mask(mask: Option<[f32; 4]>, x: f32, y: f32) -> bool {
     match mask {
         None => true,
         Some([left, top, right, bottom]) => x >= left && x < right && y >= top && y < bottom,
