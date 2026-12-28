@@ -62,15 +62,31 @@ impl MacKeyboardLayout {
                 current_keyboard,
                 kTISPropertyInputSourceID as *const c_void,
             );
-            let id: *const std::os::raw::c_char = msg_send![id, UTF8String];
-            let id = CStr::from_ptr(id).to_str().unwrap().to_string();
+            let id = if id.is_null() {
+                String::new()
+            } else {
+                let cstr: *const std::os::raw::c_char = msg_send![id, UTF8String];
+                if cstr.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(cstr).to_string_lossy().into_owned()
+                }
+            };
 
             let name: *mut Object = TISGetInputSourceProperty(
                 current_keyboard,
                 kTISPropertyLocalizedName as *const c_void,
             );
-            let name: *const std::os::raw::c_char = msg_send![name, UTF8String];
-            let name = CStr::from_ptr(name).to_str().unwrap().to_string();
+            let name = if name.is_null() {
+                String::new()
+            } else {
+                let cstr: *const std::os::raw::c_char = msg_send![name, UTF8String];
+                if cstr.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(cstr).to_string_lossy().into_owned()
+                }
+            };
 
             let _: () = msg_send![current_keyboard, release];
 

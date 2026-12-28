@@ -12,7 +12,7 @@ test = false
 
 [dependencies]
 rgpui = { workspace = true, features = ["screen-capture"] }
-rgpui-platform = { workspace = true, features = ["screen-capture"] }
+rgpui-platform = { workspace = true, features = ["screen-capture", "font-kit"] }
 image.workspace = true
 
 [lints]

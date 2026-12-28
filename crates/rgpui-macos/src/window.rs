@@ -1690,16 +1690,26 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_position(&mut self, position: Point<Pixels>) {
-        // 与建窗时（1124 行）用同一 API；必须切到主线程，NSWindow 非线程安全。
+        // 与建窗时（890 行）一样必须把左上原点的 y 翻成 Cocoa 左下原点，
+        // 且切到主线程调用 NSWindow（非线程安全）。
         let this = self.0.lock();
         let window = this.native_window;
         let closed = this.closed.clone();
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
+                    let screen = NSWindow::screen(window);
+                    if screen == nil {
+                        return;
+                    }
+                    let screen_frame = NSScreen::frame(screen);
                     NSWindow::setFrameTopLeftPoint_(
                         window,
-                        NSPoint::new(position.x.as_f32() as f64, position.y.as_f32() as f64),
+                        NSPoint::new(
+                            screen_frame.origin.x + position.x.as_f32() as f64,
+                            screen_frame.origin.y
+                                + (screen_frame.size.height - position.y.as_f32() as f64),
+                        ),
                     );
                 })
             })
@@ -2809,15 +2819,22 @@ extern "C" fn window_should_close(this: &Object, _: Sel, _: id) -> BOOL {
 
 extern "C" fn close_window(this: &Object, _: Sel) {
     unsafe {
-        let close_callback = {
+        let (close_callback, foreground) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             lock.closed.store(true, Ordering::Release);
-            lock.close_callback.take()
+            (lock.close_callback.take(), lock.foreground_executor.clone())
         };
 
         if let Some(callback) = close_callback {
-            callback();
+            // AppKit 的 close 回调可能发生在 App 已被借用的重入路径上，
+            // 同步调用回调会触发 RefCell 双重借用 panic（extern "C" 不可 unwind）。
+            // 推迟到前台执行器，与其余 NSWindow 回调的处理方式保持一致。
+            foreground
+                .spawn(async move {
+                    callback();
+                })
+                .detach();
         }
 
         let _: () = msg_send![super(this, class!(NSWindow)), close];

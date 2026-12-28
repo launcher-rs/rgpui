@@ -26,7 +26,7 @@ rgpui = { workspace = true, features = [
 ] }
 # 桌面后端需要显式开启 `desktop` feature 才有 `application()`；wasm 目标由
 # `target_family = "wasm"` 分支提供 `single_threaded_web()`，不会带入桌面依赖。
-rgpui-platform = { workspace = true, features = ["desktop"] }
+rgpui-platform = { workspace = true, features = ["desktop", "font-kit"] }
 rgpui-markdown = { workspace = true, features = ["latex", "mermaid"] }
 # 高级渲染扩展：RTT 后处理、GPU 精灵批、粒子系统与 Lottie（gpu 走窗口 wgpu 设备）。
 rgpui-render = { workspace = true, features = ["gpu"] }

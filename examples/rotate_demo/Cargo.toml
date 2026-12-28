@@ -7,7 +7,7 @@ description = "通用元素子树旋转/缩放交互测试台：滑动条调角�
 
 [dependencies]
 rgpui.workspace = true
-rgpui-platform = { workspace = true, features = ["desktop"] }
+rgpui-platform = { workspace = true, features = ["desktop", "font-kit"] }
 
 [lints]
 workspace = true

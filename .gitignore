@@ -33,3 +33,6 @@ docs/rgpui-docs/dist-local-next/
 
 # rgpui android dev 本地产物
 .rgpui/
+
+# WSM 真机自动回归产出（日志、截图、报告）
+tools/wsm-test-results/

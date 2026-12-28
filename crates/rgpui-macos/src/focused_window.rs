@@ -7,6 +7,26 @@ use core_foundation_sys::base::CFTypeRef;
 use objc::{msg_send, rc::autoreleasepool, runtime::Class, sel, sel_impl};
 use rgpui::FocusedWindowInfo;
 
+/// 安全地把 `NSString` 转成 Rust `String`；`nil` 或空指针返回 `None`。
+///
+/// 向 `nil` 直接发 `UTF8String` 会在 objc 层触发不可 unwind 的 panic：
+/// 无 `.app` bundle 的命令行进程（如独立探针二进制）其
+/// `NSRunningApplication.bundleIdentifier` 就是 `nil`。
+unsafe fn nsstring_to_string(obj: id) -> Option<String> {
+    if obj == nil {
+        return None;
+    }
+    let cstr: *const i8 = msg_send![obj, UTF8String];
+    if cstr.is_null() {
+        return None;
+    }
+    Some(
+        std::ffi::CStr::from_ptr(cstr)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 /// 获取当前系统聚焦窗口信息
 ///
 /// # 返回
@@ -23,29 +43,11 @@ pub fn get_focused_window_info() -> Option<FocusedWindowInfo> {
                 return None;
             }
 
-            // 获取应用名称
+            // 获取应用名称与 Bundle ID；无 .app bundle 的进程两者都可能为 nil。
             let app_name_obj: id = msg_send![app, localizedName];
-            let app_name_cstr: *const i8 = msg_send![app_name_obj, UTF8String];
-            let app_name = if app_name_cstr.is_null() {
-                String::new()
-            } else {
-                std::ffi::CStr::from_ptr(app_name_cstr)
-                    .to_string_lossy()
-                    .to_string()
-            };
-
-            // 获取 Bundle ID
+            let app_name = nsstring_to_string(app_name_obj).unwrap_or_default();
             let bundle_id_obj: id = msg_send![app, bundleIdentifier];
-            let bundle_id_cstr: *const i8 = msg_send![bundle_id_obj, UTF8String];
-            let bundle_id = if bundle_id_cstr.is_null() {
-                None
-            } else {
-                Some(
-                    std::ffi::CStr::from_ptr(bundle_id_cstr)
-                        .to_string_lossy()
-                        .to_string(),
-                )
-            };
+            let bundle_id = nsstring_to_string(bundle_id_obj);
 
             // 获取进程 ID
             let pid: i32 = msg_send![app, processIdentifier];
@@ -129,5 +131,17 @@ mod ax {
             attribute: CFStringRef,
             value: *mut CFTypeRef,
         ) -> i32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：无 .app bundle 的前台进程 bundleIdentifier 为 nil，
+    /// 直接发 UTF8String 会触发不可 unwind 的 panic 并 abort。
+    #[test]
+    fn nil_nsstring_returns_none_without_panic() {
+        assert_eq!(unsafe { nsstring_to_string(nil) }, None);
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "macos_probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# 独立于主 workspace，避免守卫把探针当成示例产物检查。
+[workspace]
+
+[dependencies]
+rgpui = { path = "../../crates/rgpui" }
+rgpui-platform = { path = "../../crates/rgpui-platform", features = ["font-kit", "runtime_shaders", "screen-capture"] }
+smol = "2.0.2"
+cocoa = "0.27.0"
+objc = "0.2.7"
