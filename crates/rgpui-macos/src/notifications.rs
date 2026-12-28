@@ -6,7 +6,7 @@
 //! 「null reference produced」崩溃。
 
 use block::ConcreteBlock;
-use cocoa::base::{BOOL, id, nil};
+use cocoa::base::{BOOL, NO, id, nil};
 use cocoa::foundation::NSString;
 use objc::{msg_send, runtime::Class, sel, sel_impl};
 use rgpui::Result;
@@ -100,7 +100,7 @@ impl MacNotifications {
 
             // UNAuthorizationOptionAlert | Sound | Badge = 1 | 2 | 4
             let auth_handler = ConcreteBlock::new(|granted: BOOL, error: id| {
-                if granted == 0 {
+                if granted == NO {
                     log::warn!("macOS 通知授权未通过: {}", error_description(error));
                 }
             });

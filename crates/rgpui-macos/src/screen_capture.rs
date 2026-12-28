@@ -3,7 +3,7 @@ use crate::ns_string;
 use anyhow::{Result, anyhow};
 use block::ConcreteBlock;
 use cocoa::{
-    base::{BOOL, id, nil},
+    base::{BOOL, NO, id, nil},
     foundation::NSArray,
 };
 use core_foundation::base::TCFType;
@@ -347,7 +347,7 @@ pub(crate) fn get_sources() -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCapture
                 for i in 0..windows.count() {
                     let window = windows.objectAtIndex(i);
                     let on_screen: BOOL = msg_send![window, isOnScreen];
-                    if on_screen == 0 {
+                    if on_screen == NO {
                         continue;
                     }
                     let frame: CGRect = msg_send![window, frame];

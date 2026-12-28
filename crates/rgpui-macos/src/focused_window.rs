@@ -21,7 +21,7 @@ unsafe fn nsstring_to_string(obj: id) -> Option<String> {
         return None;
     }
     Some(
-        std::ffi::CStr::from_ptr(cstr)
+        unsafe { std::ffi::CStr::from_ptr(cstr) }
             .to_string_lossy()
             .into_owned(),
     )
