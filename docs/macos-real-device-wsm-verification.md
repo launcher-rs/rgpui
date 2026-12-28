@@ -278,14 +278,14 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 |---|---|---|
 | M1 文字渲染 | `font-kit` 特性已启用，`hello_world` / `rgpui_story` 中文正常显示 | ✅ |
 | M2 `set_tray` | 调用成功，菜单栏出现状态项 | ✅ |
-| M3 `applicationShouldHandleReopen` | 委托方法签名 `return=c arg3=Some(B) args=4`（BOOL 返回值 + BOOL 参数） | ✅ |
+| M3 `applicationShouldHandleReopen` | 签名 `return=c arg3=Some(B) args=4`；经 ObjC 触发 `hasVisibleWindows=false` 后 `m3_reopen_callback=fired`、`m3_reopen_return=0`（NO） | ✅ |
 | M4 `focused_window_info` | 返回 app_name / bundle_id / pid；`window_title` 为空（Accessibility=Denied） | ⚠️ 需辅助功能授权才能读标题 |
 | M5 权限查询 | Accessibility / ScreenCapture / InputMonitoring 均为 `Denied` | ✅ 三类独立返回，未互相借用状态 |
 | M7 关闭询问嵌套 | `m7_nested_should_close=0`、`m7_nested_calls=1`、`m7_window_still_open=true` | ✅（已修重入） |
 | M8 `mouse_passthrough` | 建窗 `ignoresMouseEvents=true`；运行时 `set_mouse_passthrough(false)` → `false` | ✅ |
 | M9 `hide` / `set_position` | 异步生效；修复 y 翻转后坐标精确 | ✅（已修） |
 | M10 `request_attention` | 调用无崩溃 | ✅ |
-| M11 `is_maximized` | 初始 `false` | ✅ |
+| M11 `is_maximized` / `window_bounds` | 初始 `false`；`zoom_window()` 后 `is_maximized=true`、`Maximized(Bounds { origin: (0,31), size: 1920×959 })` | ✅ |
 | M12 `button_layout` | `Some(left: [Close, Minimize, Maximize])` | ✅ |
 | M13 `window_stack` / `active_window` | 建窗回调内 `stack=1`、`active=false`；延迟 1.2 s 后 `active=true` | ✅ 时序差异，非缺陷 |
 | M14 原生通知 | guest 原生 UserNotifications API 崩溃；已迁移现代 API 待真 Mac 验收 | ⚠️ 环境限制 |
@@ -293,8 +293,9 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 | M16 屏幕捕获源 | 探针未启用 `screen-capture` feature（guest 无 `scap` 离线缓存） | ⚠️ 待授权 + feature 验收 |
 | M17 `set_text_content_type` | 渲染 `InputContentType::Name` 输入框并移除窗口，`dealloc_view` 清理无崩溃 | ✅ 调用链通过 |
 | M18 `gpu_specs` | `Some(AMD - GeForce RTX 4060, Metal)` | ✅ |
+| M19 原生 tab | 同 `tabbing_identifier` 两窗 `tabbed_windows=None`，发送 `selectNextTab:` 无崩溃；原生 ObjC 同样不会自动成组（需用户合并窗口） | ✅ 非缺陷 |
 | M20 `tray_icon_bounds` | `Some((1618, 1054) 32×29)` | ✅（已修 SIGSEGV） |
 | M21 `displays` | 1 块，`DisplayId(836014528)`，1920×1080 | ✅ |
 | M22 `network_status` | `Connected` | ✅ |
 
-未覆盖项：M6 标题栏拖动、M19 原生 tab 切换需要真实键鼠交互；M4 窗口标题需辅助功能授权；M14/M16 需真实 Mac 或非受限 guest 环境；M16 窗口源枚举（SCWindow + ContentFilter）仍待实现。
+未覆盖项：M6 标题栏拖动（需真实键鼠）、M4 窗口标题（需辅助功能授权）、M12 全屏切换时 `button_layout_changed` 回调、M14 通知（需真实 Mac）、M16 屏幕捕获窗口源枚举（SCWindow + ContentFilter，需 `screen-capture` feature 与授权）。

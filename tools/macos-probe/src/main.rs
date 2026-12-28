@@ -18,8 +18,10 @@ use objc::{
 };
 use rgpui::{
     App, Bounds, Context, Entity, PermissionType, Render, SharedString, TitlebarOptions, Tray,
-    Window, WindowBounds, WindowOptions, div, input_ui::{Input, InputContentType, InputState},
-    prelude::*, px, size,
+    Window, WindowBounds, WindowOptions, div,
+    input_ui::{Input, InputContentType, InputState},
+    prelude::*,
+    px, size,
 };
 use rgpui_platform::application;
 
@@ -102,7 +104,9 @@ fn main() {
     let _ = std::fs::write("/tmp/rgpui-macos-probe.txt", "");
     probe("m1_text_system=font-kit-enabled");
 
-    application().run(|cx: &mut App| {
+    let app = application();
+    app.on_reopen(|_| probe("m3_reopen_callback=fired"));
+    app.run(|cx: &mut App| {
         cx.set_keep_alive_without_windows(true);
 
         for kind in [
@@ -184,6 +188,7 @@ fn main() {
                         title: Some("rgpui M7 probe".into()),
                         ..Default::default()
                     }),
+                    tabbing_identifier: Some("rgpui.probe.tabs".into()),
                     ..Default::default()
                 },
                 |window, cx| {
@@ -285,6 +290,23 @@ fn main() {
             )
             .ok();
 
+        // M19：两个相同 tabbing_identifier 的窗口，验证原生标签页与 selectNextTab:
+        let tab_bounds = Bounds::centered(None, size(px(320.), px(200.)), cx);
+        let tab_handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(tab_bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("rgpui M19 tab B".into()),
+                        ..Default::default()
+                    }),
+                    tabbing_identifier: Some("rgpui.probe.tabs".into()),
+                    ..Default::default()
+                },
+                |_window, cx| cx.new(|_| ProbeView { title: "M19 tab B".into() }),
+            )
+            .ok();
+
         cx.spawn(move |cx: &mut rgpui::AsyncApp| {
             let cx = cx.clone();
             async move {
@@ -331,6 +353,20 @@ fn main() {
                                 "m13_active_window_after={}",
                                 cx.active_window().is_some()
                             ));
+                            probe(&format!(
+                                "m19_tabbed_windows={:?}",
+                                window.tabbed_windows().map(|t| t.len())
+                            ));
+                            window.zoom_window();
+                            probe("m11_zoom_requested=called");
+                        });
+                    }
+                    if let Some(handle) = tab_handle {
+                        let _ = app.update_window(*handle, |_, window, _| {
+                            probe(&format!(
+                                "m19_tab_b_tabbed_windows={:?}",
+                                window.tabbed_windows().map(|t| t.len())
+                            ));
                         });
                     }
                     probe(&format!("m4_focused_after={:?}", app.focused_window_info()));
@@ -345,6 +381,38 @@ fn main() {
                         });
                         probe("m17_input_window_removed=called");
                     }
+                });
+
+                // M3：hasVisibleWindows = NO 时应触发 on_reopen 回调并返回 NO。
+                // 必须在启动闭包释放 App 借用之后调用。
+                unsafe {
+                    let app: id = msg_send![Class::get("NSApplication").unwrap(), sharedApplication];
+                    let delegate: id = msg_send![app, delegate];
+                    let ret: BOOL = msg_send![delegate, applicationShouldHandleReopen: nil hasVisibleWindows: false];
+                    probe(&format!("m3_reopen_return={ret}"));
+                }
+
+                // M11 / M19：等待 zoom 动画与原生标签页切换完成
+                smol::Timer::after(Duration::from_millis(700)).await;
+                cx.update(|app: &mut App| {
+                    if let Some(handle) = window_handle {
+                        let _ = app.update_window(*handle, |_, window, _| {
+                            probe(&format!("m11_is_maximized_after_zoom={}", window.is_maximized()));
+                            probe(&format!("m11_bounds_after_zoom={:?}", window.window_bounds()));
+                        });
+                    }
+                });
+                unsafe {
+                    if let Some(native) = ns_window_with_title("rgpui M7 probe") {
+                        let _: () = msg_send![native, selectNextTab: nil];
+                        probe("m19_select_next_tab=sent");
+                    } else {
+                        probe("m19_select_next_tab=no_native_window");
+                    }
+                }
+                smol::Timer::after(Duration::from_millis(200)).await;
+                cx.update(|app: &mut App| {
+                    probe(&format!("m19_active_window_after={:?}", app.active_window()));
                 });
 
                 // M7：performClose: 是同步 AppKit 调用，会在回调里重入 App，
