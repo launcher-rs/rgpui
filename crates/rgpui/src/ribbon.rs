@@ -57,12 +57,15 @@
 //! ])
 //! ```
 
+use std::rc::Rc;
+
 use crate::keytips::{
     KeyTip, KeyTipMatch, KeyTipScope, derive_keytip, keytip_visible, resolve_key,
 };
+use crate::menu::{ContextMenuExt as _, PopupMenu};
 use crate::util::FluentBuilder as _;
 use crate::{
-    ActiveTheme as _, App, DropdownMenu as _, Entity, FocusHandle, Hsla, Icon, IconName,
+    ActiveTheme as _, App, Context, DropdownMenu as _, Entity, FocusHandle, Hsla, Icon, IconName,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement, RenderOnce, SharedString,
     Sizable as _, StatefulInteractiveElement as _, Styled, Window, div, h_flex, px, v_flex,
 };
@@ -86,6 +89,10 @@ pub struct RibbonState {
     keytip_scope: KeyTipScope,
     keytip_pending: String,
     focus_handle: FocusHandle,
+    /// 上一次的选项卡 id 序列，用于识别上下文选项卡出现/消失带来的索引变化。
+    tab_ids: Vec<SharedString>,
+    /// 用户最后激活的常驻选项卡 id；上下文选项卡退出后回落到它。
+    pinned_tab_id: Option<SharedString>,
 }
 
 impl RibbonState {
@@ -97,6 +104,49 @@ impl RibbonState {
             keytip_scope: KeyTipScope::Hidden,
             keytip_pending: String::new(),
             focus_handle: cx.focus_handle(),
+            tab_ids: Vec::new(),
+            pinned_tab_id: None,
+        }
+    }
+
+    /// 用户最后激活的常驻选项卡 id（不含上下文选项卡）。
+    pub fn pinned_tab_id(&self) -> Option<&SharedString> {
+        self.pinned_tab_id.as_ref()
+    }
+
+    /// 同步当前选项卡列表：上下文选项卡消失或前插时，回落到此前选中的常驻选项卡。
+    ///
+    /// 由 `Ribbon::render` 调用；只有标签 id 序列或激活项发生变化时才 `cx.notify()`。
+    pub fn sync_tabs(&mut self, tabs: &[RibbonTab], cx: &mut crate::Context<Self>) {
+        let ids: Vec<SharedString> = tabs.iter().map(|tab| tab.id.clone()).collect();
+        if ids != self.tab_ids {
+            // 首次同步只建立基线；后续列表变化才需要校正激活索引。
+            if !self.tab_ids.is_empty() {
+                let before = self.tab_ids.get(self.active_tab).cloned();
+                let after = ids.get(self.active_tab).cloned();
+                if before != after {
+                    if let Some(ix) = self
+                        .pinned_tab_id
+                        .as_ref()
+                        .and_then(|pinned| ids.iter().position(|id| id == pinned))
+                    {
+                        if ix != self.active_tab {
+                            self.active_tab = ix;
+                            cx.notify();
+                        }
+                    }
+                }
+                if self.active_tab >= ids.len() {
+                    self.active_tab = 0;
+                    cx.notify();
+                }
+            }
+            self.tab_ids = ids;
+        }
+        if let Some(tab) = tabs.get(self.active_tab) {
+            if tab.context.is_none() {
+                self.pinned_tab_id = Some(tab.id.clone());
+            }
         }
     }
 
@@ -737,12 +787,16 @@ impl From<RibbonSplitButton> for RibbonItem {
     }
 }
 
+/// 库项悬停回调：参数为绑定的命令 id 与是否进入悬停。
+pub type RibbonGalleryHover = Rc<dyn Fn(&SharedString, bool, &mut Window, &mut App)>;
+
 /// 库中的一项（图标 + 标签，可标记选中）。
 pub struct RibbonGalleryItem {
     command: SharedString,
     label: Option<SharedString>,
     icon: Option<IconName>,
     selected: bool,
+    on_hover: Option<RibbonGalleryHover>,
 }
 
 impl RibbonGalleryItem {
@@ -753,6 +807,7 @@ impl RibbonGalleryItem {
             label: None,
             icon: None,
             selected: false,
+            on_hover: None,
         }
     }
 
@@ -771,6 +826,15 @@ impl RibbonGalleryItem {
     /// 标记为当前选中项（绘制强调边框）。
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// 悬停进入/离开时调用，供宿主实现实时预览（如样式画廊预览段落样式）。
+    pub fn on_hover(
+        mut self,
+        handler: impl Fn(&SharedString, bool, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_hover = Some(Rc::new(handler));
         self
     }
 }
@@ -931,11 +995,18 @@ impl From<RibbonComboBox> for RibbonItem {
     }
 }
 
+/// 功能区控件的右键菜单构建器，参数为控件绑定的命令 id。
+///
+/// 宿主可在菜单里提供「加入 / 移出快速访问工具栏」等操作；返回空菜单时不显示菜单。
+pub type RibbonItemContextMenu =
+    Rc<dyn Fn(&SharedString, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
 /// 功能区元素。
 #[derive(IntoElement)]
 pub struct Ribbon {
     state: Entity<RibbonState>,
     tabs: Vec<RibbonTab>,
+    item_context_menu: Option<RibbonItemContextMenu>,
 }
 
 impl Ribbon {
@@ -944,15 +1015,31 @@ impl Ribbon {
         Self {
             state: state.clone(),
             tabs,
+            item_context_menu: None,
         }
+    }
+
+    /// 为绑定命令的控件（按钮、切换按钮、分裂按钮）挂载右键菜单。
+    pub fn on_item_context_menu(
+        mut self,
+        builder: impl Fn(&SharedString, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu
+        + 'static,
+    ) -> Self {
+        self.item_context_menu = Some(Rc::new(builder));
+        self
     }
 }
 
 impl RenderOnce for Ribbon {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let tabs = self.tabs;
+        let state = self.state;
+        let item_context_menu = self.item_context_menu;
+        // 上下文选项卡随选区出现/消失，渲染前先按 id 校正激活索引。
+        state.update(cx, |ribbon_state, cx| ribbon_state.sync_tabs(&tabs, cx));
         let theme = cx.theme();
         let (active_tab, collapsed, scope, pending, focus_handle) = {
-            let state = self.state.read(cx);
+            let state = state.read(cx);
             (
                 state.active_tab(),
                 state.is_collapsed(),
@@ -963,9 +1050,6 @@ impl RenderOnce for Ribbon {
         };
         let show_tab_keytips = scope == KeyTipScope::Tabs;
         let show_control_keytips = scope == KeyTipScope::Controls;
-
-        let tabs = self.tabs;
-        let state = self.state;
 
         let tab_keytips: Vec<SharedString> = tabs.iter().map(tab_keytip).collect();
         let control_commands = RibbonState::control_commands(tabs.get(active_tab));
@@ -1003,7 +1087,14 @@ impl RenderOnce for Ribbon {
                     .py(px(1.0))
                     .children(tab.groups.iter().enumerate().map(|(index, group)| {
                         let is_last = index + 1 == tab.groups.len();
-                        render_group(group, is_last, show_control_keytips, &pending, cx)
+                        render_group(
+                            group,
+                            is_last,
+                            show_control_keytips,
+                            &pending,
+                            item_context_menu.as_ref(),
+                            cx,
+                        )
                     }));
                 ribbon = ribbon.child(body);
             }
@@ -1122,6 +1213,7 @@ fn render_group(
     is_last: bool,
     show_keytips: bool,
     pending: &str,
+    item_context_menu: Option<&RibbonItemContextMenu>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -1137,7 +1229,13 @@ fn render_group(
                 .flex_1()
                 .items_start()
                 .gap(px(2.0))
-                .children(render_group_items(&group.items, show_keytips, pending, cx)),
+                .children(render_group_items(
+                    &group.items,
+                    show_keytips,
+                    pending,
+                    item_context_menu,
+                    cx,
+                )),
         )
         .child(
             div()
@@ -1189,70 +1287,93 @@ fn render_group_items(
     items: &[RibbonItem],
     show_keytips: bool,
     pending: &str,
+    menu_builder: Option<&RibbonItemContextMenu>,
     cx: &App,
 ) -> Vec<crate::AnyElement> {
     let mut elements: Vec<crate::AnyElement> = Vec::new();
     let mut small_column: Vec<crate::AnyElement> = Vec::new();
 
     for item in items {
-        match item {
-            RibbonItem::Button(button) if !button.large => push_small(
-                &mut elements,
-                &mut small_column,
-                render_small_button(button, show_keytips, pending, cx),
-            ),
-            RibbonItem::Button(button) => {
-                flush_column(&mut elements, &mut small_column);
-                elements.push(
-                    render_large_button(button, show_keytips, pending, cx).into_any_element(),
-                );
+        let element: crate::AnyElement = match item {
+            RibbonItem::Button(button) if !button.large => {
+                render_small_button(button, show_keytips, pending, cx)
             }
-            RibbonItem::Toggle(toggle) => push_small(
-                &mut elements,
-                &mut small_column,
-                render_toggle(toggle, show_keytips, pending, cx).into_any_element(),
-            ),
-            RibbonItem::Dropdown(dropdown) => push_small(
-                &mut elements,
-                &mut small_column,
-                render_dropdown(dropdown, show_keytips, pending, cx).into_any_element(),
-            ),
-            RibbonItem::Split(split) if !split.large => push_small(
-                &mut elements,
-                &mut small_column,
-                render_split(split, show_keytips, pending, cx).into_any_element(),
-            ),
+            RibbonItem::Button(button) => {
+                render_large_button(button, show_keytips, pending, cx).into_any_element()
+            }
+            RibbonItem::Toggle(toggle) => {
+                render_toggle(toggle, show_keytips, pending, cx).into_any_element()
+            }
+            RibbonItem::Dropdown(dropdown) => {
+                render_dropdown(dropdown, show_keytips, pending, cx).into_any_element()
+            }
             RibbonItem::Split(split) => {
-                flush_column(&mut elements, &mut small_column);
-                elements.push(render_split(split, show_keytips, pending, cx).into_any_element());
+                render_split(split, show_keytips, pending, cx).into_any_element()
             }
             RibbonItem::Gallery(gallery) => {
-                flush_column(&mut elements, &mut small_column);
-                elements
-                    .push(render_gallery(gallery, show_keytips, pending, cx).into_any_element());
+                render_gallery(gallery, show_keytips, pending, cx).into_any_element()
             }
-            RibbonItem::ComboBox(combo) => push_small(
-                &mut elements,
-                &mut small_column,
-                render_combo(combo, show_keytips, pending, cx).into_any_element(),
-            ),
+            RibbonItem::ComboBox(combo) => {
+                render_combo(combo, show_keytips, pending, cx).into_any_element()
+            }
+            RibbonItem::Separator => {
+                let theme = cx.theme();
+                div()
+                    .w(px(1.0))
+                    .h(px(44.0))
+                    .mx(px(2.0))
+                    .bg(theme.border)
+                    .into_any_element()
+            }
+        };
+        let element = with_item_context_menu(element, item_command(item), menu_builder);
+        match item {
             RibbonItem::Separator => {
                 flush_column(&mut elements, &mut small_column);
-                let theme = cx.theme();
-                elements.push(
-                    div()
-                        .w(px(1.0))
-                        .h(px(44.0))
-                        .mx(px(2.0))
-                        .bg(theme.border)
-                        .into_any_element(),
-                );
+                elements.push(element);
             }
+            RibbonItem::Button(button) if button.large => {
+                flush_column(&mut elements, &mut small_column);
+                elements.push(element);
+            }
+            RibbonItem::Split(_) | RibbonItem::Gallery(_) => {
+                flush_column(&mut elements, &mut small_column);
+                elements.push(element);
+            }
+            _ => push_small(&mut elements, &mut small_column, element),
         }
     }
     flush_column(&mut elements, &mut small_column);
 
     elements
+}
+
+/// 绑定了单一命令的控件才提供右键菜单（下拉、库、组合框没有单一命令）。
+fn item_command(item: &RibbonItem) -> Option<&SharedString> {
+    match item {
+        RibbonItem::Button(button) => Some(&button.command),
+        RibbonItem::Toggle(toggle) => Some(&toggle.command),
+        RibbonItem::Split(split) => Some(&split.command),
+        _ => None,
+    }
+}
+
+/// 给命令控件挂载由宿主提供的右键菜单。
+fn with_item_context_menu(
+    element: crate::AnyElement,
+    command: Option<&SharedString>,
+    builder: Option<&RibbonItemContextMenu>,
+) -> crate::AnyElement {
+    let (Some(command), Some(builder)) = (command, builder) else {
+        return element;
+    };
+    let command = command.clone();
+    let builder = builder.clone();
+    div()
+        .id(format!("ribbon-item-menu-{command}"))
+        .child(element)
+        .context_menu(move |menu, window, cx| builder(&command, menu, window, cx))
+        .into_any_element()
 }
 
 /// 从注册表解析命令标签（未登记时回退为命令 id）。
@@ -1627,6 +1748,7 @@ fn render_gallery(
                 label: command_label(&item.command, &item.label),
                 icon: item.icon.clone(),
                 selected: item.selected,
+                on_hover: item.on_hover.clone(),
             })
             .collect(),
     );
@@ -1662,6 +1784,7 @@ struct GalleryEntry {
     label: SharedString,
     icon: Option<IconName>,
     selected: bool,
+    on_hover: Option<RibbonGalleryHover>,
 }
 
 /// 构建库的图标网格（点击单元格派发对应命令，并冒泡到弹出项以关闭弹层）。
@@ -1694,6 +1817,12 @@ fn gallery_grid(items: &[GalleryEntry], columns: usize, cx: &App) -> crate::AnyE
                     .text_center()
                     .child(entry.label.clone()),
             );
+            let hover_command = entry.command.clone();
+            cell = cell.when_some(entry.on_hover.clone(), |this, on_hover| {
+                this.on_hover(move |hovered, window, cx| {
+                    on_hover(&hover_command, *hovered, window, cx);
+                })
+            });
             row = row.child(cell.on_click(move |_event, _window, cx| {
                 let _ = cx.dispatch_command(&command, None);
             }));
@@ -1852,6 +1981,63 @@ mod tests {
         assert_eq!(state.read_with(cx, |state, _| state.active_tab()), 0);
     }
 
+    /// 上下文选项卡消失后回落到此前选中的常驻选项卡，而不是跳回第一个。
+    #[rgpui::test]
+    fn context_tab_removal_falls_back_to_pinned_tab(cx: &mut crate::TestAppContext) {
+        use super::RibbonContext;
+        use crate::rgb;
+
+        // 空宿主只持有状态，不渲染 Ribbon，避免测试宿主自身的固定标签列表干扰同步。
+        struct StateProbe {
+            state: Entity<RibbonState>,
+        }
+        impl Render for StateProbe {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                crate::div()
+            }
+        }
+
+        let base = || {
+            vec![
+                RibbonTab::new("home", "开始"),
+                RibbonTab::new("insert", "插入"),
+                RibbonTab::new("review", "审阅"),
+            ]
+        };
+        let with_context = || {
+            let mut tabs = base();
+            tabs.push(
+                RibbonTab::new("picture-format", "图片格式")
+                    .context(RibbonContext::new("图片工具", rgb(0x2e7d32))),
+            );
+            tabs
+        };
+
+        let (view, cx) = cx.add_window_view(|_window, cx| StateProbe {
+            state: cx.new(|cx| RibbonState::new(cx)),
+        });
+        let state = view.read_with(cx, |probe, _| probe.state.clone());
+
+        // 用户手动选中「审阅」，随后选区出现图片上下文选项卡。
+        state.update(cx, |state, cx| state.set_active_tab(2, cx));
+        state.update(cx, |state, cx| state.sync_tabs(&base(), cx));
+        state.update(cx, |state, cx| state.sync_tabs(&with_context(), cx));
+        assert_eq!(state.read_with(cx, |state, _| state.active_tab()), 2);
+
+        // 点击上下文选项卡后取消选区：应回到「审阅」而非「开始」。
+        state.update(cx, |state, cx| state.set_active_tab(3, cx));
+        state.update(cx, |state, cx| state.sync_tabs(&base(), cx));
+        assert_eq!(state.read_with(cx, |state, _| state.active_tab()), 2);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.pinned_tab_id().cloned()),
+            Some(SharedString::from("review"))
+        );
+    }
+
     /// 选项卡提示键：显式覆盖优先，否则从标签派生。
     #[test]
     fn tab_keytip_derives_from_label() {
@@ -1920,6 +2106,57 @@ mod tests {
         cx.update(|window, cx| {
             _ = window.draw(cx);
         });
+    }
+
+    /// 挂载右键菜单构建器与库项悬停回调后，功能区渲染保持稳定。
+    #[rgpui::test]
+    fn renders_with_item_context_menu_and_gallery_hover(cx: &mut crate::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let hovered = Rc::new(Cell::new(0));
+        let hovered_for_item = hovered.clone();
+        let (_view, cx) =
+            cx.add_window_view(|_window, cx| {
+                let state = cx.new(|cx| RibbonState::new(cx));
+                cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                struct MenuProbe {
+                    state: Entity<RibbonState>,
+                    hovered: Rc<Cell<usize>>,
+                }
+                impl Render for MenuProbe {
+                    fn render(
+                        &mut self,
+                        _window: &mut Window,
+                        _cx: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        let hovered = self.hovered.clone();
+                        Ribbon::new(
+                            &self.state,
+                            vec![RibbonTab::new("home", "开始").group(
+                                RibbonGroup::new("样式").item(RibbonItem::gallery("样式").item(
+                                    RibbonGalleryItem::new("rgpui_test::RibbonSave").on_hover(
+                                        move |_, _, _, _| {
+                                            hovered.set(hovered.get() + 1);
+                                        },
+                                    ),
+                                )),
+                            )],
+                        )
+                        .on_item_context_menu(|command, menu, _, _| {
+                            menu.item(crate::PopupMenuItem::new(command.to_string()))
+                        })
+                    }
+                }
+                MenuProbe {
+                    state,
+                    hovered: hovered_for_item,
+                }
+            });
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+        assert_eq!(hovered.get(), 0);
     }
 
     /// 按键提示：默认隐藏，`Alt`/`F10` 进入选项层，逐层按键选择选项卡并派发命令。
