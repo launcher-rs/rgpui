@@ -271,7 +271,7 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 
 1. **M20 `tray_icon_bounds()` SIGSEGV（退出码 139）**：`crates/rgpui-macos/src/tray.rs` 的 `icon_bounds()` 把 `convertRectToScreen:`（NSWindow 方法）直接发给 `NSButton`，x86_64 上结构体返回 ABI 崩溃。修复为先用 `convertRect:toView: nil` 转到窗口坐标，再由 `[button window]` 的 `convertRectToScreen:` 转屏幕坐标。修复后返回 `Some(Bounds { origin: (1618, 1054), size: 32×29 })`，进程正常退出（0）。
 2. **M9 `set_position()` y 坐标翻转**：`crates/rgpui-macos/src/window.rs` 的 `set_position()` 把左上原点 y 直接传给 Cocoa 左下原点的 `setFrameTopLeftPoint:`，而建窗路径（890 行）做了翻转。实测请求移动到 `(770, 420)`，实际落到 `(770, 660)`（`1080 - 420`）。修复为按所在屏幕高度翻转 y 并加屏幕 origin；复验后精确落到 `(770, 420)`。
-3. **M14 通知投递崩溃（退出码 134）**：`crates/rgpui-macos/src/notifications.rs` 原用已废弃的 `NSUserNotificationCenter`，macOS 26 上 `defaultUserNotificationCenter` 返回 nil，直接 `msg_send![center, deliverNotification:]` 触发 `null reference produced` panic。迁移到 `UNUserNotificationCenter`（显式 `#[link(name = "UserNotifications", kind = "framework")]`、校验中心/内容/请求对象非空、异步回调记录授权与投递错误）。**环境限制**：WSM guest 的 UserNotifications 子系统本身不完整，原生 Objective-C `[UNUserNotificationCenter currentNotificationCenter]` 同样 SIGSEGV（已用 `/tmp/unc_test.m` 复现），故探针默认跳过 M14 实调；真实 Mac 上可设 `RGPUI_PROBE_NOTIFICATION=1` 验证。
+3. **M14 通知投递崩溃（退出码 134）**：`crates/rgpui-macos/src/notifications.rs` 原用已废弃的 `NSUserNotificationCenter`，macOS 26 上 `defaultUserNotificationCenter` 返回 nil，直接 `msg_send![center, deliverNotification:]` 触发 `null reference produced` panic。迁移到 `UNUserNotificationCenter`（显式 `#[link(name = "UserNotifications", kind = "framework")]`、校验中心/内容/请求对象非空、异步回调记录授权与投递错误）。**真相（2026-12-28 15:38 复现）**：WSM guest 的 UserNotifications 子系统并没有损坏；崩溃只发生在**未打包的命令行进程**（`/tmp/unc_test.m`、`/tmp/unc_diag.m` 均在 `[UNUserNotificationCenter currentNotificationCenter]` 处 SIGSEGV，即使 `dlopen` + `respondsToSelector` 全部成功）。同一份 ObjC 代码放进 `.app` bundle（带 `CFBundleIdentifier`）后 `currentNotificationCenter` 正常返回非空对象。因此 M14 可直接在 WSM guest 用 `.app` bundle 包装探针后实测，详见 §13.1。
 4. **M7 关闭回调重入崩溃（退出码 134）**：`crates/rgpui-macos/src/window.rs` 的 `close_window` 在 AppKit 回调里同步调用 `close_callback`，当 App 正处于借用中（重入路径）会触发 `RefCell already borrowed` panic，且 `extern "C"` 不可 unwind 导致进程 abort。改为把回调推迟到前台执行器；核心 `crates/rgpui/src/window.rs` 的 `on_window_should_close` 由 `unwrap_or(true)` 改为 `unwrap_or(false)`（无法取得 App 借用时按「不允许关闭」处理）。复验：嵌套 `windowShouldClose:` 返回 `0`（NO），`performClose:` 后 `window_stack` 仍含该窗口，进程退出码 0。
 5. **M4 点击窗口后聚焦信息崩溃（`focused_window.rs:39` `null reference produced`）**：交互模式人工点击探针窗口时，前台应用切换为独立的 `macos_probe` 命令行进程，其 `NSRunningApplication.bundleIdentifier` 为 `nil`（已用 ObjC 实测 `before bundleIdentifier=(null)`）。`crates/rgpui-macos/src/focused_window.rs` 直接向 `bundleIdentifier`（以及 `localizedName`）发 `UTF8String`，触发 objc 层不可 unwind 的 panic 并 abort。已抽出 `nsstring_to_string()` 统一判 `nil` 与空指针，并给 `keyboard.rs` 的 `TISGetInputSourceProperty` 两处同类调用补空值保护；新增回归单测 `nil_nsstring_returns_none_without_panic`，破坏 nil 判断后该单测以完全相同的 `null reference produced` 失败（已验证），还原后 12/12 通过。
 
@@ -289,11 +289,11 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 | M9 `hide` / `set_position` | 异步生效；修复 y 翻转后坐标精确 | ✅（已修） |
 | M10 `request_attention` | 调用无崩溃 | ✅ |
 | M11 `is_maximized` / `window_bounds` | 初始 `false`；`zoom_window()` 后 `is_maximized=true`、`Maximized(Bounds { origin: (0,31), size: 1920×959 })` | ✅ |
-| M12 `button_layout` | `Some(left: [Close, Minimize, Maximize])`；人工点绿按钮进入全屏后 `bounds=Fullscreen(...)`、`is_maximized=false`、`button_layout` 仍为 `[Close, Minimize, Maximize]`（平台实现为静态列表） | ✅ 全屏切换生效；布局回调待核对 |
+| M12 `button_layout` | `Some(left: [Close, Minimize, Maximize])`；人工点绿按钮进入全屏后 `bounds=Fullscreen(...)`、`is_maximized=false`、`button_layout` 仍为 `[Close, Minimize, Maximize]`（平台实现为静态列表） | ✅ 全屏切换生效；回调插桩已就绪，待 §13.2 核对 |
 | M13 `window_stack` / `active_window` | 建窗回调内 `stack=1`、`active=false`；延迟 1.2 s 后 `active=true` | ✅ 时序差异，非缺陷 |
-| M14 原生通知 | guest 原生 UserNotifications API 崩溃；已迁移现代 API 待真 Mac 验收 | ⚠️ 环境限制 |
+| M14 原生通知 | 崩溃根因是命令行进程无 bundle；bundle 内 `[UNUserNotificationCenter currentNotificationCenter]` 正常，待手动投递验收（§13.1） | ⏳ 待手动实测 |
 | M15 `is_auto_launch_enabled` | `false` | ✅ |
-| M16 屏幕捕获源 | 已改用 `getShareableContentWithCompletionHandler:` 同时枚举显示器与可见窗口，窗口源用 `SCContentFilter initWithDesktopIndependentWindow:`；单测在 TCC 拒绝时返回 `Screen share failed: "用户拒绝了应用程序、窗口、显示器捕捉的TCC"`，无崩溃/挂起 | ✅ 代码完成；真机列表待 TCC 授权 |
+| M16 屏幕捕获源 | 已改用 `getShareableContentWithCompletionHandler:` 同时枚举显示器与可见窗口，窗口源用 `SCContentFilter initWithDesktopIndependentWindow:`；单测在 TCC 拒绝时返回 `Screen share failed: "用户拒绝了应用程序、窗口、显示器捕捉的TCC"`，无崩溃/挂起 | ✅ 代码完成；feature 已启用，源列表/帧流待 §13.3 授权实测 |
 | M17 `set_text_content_type` | 渲染 `InputContentType::Name` 输入框并移除窗口，`dealloc_view` 清理无崩溃 | ✅ 调用链通过 |
 | M18 `gpu_specs` | `Some(AMD - GeForce RTX 4060, Metal)` | ✅ |
 | M19 原生 tab | 同 `tabbing_identifier` 两窗 `tabbed_windows=None`，发送 `selectNextTab:` 无崩溃；原生 ObjC 同样不会自动成组（需用户合并窗口） | ✅ 非缺陷 |
@@ -307,7 +307,7 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 - 2026-12-28 14:55 单窗口交互模式 + QMP 硬件键鼠：`M6` 拖动 `(770,420)` → `(489,326)`；`M12` Alt+绿按钮最大化 `Maximized(origin (0,31), size 1920×959)` 且标题栏保留、Alt+绿按钮还原回 `Windowed(origin (489,326), size 420×312)`；直接点绿按钮进入全屏后 1.5 s 自动还原兜底生效；`M4` 授权后读到 `window_title: "rgpui 手动验收"`。详见第 11.6 节。
 - 2026-12-28 15:20 一键自动回归（第 12 节）：自动探针 + QMP 交互共 **47 PASS / 0 FAIL / 1 WARN / 1 SKIP**，`M6` 拖动 `(770,420)` → `(649,360)`、`M12` 最大化/还原、`M4` 标题、`M5` Accessibility `Granted`、点红按钮正常退出（exit 0）。
 
-未覆盖项：M12 全屏切换时 `button_layout_changed` 回调是否按预期触发、M14 通知（需真实 Mac）、M16 已授权后的显示器/窗口列表与窗口帧流（guest 无 `scap` 离线缓存且 TCC=Denied）。
+未覆盖项（已备好探针插桩与手动步骤，见 §13）：M12 全屏切换时 `button_layout_changed` 回调是否按预期触发、M14 `.app` bundle 内通知投递、M16 屏幕录制授权后的显示器/窗口列表与窗口帧流。
 
 ## 11. 人工手动验收清单
 
@@ -354,15 +354,9 @@ $HOME/rgpui/target/debug/desktop_pet              # 桌面透明宠物（鼠标�
 
 观察点：中文显示正常、托盘图标出现且可点、动画与拖动流畅、无白屏或崩溃。
 
-### 11.4 M14 原生通知（仅真实 Mac）
+### 11.4 M14 原生通知（需 `.app` bundle）
 
-WSM guest 的 UserNotifications 子系统不完整（原生 ObjC `[UNUserNotificationCenter currentNotificationCenter]` 亦 SIGSEGV），只能在真实 Mac 上验证：
-
-```bash
-RGPUI_PROBE_NOTIFICATION=1 $HOME/rgpui/target/debug/macos_probe
-```
-
-预期 `m14_show_notification=Ok(())`，屏幕右上角出现通知横幅。
+崩溃根因不是 WSM guest，而是**命令行进程没有 bundle**；把探针放进带 `CFBundleIdentifier` 的 `.app` bundle 后即可在 guest 实测，完整步骤见 §13.1。
 
 ### 11.5 结果回报
 
@@ -429,10 +423,122 @@ guest 内用 `CGEventPost` 合成键鼠会被 TCC（InputMonitoring=Denied）拦
 - `tools/wsm-input.ps1` 新增 `-Action altclick`（默认按住 `alt`，可用 `-Mods` 覆盖），把修饰键按下/抬起封成一次操作。
 - `tools/macos-probe/src/main.rs` 的 `RGPUI_PROBE_INTERACTIVE` / `RGPUI_PROBE_NOTIFICATION` 改用 `env_flag()`，仅 `1/true/yes` 视为开启；此前 `RGPUI_PROBE_INTERACTIVE=0` 因只判断变量是否存在会误入常驻交互模式。
 
-**最新实测（2026-12-28 15:20）**：`.\tools\run-macos-wsm-tests.ps1 -Mode all -Screenshot` → **PASS 47 / FAIL 0 / WARN 1 / SKIP 1**，退出码 0。WARN 为 M16 `compiled without the screen-capture feature`（guest 无 `scap` 离线缓存），SKIP 为 M14 原生通知（WSM guest UserNotifications 不可用）。
+**最近实测（2026-12-28 15:20，旧探针）**：`.\tools\run-macos-wsm-tests.ps1 -Mode all -Screenshot` → **PASS 47 / FAIL 0 / WARN 1 / SKIP 1**，退出码 0。WARN 为 M16 `compiled without the screen-capture feature`（当时 guest 缺 `scap` 离线缓存，现已补齐并启用 feature），SKIP 为 M14 原生通知（当时误判为 guest 不可用，现已定位为缺 `.app` bundle，见 §13.1）。
 
 排障要点：
 
 - 若交互阶段所有点击无效，先 `qmp-dump` 看是否有模态 TCC 弹窗（常见为 `sshd-keygen-wrapper` 请求辅助功能）；按 11.2 节授权后重跑。
 - 若 `M4_focused_title` 失败，确认已在 guest「系统设置 → 辅助功能」勾选 `终端` 与 `sshd-keygen-wrapper`，且没有其他窗口遮挡探针。
 - `M6` 拖动存在 QMP 绝对坐标 1 px 取整误差，脚本以实测原点作为后续按钮坐标，容差 ±4 px。
+
+## 13. M12 / M14 / M16 手动专项验收步骤
+
+本节的探针插桩已同步到 guest 并编译到 `$HOME/rgpui/target/debug/macos_probe`；三项交互/授权步骤请人工执行，把 `/tmp/rgpui-macos-probe.txt` 与截图发回即可。
+
+探针本轮新增的可观测点：
+
+- `m14_executable=...`：打印当前可执行文件完整路径，区分 bundle 与命令行进程。
+- `m12_button_layout_observer=registered` 与 `m12_button_layout_changed count=N bounds=... maximized=... button_layout=...`：回调内主动读 `window_bounds()` / `is_maximized()` / `cx.button_layout()`，同时检验回调不会与窗口状态锁重入死锁。
+- `m16_stream_result=started frames=N meta=...`：授权成功后选主显示器开 1.5 秒 `SCStream` 帧流并统计帧数；`rgpui-platform` 已启用 `screen-capture` feature，guest `scap-rs` 等离线缓存已补齐。
+
+### 13.1 M14 原生通知（`.app` bundle 包装探针）
+
+**关键结论**：WSM guest 的 `UNUserNotificationCenter` 并非不可用；未打包的命令行进程调用 `[UNUserNotificationCenter currentNotificationCenter]` 会 SIGSEGV，放进带 `CFBundleIdentifier` 的 `.app` bundle 后正常返回。guest 管理员密码见 `C:\macos\WSM\runtime\config\guest\password`。
+
+1. 在 guest 打开「系统设置 → 通知」，确认总开关「允许通知」为开启（若为关，点开并输入管理员密码）。
+2. 在 guest 终端制作探针 bundle：
+
+```bash
+mkdir -p ~/rgpui-probe.app/Contents/MacOS
+cat > ~/rgpui-probe.app/Contents/Info.plist << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.rgpui.macos-probe</string>
+<key>CFBundleExecutable</key><string>macos_probe</string>
+<key>CFBundleName</key><string>rgpui-probe</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+EOF
+cp $HOME/rgpui/target/debug/macos_probe ~/rgpui-probe.app/Contents/MacOS/macos_probe
+open ~/rgpui-probe.app
+```
+
+3. 若弹出「允许通知」授权框，点**允许**；若没弹，在「系统设置 → 通知」应用列表中找到 `rgpui-probe` 并允许通知，然后重跑下一步。
+4. 从 bundle 内运行探针：
+
+```bash
+RGPUI_PROBE_NOTIFICATION=1 ~/rgpui-probe.app/Contents/MacOS/macos_probe
+```
+
+5. 期待日志（`grep '^PROBE m14' /tmp/rgpui-macos-probe.txt`）：
+
+```text
+PROBE m14_executable="/Users/wsm/rgpui-probe.app/Contents/MacOS/macos_probe"
+PROBE m14_show_notification=Ok(())
+```
+
+并看到屏幕右上角出现「rgpui 真机探针 / M14 原生通知投递测试」横幅。若返回 `Err(...UNErrorDomain error 1...)`，说明该 bundle 的通知权限仍未打开，回到第 3 步。
+
+### 13.2 M12 全屏切换 `button_layout_changed` 回调
+
+1. 启动单窗口交互探针（先清理旧日志）：
+
+```bash
+rm -f /tmp/rgpui-macos-probe.txt
+RGPUI_PROBE_INTERACTIVE=1 $HOME/rgpui/target/debug/macos_probe
+```
+
+2. 用宿主 QMP 先拖动标题栏激活窗口（与 §11.6 相同），从 `manual_state` 记下窗口原点 `(x, y)`。
+3. **直接点绿按钮**（不按 Option）坐标 `(x+61, y+15)` 进入原生全屏：
+
+```powershell
+.\tools\wsm-input.ps1 -Action click -X ($x + 61) -Y ($y + 15)
+```
+
+4. 观察日志应依次出现两条回调（进入 1 条、退出 1 条），约 1.5 秒后探针自动 `toggleFullScreen:` 还原：
+
+```text
+PROBE m12_button_layout_changed count=1 bounds=Fullscreen(...) maximized=false button_layout=Some(...)
+PROBE manual_fullscreen_auto_exit=sent
+PROBE m12_button_layout_changed count=2 bounds=Windowed(...) maximized=false button_layout=Some(...)
+```
+
+5. 再按既有流程做 Alt+绿按钮最大化/还原与点红按钮关闭，确认 `manual_state` 持续更新、末尾 `interactive_mode=all_windows_closed`、进程退出码 0。
+
+> **判定死锁**：若点绿按钮后日志停在 `bounds=Fullscreen`，1.5 秒后既不出现 `manual_fullscreen_auto_exit=sent` 也不再输出 `manual_state`，且进程不退出，大概率是 `crates/rgpui-macos/src/window.rs` 的 `window_did_exit_fullscreen` 在持锁状态下调用回调（`window_will_enter_fullscreen` 已显式 `drop(lock)`），请把日志末尾发回，我据此修复。
+
+### 13.3 M16 屏幕录制授权、窗口源列表与帧流
+
+1. guest「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」，点「+」添加 `终端`（Terminal.app）与 `sshd-keygen-wrapper`（SSH 会话负责进程），输入管理员密码。注意：只勾终端通常不够，负责进程未授权仍会 TCC 拒绝。
+2. 系统侧自检（不依赖 rgpui）：
+
+```bash
+/tmp/sc_test
+```
+
+   期待 `displays=1 windows=N`（N>0，且无 `用户拒绝了应用程序、窗口、显示器捕捉的TCC`）。
+
+3. 运行自动探针（约 6 秒退出）：
+
+```bash
+$HOME/rgpui/target/debug/macos_probe
+```
+
+4. 期待日志（`grep '^PROBE m1[56]' /tmp/rgpui-macos-probe.txt`）：
+
+```text
+PROBE m5_permission_ScreenCapture=Granted
+PROBE m16_screen_capture_sources=ok count=N [0:...:1920x1080:main=Some(true), 1:...:...]
+PROBE m16_stream_result=started frames=N meta=...:1920x1080
+```
+
+   `frames=N` 需 > 0（1.5 秒内应有数十帧）。
+
+5. 若 `/tmp/sc_test` 正常但探针 `m16_stream_result=start_failed_or_timeout`，把 `m16_screen_capture_sources` 与 `m16_stream_result` 两行发回，继续排查 `SCStream` 启动配置。
+
+### 13.4 回报内容
+
+1. `/tmp/rgpui-macos-probe.txt` 全文（或至少 `grep -E '^PROBE (m12|m14|m16|manual_|interactive_)'` 的输出）；
+2. 关键画面截图（宿主侧 `WSM_ROOT='C:/macos/WSM' /c/macos/WSM/bin/wsm.exe qmp-dump C:/macos/shot.bmp`）；
+3. 卡住/异常发生在第几步、是否有模态弹窗。

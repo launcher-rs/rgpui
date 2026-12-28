@@ -6,7 +6,10 @@
 use std::{
     ffi::CStr,
     io::Write,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -17,8 +20,8 @@ use objc::{
     sel, sel_impl,
 };
 use rgpui::{
-    App, Bounds, Context, Entity, PermissionType, Render, SharedString, TitlebarOptions, Tray,
-    Window, WindowBounds, WindowOptions, div,
+    App, Bounds, Context, Entity, PermissionType, Render, SharedString, Subscription,
+    TitlebarOptions, Tray, Window, WindowBounds, WindowOptions, div,
     input_ui::{Input, InputContentType, InputState},
     prelude::*,
     px, size,
@@ -26,6 +29,7 @@ use rgpui::{
 use rgpui_platform::application;
 
 static M7_NESTED_CALLS: AtomicUsize = AtomicUsize::new(0);
+static M12_BUTTON_LAYOUT_EVENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// 解析 0/1、false/true 开关环境变量；仅显式真值视为开启。
 fn env_flag(name: &str) -> bool {
@@ -74,6 +78,8 @@ unsafe fn ns_window_with_title(title: &str) -> Option<id> {
 
 struct ProbeView {
     title: SharedString,
+    /// 保活 M12 按钮布局变化订阅，避免注册后立即失效。
+    _layout_subscription: Option<Subscription>,
 }
 
 impl Render for ProbeView {
@@ -174,16 +180,20 @@ fn main() {
         }
 
         // M14：原生通知投递。
-        // WSM guest 的 UserNotifications 子系统不完整（原生 ObjC 调用
-        // [UNUserNotificationCenter currentNotificationCenter] 亦 SIGSEGV），
-        // 默认跳过；真实 Mac 上可用 RGPUI_PROBE_NOTIFICATION=1 开启。
+        // macOS 的 UNUserNotificationCenter 必须从 .app bundle 内调用；
+        // 直接运行命令行二进制（如 /tmp/unc_test）会在 currentNotificationCenter 处 SIGSEGV。
+        // 用 bundle 包装 macos_probe 后设 RGPUI_PROBE_NOTIFICATION=1 即可实测。
+        probe(&format!(
+            "m14_executable={:?}",
+            std::env::current_exe().unwrap_or_default()
+        ));
         if env_flag("RGPUI_PROBE_NOTIFICATION") {
             probe(&format!(
                 "m14_show_notification={:?}",
                 cx.show_notification("rgpui 真机探针", "M14 原生通知投递测试")
             ));
         } else {
-            probe("m14_show_notification=skipped_wsm_guest_unavailable");
+            probe("m14_show_notification=skipped_env_not_set");
         }
 
         // M16：屏幕捕获源枚举（显示器 + 窗口）
@@ -254,8 +264,23 @@ fn main() {
                     window.request_attention();
                     probe("m10_request_attention=called");
 
+                    // M12：全屏切换时平台层会触发 button_layout_changed 回调；
+                    // 回调里读 window_bounds / is_maximized 同时检验不会与窗口状态锁重入死锁。
+                    let layout_subscription =
+                        window.observe_button_layout_changed(move |window, cx| {
+                            let count = M12_BUTTON_LAYOUT_EVENTS.fetch_add(1, Ordering::SeqCst) + 1;
+                            probe(&format!(
+                                "m12_button_layout_changed count={count} bounds={:?} maximized={} button_layout={:?}",
+                                window.window_bounds(),
+                                window.is_maximized(),
+                                cx.button_layout()
+                            ));
+                        });
+                    probe("m12_button_layout_observer=registered");
+
                     cx.new(|_| ProbeView {
                         title: "macOS 真机探针 · 中文渲染".into(),
+                        _layout_subscription: Some(layout_subscription),
                     })
                 },
             )
@@ -327,7 +352,12 @@ fn main() {
                     tabbing_identifier: Some("rgpui.probe.tabs".into()),
                     ..Default::default()
                 },
-                |_window, cx| cx.new(|_| ProbeView { title: "M19 tab B".into() }),
+                |_window, cx| {
+                    cx.new(|_| ProbeView {
+                        title: "M19 tab B".into(),
+                        _layout_subscription: None,
+                    })
+                },
             )
             .ok()
         } else {
@@ -337,35 +367,86 @@ fn main() {
         cx.spawn(move |cx: &mut rgpui::AsyncApp| {
             let cx = cx.clone();
             async move {
-                // M16：等待 ScreenCapture 授权回调（最多 2 秒）
-                let m16 = smol::future::or(
-                    async {
-                        match sources_rx.await {
-                            Ok(Ok(sources)) => {
-                                let mut metas = Vec::new();
-                                for source in sources {
-                                    match source.metadata() {
-                                        Ok(meta) => metas.push(format!(
-                                            "{}:{}x{}",
-                                            meta.label.unwrap_or_default(),
-                                            meta.resolution.width.0,
-                                            meta.resolution.height.0
-                                        )),
-                                        Err(e) => metas.push(format!("err:{e}")),
-                                    }
-                                }
-                                format!("ok count={} [{}]", metas.len(), metas.join(", "))
-                            }
-                            Ok(Err(e)) => format!("error={e}"),
-                            Err(_) => "channel_closed".to_string(),
-                        }
-                    },
+                // M16：等待 ScreenCapture 授权回调（最多 2 秒），授权成功后顺带验证帧流。
+                let sources_result = smol::future::or(
+                    async { Some(sources_rx.await) },
                     async {
                         smol::Timer::after(Duration::from_millis(2000)).await;
-                        "timeout".to_string()
+                        None
                     },
                 )
                 .await;
+                let m16 = match sources_result {
+                    Some(Ok(Ok(sources))) => {
+                                let mut metas = Vec::new();
+                                for (i, source) in sources.iter().enumerate() {
+                                    match source.metadata() {
+                                        Ok(meta) => metas.push(format!(
+                                            "{i}:{}:{}x{}:main={:?}",
+                                            meta.label.unwrap_or_default(),
+                                            meta.resolution.width.0,
+                                            meta.resolution.height.0,
+                                            meta.is_main
+                                        )),
+                                        Err(e) => metas.push(format!("{i}:err:{e}")),
+                                    }
+                                }
+                                let list = format!("ok count={} [{}]", metas.len(), metas.join(", "));
+
+                                // 选主显示器（或首个源）开启 1.5 秒帧流，统计回调帧数后释放。
+                                let picked = sources
+                                    .iter()
+                                    .find(|s| {
+                                        s.metadata()
+                                            .map(|m| m.is_main.unwrap_or(false))
+                                            .unwrap_or(false)
+                                    })
+                                    .or_else(|| sources.first());
+                                let stream_result = if let Some(source) = picked {
+                                    let frames = Arc::new(AtomicUsize::new(0));
+                                    let counter = frames.clone();
+                                    let fg = cx.foreground_executor().clone();
+                                    let stream_rx = source.stream(
+                                        &fg,
+                                        Box::new(move |_| {
+                                            counter.fetch_add(1, Ordering::SeqCst);
+                                        }),
+                                    );
+                                    let started = smol::future::or(
+                                        async { stream_rx.await.ok().and_then(|r| r.ok()) },
+                                        async {
+                                            smol::Timer::after(Duration::from_millis(2000)).await;
+                                            None
+                                        },
+                                    )
+                                    .await;
+                                    match started {
+                                        Some(stream) => {
+                                            smol::Timer::after(Duration::from_millis(1500)).await;
+                                            let n = frames.load(Ordering::SeqCst);
+                                            let meta = stream.metadata().ok().map(|m| {
+                                                format!(
+                                                    "{}:{}x{}",
+                                                    m.label.unwrap_or_default(),
+                                                    m.resolution.width.0,
+                                                    m.resolution.height.0
+                                                )
+                                            }).unwrap_or_default();
+                                            drop(stream);
+                                            format!("started frames={n} meta={meta}")
+                                        }
+                                        None => "start_failed_or_timeout".to_string(),
+                                    }
+                                } else {
+                                    "no_source".to_string()
+                                };
+                                probe(&format!("m16_stream_result={stream_result}"));
+                                list
+                    }
+                    Some(Ok(Err(e))) => format!("error={e}"),
+                    Some(Err(_)) => "channel_closed".to_string(),
+                    None => "timeout".to_string(),
+                };
                 probe(&format!("m16_screen_capture_sources={m16}"));
 
                 smol::Timer::after(Duration::from_millis(1200)).await;

@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 rgpui = { path = "../../crates/rgpui" }
-rgpui-platform = { path = "../../crates/rgpui-platform", features = ["font-kit", "runtime_shaders"] }
+rgpui-platform = { path = "../../crates/rgpui-platform", features = ["font-kit", "runtime_shaders", "screen-capture"] }
 smol = "2.0.2"
 cocoa = "0.27.0"
 objc = "0.2.7"

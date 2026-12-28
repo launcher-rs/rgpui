@@ -3,10 +3,12 @@
 #   .\wsm-input.ps1 -Action drag -X 980 -Y 341 -X2 700 -Y2 300
 #   .\wsm-input.ps1 -Action altclick -X 831 -Y 434
 #   .\wsm-input.ps1 -Action key -Qcode w -Mods meta_l
+#   .\wsm-input.ps1 -Action type -Text 'Passw0rd'
 #   .\wsm-input.ps1 -Action events -EventsJson '[{"type":"key",...}]'
 param(
-    [ValidateSet('events', 'move', 'click', 'altclick', 'drag', 'key')][string]$Action = 'events',
+    [ValidateSet('events', 'move', 'click', 'altclick', 'drag', 'key', 'type')][string]$Action = 'events',
     [string]$EventsJson = '',
+    [string]$Text = '',
     [double]$X = 0,
     [double]$Y = 0,
     [double]$X2 = 0,
@@ -68,6 +70,19 @@ function New-KeyEvents([string]$code, [bool]$down) {
         ',"key":{"type":"qcode","data":"' + $code + '"}}}]'
 }
 
+# 把 ASCII 字符映射成 QEMU qcode；大写通过 shift_l 修饰键输入。
+function Convert-CharToQcode([char]$ch) {
+    if ($ch -ge 'a' -and $ch -le 'z') { return [pscustomobject]@{ Code = "$ch"; Shift = $false } }
+    if ($ch -ge 'A' -and $ch -le 'Z') { return [pscustomobject]@{ Code = "$([char]::ToLowerInvariant($ch))"; Shift = $true } }
+    if ($ch -ge '0' -and $ch -le '9') { return [pscustomobject]@{ Code = "$ch"; Shift = $false } }
+    $symbols = @{
+        ' ' = 'spc'; '-' = 'minus'; '=' = 'equal'; '.' = 'dot'; ',' = 'comma';
+        '/' = 'slash'; ':' = 'colon'; ';' = 'semicolon'
+    }
+    if ($symbols.ContainsKey("$ch")) { return [pscustomobject]@{ Code = $symbols["$ch"]; Shift = $false } }
+    throw "不支持输入字符: $ch"
+}
+
 switch ($Action) {
     'events' { Send-Events $EventsJson }
     'move'   { Send-Events (New-AbsEvents $X $Y) }
@@ -112,6 +127,17 @@ switch ($Action) {
         Send-Events (New-KeyEvents $Qcode $false)
         Start-Sleep -Milliseconds 40
         foreach ($m in $Mods) { Send-Events (New-KeyEvents $m $false) }
+    }
+    'type'   {
+        foreach ($ch in $Text.ToCharArray()) {
+            $map = Convert-CharToQcode $ch
+            if ($map.Shift) { Send-Events (New-KeyEvents 'shift' $true); Start-Sleep -Milliseconds 25 }
+            Send-Events (New-KeyEvents $map.Code $true)
+            Start-Sleep -Milliseconds 35
+            Send-Events (New-KeyEvents $map.Code $false)
+            if ($map.Shift) { Start-Sleep -Milliseconds 25; Send-Events (New-KeyEvents 'shift' $false) }
+            Start-Sleep -Milliseconds 25
+        }
     }
 }
 Write-Output 'OK'

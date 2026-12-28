@@ -170,13 +170,23 @@ function Test-AutoProbe([string]$Text, [int]$ExitCode) {
     Assert-Contains $Text 'M22_network_status' 'm22_network_status=Connected'
     Assert-Contains $Text 'auto_quit' 'after_quit'
 
-    if ($Text -match 'm14_show_notification=skipped_wsm_guest_unavailable') {
-        Add-Result 'SKIP' 'M14_notification' 'WSM guest UserNotifications 不可用，需真 Mac 设置 RGPUI_PROBE_NOTIFICATION=1'
+    if ($Text -match 'm14_show_notification=skipped_env_not_set') {
+        Add-Result 'SKIP' 'M14_notification' '未设 RGPUI_PROBE_NOTIFICATION=1；需 .app bundle 包装探针并允许通知（见 §13.1）'
     } elseif ($Text -match 'm14_show_notification=Ok') {
         Add-Result 'PASS' 'M14_notification' 'Ok(())'
+    } elseif ($Text -match 'm14_show_notification=(.*)') {
+        Add-Result 'WARN' 'M14_notification' $Matches[1]
     }
     if ($Text -match 'm16_screen_capture_sources=(.*)') {
-        Add-Result 'WARN' 'M16_screen_capture_sources' $Matches[1]
+        $sources = $Matches[1]
+        $stream = if ($Text -match 'm16_stream_result=(.*)') { $Matches[1] } else { 'missing' }
+        if ($sources -match '^ok ' -and $stream -match '^started frames=[1-9]') {
+            Add-Result 'PASS' 'M16_screen_capture' "$sources | $stream"
+        } elseif ($sources -match 'compiled without') {
+            Add-Result 'WARN' 'M16_screen_capture' "$sources（guest 缺 scap 离线缓存）"
+        } else {
+            Add-Result 'WARN' 'M16_screen_capture' "$sources | $stream"
+        }
     }
     if ($Text -match 'm5_permission_Accessibility=Denied') {
         Add-Result 'WARN' 'M5_TCC_note' '辅助功能未授权：需在 guest 系统设置勾选 终端 与 sshd-keygen-wrapper'
@@ -204,6 +214,11 @@ function Test-InteractiveProbe([string]$Text, [int]$ExitCode) {
     Assert-Contains $Text 'M4_window_title' 'window_title: "rgpui 手动验收"'
     Assert-Contains $Text 'interactive_ready' 'interactive_mode=ready'
     Assert-Contains $Text 'interactive_clean_close' 'interactive_mode=all_windows_closed'
+    if ($Text -match 'm12_button_layout_changed count=(\d+)') {
+        Add-Result 'PASS' 'M12_button_layout_changed' "回调触发 $($Matches[1]) 次"
+    } else {
+        Add-Result 'WARN' 'M12_button_layout_changed' '未见全屏切换回调（需按 §13.2 点绿按钮实测）'
+    }
     if ($Text -match 'panic|null reference produced|SIGSEGV|abort') {
         Add-Result 'FAIL' 'interactive_no_crash' '日志中出现 panic / SIGSEGV'
     } else {
