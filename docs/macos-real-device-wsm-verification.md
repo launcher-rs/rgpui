@@ -320,7 +320,8 @@ RGPUI_PROBE_INTERACTIVE=1 $HOME/rgpui/target/debug/macos_probe
 会打开 3 个窗口：`rgpui M7 probe`（420×312 主窗口）、`rgpui M8 probe`（含中文输入框）、`rgpui M19 tab B`。按序操作：
 
 1. **M6 标题栏拖动**：按住 `rgpui M7 probe` 的标题栏拖到别处 → `manual_state` 中 `bounds` 的 `origin` 应随鼠标变化，窗口跟随。
-2. **M12 全屏 / 最大化切换**：macOS 绿按钮**直接点 = 进入原生全屏**（`bounds=Fullscreen(...)`，此时标题栏与菜单栏自动隐藏，不是 `maximized=true`）；**按住 Option 再点 = 窗口最大化**（`is_maximized=true`）。退出全屏按 `⌘ + Ctrl + F`（WSM 中通常是 `Win + Ctrl + F`），或把鼠标移到屏幕最上边缘唤出菜单栏再点绿色按钮。
+2. **M12 全屏 / 最大化切换**：macOS 绿按钮**直接点 = 进入原生全屏**（`bounds=Fullscreen(...)`，此时标题栏与菜单栏自动隐藏，不是 `maximized=true`）；**按住 Option 再点 = 窗口最大化**（`is_maximized=true`，底层调 `NSWindow.zoom_(nil)`，铺满 `visibleFrame` 即菜单栏下方到 Dock 上方，**标题栏与红黄绿按钮都保留**，不会消失）。WSM guest 中建议用 Option + 点绿按钮测最大化，避免进入退不出的全屏。
+   - **WSM 已知限制**：guest 全屏时既收不到 `⌘ + Ctrl + F`（会被 Windows 宿主截获），鼠标移到顶边也不会唤出菜单栏，无法手动退出全屏。交互模式探针已加兜底：检测到 `bounds=Fullscreen` 后 1.5 秒自动调 `toggleFullScreen: nil` 还原并写 `manual_fullscreen_auto_exit=sent`，若未退出会继续重试；实在卡住可在 guest 执行 `pkill -TERM -f macos_probe` 结束探针。
 3. **M19 原生标签页合并**：macOS 菜单「窗口 → 合并窗口」（或把 `rgpui M19 tab B` 拖到 `rgpui M7 probe` 的标签栏）→ `tabs=Some(2)`；随后按 `⌘⇧]` / `⌘⇧[` 切换标签，不应崩溃。
 4. **M4 窗口标题（需辅助功能授权）**：先点一下探针窗口使其成为前台，再读 `manual_state` 的 `focused=Some(FocusedWindowInfo { ... })`，`window_title` 应为 `"rgpui M7 probe"` 而不是空串。
 

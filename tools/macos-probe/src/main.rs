@@ -404,6 +404,7 @@ fn main() {
                     probe("interactive_mode=ready");
                     probe("manual_hint=拖动标题栏(M6) | 点绿按钮全屏(M12) | 窗口菜单合并标签页(M19) | 授权辅助功能(M4)与屏幕录制(M16) | 关掉全部窗口结束");
                     let mut last = String::new();
+                    let mut fullscreen_since: Option<std::time::Instant> = None;
                     loop {
                         smol::Timer::after(Duration::from_millis(500)).await;
                         let state = cx.update(|app: &mut App| -> Option<String> {
@@ -424,11 +425,28 @@ fn main() {
                             .ok()
                         });
                         match state {
-                            Some(s) if s != last => {
-                                probe(&format!("manual_state={s}"));
-                                last = s;
+                            Some(s) => {
+                                if s != last {
+                                    probe(&format!("manual_state={s}"));
+                                    last = s.clone();
+                                }
+                                // WSM guest 全屏时无法接收 ⌘Ctrl+F 或唤出菜单栏，
+                                // 进入全屏 1.5 秒后自动调 toggleFullScreen: 还原，避免卡死。
+                                if s.contains("bounds=Fullscreen") {
+                                    let entered = fullscreen_since.get_or_insert_with(std::time::Instant::now);
+                                    if entered.elapsed() >= Duration::from_millis(1500) {
+                                        unsafe {
+                                            if let Some(native) = ns_window_with_title("rgpui M7 probe") {
+                                                let _: () = msg_send![native, toggleFullScreen: nil];
+                                                probe("manual_fullscreen_auto_exit=sent");
+                                            }
+                                        }
+                                        fullscreen_since = None;
+                                    }
+                                } else {
+                                    fullscreen_since = None;
+                                }
                             }
-                            Some(_) => {}
                             None => {
                                 probe("interactive_mode=all_windows_closed");
                                 break;
