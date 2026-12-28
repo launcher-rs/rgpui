@@ -249,8 +249,8 @@ impl MacTray {
     }
 
     /// 托盘图标按钮在屏幕上的边界（用于在其下方定位窗口）。
-    /// NSStatusItem 的 button.frame 给出按钮在状态栏坐标系里的矩形，
-    /// 再经 convertRectToScreen 转成屏幕坐标。
+    /// `convertRectToScreen:` 是 NSWindow 的方法，不能直接发给 NSButton；
+    /// 先用 `convertRect:toView: nil` 把按钮矩形转到窗口坐标，再由所在窗口转成屏幕坐标。
     pub(crate) fn icon_bounds(&self) -> Option<rgpui::Bounds<rgpui::Pixels>> {
         let status_item = self.status_item?;
         unsafe {
@@ -258,9 +258,15 @@ impl MacTray {
             if button.is_null() {
                 return None;
             }
+            let window: id = msg_send![button, window];
+            if window.is_null() {
+                return None;
+            }
             let frame: cocoa::foundation::NSRect = msg_send![button, frame];
+            let window_rect: cocoa::foundation::NSRect =
+                msg_send![button, convertRect: frame toView: nil];
             let screen_frame: cocoa::foundation::NSRect =
-                msg_send![button, convertRectToScreen: frame];
+                msg_send![window, convertRectToScreen: window_rect];
             let origin = screen_frame.origin;
             let size = screen_frame.size;
             Some(rgpui::Bounds::new(

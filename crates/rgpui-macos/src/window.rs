@@ -1690,16 +1690,26 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_position(&mut self, position: Point<Pixels>) {
-        // 与建窗时（1124 行）用同一 API；必须切到主线程，NSWindow 非线程安全。
+        // 与建窗时（890 行）一样必须把左上原点的 y 翻成 Cocoa 左下原点，
+        // 且切到主线程调用 NSWindow（非线程安全）。
         let this = self.0.lock();
         let window = this.native_window;
         let closed = this.closed.clone();
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
+                    let screen = NSWindow::screen(window);
+                    if screen == nil {
+                        return;
+                    }
+                    let screen_frame = NSScreen::frame(screen);
                     NSWindow::setFrameTopLeftPoint_(
                         window,
-                        NSPoint::new(position.x.as_f32() as f64, position.y.as_f32() as f64),
+                        NSPoint::new(
+                            screen_frame.origin.x + position.x.as_f32() as f64,
+                            screen_frame.origin.y
+                                + (screen_frame.size.height - position.y.as_f32() as f64),
+                        ),
                     );
                 })
             })

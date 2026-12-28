@@ -255,3 +255,38 @@ cargo build -p showcase --bin core_gallery \
 - `cargo test -p rgpui --test guards` 在 guest 内传 macOS 通过（9/9）。
 
 ![rgpui_story 在 WSM macOS 上的真机效果](rgpui-story-macos.png)
+
+## 10. 运行时 API 探针（`tools/macos-probe`）
+
+为了把 `docs/linux-api-parity-audit.md` 的 M1–M22 从「编译通过」推进到「真机行为可观测」，测试分支新增了独立探针包 `tools/macos-probe`（不在主 workspace 内，不影响守卫）。在 guest 内运行：
+
+```bash
+cd ~/rgpui-test/tools/macos-probe
+CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
+```
+
+### 10.1 探针抓到并修复的两个真实 macOS 缺陷
+
+1. **M20 `tray_icon_bounds()` SIGSEGV（退出码 139）**：`crates/rgpui-macos/src/tray.rs` 的 `icon_bounds()` 把 `convertRectToScreen:`（NSWindow 方法）直接发给 `NSButton`，x86_64 上结构体返回 ABI 崩溃。修复为先用 `convertRect:toView: nil` 转到窗口坐标，再由 `[button window]` 的 `convertRectToScreen:` 转屏幕坐标。修复后返回 `Some(Bounds { origin: (1618, 1054), size: 32×29 })`，进程正常退出（0）。
+2. **M9 `set_position()` y 坐标翻转**：`crates/rgpui-macos/src/window.rs` 的 `set_position()` 把左上原点 y 直接传给 Cocoa 左下原点的 `setFrameTopLeftPoint:`，而建窗路径（890 行）做了翻转。实测请求移动到 `(770, 420)`，实际落到 `(770, 660)`（`1080 - 420`）。修复为按所在屏幕高度翻转 y 并加屏幕 origin；复验后精确落到 `(770, 420)`。
+
+### 10.2 其余可观测项实测值（macOS 26.7.5 / 1920×1080 / WSM）
+
+| 项 | 实测结果 | 结论 |
+|---|---|---|
+| M1 文字渲染 | `font-kit` 特性已启用，`hello_world` / `rgpui_story` 中文正常显示 | ✅ |
+| M2 `set_tray` | 调用成功，菜单栏出现状态项 | ✅ |
+| M4 `focused_window_info` | 返回 app_name / bundle_id / pid；`window_title` 为空（Accessibility=Denied） | ⚠️ 需辅助功能授权才能读标题 |
+| M5 权限查询 | Accessibility / ScreenCapture / InputMonitoring 均为 `Denied` | ✅ 三类独立返回，未互相借用状态 |
+| M9 `hide` / `set_position` | 异步生效；修复 y 翻转后坐标精确 | ✅（已修） |
+| M10 `request_attention` | 调用无崩溃 | ✅ |
+| M11 `is_maximized` | 初始 `false` | ✅ |
+| M12 `button_layout` | `Some(left: [Close, Minimize, Maximize])` | ✅ |
+| M13 `window_stack` / `active_window` | 建窗回调内 `stack=1`、`active=false`；延迟 1.2 s 后 `active=true` | ✅ 时序差异，非缺陷 |
+| M15 `is_auto_launch_enabled` | `false` | ✅ |
+| M18 `gpu_specs` | `Some(AMD - GeForce RTX 4060, Metal)` | ✅ |
+| M20 `tray_icon_bounds` | `Some((1618, 1054) 32×29)` | ✅（已修 SIGSEGV） |
+| M21 `displays` | 1 块，`DisplayId(836014528)`，1920×1080 | ✅ |
+| M22 `network_status` | `Connected` | ✅ |
+
+未覆盖项：M3 Dock 重开、M6 标题栏拖动、M7 关闭询问嵌套、M14 通知、M16 屏幕捕获窗口源、M17 `set_text_content_type`、M19 原生 tab 切换 —— 需要真实键鼠交互或系统授权，留待后续人工验收。
