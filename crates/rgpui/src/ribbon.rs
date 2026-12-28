@@ -1,9 +1,9 @@
 //! Ribbon 功能区 —— 数据驱动的套件风格功能区。
 //!
 //! 命令项按 **命令 id** 绑定到 [`CommandRegistry`](crate::CommandRegistry)：
-//! 标签/快捷键未显式指定时从注册表读取，点击时经
-//! [`App::dispatch_command`](crate::App::dispatch_command) 派发对应动作。
-//! 因此同一个功能区既可驱动 UI，也可被快捷键、命令面板、CLI、MCP 复用。
+//! 标签/描述/快捷键/禁用原因与悬停提示从注册表和 [`CommandStatus`](crate::CommandStatus)
+//! 同源读取，点击与按键提示均经 [`App::dispatch_command_ref`](crate::App::dispatch_command_ref)
+//! 校验状态后派发。因此同一个功能区既可驱动 UI，也可被快捷键、命令面板、CLI、MCP 复用。
 //!
 //! ## 结构
 //!
@@ -65,9 +65,10 @@ use crate::keytips::{
 use crate::menu::{ContextMenuExt as _, PopupMenu};
 use crate::util::FluentBuilder as _;
 use crate::{
-    ActiveTheme as _, App, Context, DropdownMenu as _, Entity, FocusHandle, Hsla, Icon, IconName,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement, RenderOnce, SharedString,
-    Sizable as _, StatefulInteractiveElement as _, Styled, Window, div, h_flex, px, v_flex,
+    ActiveTheme as _, AnyView, App, CommandRef, CommandRegistry, Context, DropdownMenu as _,
+    Entity, FocusHandle, Hsla, Icon, IconName, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement, RenderOnce, SharedString, Sizable as _, StatefulInteractiveElement as _, Styled,
+    Tooltip, Window, div, h_flex, px, v_flex,
 };
 
 actions!(ribbon, [ToggleKeyTips]);
@@ -284,7 +285,8 @@ impl RibbonState {
                     KeyTipMatch::Match(index) => {
                         let command = control_commands[index].1.clone();
                         self.hide_keytips(cx);
-                        if let Err(error) = cx.dispatch_command(&command, None) {
+                        let cmd = CommandRef::plain(command.clone());
+                        if let Err(error) = cx.dispatch_command_ref(&cmd) {
                             log::warn!("ribbon：派发命令 `{command}` 失败：{error}");
                         }
                     }
@@ -1388,6 +1390,7 @@ fn render_group(
                                 }),
                                 |this, handler| this.on_click(handler),
                             )
+                            .tooltip(command_tooltip(&command, None))
                             .when_some(badge, |this, badge| this.child(badge))
                             .child("↘"),
                     )
@@ -1533,19 +1536,113 @@ fn command_label(command: &SharedString, override_label: &Option<SharedString>) 
     if let Some(label) = override_label {
         return label.clone();
     }
-    crate::CommandRegistry::global()
+    CommandRegistry::global()
         .get(command)
         .map(|descriptor| descriptor.label().clone())
         .unwrap_or_else(|| command.clone())
 }
 
-/// 派发命令的回调（吞掉错误，仅记日志）。
+/// 提示内容在渲染时按命令注册表与当前状态求值，悬停时只负责展示，
+/// 避免状态切换后悬停回调读到过期的上下文。
+#[derive(Clone)]
+struct CommandTip {
+    label: SharedString,
+    description: Option<SharedString>,
+    keystrokes: Vec<SharedString>,
+    disabled_reason: Option<SharedString>,
+}
+
+fn command_tip(command: &str, override_label: Option<&SharedString>) -> CommandTip {
+    let descriptor = CommandRegistry::global().get(command);
+    CommandTip {
+        label: command_label(&SharedString::from(command), &override_label.cloned()),
+        description: descriptor.and_then(|item| item.description().cloned()),
+        keystrokes: descriptor
+            .map(|item| item.default_keystrokes().iter().take(2).cloned().collect())
+            .unwrap_or_default(),
+        disabled_reason: CommandRegistry::status(command).disabled_reason,
+    }
+}
+
+/// 供单测读取的同源提示文本（换行分隔各部分）。
+#[cfg(test)]
+fn command_tip_text(command: &str, override_label: Option<&SharedString>) -> String {
+    let tip = command_tip(command, override_label);
+    let mut lines = vec![tip.label.to_string()];
+    if let Some(description) = tip.description {
+        lines.push(description.to_string());
+    }
+    if !tip.keystrokes.is_empty() {
+        lines.push(tip.keystrokes.join(" / "));
+    }
+    if let Some(reason) = tip.disabled_reason {
+        lines.push(format!("不可用：{reason}"));
+    }
+    lines.join("\n")
+}
+
+/// 构建与 QAT / 命令面板同源的命令提示浮层。
+fn command_tooltip(
+    command: &str,
+    override_label: Option<&SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let tip = command_tip(command, override_label);
+    move |window, cx| {
+        let muted = cx.theme().muted_foreground;
+        let tip = tip.clone();
+        Tooltip::element(move |_, _| {
+            let mut content = v_flex().gap(px(2.0)).max_w(px(280.0)).child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(crate::FontWeight::BOLD)
+                    .child(tip.label.clone()),
+            );
+            if let Some(description) = tip.description.clone() {
+                content = content.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(description),
+                );
+            }
+            if !tip.keystrokes.is_empty() {
+                content = content.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(muted)
+                        .child(tip.keystrokes.join(" / ")),
+                );
+            }
+            if let Some(reason) = tip.disabled_reason.clone() {
+                content = content.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(muted)
+                        .child(format!("不可用：{reason}")),
+                );
+            }
+            content
+        })
+        .build(window, cx)
+    }
+}
+
+/// 派发命令的回调：先经 [`CommandRegistry::status`] 校验，再走 [`CommandRef`]
+/// 透传参数，与 QAT / 命令面板 / 自动化入口同源（吞掉错误，仅记日志）。
 fn dispatch(
     command: &SharedString,
 ) -> impl Fn(&crate::ClickEvent, &mut Window, &mut App) + 'static {
+    dispatch_with_params(command, None)
+}
+
+fn dispatch_with_params(
+    command: &SharedString,
+    params: Option<serde_json::Value>,
+) -> impl Fn(&crate::ClickEvent, &mut Window, &mut App) + 'static {
     let command = command.clone();
     move |_event, _window, cx| {
-        if let Err(error) = cx.dispatch_command(&command, None) {
+        let cmd = CommandRef::new(command.clone(), params.clone());
+        if let Err(error) = cx.dispatch_command_ref(&cmd) {
             log::warn!("ribbon：派发命令 `{command}` 失败：{error}");
         }
     }
@@ -1658,6 +1755,7 @@ fn render_small_button(
 
     element
         .child(label)
+        .tooltip(command_tooltip(&button.command, button.label.as_ref()))
         .when_some(badge, |this, badge| this.child(badge))
         .when(!button.disabled, |this| {
             this.on_click(dispatch(&button.command))
@@ -1702,6 +1800,7 @@ fn render_large_button(
 
     element
         .child(div().text_size(px(9.0)).text_center().child(label))
+        .tooltip(command_tooltip(&button.command, button.label.as_ref()))
         .when_some(badge, |this, badge| this.child(badge))
         .when(!button.disabled, |this| {
             this.on_click(dispatch(&button.command))
@@ -1747,6 +1846,7 @@ fn render_toggle(
 
     element
         .child(label)
+        .tooltip(command_tooltip(&toggle.command, toggle.label.as_ref()))
         .when_some(badge, |this, badge| this.child(badge))
         .when(!toggle.disabled, |this| {
             this.on_click(dispatch(&toggle.command))
@@ -1782,7 +1882,8 @@ fn render_dropdown(
         "ribbon-dropdown-{}",
         dropdown.label
     )))
-    .label(label)
+    .label(label.clone())
+    .tooltip(label)
     // 与下方的小件同高（22px 一档），否则下拉会把整列撑胖。
     .xsmall()
     // 小尺寸后边框很淡，补一个下三角，让人看得出这里是下拉而不是普通标签。
@@ -1801,7 +1902,10 @@ fn render_dropdown(
                 crate::PopupMenuItem::new(label.clone())
                     .checked(*checked)
                     .on_click(move |_event, _window, cx| {
-                        let _ = cx.dispatch_command(&command, params.clone());
+                        let _ = cx.dispatch_command_ref(&CommandRef::new(
+                            command.clone(),
+                            params.clone(),
+                        ));
                     }),
             );
         }
@@ -1857,6 +1961,7 @@ fn render_split(
     )))
     .compact()
     .icon(IconName::ChevronDown)
+    .tooltip("更多选项")
     .dropdown_menu(move |menu, _window, _cx| {
         let mut menu = menu.scrollable(scrollable);
         for (command, label, params, checked) in &items {
@@ -1866,7 +1971,10 @@ fn render_split(
                 crate::PopupMenuItem::new(label.clone())
                     .checked(*checked)
                     .on_click(move |_event, _window, cx| {
-                        let _ = cx.dispatch_command(&command, params.clone());
+                        let _ = cx.dispatch_command_ref(&CommandRef::new(
+                            command.clone(),
+                            params.clone(),
+                        ));
                     }),
             );
         }
@@ -1912,7 +2020,8 @@ fn render_gallery(
         "ribbon-gallery-{}",
         gallery.label
     )))
-    .label(label);
+    .label(label.clone())
+    .tooltip(label);
 
     if let Some(icon) = gallery.icon.clone() {
         trigger = trigger.icon(icon);
@@ -1998,9 +2107,12 @@ fn gallery_grid(
                     on_hover(&hover_command, *hovered, window, cx);
                 })
             });
-            row = row.child(cell.on_click(move |_event, _window, cx| {
-                let _ = cx.dispatch_command(&command, None);
-            }));
+            row = row.child(
+                cell.tooltip(command_tooltip(&command, Some(&entry.label)))
+                    .on_click(move |_event, _window, cx| {
+                        let _ = cx.dispatch_command_ref(&CommandRef::plain(command.clone()));
+                    }),
+            );
         }
         grid = grid.child(row);
     }
@@ -2036,6 +2148,7 @@ fn render_combo(
 
     let mut trigger = crate::Button::new(SharedString::from(format!("ribbon-combo-{}", combo.id)))
         .label(current)
+        .tooltip("选择选项")
         .icon(IconName::ChevronsUpDown);
 
     if let Some(width) = combo.width {
@@ -2050,7 +2163,7 @@ fn render_combo(
                 crate::PopupMenuItem::new(label.clone())
                     .checked(selected == Some(index))
                     .on_click(move |_event, _window, cx| {
-                        let _ = cx.dispatch_command(&command, None);
+                        let _ = cx.dispatch_command_ref(&CommandRef::plain(command.clone()));
                     }),
             );
         }
@@ -2070,15 +2183,20 @@ mod tests {
     use super::{
         Ribbon, RibbonComboBox, RibbonComboBoxItem, RibbonGallery, RibbonGalleryItem,
         RibbonGalleryTextStyle, RibbonGroup, RibbonItem, RibbonSplitButton, RibbonState, RibbonTab,
-        command_label,
+        command_label, command_tip_text,
     };
     use crate::keytips::KeyTipScope;
-    use crate::{AppContext as _, Context, Entity, IntoElement, Render, SharedString, Window};
+    use crate::{
+        AppContext as _, CommandRegistry, CommandStatus, Context, Entity, IntoElement, Render,
+        SharedString, Window,
+    };
 
     /// 供按键提示测试使用的、登记了提示键的命令。
     fn demo_save() -> crate::CommandDescriptor {
         crate::CommandDescriptor::new("rgpui_test::RibbonSave", "保存")
             .with_category("测试")
+            .with_description("保存当前文档")
+            .with_keystroke("Ctrl+S")
             .with_keytip("S")
     }
 
@@ -2587,5 +2705,29 @@ mod tests {
         assert_eq!(split.items.len(), 1);
         let item: RibbonItem = split.into();
         assert!(matches!(item, RibbonItem::Split(_)));
+    }
+
+    /// 控件提示与命令注册表、状态提供者同源：展示描述、默认快捷键与禁用原因。
+    #[test]
+    fn command_tip_follows_registry_and_status() {
+        let _ = CommandRegistry::set_status_provider(std::sync::Arc::new(|id: &str| {
+            if id == "rgpui_test::RibbonSave" {
+                CommandStatus::disabled("请先打开文档")
+            } else {
+                CommandStatus::ENABLED
+            }
+        }));
+        let tip = command_tip_text("rgpui_test::RibbonSave", None);
+        assert!(tip.contains("保存"), "{tip}");
+        assert!(tip.contains("保存当前文档"), "{tip}");
+        assert!(tip.contains("Ctrl+S"), "{tip}");
+        assert!(tip.contains("不可用：请先打开文档"), "{tip}");
+
+        let overridden = command_tip_text(
+            "rgpui_test::RibbonSave",
+            Some(&SharedString::from("另存为")),
+        );
+        assert!(overridden.starts_with("另存为"), "{overridden}");
+        assert!(overridden.contains("Ctrl+S"), "{overridden}");
     }
 }
