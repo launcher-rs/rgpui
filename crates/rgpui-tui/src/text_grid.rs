@@ -57,6 +57,18 @@ impl CellChar {
         self.continuation = false;
     }
 
+    /// Text 模式 Braille 像素：一格 2×4 子像素，亮点用前景色、底色用背景色。
+    fn set_braille(&mut self, fg: [u8; 3], bg: [u8; 3], bits: u8) {
+        self.ch = char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' ');
+        self.trailing = None;
+        self.fg = fg;
+        self.bg = bg;
+        self.underline = false;
+        self.bold = false;
+        self.italic = false;
+        self.continuation = false;
+    }
+
     #[cfg(test)]
     pub(crate) fn with_text(text: &str, fg: [u8; 3], bg: [u8; 3]) -> Self {
         let mut cell = Self::with_background(bg);
@@ -347,8 +359,31 @@ fn sample_sprite_rect(
     apply_sprite_tint(rgb, sum_alpha / count, grayscale, tint)
 }
 
-/// Text 模式下的位图/SVG 半块近似：每格一个 `▀`，上半格前景色、下半格背景色，
-/// 与 `ratatui-image` 的 Halfblocks 等价；字形在之后绘制，上层文字仍可覆盖图片。
+fn luminance(rgb: [u8; 3]) -> f32 {
+    0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32
+}
+
+fn average_rgb(samples: &[[u8; 3]]) -> [u8; 3] {
+    if samples.is_empty() {
+        return [0; 3];
+    }
+    let mut sum = [0.0f32; 3];
+    for rgb in samples {
+        for ch in 0..3 {
+            sum[ch] += rgb[ch] as f32;
+        }
+    }
+    let n = samples.len() as f32;
+    [
+        (sum[0] / n).round().clamp(0.0, 255.0) as u8,
+        (sum[1] / n).round().clamp(0.0, 255.0) as u8,
+        (sum[2] / n).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Text 模式下的位图/SVG 字符近似：默认 Braille 2×4 子像素（前景亮点 + 背景底色，
+/// 适合看清图片里的文字），`RGPUI_TUI_IMAGE_MODE=halfblock` 可切回 `▀` 双色半块。
+/// 字形在之后绘制，上层文字仍可覆盖图片。
 ///
 /// 仅处理轴对齐精灵（带变换的精灵仍由像素模式表现），并按 `content_mask`、
 /// 圆角 SDF、不透明 Quad 遮挡顺序裁剪，避免图片溢出滚动区域或盖住上层面板。
@@ -361,6 +396,7 @@ fn paint_halfblock_sprites(
     rows: usize,
     cell_w: usize,
     cell_h: usize,
+    braille: bool,
 ) {
     let cell_w_f = cell_w.max(1) as f32;
     let cell_h_f = cell_h.max(1) as f32;
@@ -408,6 +444,20 @@ fn paint_halfblock_sprites(
                     continue;
                 }
             }
+            let sample_rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+                sample_sprite_rect(
+                    &pixels,
+                    w,
+                    h,
+                    &bounds,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    sprite.grayscale,
+                    sprite.tint,
+                )
+            };
             let (x0, x1) = cell_range(vis_left, vis_right - vis_left, cell_w, cols);
             let (y0, y1) = cell_range(vis_top, vis_bottom - vis_top, cell_h, rows);
             for row in y0..y1 {
@@ -429,41 +479,72 @@ fn paint_halfblock_sprites(
                     }
                     let col_left = col as f32 * cell_w_f;
                     let col_right = col_left + cell_w_f;
-                    let half_h = cell_h_f * 0.5;
-                    let (top_rgb, top_alpha) = sample_sprite_rect(
-                        &pixels,
-                        w,
-                        h,
-                        &bounds,
-                        col_left,
-                        cell_top,
-                        col_right,
-                        cell_top + half_h,
-                        sprite.grayscale,
-                        sprite.tint,
-                    );
-                    let (bottom_rgb, bottom_alpha) = sample_sprite_rect(
-                        &pixels,
-                        w,
-                        h,
-                        &bounds,
-                        col_left,
-                        cell_top + half_h,
-                        col_right,
-                        cell_top + cell_h_f,
-                        sprite.grayscale,
-                        sprite.tint,
-                    );
-                    let top_alpha = top_alpha * alpha;
-                    let bottom_alpha = bottom_alpha * alpha;
-                    if top_alpha <= 0.0 && bottom_alpha <= 0.0 {
-                        continue;
-                    }
                     let cell = &mut grid.cells[row * cols + col];
-                    let bg = cell.bg;
-                    let fg = blend_rgb(top_rgb, bg, top_alpha);
-                    let bottom = blend_rgb(bottom_rgb, bg, bottom_alpha);
-                    cell.set_halfblock(fg, bottom);
+                    let base = cell.bg;
+                    if braille {
+                        // Unicode Braille 点序：bit0..2 左列上→下，bit3..5 右列上→下，
+                        // bit6 左列第 4 行，bit7 右列第 4 行。
+                        const SUBS: [(usize, usize, u8); 8] = [
+                            (0, 0, 0x01),
+                            (1, 0, 0x08),
+                            (0, 1, 0x02),
+                            (1, 1, 0x10),
+                            (0, 2, 0x04),
+                            (1, 2, 0x20),
+                            (0, 3, 0x40),
+                            (1, 3, 0x80),
+                        ];
+                        let mut colors = [[0u8; 3]; 8];
+                        for (i, &(sub_col, sub_row, _)) in SUBS.iter().enumerate() {
+                            let sx0 = col_left + sub_col as f32 * cell_w_f * 0.5;
+                            let sy0 = cell_top + sub_row as f32 * cell_h_f * 0.25;
+                            let (rgb, a) =
+                                sample_rect(sx0, sy0, sx0 + cell_w_f * 0.5, sy0 + cell_h_f * 0.25);
+                            colors[i] = blend_rgb(rgb, base, a * alpha);
+                        }
+                        let lums = colors.map(luminance);
+                        let min_l = lums.iter().copied().fold(f32::INFINITY, f32::min);
+                        let max_l = lums.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        // 纯色区域不点亮点阵，避免抗锯齿噪点把大片底色打成花点。
+                        if max_l - min_l < 12.0 {
+                            let flat = average_rgb(&colors);
+                            cell.set_braille(flat, flat, 0);
+                        } else {
+                            let mid = min_l + (max_l - min_l) * 0.45;
+                            let mut bits = 0u8;
+                            let mut light = Vec::with_capacity(8);
+                            let mut dark = Vec::with_capacity(8);
+                            for (i, &(_, _, bit)) in SUBS.iter().enumerate() {
+                                if lums[i] >= mid {
+                                    bits |= bit;
+                                    light.push(colors[i]);
+                                } else {
+                                    dark.push(colors[i]);
+                                }
+                            }
+                            let fg = average_rgb(&light);
+                            let bg = average_rgb(&dark);
+                            cell.set_braille(fg, bg, bits);
+                        }
+                    } else {
+                        let half_h = cell_h_f * 0.5;
+                        let (top_rgb, top_alpha) =
+                            sample_rect(col_left, cell_top, col_right, cell_top + half_h);
+                        let (bottom_rgb, bottom_alpha) = sample_rect(
+                            col_left,
+                            cell_top + half_h,
+                            col_right,
+                            cell_top + cell_h_f,
+                        );
+                        let top_alpha = top_alpha * alpha;
+                        let bottom_alpha = bottom_alpha * alpha;
+                        if top_alpha <= 0.0 && bottom_alpha <= 0.0 {
+                            continue;
+                        }
+                        let fg = blend_rgb(top_rgb, base, top_alpha);
+                        let bottom = blend_rgb(bottom_rgb, base, bottom_alpha);
+                        cell.set_halfblock(fg, bottom);
+                    }
                 }
             }
         }
@@ -1502,28 +1583,31 @@ mod tests {
             tint: [1.0; 4],
         });
         let text_system = TuiTextSystem::new(1.0, Some(10));
-        let grid = rasterize_text(
-            &scene,
-            &atlas,
-            &text_system,
-            TextGridConfig {
-                cols: 2,
-                rows: 1,
-                cell_w: 10,
-                cell_h: 20,
-                include_underlines: true,
-                include_borders: true,
-                include_shadows: true,
-            },
-        );
+        let config = TextGridConfig {
+            cols: 2,
+            rows: 1,
+            cell_w: 10,
+            cell_h: 20,
+            include_underlines: true,
+            include_borders: true,
+            include_shadows: true,
+        };
+        let grid = rasterize_text_with_image_mode(&scene, &atlas, &text_system, config, false);
         // 精灵覆盖 2×1 个字符格；每格上半采样到红、下半采样到蓝：▀ + 红前景 + 蓝背景。
         for cell in &grid.cells {
             assert_eq!(cell.text(), "▀");
             assert_eq!(cell.fg, [255, 0, 0]);
             assert_eq!(cell.bg, [0, 0, 255]);
         }
+        // 默认 Braille 模式：同一精灵按 2×4 子像素量化，上两行亮点为红、下两行底色为蓝。
+        let grid = rasterize_text_with_image_mode(&scene, &atlas, &text_system, config, true);
+        for cell in &grid.cells {
+            assert_eq!(cell.text(), "⠛");
+            assert_eq!(cell.fg, [255, 0, 0]);
+            assert_eq!(cell.bg, [0, 0, 255]);
+        }
         // Hybrid 模式由图形层绘制真实像素，字符层不重复输出 ▀。
-        let hybrid = rasterize_text(
+        let hybrid = rasterize_text_with_image_mode(
             &scene,
             &atlas,
             &text_system,
@@ -1536,6 +1620,7 @@ mod tests {
                 include_borders: false,
                 include_shadows: false,
             },
+            true,
         );
         assert!(hybrid.cells.iter().all(|cell| cell.text() == " "));
     }
@@ -1854,6 +1939,7 @@ fn visible_mask(mask: &rgpui::ContentMask<rgpui::ScaledPixels>) -> Option<(f32, 
 
 /// 把 Scene 还原为字符帧。
 /// 文本栅格化的网格参数，避免位置参数过多。
+#[derive(Clone, Copy)]
 pub(crate) struct TextGridConfig {
     pub(crate) cols: usize,
     pub(crate) rows: usize,
@@ -2142,6 +2228,20 @@ pub(crate) fn rasterize_text(
     atlas: &TuiAtlas,
     text_system: &TuiTextSystem,
     config: TextGridConfig,
+) -> CharGrid {
+    let braille = !std::env::var("RGPUI_TUI_IMAGE_MODE")
+        .map(|mode| mode.eq_ignore_ascii_case("halfblock"))
+        .unwrap_or(false);
+    rasterize_text_with_image_mode(scene, atlas, text_system, config, braille)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn rasterize_text_with_image_mode(
+    scene: &Scene,
+    atlas: &TuiAtlas,
+    text_system: &TuiTextSystem,
+    config: TextGridConfig,
+    braille: bool,
 ) -> CharGrid {
     let TextGridConfig {
         cols,
@@ -2477,10 +2577,10 @@ pub(crate) fn rasterize_text(
                 grid.put_text(col, row, text, fg, GlyphStyle::default());
             }
         }
-        // 1b'. 位图/SVG 精灵按半块字符近似落在边框之上、字形之下：
+        // 1b'. 位图/SVG 精灵按 Braille/半块字符近似落在边框之上、字形之下：
         //      边框仍清晰，后续文字层也能正常覆盖图片。
         paint_halfblock_sprites(
-            &mut grid, scene, atlas, &occluders, cols, rows, cell_w, cell_h,
+            &mut grid, scene, atlas, &occluders, cols, rows, cell_w, cell_h, braille,
         );
     }
 
