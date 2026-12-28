@@ -27,6 +27,14 @@ use rgpui_platform::application;
 
 static M7_NESTED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+/// 解析 0/1、false/true 开关环境变量；仅显式真值视为开启。
+fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        Err(_) => false,
+    }
+}
+
 fn probe(msg: &str) {
     println!("PROBE {msg}");
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -106,7 +114,7 @@ fn main() {
 
     // RGPUI_PROBE_INTERACTIVE=1：只开一个窗口并常驻，记录人工键鼠操作引起的状态变化；
     // 自动模式仍开 3 个窗口以覆盖 M8 / M17 / M19。
-    let interactive = std::env::var("RGPUI_PROBE_INTERACTIVE").is_ok();
+    let interactive = env_flag("RGPUI_PROBE_INTERACTIVE");
     let main_title = if interactive {
         "rgpui 手动验收"
     } else {
@@ -169,7 +177,7 @@ fn main() {
         // WSM guest 的 UserNotifications 子系统不完整（原生 ObjC 调用
         // [UNUserNotificationCenter currentNotificationCenter] 亦 SIGSEGV），
         // 默认跳过；真实 Mac 上可用 RGPUI_PROBE_NOTIFICATION=1 开启。
-        if std::env::var("RGPUI_PROBE_NOTIFICATION").is_ok() {
+        if env_flag("RGPUI_PROBE_NOTIFICATION") {
             probe(&format!(
                 "m14_show_notification={:?}",
                 cx.show_notification("rgpui 真机探针", "M14 原生通知投递测试")

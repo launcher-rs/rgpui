@@ -1,10 +1,11 @@
 # WSM guest 硬件级键鼠输入工具（通过 QMP input-send-event 绕过 macOS TCC 限制）。
 # 用法示例：
 #   .\wsm-input.ps1 -Action drag -X 980 -Y 341 -X2 700 -Y2 300
+#   .\wsm-input.ps1 -Action altclick -X 831 -Y 434
 #   .\wsm-input.ps1 -Action key -Qcode w -Mods meta_l
 #   .\wsm-input.ps1 -Action events -EventsJson '[{"type":"key",...}]'
 param(
-    [ValidateSet('events', 'move', 'click', 'drag', 'key')][string]$Action = 'events',
+    [ValidateSet('events', 'move', 'click', 'altclick', 'drag', 'key')][string]$Action = 'events',
     [string]$EventsJson = '',
     [double]$X = 0,
     [double]$Y = 0,
@@ -76,6 +77,19 @@ switch ($Action) {
         Send-Events (New-ButtonEvents $true)
         Start-Sleep -Milliseconds 60
         Send-Events (New-ButtonEvents $false)
+    }
+    # 按住修饰键（默认 Option）再点击，用于 macOS 绿按钮「最大化 / 还原」。
+    'altclick' {
+        $modList = if ($Mods.Count -gt 0) { $Mods } else { @('alt') }
+        foreach ($m in $modList) { Send-Events (New-KeyEvents $m $true) }
+        Start-Sleep -Milliseconds 60
+        Send-Events (New-AbsEvents $X $Y)
+        Start-Sleep -Milliseconds 60
+        Send-Events (New-ButtonEvents $true)
+        Start-Sleep -Milliseconds 60
+        Send-Events (New-ButtonEvents $false)
+        Start-Sleep -Milliseconds 60
+        foreach ($m in $modList) { Send-Events (New-KeyEvents $m $false) }
     }
     'drag'   {
         Send-Events (New-AbsEvents $X $Y)

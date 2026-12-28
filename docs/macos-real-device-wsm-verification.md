@@ -4,6 +4,8 @@
 
 > 边界说明：WSM 跑的是 **x86_64 macOS Tahoe 26**（QEMU + WHPX 硬件虚拟化 + reims-vgpu 把 Metal 转到 Vulkan），不是 Apple Silicon 真机，也不是 Apple 官方硬件。它足以验证 AppKit 窗口生命周期、Metal 渲染、Core Text 字体、输入事件、菜单栏、剪贴板等**平台 API 真机行为**；不能替代 Apple Silicon / Metal 私有 GPU / TCC 权限在物理 Mac 上的验收。
 
+> **下次直接复验（最快入口）**：宿主 PowerShell 7 执行 `.\tools\run-macos-wsm-tests.ps1 -SyncProbe -Screenshot`。一条命令完成 VM 就绪检查、关闭空闲自动关机、同步并编译探针、自动 M1–M22 断言、QMP 硬件键鼠驱动 M4/M6/M12、截图与报告，详见第 12 节。
+
 ## 0. 宿主条件与探测
 
 最低要求（WSM 0.2.9）：
@@ -280,8 +282,8 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 | M1 文字渲染 | `font-kit` 特性已启用，`hello_world` / `rgpui_story` 中文正常显示 | ✅ |
 | M2 `set_tray` | 调用成功，菜单栏出现状态项 | ✅ |
 | M3 `applicationShouldHandleReopen` | 签名 `return=c arg3=Some(B) args=4`；经 ObjC 触发 `hasVisibleWindows=false` 后 `m3_reopen_callback=fired`、`m3_reopen_return=0`（NO） | ✅ |
-| M4 `focused_window_info` | 授权辅助功能后点击探针窗口：`app_name: "macos_probe", window_title: "rgpui M7 probe", bundle_id: None, pid: Some(9321)`（无 bundle 命令行进程 `bundle_id` 为 `None` 属正常） | ✅（已修 nil 崩溃 + 授权） |
-| M5 权限查询 | Accessibility / ScreenCapture / InputMonitoring 均为 `Denied` | ✅ 三类独立返回，未互相借用状态 |
+| M4 `focused_window_info` | 授权辅助功能后点击/拖动探针窗口：`app_name: "macos_probe", window_title: "rgpui 手动验收", bundle_id: None, pid: Some(...)`（无 bundle 命令行进程 `bundle_id` 为 `None` 属正常） | ✅（已修 nil 崩溃 + 授权） |
+| M5 权限查询 | 授权 `终端` 与 `sshd-keygen-wrapper` 辅助功能后：Accessibility `Granted`、InputMonitoring `Granted`、ScreenCapture `Denied`；三类独立返回，未互相借用状态 | ✅ |
 | M7 关闭询问嵌套 | `m7_nested_should_close=0`、`m7_nested_calls=1`、`m7_window_still_open=true` | ✅（已修重入） |
 | M8 `mouse_passthrough` | 建窗 `ignoresMouseEvents=true`；运行时 `set_mouse_passthrough(false)` → `false` | ✅ |
 | M9 `hide` / `set_position` | 异步生效；修复 y 翻转后坐标精确 | ✅（已修） |
@@ -303,6 +305,7 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 
 - 2026-12-28 14:40 人工拖动：**M6 标题栏拖动**通过，origin 从 `(770,420)` 依次变为 `(762,391)` → `(727,297)` → `(556,312)` → `(637,314)` → `(333,301)` → `(742,281)`，窗口跟随鼠标且中文渲染正常。
 - 2026-12-28 14:55 单窗口交互模式 + QMP 硬件键鼠：`M6` 拖动 `(770,420)` → `(489,326)`；`M12` Alt+绿按钮最大化 `Maximized(origin (0,31), size 1920×959)` 且标题栏保留、Alt+绿按钮还原回 `Windowed(origin (489,326), size 420×312)`；直接点绿按钮进入全屏后 1.5 s 自动还原兜底生效；`M4` 授权后读到 `window_title: "rgpui 手动验收"`。详见第 11.6 节。
+- 2026-12-28 15:20 一键自动回归（第 12 节）：自动探针 + QMP 交互共 **47 PASS / 0 FAIL / 1 WARN / 1 SKIP**，`M6` 拖动 `(770,420)` → `(649,360)`、`M12` 最大化/还原、`M4` 标题、`M5` Accessibility `Granted`、点红按钮正常退出（exit 0）。
 
 未覆盖项：M12 全屏切换时 `button_layout_changed` 回调是否按预期触发、M14 通知（需真实 Mac）、M16 已授权后的显示器/窗口列表与窗口帧流（guest 无 `scap` 离线缓存且 TCC=Denied）。
 
@@ -333,8 +336,8 @@ RGPUI_PROBE_INTERACTIVE=1 $HOME/rgpui/target/debug/macos_probe
 
 guest「系统设置 → 隐私与安全性」：
 
-- **辅助功能**：勾选 `终端`（Terminal.app）→ 重跑 11.1，`m5_permission_Accessibility=Authorized` 且 M4 能读到 `window_title`。
-- **屏幕与系统录音（屏幕录制）**：勾选 `终端` → 执行 `/tmp/sc_test`，授权后预期输出 `displays=1 windows=N`（N>0，含可见窗口标题）；重跑自动探针 `$HOME/rgpui/target/debug/macos_probe` 可见 `m5_permission_ScreenCapture=Authorized`。
+- **辅助功能**：勾选 `终端`（Terminal.app）**以及 `sshd-keygen-wrapper`**（SSH 会话的负责进程，不勾选会弹「sshd-keygen-wrapper 想要使用辅助功能来控制这台电脑」模态框，挡住所有 QMP 点击）→ 修改时需输入 guest 管理员密码（`C:\macos\WSM\runtime\config\guest\password`）→ 重跑 11.1，`m5_permission_Accessibility=Granted` 且 M4 能读到 `window_title`。
+- **屏幕与系统录音（屏幕录制）**：勾选 `终端` → 执行 `/tmp/sc_test`，授权后预期输出 `displays=1 windows=N`（N>0，含可见窗口标题）；重跑自动探针 `$HOME/rgpui/target/debug/macos_probe` 可见 `m5_permission_ScreenCapture=Granted`。
 
 > 注：探针未启用 `screen-capture` feature（guest 无 `scap` 离线缓存），其 `m16_screen_capture_sources` 会报 `compiled without the screen-capture feature`。用 `/tmp/sc_test` 验证 TCC 授权后系统侧的真实窗口源；rgpui 的 `screen_capture.rs` 代码路径已由单测与 TCC 拒绝路径验证。
 
@@ -365,7 +368,7 @@ RGPUI_PROBE_NOTIFICATION=1 $HOME/rgpui/target/debug/macos_probe
 
 把以下两项发回即可核对并补进实测表：
 
-1. `/tmp/rgpui-macos-probe.txt` 全文；
+1. `/tmp/rgpui-macos-probe.txt` 全文（若用第 12 节一键脚本，直接发 `tools/wsm-test-results/report.md` 即可）；
 2. 关键画面截图（宿主侧：`WSM_ROOT='C:/macos/WSM' /c/macos/WSM/bin/wsm.exe qmp-dump C:/macos/shot.bmp`）。
 
 ### 11.6 QMP 硬件级键鼠驱动（可代替人工操作）
@@ -376,11 +379,10 @@ guest 内用 `CGEventPost` 合成键鼠会被 TCC（InputMonitoring=Denied）拦
 
 ```powershell
 # 拖动标题栏（M6）
-.\tools\wsm-input.ps1 -Action drag -X 980 -Y 341 -X2 700 -Y2 300
-# Alt + 点绿按钮最大化（M12）
-.\tools\wsm-input.ps1 -Action events -EventsJson '[{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"alt"}}}]'
-.\tools\wsm-input.ps1 -Action click -X 550 -Y 341
-.\tools\wsm-input.ps1 -Action events -EventsJson '[{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"alt"}}}]'
+.\tools\wsm-input.ps1 -Action drag -X 980 -Y 434 -X2 860 -Y2 374
+# Alt + 点绿按钮最大化 / 还原（M12，altclick 已封装修饰键按下与抬起）
+.\tools\wsm-input.ps1 -Action altclick -X 831 -Y 434
+.\tools\wsm-input.ps1 -Action altclick -X 61 -Y 46
 # 普通键组合（如 Cmd+W）
 .\tools\wsm-input.ps1 -Action key -Qcode w -Mods meta_l
 ```
@@ -396,3 +398,41 @@ guest 内用 `CGEventPost` 合成键鼠会被 TCC（InputMonitoring=Denied）拦
 | M12 全屏兜底 | 直接点绿按钮 `(550,341)` | 先 `bounds=Fullscreen(...)`，1.5 s 后 `manual_fullscreen_auto_exit=sent` 并回到 `Windowed(...)` ✅ |
 
 > 注意：全屏自动还原后，WSM guest 的 `CGWindowList` 仍可能报告一条 1920×1080 的残留条目、合成器画面停在旧帧，此时后续鼠标输入不再送达该窗口，属 WSM guest 全屏合成限制。因此 M12 验收优先用 **Alt + 点绿按钮**（最大化 / 还原），不要依赖退出原生全屏。
+
+## 12. 一键自动回归（下次复验入口）
+
+测试分支新增宿主侧脚本 `tools/run-macos-wsm-tests.ps1`（PowerShell 7），把前面所有手工步骤串成一条命令，并输出可核对的 PASS/FAIL 报告。在宿主 `C:\code\rgpui-macos-test` 下执行：
+
+```powershell
+# 推荐：同步最新探针源码 + 全套自动/交互回归 + 截图
+.\tools\run-macos-wsm-tests.ps1 -SyncProbe -Screenshot
+
+# 常用变体
+.\tools\run-macos-wsm-tests.ps1 -Mode auto                    # 只跑自动 M1-M22
+.\tools\run-macos-wsm-tests.ps1 -Mode interactive             # 只跑 QMP 交互 M4/M6/M12
+.\tools\run-macos-wsm-tests.ps1 -Mode check                   # 只解析上次保存的日志
+.\tools\run-macos-wsm-tests.ps1 -SkipBuild                    # 跳过 guest 内 cargo build
+```
+
+常用参数：`-WsmRoot`（默认 `C:\macos\WSM`）、`-SshPort`（默认 `52222`）、`-SshKey`、`-GuestSource`（默认 `~/rgpui-test`）、`-OutputDir`（默认 `tools/wsm-test-results`）、`-StartTimeoutSec`（默认 90）。
+
+脚本流程：
+
+1. `GET /api/vm/status`，非 `ready` 时 `POST /api/vm/start` 并轮询；`POST /api/settings/idle-shutdown` 传裸文本 `off` 关闭空闲自动关机。
+2. `-SyncProbe` 通过 SSH stdin 同步 `tools/macos-probe/{Cargo.toml,src/main.rs}`（统一 LF，避免 `scp` SFTP 挂起与 CRLF 差异）；guest 内 `CARGO_TARGET_DIR=$HOME/rgpui/target cargo build --offline`。
+3. **自动探针**：清除 `RGPUI_PROBE_INTERACTIVE` 后运行 `macos_probe`，对 30+ 条 `PROBE key=value` 做断言（含 M3 签名 `return=c`、M7 重入、M9 y 未翻转、M11 最大化、M20 托盘边界、无 panic/SIGSEGV、退出码 0），日志存 `auto-probe.txt`。
+4. **QMP 交互探针**：先 `pkill` 清理残留窗口与旧日志，再启动单窗口 `RGPUI_PROBE_INTERACTIVE=1`，从 `manual_state` 解析初始原点，按相对坐标驱动 `tools/wsm-input.ps1`：拖动标题栏（-120,-60 → M6）→ 读 `focused.window_title`（M4）→ `altclick` 绿按钮最大化/还原（M12）→ 点红按钮正常关闭（`interactive_mode=all_windows_closed`，exit 0）。日志存 `interactive-probe.txt`。
+5. 可选 `-Screenshot` 调 `wsm.exe qmp-dump` 存 `screen.bmp`（960×540，可用 `ffmpeg -i screen.bmp screen.png` 转换）；汇总写入 `report.md`；有 FAIL 时脚本退出码 1。
+
+配套改动：
+
+- `tools/wsm-input.ps1` 新增 `-Action altclick`（默认按住 `alt`，可用 `-Mods` 覆盖），把修饰键按下/抬起封成一次操作。
+- `tools/macos-probe/src/main.rs` 的 `RGPUI_PROBE_INTERACTIVE` / `RGPUI_PROBE_NOTIFICATION` 改用 `env_flag()`，仅 `1/true/yes` 视为开启；此前 `RGPUI_PROBE_INTERACTIVE=0` 因只判断变量是否存在会误入常驻交互模式。
+
+**最新实测（2026-12-28 15:20）**：`.\tools\run-macos-wsm-tests.ps1 -Mode all -Screenshot` → **PASS 47 / FAIL 0 / WARN 1 / SKIP 1**，退出码 0。WARN 为 M16 `compiled without the screen-capture feature`（guest 无 `scap` 离线缓存），SKIP 为 M14 原生通知（WSM guest UserNotifications 不可用）。
+
+排障要点：
+
+- 若交互阶段所有点击无效，先 `qmp-dump` 看是否有模态 TCC 弹窗（常见为 `sshd-keygen-wrapper` 请求辅助功能）；按 11.2 节授权后重跑。
+- 若 `M4_focused_title` 失败，确认已在 guest「系统设置 → 辅助功能」勾选 `终端` 与 `sshd-keygen-wrapper`，且没有其他窗口遮挡探针。
+- `M6` 拖动存在 QMP 绝对坐标 1 px 取整误差，脚本以实测原点作为后续按钮坐标，容差 ±4 px。
