@@ -12,7 +12,7 @@ test = false
 
 [dependencies]
 rgpui = { workspace = true, features = ["bundled-themes"] }
-rgpui-platform.workspace = true
+rgpui-platform = { workspace = true, features = ["font-kit"] }
 rgpui-term.workspace = true
 log.workspace = true
 env_logger = "0.11.12"

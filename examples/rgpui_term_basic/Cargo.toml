@@ -20,7 +20,7 @@ test = false
 log.workspace = true
 rgpui-term.workspace = true
 rgpui.workspace = true
-rgpui-platform.workspace = true
+rgpui-platform = { workspace = true, features = ["font-kit"] }
 smallvec = "1.16.6"
 serde.workspace = true
 dirs.workspace = true

@@ -1,0 +1,257 @@
+# macOS 真机验证指南（WSM 本地方案）
+
+适用场景：项目目前没有 macOS 真机、CI 的 macOS 矩阵不足以覆盖 AppKit / Metal / Core Text 的运行时行为。本文件记录在 **Windows 本机通过 WSM（Windows Subsystem for macOS）运行 macOS Tahoe 26**，手动编译、运行、测试 rgpui 并观察实际窗口效果的最简流程。
+
+> 边界说明：WSM 跑的是 **x86_64 macOS Tahoe 26**（QEMU + WHPX 硬件虚拟化 + reims-vgpu 把 Metal 转到 Vulkan），不是 Apple Silicon 真机，也不是 Apple 官方硬件。它足以验证 AppKit 窗口生命周期、Metal 渲染、Core Text 字体、输入事件、菜单栏、剪贴板等**平台 API 真机行为**；不能替代 Apple Silicon / Metal 私有 GPU / TCC 权限在物理 Mac 上的验收。
+
+## 0. 宿主条件与探测
+
+最低要求（WSM 0.2.9）：
+
+- Windows 10 21H2+ / Windows 11 x64，BIOS 开启虚拟化，`Windows Hypervisor Platform` 可用。
+- 支持 Vulkan 1.3+ 的 GPU（GPU 加速走 reims-vgpu；不满足时自动回退 VMware SVGA 无加速）。
+- 内存 ≥ 6 GB（建议 ≥ 16 GB；跑 Xcode / 模拟器建议 32 GB）。
+- NTFS 磁盘，安装期约需 60 GB 可用空间，完成后约 20 GB。
+
+拿到 WSM 后第一件事是运行宿主探测，必须全绿：
+
+```powershell
+$env:WSM_ROOT='C:\macos\WSM'
+& 'C:\macos\WSM\bin\wsm.exe' doctor
+```
+
+关键字段：`whpx.partition_create_verified = true`、`gpu.vulkan_supported = true`、`gpu.ext_external_memory_win32 = true`、`gpu.ext_external_semaphore_win32 = true`；退出码 0 表示可装。
+
+## 1. 安装 WSM（本文采用官方便携包）
+
+只从官方 Releases 下载：`https://github.com/mxhm11cr/WSM/releases`。安装包未代码签名，SmartScreen / Defender 可能告警。
+
+```bash
+# 下载便携包与官方 sha256
+curl -fLO https://github.com/mxhm11cr/WSM/releases/download/v0.2.9/WSM-0.2.9-win64.zip
+curl -fLO https://github.com/mxhm11cr/WSM/releases/download/v0.2.9/WSM-0.2.9-win64.zip.sha256
+sha256sum WSM-0.2.9-win64.zip    # 与 .sha256 比对
+```
+
+解压到约定目录（本文为 `C:\macos\WSM`，保持 `bin/`、`ui/`、`runtime/`、`src/` 同级）：
+
+```
+C:\macos\WSM\
+├── bin\          wsm.exe / wsmd.exe / WsmManager.exe / wsmlaunch.exe
+├── ui\           Manager 界面
+├── runtime\      macOS 磁盘、installers、config
+├── cache\        reims-ctl / reims-util、临时下载
+├── logs\         wsm.log、provision.log、system.txt
+└── src\          guest 侧脚本与 agent
+```
+
+`resolve_wsm_root()` 优先取环境变量 `WSM_ROOT`，其次 `%LOCALAPPDATA%\WSM\root.txt`，再按 exe 相对目录推断；便携包必须显式设置 `WSM_ROOT` 以免误写到 `%LOCALAPPDATA%\WSM`。
+
+## 2. 启动 macOS runtime
+
+两种方式，**推荐命令行**（无需点 GUI 向导）：
+
+```bash
+WSM_ROOT='C:\macos\WSM' /c/macos/WSM/bin/wsmd.exe
+```
+
+`wsmd` 监听 `127.0.0.1:17421`，通过本机 HTTP API 驱动安装：
+
+```bash
+curl http://127.0.0.1:17421/api/setup/plan
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{"runtime":"wsm-default","license_accepted":true}' \
+  http://127.0.0.1:17421/api/setup/begin
+curl http://127.0.0.1:17421/api/setup/progress
+```
+
+也可启动 `WsmManager.exe` 走图形向导。安装阶段大致为：下载 Apple 官方离线镜像（约 19.7 GB，多步）→ 创建 VM → 启动 Recovery（42%）→ 安装 macOS → 首次启动与自动登录（75%+）→ 完成。SSD 约 40–75 分钟，HDD 预估 ~130 分钟。
+
+日志：`C:\macos\WSM\logs\wsm.log`（主日志）、`provision.log`（安装阶段）、`system.txt`；诊断报告可用 `POST /api/diagnostics/export`。
+
+**不要用第三方 macOS ISO 代替官方镜像**：WSM 只复用文件名含 `-offline-installer.img` 且 >10 GB 的镜像，且 OpenCore / reims-vgpu 配置针对 Tahoe 26 验证。例如 `macOS Sequoia 15.2_24C101.iso` 无法被 WSM setup 接受；直接走官方下载即可（本地代理/宽带通常很低耗时）。
+
+## 3. 进入 macOS guest
+
+安装完成并出现桌面后，从 `runtime\config\vm.toml` 读取实际 SSH 端口（默认 2222，端口被占用时会改）：
+
+```bash
+# Windows 侧（Git Bash 或 PowerShell）
+ssh -i C:/macos/WSM/runtime/config/guest/id_ed25519 -p <ssh_port> wsm@127.0.0.1
+```
+
+- 用户 `wsm`，自动登录；管理员密码在 `runtime\config\guest\password` 或 WSM Manager 的 Settings > Runtime password。
+- Windows 目录通过 SMB 映射到 guest 的 `/Volumes/WSM`（同时有 `~/WSM` 软链）；共享文件夹默认映射到 `/Volumes/WSM-Shared`。
+- 常用宿主侧控制命令：
+
+```bash
+export WSM_ROOT='C:\macos\WSM'
+/c/macos/WSM/bin/wsm.exe apps                    # 列出已注册 Mac 应用
+/c/macos/WSM/bin/wsm.exe import <path>           # 导入 .app/.dmg/.pkg
+/c/macos/WSM/bin/wsm.exe launch <bundle_id>      # 启动指定 Mac 应用
+/c/macos/WSM/bin/wsm.exe qmp-dump <out.bmp>      # 抓 guest 屏幕（安装/Recovery 阶段也有用）
+```
+
+## 4. 在 guest 内手动编译 rgpui
+
+源码有两种传法：
+
+1. **共享目录**（最省事）：把 `C:\code\rgpui` 复制到 `C:\macos\WSM\runtime\shared\rgpui`（或 `/Volumes/WSM-Shared`），guest 内直接 `cd /Volumes/WSM-Shared/rgpui`。
+2. **`scp` 同步**：Windows 侧 `scp -i <key> -P <ssh_port> -r C:/code/rgpui wsm@127.0.0.1:~/rgpui`。
+
+安装工具链（guest 内）：
+
+```bash
+xcode-select --install                 # 或装完整 Xcode（含 macOS SDK / Metal 工具）
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source $HOME/.cargo/env
+rustc --version
+```
+
+rgpui 在 macOS 上依赖 `rgpui-macos`（Metal/Core Text/AppKit，build.rs 用 bindgen 需要 Xcode SDK）。最小验证命令：
+
+```bash
+cd /Volumes/WSM-Shared/rgpui     # 或 ~/rgpui
+cargo check -p rgpui-macos
+cargo test -p rgpui-macos
+cargo test -p rgpui --test guards
+```
+
+如果要编带 feature 的展示程序，按示例 README 加对应 feature；CI 门禁仍以仓库根目录 `AGENTS.md` 为准（`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo check --workspace`）。
+
+### 4.1 WSM guest 无完整 Xcode 时的 `runtime_shaders` 变通
+
+`crates/rgpui-macos/build.rs` 默认调用 `xcrun metal` / `xcrun metallib` 预编译 `src/shaders.metal`；**Command Line Tools 不含 `metal` 编译器**，完整 Xcode 又需要 Apple ID，因此在 WSM guest 里默认构建会报：
+
+```
+Error: "Failed to compile Metal shader to AIR:
+xcrun: error: unable to find utility \"metal\", not a developer tool or in PATH"
+```
+
+rgpui 已有 `runtime_shaders` 特性可绕开离线 metallib（由 Metal 在运行时用 `new_library_with_source` 编译源码）。仅在 **guest 内的临时副本**做如下本地变通（**不要改仓库提交的代码**）：
+
+1. 把 `crates/rgpui-macos/build.rs` 中两段 `xcrun metal` / `xcrun metallib` 调用替换为：
+
+```rust
+std::fs::copy(&shader_src, out_path.join("stitched_shaders.metal"))?;
+std::fs::write(&metallib_path, [])?;
+Ok(())
+```
+
+2. 构建/运行示例时显式开启 `runtime_shaders` 与 `font-kit`：
+
+```bash
+cargo check -p rgpui-macos --features runtime_shaders
+cargo test -p rgpui-macos --features runtime_shaders
+cargo build -p showcase --bin core_gallery \
+  --features rgpui-platform/font-kit,rgpui-platform/runtime_shaders
+```
+
+> **真机发现（对应 M1）**：从 workspace 根构建 `showcase` 时若只加 `runtime_shaders`，`rgpui-macos` 不会带上 `font-kit`，启动时日志明确告警 `gpui_macos was compiled without the 'font-kit' feature, so no text will be rendered.` —— 窗口与色块能画，但中文全空。必须同时加 `rgpui-platform/font-kit`。
+
+如果 guest 里装了完整 Xcode，则无需上述变通，直接按仓库默认流程编译即可（且默认离线 metallib 启动更快）。
+
+## 5. 找例子看效果（推荐顺序）
+
+`examples/README.md` 里 8 个 gallery bin 是最直接的观察入口。按「先最小闭环、再平台细节」的顺序跑：
+
+| 顺序 | 命令（WSM guest 需带 `font-kit` 与 `runtime_shaders`） | 观察点 |
+|---|---|---|
+| 1 | `cargo run -p showcase --bin core_gallery --features rgpui-platform/font-kit,rgpui-platform/runtime_shaders -- hello_world` | 500×500 居中窗口，标题「你好，世界 - rgpui」，灰底蓝边 +「你好，世界！」+ 红/绿/蓝/黄/黑/白圆角方块；验证 `NSWindow` 建立、Metal 首帧、Core Text 中文渲染 |
+| 2 | `cargo run -p showcase --bin form_gallery --features rgpui-platform/font-kit,rgpui-platform/runtime_shaders` | Input / Form / Questionnaire，验证 NSEvent 键盘与 IME、焦点、对话框 |
+| 3 | `cargo run -p showcase --bin creative_gallery --features rgpui-platform/font-kit,rgpui-platform/runtime_shaders -- native_menu` | 原生菜单栏、菜单项 Action，验证 AppKit 菜单与事件派发 |
+| 4 | `cargo run -p showcase --bin media_gallery --features rgpui-platform/font-kit,rgpui-platform/runtime_shaders -- window` | 窗口外观、拖拽、圆角、resize，验证 `PlatformWindow` 行为 |
+
+启动后 Mac 应用会以**独立 Windows 窗口**出现在桌面，与 Windows 程序并排；也可在 WSM Manager 的 **Settings > Mac mode** 打开完整 macOS 桌面（菜单栏 + Dock）观察整体效果。
+
+截图留证两种方式：
+
+- 宿主侧：`wsm.exe qmp-dump <out.bmp>` 抓取 guest 显示帧（安装/Recovery 及桌面均可用），再转成 PNG 存证；Mac 应用窗口由 WSM 串流到 Windows，也可用 Windows 截图工具。
+- guest 内：`screencapture -x ~/shot.png`（未授予屏幕录制权限时会报 `could not create image from display`，此时改用上面的 `qmp-dump`）。
+
+## 6. 重点验证清单
+
+结合 `docs/linux-api-parity-audit.md` 中标记为「需 macOS 真机 / CI 验证」的条目，建议在 guest 内逐项观察：
+
+- 文字渲染：`font-kit` 默认开启后中英文/Emoji 是否正常显示（M1）。
+- 托盘聚合入口 `set_tray`、菜单 Action 与图标边界（M2、M20）。
+- `applicationShouldHandleReopen` 返回值（Dock 重开，M3）、`focused_window_info().window_title`（AXUIElement，M4）。
+- TCC 权限 preflight/request（InputMonitoring / 辅助功能，M5）。
+- 窗口关闭询问嵌套、图层/全屏 `button_layout`、最大化状态还原、`NSPanel` 枚举（M7、M9、M11、M12、M13）。
+- 通知（M14）、自启 plist（M15）、屏幕捕获窗口源枚举（M16）、`set_text_content_type` 跨线程（M17）、`gpu_specs()`（M18）、多显示器（M21）、`network_status()`（M22）。
+- 已知待设计项：`start_window_move()` 同步 AppKit 模态拖拽循环（M6）在真机上的 borrowed 冲突风险。
+
+## 7. 常见坑
+
+- **别在 WSM 运行时直接强杀 `wsmd.exe`**：它派生的 `reims-util.exe` 可能卡死并握住 `runtime\reims-ctl\installers` 目录句柄，导致目录无法移动；正常退出用系统托盘或等下载阶段结束。
+- **HDD 上首次安装很慢**：下载阶段可能只要几分钟，但 92% 的 macOS 安装步骤在机械盘上会明显拉长；`wsm doctor` / `/api/setup/plan` 会给出 `drive_kind` 与预估分钟数。装完后若嫌运行慢，可直接把整个 WSM 目录迁到 NVMe SSD（见 8.1）。
+- **迁移 WSM 目录后必须改两处绝对路径**：`runtime\config\reims-ctl\vms.toml` 的 `dir` 和 `runtime\reims-ctl\vms\wsm-default\vm.toml` 的 `extra_args` QMP socket 路径都记录了旧根目录。先在托盘正常退出 `wsmd`，用 `robocopy <old> <new> /E /COPY:DAT` 复制，改完这两处路径、删掉 `qemu.pid.stale-*`，再用新的 `WSM_ROOT` 启动 `wsmd` 并 `POST /api/vm/start` 即可；旧目录先留作回退。
+- **分辨率与缩放**：Mac mode 屏幕尺寸可在 Settings > Performance > Mac screen 调整（1280×720 ~ 3840×2400）；非美式键盘可在 Settings 调整输入映射。
+- **架构限制**：本机是 x86_64 guest；Apple Silicon 专属行为（如 arm64 原生 Metal 特性、硬件 TCC 流程）无法覆盖。
+- **权限与 GPU**：WSM 不装 Windows 服务/驱动，仅写 `HKCU`；遇到 GPU 被拒（42% 或黑屏）可在 Settings > Graphics 切回兼容图形（VMware SVGA）。
+- **源码同步别把 `~/.cargo` 覆盖掉**：仓库根也有 `.cargo/config.toml`，若把源码包直接解压到 guest `$HOME` 再移动，会把 rustup 的 `~/.cargo/bin` 与 `env` 一起挪进项目目录；应直接解压到 `~/rgpui`，且保持 `~/.zshenv` 引用的 `$HOME/.cargo/env` 存在。
+- **workspace 成员完整性**：`Cargo.toml` 显式列出 `examples/hello_mobile`、`examples/mobile_lab`、`examples/rgpui_story`，同步源码时至少带上这三个目录的 `Cargo.toml`（可不带体积庞大的 Android 构建产物），否则 `cargo check` 在解析 workspace 阶段就会失败。
+
+## 8. 本机实测记录（2026-12-27）
+
+| 项 | 值 |
+|---|---|
+| 宿主 | Windows 11 企业版 build 26300 / i7-11700 8c16t / 32 GB / RTX 4060 8 GB |
+| 虚拟化 / GPU | WHPX `partition_create_verified=true`，Vulkan 1.4.341 + Win32 外部内存/信号量扩展 |
+| WSM 版本 / 目录 | 0.2.9 官方便携包 / `C:\macos\WSM` |
+| guest | macOS Tahoe 26.7.5 (25G450) x86_64，8 vCPU / 5 GB，`graphics = "reims-vgpu"`，SSH 端口 `52222` |
+| 安装耗时 | 03:30 开始下载 → 04:40 `ready`（约 70 分钟，含 19.7 GB 下载与 HDD 安装） |
+| guest 工具链 | Xcode CLT 26.5（`softwareupdate --install 'Command Line Tools for Xcode 26.5-26.5' --agree-to-license`）、Rust 1.101.0 |
+| `cargo check -p rgpui-macos --features runtime_shaders` | ✅ 通过（10.9 s） |
+| `cargo test -p rgpui-macos --features runtime_shaders` | ✅ 11 passed / 0 failed（0.41 s） |
+| `cargo test -p rgpui --test guards` | ✅ 9 passed / 0 failed（2.14 s） |
+| `cargo build -p showcase --bin core_gallery --features rgpui-platform/font-kit,rgpui-platform/runtime_shaders` | ✅ 通过 |
+| 示例运行 | `core_gallery hello_world` 在 macOS 桌面真实开窗，Metal 渲染与 Core Text 中文均正常 |
+
+![hello_world 在 WSM macOS 上的真机效果](macos-wsm-hello-world.png)
+
+> 截图说明：标题栏与「你好，世界！」、六个圆角色块均由 guest 内 `core_gallery hello_world` 真实渲染，经 `wsm.exe qmp-dump` 抓取；画面中叠加的「Install Command Line Developer Tools」授权弹窗来自此前 `xcode-select --install` 的残留，与 rgpui 无关。
+
+### 8.1 迁移到 SSD（2026-12-27 补充）
+
+因 HDD 上 guest 运行偏慢，已将整套 WSM（58.63 GB）从 `D:\macos\WSM` 迁至 `C:\macos\WSM`（NVMe SSD）：
+
+| 项 | 迁移前（D: HDD） | 迁移后（C: NVMe SSD） |
+|---|---|---|
+| `/api/system/storage` | `bus=hdd, spinning=true, slow=true` | `drive=C:, bus=nvme, spinning=false, slow=false` |
+| VM 启动到 SSH 就绪 | 分钟级 | `POST /api/vm/start` 2.85 s，SSH 就绪约 5 s |
+| guest 单测 | 11 passed / 0.41 s | `cargo test -p rgpui-macos --features runtime_shaders` 11 passed / 0.08 s |
+| `wsm doctor` | 全绿 | 全绿（WHPX + RTX 4060 Vulkan 1.4.341） |
+
+迁移步骤就是第 7 节的两处绝对路径修正 + 用 `WSM_ROOT='C:\macos\WSM'` 重启 `wsmd`；guest 内 `~/rgpui` 源码与工具链原样保留，SSH 端口仍为 `52222`。旧目录 `D:\macos\WSM` 暂留作回退，确认稳定后可自行删除。
+
+## 9. 2026-12-28 新分支全量示例扫描（`test/macos-wsm`）
+
+### 9.1 `rgpui_story` 启动崩溃：环境变通导致，非仓库缺陷
+
+复现栈：`crates/rgpui-macos/src/metal_renderer.rs:231` — `error building metal library: "library: the device refused the library (status 5)"`。
+
+原因链：guest 无完整 Xcode，4.1 节的本地 `build.rs` 变通写出**空** `shaders.metallib`；而直接 `cargo run` 未启用 `runtime_shaders`，MetalRenderer 走 `new_library_with_data(SHADERS_METALLIB)` 加载空库失败。用户手动跑的 `cargo run --example hello` 实际是 `rgpui-tui` 的终端示例，不建 `NSWindow`/Metal 渲染器，所以能启动。
+
+**guest 环境修复（不改仓库代码）**：在 guest 本地副本的 `crates/rgpui-macos/Cargo.toml` 把 `runtime_shaders` 加入 `default`，并把根 `Cargo.toml` 的 `rgpui-macos` 依赖改为 `default-features = true`。此后默认 `cargo run -p rgpui_story` 不再需要额外 `--features`，真机截图见 `rgpui-story-macos.png`。
+
+### 9.2 发现的仓库真实问题：示例缺少 `desktop` / `font-kit`
+
+根 `Cargo.toml` 把 `rgpui-platform` 设为 `default-features = false`，而下列示例只写了 `rgpui-platform.workspace = true` 或 `features = ["desktop"]`，在 macOS 上独立构建：
+
+- `tray` / `desktop_pet` / `desktop_pet_3d` / `view_example` / `rgpui_term_basic` / `rgpui_term_integration` / `tokio_example` / `hello_mobile` / `mobile_lab`：`cargo check -p <pkg>` 直接 `E0432: unresolved import rgpui_platform::application`（缺 `desktop` feature）。
+- `showcase` / `rgpui_story` / `rotate_demo` / `web_render` / `webview_example` / `screen_capture`：只开 `desktop` 未开 `font-kit`，`rgpui-macos` 退化为 `NoopTextSystem`，窗口能开但**所有文字静默不渲染**（多数示例未初始化日志，看不到那条 warn）。
+
+本分支已统一将 15 个示例的 `rgpui-platform` 依赖改为 `features = ["font-kit"]`（其蕴含 `desktop`）或 `features = ["desktop", "font-kit"]`。修复后在 macOS guest 逐个 `cargo check -p` 全部通过，`cargo tree -e features -p rgpui_story` 确认 `rgpui-macos feature "font-kit"` 已启用，`cargo test -p rgpui --test guards` 9/9 通过。
+
+### 9.3 全量示例启动扫描
+
+16 个 GUI 示例（`rgpui_story`、8 个 showcase gallery、`desktop_pet`、`desktop_pet_3d`、`rotate_demo`、`tray`、`view_example`、`web_render`、`rgpui_term_basic`）在 macOS 上均正常开窗、无 panic；`visual_gallery`/`tools_gallery`/`rgpui_term_basic` 无参数快速退出属预期。
+
+### 9.4 WSM guest 环境坑
+
+- `bluetoothd` 在 `pmap_page_protect()` 反复触发内核 panic（`Kernel-2026-12-28-111927.panic` / `113005.panic`），导致 guest 无预警重启；与 rgpui 无关，是 WHPX + reims-vgpu 虚拟化问题。
+- 默认开启空闲自动关机（`GET /api/settings/idle-shutdown` 返回 `enabled: true`）；长时间测试前 `POST /api/settings/idle-shutdown` 传裸文本 `off` 关闭（`{"enabled":false}` 会返回 `{"ok":false}`）。
+- `cargo test -p rgpui --test guards` 在 guest 内传 macOS 通过（9/9）。
+
+![rgpui_story 在 WSM macOS 上的真机效果](rgpui-story-macos.png)

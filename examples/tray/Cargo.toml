@@ -24,7 +24,9 @@ test = false
 
 [dependencies]
 rgpui.workspace = true
-rgpui-platform.workspace = true
+# workspace 根把 rgpui-platform 设为 default-features = false；显式开启 font-kit
+# （其蕴含 desktop），否则单独 cargo check -p tray 时没有 application()，且 macOS 无文字渲染。
+rgpui-platform = { workspace = true, features = ["font-kit"] }
 
 [lints]
 workspace = true
