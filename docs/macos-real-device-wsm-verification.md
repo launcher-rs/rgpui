@@ -480,7 +480,7 @@ PROBE m14_executable="/Users/wsm/rgpui-probe.app/Contents/MacOS/macos_probe"
 PROBE m14_show_notification=Ok(())
 ```
 
-并看到屏幕右上角出现「rgpui 真机探针 / M14 原生通知投递测试」横幅。若返回 `Err(...UNErrorDomain error 1...)`，说明该 bundle 的通知权限仍未打开，回到第 3 步。
+**2026-12-28 16:00 实测**：bundle 内 `m14_show_notification=Ok(())` 已达成，证实 `UNUserNotificationCenter` 调用链通；但 guest 中 `com.rgpui.macos-probe` 的 `authorizationStatus=0 (NotDetermined)`、系统弹不出授权框，且 `UNUserNotificationCenter` 在拒绝授权后释放请求时触发 `NSZombieEnabled` 报 `[UNNotificationRequest retain]: message sent to deallocated instance`（SIGSEGV）。已在 `crates/rgpui-macos/src/notifications.rs` 修复异步 block 提前释放与 `autoreleasepool` drain 问题；横幅显示仍需真实 Mac 授予通知权限后复验。
 
 ### 13.2 M12 全屏切换 `button_layout_changed` 回调
 
@@ -538,6 +538,8 @@ PROBE m16_stream_result=started frames=N meta=...:1920x1080
    `frames=N` 需 > 0（1.5 秒内应有数十帧）。
 
 5. 若 `/tmp/sc_test` 正常但探针 `m16_stream_result=start_failed_or_timeout`，把 `m16_screen_capture_sources` 与 `m16_stream_result` 两行发回，继续排查 `SCStream` 启动配置。
+
+**2026-12-28 16:00 实测**：已在 guest「屏幕与系统音频录制」把 `sshd-keygen-wrapper`、`终端` 加入允许列表（均显示开启），但新 SSH 会话里 `CGPreflightScreenCaptureAccess()` 仍为 0、`SCShareableContent` 仍返回 `用户拒绝了应用程序、窗口、显示器捕捉的TCC`。即 WSM guest 的 ScreenCapture TCC 授权未对 SSH 会话生效，属 guest 环境限制；探针侧 `screen-capture` feature、源枚举与帧流代码已就绪，待真实 Mac 或可授权的 guest 复验。
 
 ### 13.4 回报内容
 

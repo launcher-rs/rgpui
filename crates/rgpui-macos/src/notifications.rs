@@ -8,7 +8,7 @@
 use block::ConcreteBlock;
 use cocoa::base::{BOOL, id, nil};
 use cocoa::foundation::NSString;
-use objc::{msg_send, rc::autoreleasepool, runtime::Class, sel, sel_impl};
+use objc::{msg_send, runtime::Class, sel, sel_impl};
 use rgpui::Result;
 
 // 显式链接 UserNotifications.framework：仅靠 objc_getClass 可能拿到
@@ -58,68 +58,71 @@ impl MacNotifications {
             log::warn!("macOS 原生通知暂不支持自定义图标，已忽略");
         }
         unsafe {
-            autoreleasepool(|| -> Result<()> {
-                let Some(center_class) = Class::get("UNUserNotificationCenter") else {
-                    anyhow::bail!("UNUserNotificationCenter 类不可用");
-                };
-                let center: id = msg_send![center_class, currentNotificationCenter];
-                if center.is_null() {
-                    anyhow::bail!("UNUserNotificationCenter.currentNotificationCenter 为 nil");
+            // 不使用 autoreleasepool：UNUserNotificationCenter 异步持有 request/completion，
+            // 局部 pool 在返回时 drain 会提前释放它们，导致后续回调 SIGSEGV。
+            let Some(center_class) = Class::get("UNUserNotificationCenter") else {
+                anyhow::bail!("UNUserNotificationCenter 类不可用");
+            };
+            let center: id = msg_send![center_class, currentNotificationCenter];
+            if center.is_null() {
+                anyhow::bail!("UNUserNotificationCenter.currentNotificationCenter 为 nil");
+            }
+            let Some(content_class) = Class::get("UNMutableNotificationContent") else {
+                anyhow::bail!("UNMutableNotificationContent 类不可用");
+            };
+            let Some(request_class) = Class::get("UNNotificationRequest") else {
+                anyhow::bail!("UNNotificationRequest 类不可用");
+            };
+
+            let content: id = msg_send![content_class, new];
+            if content.is_null() {
+                anyhow::bail!("创建 UNMutableNotificationContent 失败");
+            }
+            let title_str = NSString::alloc(nil).init_str(title);
+            let _: () = msg_send![content, setTitle: title_str];
+            let body_str = NSString::alloc(nil).init_str(body);
+            let _: () = msg_send![content, setBody: body_str];
+
+            let Some(uuid_class) = Class::get("NSUUID") else {
+                anyhow::bail!("NSUUID 类不可用");
+            };
+            let uuid: id = msg_send![uuid_class, UUID];
+            let identifier: id = msg_send![uuid, UUIDString];
+            if identifier.is_null() {
+                anyhow::bail!("生成通知标识符失败");
+            }
+
+            // trigger 为 nil 表示立即投递。
+            let request: id = msg_send![request_class, requestWithIdentifier:identifier content:content trigger:nil];
+            if request.is_null() {
+                anyhow::bail!("创建 UNNotificationRequest 失败");
+            }
+
+            // UNAuthorizationOptionAlert | Sound | Badge = 1 | 2 | 4
+            let auth_handler = ConcreteBlock::new(|granted: BOOL, error: id| {
+                if granted == 0 {
+                    log::warn!("macOS 通知授权未通过: {}", error_description(error));
                 }
-                let Some(content_class) = Class::get("UNMutableNotificationContent") else {
-                    anyhow::bail!("UNMutableNotificationContent 类不可用");
-                };
-                let Some(request_class) = Class::get("UNNotificationRequest") else {
-                    anyhow::bail!("UNNotificationRequest 类不可用");
-                };
+            });
+            let auth_handler = auth_handler.copy();
+            let options: u64 = 7;
+            let _: () = msg_send![center, requestAuthorizationWithOptions:options completionHandler:auth_handler.clone()];
+            // 系统异步持有并稍后调用该 block；若 RcBlock 在返回时释放会触发 use-after-free SIGSEGV。
+            std::mem::forget(auth_handler);
 
-                let content: id = msg_send![content_class, new];
-                if content.is_null() {
-                    anyhow::bail!("创建 UNMutableNotificationContent 失败");
+            let add_handler = ConcreteBlock::new(|error: id| {
+                if !error.is_null() {
+                    log::warn!("macOS 通知投递失败: {}", error_description(error));
                 }
-                let title_str = NSString::alloc(nil).init_str(title);
-                let _: () = msg_send![content, setTitle: title_str];
-                let body_str = NSString::alloc(nil).init_str(body);
-                let _: () = msg_send![content, setBody: body_str];
-
-                let Some(uuid_class) = Class::get("NSUUID") else {
-                    let _: () = msg_send![content, release];
-                    anyhow::bail!("NSUUID 类不可用");
-                };
-                let uuid: id = msg_send![uuid_class, UUID];
-                let identifier: id = msg_send![uuid, UUIDString];
-                if identifier.is_null() {
-                    let _: () = msg_send![content, release];
-                    anyhow::bail!("生成通知标识符失败");
-                }
-
-                // trigger 为 nil 表示立即投递。
-                let request: id = msg_send![request_class, requestWithIdentifier:identifier content:content trigger:nil];
-                let _: () = msg_send![content, release];
-                if request.is_null() {
-                    anyhow::bail!("创建 UNNotificationRequest 失败");
-                }
-
-                // UNAuthorizationOptionAlert | Sound | Badge = 1 | 2 | 4
-                let auth_handler = ConcreteBlock::new(|granted: BOOL, error: id| {
-                    if granted == 0 {
-                        log::warn!("macOS 通知授权未通过: {}", error_description(error));
-                    }
-                });
-                let auth_handler = auth_handler.copy();
-                let options: u64 = 7;
-                let _: () = msg_send![center, requestAuthorizationWithOptions:options completionHandler:auth_handler];
-
-                let add_handler = ConcreteBlock::new(|error: id| {
-                    if !error.is_null() {
-                        log::warn!("macOS 通知投递失败: {}", error_description(error));
-                    }
-                });
-                let add_handler = add_handler.copy();
-                let _: () = msg_send![center, addNotificationRequest:request withCompletionHandler:add_handler];
-                let _: () = msg_send![request, release];
-                Ok(())
-            })
+            });
+            let add_handler = add_handler.copy();
+            let _: () = msg_send![center, addNotificationRequest:request withCompletionHandler:add_handler.clone()];
+            std::mem::forget(add_handler);
+            // requestWithIdentifier:content:trigger: 返回 autoreleased 对象（+0）；
+            // 本函数退出时 autoreleasepool 会 drain，必须 retain 交给系统异步持有，
+            // 否则 UNUserNotificationCenter 回调时访问已释放对象会 SIGSEGV。
+            let _: id = msg_send![request, retain];
+            Ok(())
         }
     }
 }

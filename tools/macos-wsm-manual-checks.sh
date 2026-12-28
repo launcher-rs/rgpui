@@ -27,14 +27,19 @@ run_m14() {
 </dict></plist>
 EOF
   cp "$PROBE" ~/rgpui-probe.app/Contents/MacOS/macos_probe
+  codesign -s - --force ~/rgpui-probe.app 2>/dev/null || true
   open ~/rgpui-probe.app
   rm -f "$LOG"
   RGPUI_PROBE_NOTIFICATION=1 ~/rgpui-probe.app/Contents/MacOS/macos_probe >/tmp/rgpui-m14-stdout.txt 2>&1
+  local rc=$?
   grep '^PROBE m14' "$LOG" | tee -a "$OUT"
   if grep -q 'm14_show_notification=Ok' "$LOG"; then
     pass M14_notification 'Ok(())'
   else
     fail M14_notification '需在「系统设置 → 通知」允许 rgpui-probe'
+  fi
+  if [ "$rc" -ne 0 ]; then
+    say "[WARN] M14_probe_exit - rc=$rc（通知已入队，但 guest 未授权时 UNUserNotificationCenter 回调会崩溃）"
   fi
 }
 
@@ -60,15 +65,19 @@ run_m12() {
     grep -q 'interactive_mode=ready' "$LOG" 2>/dev/null && break
     sleep 0.3
   done
-  say '现在在 WsmManager 窗口里【直接点绿按钮】进入全屏（1.5 秒后自动还原），完成后按回车...'
-  read -r _
+  say '现在在 WsmManager 窗口里【直接点绿按钮】进入全屏（1.5 秒后自动还原），脚本自动等待回调...'
+  for _ in $(seq 1 60); do
+    local n
+    n=$(grep -c 'm12_button_layout_changed count=' "$LOG" 2>/dev/null || true)
+    if [ "${n:-0}" -ge 2 ]; then break; fi
+    sleep 0.5
+  done
   grep -E '^PROBE (m12_button_layout_changed|manual_fullscreen_auto_exit|interactive_mode=)' "$LOG" | tee -a "$OUT"
-  local n
   n=$(grep -c 'm12_button_layout_changed count=' "$LOG" 2>/dev/null || true)
   if [ "${n:-0}" -ge 2 ]; then
     pass M12_fullscreen_callback "回调 $n 次"
   else
-    fail M12_fullscreen_callback "仅 $n 次（可能持锁死锁，请把日志发回）"
+    fail M12_fullscreen_callback "仅 ${n:-0} 次（没点绿按钮或持锁死锁）"
   fi
   kill -TERM "$pid" 2>/dev/null || true
 }
