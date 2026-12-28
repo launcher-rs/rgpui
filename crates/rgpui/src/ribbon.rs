@@ -370,6 +370,11 @@ impl RibbonState {
                     RibbonItem::Separator => {}
                 }
             }
+            if let (Some(keytip), Some(command)) =
+                (&group.dialog_launcher_keytip, &group.dialog_launcher)
+            {
+                commands.push((keytip.clone(), command.clone()));
+            }
         }
         commands
     }
@@ -431,10 +436,12 @@ impl RibbonTab {
     }
 }
 
-/// 选项卡内的一个分组，底部显示分组名。
+/// 选项卡内的一个分组，底部显示分组名与可选的对话框启动器。
 pub struct RibbonGroup {
     label: SharedString,
     items: Vec<RibbonItem>,
+    dialog_launcher: Option<SharedString>,
+    dialog_launcher_keytip: Option<SharedString>,
 }
 
 impl RibbonGroup {
@@ -443,12 +450,27 @@ impl RibbonGroup {
         Self {
             label: label.into(),
             items: Vec::new(),
+            dialog_launcher: None,
+            dialog_launcher_keytip: None,
         }
     }
 
     /// 追加一个命令项。
     pub fn item(mut self, item: impl Into<RibbonItem>) -> Self {
         self.items.push(item.into());
+        self
+    }
+
+    /// 在分组右下角显示对话框启动器，点击时经 [`crate::CommandRegistry::status`] 校验后
+    /// 派发 `command`（例如打开字体/段落详细设置对话框）。
+    pub fn dialog_launcher(mut self, command: impl Into<SharedString>) -> Self {
+        self.dialog_launcher = Some(command.into());
+        self
+    }
+
+    /// 覆盖对话框启动器的按键提示（默认不参与 Alt KeyTips，避免与组内项冲突）。
+    pub fn dialog_launcher_keytip(mut self, keytip: impl Into<SharedString>) -> Self {
+        self.dialog_launcher_keytip = Some(keytip.into());
         self
     }
 }
@@ -1313,12 +1335,66 @@ fn render_group(
                     cx,
                 )),
         )
-        .child(
-            div()
-                .text_size(px(9.0))
-                .text_color(theme.muted_foreground)
-                .child(group.label.clone()),
-        );
+        .child({
+            let footer = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(theme.muted_foreground)
+                        .child(group.label.clone()),
+                );
+            match group.dialog_launcher.clone() {
+                Some(command) => {
+                    let status = crate::CommandRegistry::status(&command);
+                    let badge = show_keytips
+                        .then(|| group.dialog_launcher_keytip.as_deref())
+                        .flatten()
+                        .and_then(|keytip| keytip_badge(keytip, pending, true, None));
+                    footer.child(
+                        h_flex()
+                            .id(SharedString::from(format!("ribbon-launcher-{command}")))
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(1.0))
+                            .px(px(2.0))
+                            .rounded(px(2.0))
+                            .text_size(px(10.0))
+                            .text_color(if status.enabled {
+                                theme.muted_foreground
+                            } else {
+                                theme.border
+                            })
+                            .when(status.enabled, |this| {
+                                this.cursor_pointer().hover(|style| {
+                                    style.bg(theme.muted).text_color(theme.foreground)
+                                })
+                            })
+                            .when_some(
+                                status.enabled.then(|| {
+                                    let command = command.clone();
+                                    move |_event: &crate::ClickEvent,
+                                          _window: &mut Window,
+                                          cx: &mut App| {
+                                        let cmd = crate::CommandRef::plain(command.clone());
+                                        if let Err(error) = cx.dispatch_command_ref(&cmd) {
+                                            log::warn!("ribbon：派发对话框启动器命令失败：{error}");
+                                        }
+                                    }
+                                }),
+                                |this, handler| this.on_click(handler),
+                            )
+                            .when_some(badge, |this, badge| this.child(badge))
+                            .child("↘"),
+                    )
+                }
+                None => footer,
+            }
+        });
 
     div()
         .flex()
@@ -2300,6 +2376,57 @@ mod tests {
                 }
             }
             GalleryProbe { state }
+        });
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+        let state = view.read_with(cx, |probe, _| probe.state.clone());
+        assert_eq!(state.read_with(cx, |state, _| state.active_tab()), 0);
+    }
+
+    /// 分组对话框启动器可参与按键提示，并随功能区稳定渲染。
+    #[rgpui::test]
+    fn dialog_launcher_registered_and_rendered(cx: &mut crate::TestAppContext) {
+        let tab = RibbonTab::new("home", "开始").group(
+            RibbonGroup::new("字体")
+                .item(RibbonItem::button("rgpui_test::RibbonSave").label("加粗"))
+                .dialog_launcher("rgpui_test::Open")
+                .dialog_launcher_keytip("Z"),
+        );
+        let controls = RibbonState::control_commands(Some(&tab));
+        assert!(controls.contains(&(
+            SharedString::from("Z"),
+            SharedString::from("rgpui_test::Open")
+        )));
+
+        let (view, cx) = cx.add_window_view(|_window, cx| {
+            let state = cx.new(|cx| RibbonState::new(cx));
+            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+            struct LauncherProbe {
+                state: Entity<RibbonState>,
+            }
+            impl Render for LauncherProbe {
+                fn render(
+                    &mut self,
+                    _window: &mut Window,
+                    _cx: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    Ribbon::new(
+                        &self.state,
+                        vec![
+                            RibbonTab::new("home", "开始").group(
+                                RibbonGroup::new("字体")
+                                    .item(
+                                        RibbonItem::button("rgpui_test::RibbonSave").label("加粗"),
+                                    )
+                                    .dialog_launcher("rgpui_test::Open")
+                                    .dialog_launcher_keytip("Z"),
+                            ),
+                        ],
+                    )
+                }
+            }
+            LauncherProbe { state }
         });
         cx.update(|window, cx| {
             _ = window.draw(cx);
