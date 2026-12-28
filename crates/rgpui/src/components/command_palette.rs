@@ -27,6 +27,10 @@ pub struct Command {
     pub category: Option<SharedString>,
     /// 快捷键提示文本。
     pub shortcut: Option<SharedString>,
+    /// 当前状态（启用 / 勾选 / 禁用原因），来自全局命令状态提供者。
+    pub status: crate::commands::CommandStatus,
+    /// 默认 JSON 参数，执行时与命令 id 一起构成 [`crate::commands::CommandRef`]。
+    pub params: Option<serde_json::Value>,
     /// 选中执行的回调。
     pub on_select: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
     /// 搜索文本（小写，名称 + 描述）。
@@ -47,6 +51,8 @@ impl Command {
             icon: None,
             category: None,
             shortcut: None,
+            status: crate::commands::CommandStatus::ENABLED,
+            params: None,
             on_select: None,
             search_text,
         }
@@ -87,9 +93,10 @@ impl Command {
         self
     }
 
-    /// 从命令注册表的描述符构建面板条目；选中时按 id 构建并派发对应动作。
+    /// 从命令注册表的描述符构建面板条目；状态、默认参数与派发全部与注册表同源。
     ///
-    /// 动作无参时以 `None` 派发（见 [`App::dispatch_command`](crate::App::dispatch_command)）。
+    /// 选中时走 [`App::dispatch_command_ref`](crate::App::dispatch_command_ref)，
+    /// 禁用命令不会执行，带参命令自动带上描述符的 `default_params`。
     #[cfg(feature = "ribbon")]
     pub fn from_descriptor(descriptor: &crate::commands::CommandDescriptor) -> Self {
         let mut command = Command::new(descriptor.id().clone(), descriptor.label().clone());
@@ -102,10 +109,13 @@ impl Command {
         if let Some(shortcut) = descriptor.default_keystrokes().first() {
             command = command.shortcut(shortcut.clone());
         }
-        let id = descriptor.id().clone();
+        command.status = crate::commands::CommandRegistry::status(descriptor.id().as_ref());
+        let cmd_ref =
+            crate::commands::CommandRef::new(descriptor.id().clone(), descriptor.params().cloned());
+        command.params = cmd_ref.params.clone();
         command.on_select(move |_window, cx| {
-            if let Err(error) = cx.dispatch_command(&id, None) {
-                log::warn!("命令面板：执行命令 `{id}` 失败：{error}");
+            if let Err(error) = cx.dispatch_command_ref(&cmd_ref) {
+                log::warn!("命令面板：执行命令 `{}` 失败：{error}", cmd_ref.id);
             }
         })
     }
@@ -188,8 +198,16 @@ impl CommandPaletteState {
         )
     }
 
-    /// 更新搜索关键字并重新过滤命令。
+    /// 按全局状态提供者刷新各命令状态（宿主切换上下文后可主动调用）。
+    pub fn refresh_status(&mut self) {
+        for command in &mut self.commands {
+            command.status = crate::commands::CommandRegistry::status(&command.id);
+        }
+    }
+
+    /// 更新搜索关键字并重新过滤命令；同时按全局状态提供者刷新各命令状态。
     pub fn update_search(&mut self, query: String) {
+        self.refresh_status();
         self.search_query = query.clone();
 
         if query.is_empty() {
@@ -223,9 +241,12 @@ impl CommandPaletteState {
         }
     }
 
-    /// 执行当前选中的命令，并记录到最近命令。
+    /// 执行当前选中的命令，并记录到最近命令；禁用命令不执行。
     pub fn execute_selected(&mut self, window: &mut Window, cx: &mut App) -> bool {
         if let Some(command) = self.filtered_commands.get(self.selected_index) {
+            if !command.status.enabled {
+                return false;
+            }
             if let Some(handler) = &command.on_select {
                 handler(window, cx);
                 self.recent_commands.push(command.id.clone());
@@ -236,6 +257,13 @@ impl CommandPaletteState {
             }
         }
         false
+    }
+
+    /// 当前选中命令的状态（供宿主提示禁用原因）。
+    pub fn selected_status(&self) -> Option<&crate::commands::CommandStatus> {
+        self.filtered_commands
+            .get(self.selected_index)
+            .map(|command| &command.status)
     }
 
     /// 获取过滤后的命令列表。
@@ -502,6 +530,25 @@ fn render_command_item(command: Command, selected: bool, theme: &crate::Theme) -
     let muted = theme.tokens.muted;
     let muted_foreground = theme.tokens.muted_foreground;
 
+    let enabled = command.status.enabled;
+    let selected_fg = if enabled {
+        accent_foreground
+    } else {
+        muted_foreground
+    };
+    let normal_fg = if enabled {
+        foreground
+    } else {
+        muted_foreground
+    };
+    let label = if command.status.checked {
+        format!("✓ {}", command.name)
+    } else {
+        command.name.to_string()
+    };
+    let disabled_reason = command.status.disabled_reason.clone();
+    let on_select = if enabled { command.on_select } else { None };
+
     div()
         .flex()
         .items_center()
@@ -509,19 +556,21 @@ fn render_command_item(command: Command, selected: bool, theme: &crate::Theme) -
         .px(px(12.0))
         .py(px(10.0))
         .rounded(radius)
-        .cursor(CursorStyle::PointingHand)
-        .when(selected, |div| div.bg(accent))
-        .when(!selected, |div| div.hover(|style| style.bg(muted)))
-        .when_some(command.on_select, |div, handler| {
+        .when(enabled, |div| div.cursor(CursorStyle::PointingHand))
+        .when(selected, |div| div.bg(if enabled { accent } else { muted }))
+        .when(!selected && enabled, |div| {
+            div.hover(|style| style.bg(muted))
+        })
+        .when_some(on_select, |div, handler| {
             div.on_mouse_down(MouseButton::Left, move |_event, window, cx| {
                 handler(window, cx);
             })
         })
         .when_some(command.icon, |div, icon| {
             div.child(Icon::new(icon).with_size(px(18.0)).text_color(if selected {
-                accent_foreground
+                selected_fg
             } else {
-                foreground
+                normal_fg
             }))
         })
         .child(
@@ -534,13 +583,9 @@ fn render_command_item(command: Command, selected: bool, theme: &crate::Theme) -
                     div()
                         .text_size(font_size)
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if selected {
-                            accent_foreground
-                        } else {
-                            foreground
-                        })
+                        .text_color(if selected { selected_fg } else { normal_fg })
                         .font_family(font_family.clone())
-                        .child(command.name),
+                        .child(label),
                 )
                 .when_some(command.description, |d, desc| {
                     d.child(
@@ -556,29 +601,40 @@ fn render_command_item(command: Command, selected: bool, theme: &crate::Theme) -
                     )
                 }),
         )
-        .children(command.shortcut.map(|shortcut| {
-            div()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(radius)
-                .bg(if selected {
-                    accent_foreground.opacity(0.2)
-                } else {
-                    muted.color
-                })
-                .child(
-                    div()
-                        .text_size(font_size * 0.85)
-                        .text_color(if selected {
-                            accent_foreground
-                        } else {
-                            muted_foreground
-                        })
-                        .font_family(font_family)
-                        .child(shortcut),
-                )
-                .into_any_element()
-        }))
+        .when_some(disabled_reason, |this, reason| {
+            this.child(
+                div()
+                    .text_size(font_size * 0.85)
+                    .text_color(muted_foreground.color)
+                    .font_family(font_family.clone())
+                    .child(format!("不可用：{reason}")),
+            )
+        })
+        .children(
+            if enabled { command.shortcut } else { None }.map(|shortcut| {
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(radius)
+                    .bg(if selected {
+                        accent_foreground.opacity(0.2)
+                    } else {
+                        muted.color
+                    })
+                    .child(
+                        div()
+                            .text_size(font_size * 0.85)
+                            .text_color(if selected {
+                                accent_foreground
+                            } else {
+                                muted_foreground
+                            })
+                            .font_family(font_family)
+                            .child(shortcut),
+                    )
+                    .into_any_element()
+            }),
+        )
 }
 
 #[cfg(test)]
@@ -597,6 +653,41 @@ mod tests {
                 .filtered_commands()
                 .iter()
                 .any(|command| command.id.as_ref() == "rgpui_test::Open")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "ribbon")]
+    fn palette_command_carries_descriptor_params_and_status() {
+        use super::Command;
+        use crate::commands::{CommandDescriptor, CommandRegistry};
+
+        // 面板条目从描述符继承默认参数与全局状态，无需描述符先登记。
+        let descriptor = CommandDescriptor::new("rgpui_test::ParamCmd", "带参命令")
+            .with_category("测试")
+            .with_params(serde_json::json!({"family": "宋体"}));
+        let command = Command::from_descriptor(&descriptor);
+        assert_eq!(command.params, Some(serde_json::json!({"family": "宋体"})));
+        assert_eq!(
+            command.status,
+            CommandRegistry::status("rgpui_test::ParamCmd")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "ribbon")]
+    fn selected_status_exposes_disabled_reason() {
+        use super::Command;
+        use crate::commands::CommandStatus;
+
+        let mut command = Command::new("rgpui_test::Disabled", "保存");
+        command.status = CommandStatus::disabled("请先打开文档");
+        let state = CommandPaletteState::new(vec![command]);
+        let status = state.selected_status().expect("有选中命令");
+        assert!(!status.enabled);
+        assert_eq!(
+            status.disabled_reason.as_ref().map(|r| r.as_ref()),
+            Some("请先打开文档")
         );
     }
 }

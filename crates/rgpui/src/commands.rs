@@ -25,7 +25,7 @@
 
 use crate::SharedString;
 use crate::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// 命令对远程调用面（MCP `tools/list` / `tools/call`、控制通道 `command.dispatch`）
 /// 的暴露级别。
@@ -68,6 +68,8 @@ pub struct CommandDescriptor {
     default_keystrokes: Vec<SharedString>,
     keytip: Option<SharedString>,
     remote_exposure: RemoteExposure,
+    /// 带参命令的默认参数（如 `{"family": "宋体"}`），命令面板按此派发。
+    default_params: Option<serde_json::Value>,
 }
 
 impl CommandDescriptor {
@@ -81,6 +83,7 @@ impl CommandDescriptor {
             default_keystrokes: Vec::new(),
             keytip: None,
             remote_exposure: RemoteExposure::Hidden,
+            default_params: None,
         }
     }
 
@@ -128,9 +131,20 @@ impl CommandDescriptor {
         self
     }
 
+    /// 设置带参命令的默认 JSON 参数；命令面板/菜单派发时会带上这份参数。
+    pub fn with_params(mut self, params: serde_json::Value) -> Self {
+        self.default_params = Some(params);
+        self
+    }
+
     /// 命令对远程调用面的暴露级别。
     pub fn remote_exposure(&self) -> RemoteExposure {
         self.remote_exposure
+    }
+
+    /// 默认 JSON 参数（无参命令为 `None`）。
+    pub fn params(&self) -> Option<&serde_json::Value> {
+        self.default_params.as_ref()
     }
 
     /// 命令 id（与动作名称一致）。
@@ -163,6 +177,75 @@ impl CommandDescriptor {
         self.keytip.as_ref()
     }
 }
+
+/// 命令引用：命令 id 与其 JSON 参数，供命令面板、功能区、菜单与自动化入口统一派发。
+///
+/// 对应 storytold 的 `CommandRef{id, params}`：同一条命令可以从任意入口触发，
+/// 参数随引用走，执行前由 [`CommandRegistry::status`] 统一评估可用状态。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandRef {
+    /// 命令 id，与动作名称一致。
+    pub id: SharedString,
+    /// 动作的 JSON 参数（无参命令为 `None`）。
+    pub params: Option<serde_json::Value>,
+}
+
+impl CommandRef {
+    /// 创建带参命令引用。
+    pub fn new(id: impl Into<SharedString>, params: Option<serde_json::Value>) -> Self {
+        Self {
+            id: id.into(),
+            params,
+        }
+    }
+
+    /// 创建无参命令引用。
+    pub fn plain(id: impl Into<SharedString>) -> Self {
+        Self::new(id, None)
+    }
+}
+
+/// 命令在当前上下文下的状态，统一驱动命令面板、QAT、功能区与自动化入口。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandStatus {
+    /// 当前是否可执行。
+    pub enabled: bool,
+    /// 开关类命令是否处于勾选态。
+    pub checked: bool,
+    /// 禁用原因（宿主可显示给用户或返回给自动化调用方）。
+    pub disabled_reason: Option<SharedString>,
+}
+
+impl CommandStatus {
+    /// 默认可用状态。
+    pub const ENABLED: Self = Self {
+        enabled: true,
+        checked: false,
+        disabled_reason: None,
+    };
+
+    /// 创建禁用状态并附带原因。
+    pub fn disabled(reason: impl Into<SharedString>) -> Self {
+        Self {
+            enabled: false,
+            checked: false,
+            disabled_reason: Some(reason.into()),
+        }
+    }
+
+    /// 附加勾选态。
+    pub fn with_checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+}
+
+/// 宿主注入的命令状态提供者：按当前文档/选区上下文评估任意命令。
+///
+/// 注册一次即可让命令面板、QAT、功能区与自动化入口看到同一份状态。
+pub type CommandStatusProvider = Arc<dyn Fn(&str) -> CommandStatus + Send + Sync>;
+
+static STATUS_PROVIDER: OnceLock<CommandStatusProvider> = OnceLock::new();
 
 /// inventory 收集项：保存一个返回 [`CommandDescriptor`] 的构造函数指针。
 ///
@@ -238,6 +321,24 @@ impl CommandRegistry {
     pub fn global() -> &'static CommandRegistry {
         static REGISTRY: OnceLock<CommandRegistry> = OnceLock::new();
         REGISTRY.get_or_init(CommandRegistry::load)
+    }
+
+    /// 注册进程级命令状态提供者（只接受首次注册，重复注册返回传入值）。
+    ///
+    /// 宿主通常在应用启动时注入一次；之后命令面板、QAT、功能区与自动化入口
+    /// 调用 [`CommandRegistry::status`] 都会得到同一份判定。
+    pub fn set_status_provider(
+        provider: CommandStatusProvider,
+    ) -> Result<(), CommandStatusProvider> {
+        STATUS_PROVIDER.set(provider)
+    }
+
+    /// 评估命令当前状态；未注入提供者时默认所有命令可用。
+    pub fn status(id: &str) -> CommandStatus {
+        STATUS_PROVIDER
+            .get()
+            .map(|provider| provider(id))
+            .unwrap_or(CommandStatus::ENABLED)
     }
 
     /// 按 id 查找命令描述符。
@@ -339,6 +440,21 @@ impl crate::App {
         self.dispatch_action(&*action);
         Ok(())
     }
+
+    /// 按命令引用派发：先经 [`CommandRegistry::status`] 统一校验，再透传参数。
+    ///
+    /// 禁用时直接返回带原因的错误，避免各入口各自判断导致「有的禁用、有的静默无反应」。
+    pub fn dispatch_command_ref(&mut self, cmd: &CommandRef) -> anyhow::Result<()> {
+        let status = CommandRegistry::status(&cmd.id);
+        if !status.enabled {
+            let reason = status
+                .disabled_reason
+                .map(|reason| reason.to_string())
+                .unwrap_or_else(|| "当前不可用".to_string());
+            anyhow::bail!("命令 `{}` 不可用：{reason}", cmd.id);
+        }
+        self.dispatch_command(&cmd.id, cmd.params.clone())
+    }
 }
 
 #[cfg(test)]
@@ -408,5 +524,37 @@ mod tests {
     fn registry_passes_validation() {
         let problems = CommandRegistry::global().validate();
         assert!(problems.is_empty(), "命令清单存在问题：{problems:?}");
+    }
+
+    #[test]
+    fn descriptor_carries_default_params() {
+        let descriptor = demo_open().with_params(serde_json::json!({"path": "a.txt"}));
+        assert_eq!(
+            descriptor.params(),
+            Some(&serde_json::json!({"path": "a.txt"}))
+        );
+    }
+
+    #[test]
+    fn command_ref_and_status_helpers() {
+        let cmd = CommandRef::new(
+            "rgpui_test::Open",
+            Some(serde_json::json!({"path": "a.txt"})),
+        );
+        assert_eq!(cmd.id.as_ref(), "rgpui_test::Open");
+        assert_eq!(cmd.params, Some(serde_json::json!({"path": "a.txt"})));
+        assert_eq!(CommandRef::plain("rgpui_test::Quit").params, None);
+
+        assert_eq!(
+            CommandRegistry::status("rgpui_test::Open"),
+            CommandStatus::ENABLED
+        );
+        let disabled = CommandStatus::disabled("请先打开文档");
+        assert!(!disabled.enabled);
+        assert_eq!(
+            disabled.disabled_reason.map(|r| r.to_string()),
+            Some("请先打开文档".to_string())
+        );
+        assert!(CommandStatus::ENABLED.with_checked(true).checked);
     }
 }
