@@ -268,30 +268,83 @@ fn blend_cell_bg(
     cell.bg = blended;
 }
 
-/// 采样 RGBA 精灵中的单个像素，应用灰度、tint 与 alpha。
-fn sample_sprite_rgba(
+/// 对平均得到的 RGB 应用灰度、tint 与 alpha。
+fn apply_sprite_tint(rgb: [f32; 3], alpha: f32, grayscale: bool, tint: [f32; 4]) -> ([u8; 3], f32) {
+    let rgb = if grayscale {
+        let gray = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        [gray, gray, gray]
+    } else {
+        rgb
+    };
+    let rgb = [
+        (rgb[0] * tint[0]).round().clamp(0.0, 255.0) as u8,
+        (rgb[1] * tint[1]).round().clamp(0.0, 255.0) as u8,
+        (rgb[2] * tint[2]).round().clamp(0.0, 255.0) as u8,
+    ];
+    (rgb, (alpha * tint[3]).clamp(0.0, 1.0))
+}
+
+/// 对精灵在屏幕矩形 `[left, right) × [top, bottom)` 内覆盖的源像素做面积平均。
+///
+/// 单点采样会恰好命中 ClearType 子像素边缘，把纯色底上的白字渲染成零散的
+/// 紫/橙色噪点；按半格区域平均后，抗锯齿彩边被平滑，笔画轮廓与透明渐变
+/// 也更接近原始图像。透明像素不参与 RGB 加权，避免污染不透明区域的颜色。
+fn sample_sprite_rect(
     pixels: &[u8],
-    x: usize,
-    y: usize,
-    width: usize,
+    w: usize,
+    h: usize,
+    bounds: &rgpui::Bounds<rgpui::ScaledPixels>,
+    rect_left: f32,
+    rect_top: f32,
+    rect_right: f32,
+    rect_bottom: f32,
     grayscale: bool,
     tint: [f32; 4],
 ) -> ([u8; 3], f32) {
-    let idx = (y * width + x) * 4;
-    let src_alpha = pixels[idx + 3] as f32 / 255.0;
-    let mut rgb = [pixels[idx], pixels[idx + 1], pixels[idx + 2]];
-    if grayscale {
-        let gray = (0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        rgb = [gray; 3];
+    let left = bounds.origin.x.as_f32();
+    let top = bounds.origin.y.as_f32();
+    let bw = bounds.size.width.as_f32().max(f32::EPSILON);
+    let bh = bounds.size.height.as_f32().max(f32::EPSILON);
+    let sx0 = ((rect_left - left) / bw * w as f32)
+        .floor()
+        .clamp(0.0, w.saturating_sub(1) as f32) as usize;
+    let sy0 = ((rect_top - top) / bh * h as f32)
+        .floor()
+        .clamp(0.0, h.saturating_sub(1) as f32) as usize;
+    let sx1 = ((rect_right - left) / bw * w as f32)
+        .ceil()
+        .clamp(sx0.saturating_add(1) as f32, w as f32) as usize;
+    let sy1 = ((rect_bottom - top) / bh * h as f32)
+        .ceil()
+        .clamp(sy0.saturating_add(1) as f32, h as f32) as usize;
+    // 大图/高缩放时均匀跳采，把每半格的开销限制在 8×8 以内。
+    let step_x = ((sx1 - sx0) / 8).max(1);
+    let step_y = ((sy1 - sy0) / 8).max(1);
+    let mut sum_rgb = [0.0f32; 3];
+    let mut sum_alpha = 0.0f32;
+    let mut count = 0usize;
+    for sy in (sy0..sy1).step_by(step_y) {
+        for sx in (sx0..sx1).step_by(step_x) {
+            let idx = (sy * w + sx) * 4;
+            let a = pixels[idx + 3] as f32 / 255.0;
+            for ch in 0..3 {
+                sum_rgb[ch] += pixels[idx + ch] as f32 * a;
+            }
+            sum_alpha += a;
+            count += 1;
+        }
     }
-    let rgb = [
-        (rgb[0] as f32 * tint[0]).round().clamp(0.0, 255.0) as u8,
-        (rgb[1] as f32 * tint[1]).round().clamp(0.0, 255.0) as u8,
-        (rgb[2] as f32 * tint[2]).round().clamp(0.0, 255.0) as u8,
-    ];
-    (rgb, (src_alpha * tint[3]).clamp(0.0, 1.0))
+    let count = count.max(1) as f32;
+    let rgb = if sum_alpha > 0.0 {
+        [
+            sum_rgb[0] / sum_alpha,
+            sum_rgb[1] / sum_alpha,
+            sum_rgb[2] / sum_alpha,
+        ]
+    } else {
+        [0.0; 3]
+    };
+    apply_sprite_tint(rgb, sum_alpha / count, grayscale, tint)
 }
 
 /// Text 模式下的位图/SVG 半块近似：每格一个 `▀`，上半格前景色、下半格背景色，
@@ -357,13 +410,6 @@ fn paint_halfblock_sprites(
             }
             let (x0, x1) = cell_range(vis_left, vis_right - vis_left, cell_w, cols);
             let (y0, y1) = cell_range(vis_top, vis_bottom - vis_top, cell_h, rows);
-            let sample_at = |cx: f32, py: f32| -> ([u8; 3], f32) {
-                let sx = (((cx - left) / bw * w as f32).floor() as isize).clamp(0, w as isize - 1)
-                    as usize;
-                let sy = (((py - top) / bh * h as f32).floor() as isize).clamp(0, h as isize - 1)
-                    as usize;
-                sample_sprite_rgba(&pixels, sx, sy, w, sprite.grayscale, sprite.tint)
-            };
             for row in y0..y1 {
                 let cell_top = row as f32 * cell_h_f;
                 for col in x0..x1 {
@@ -381,8 +427,33 @@ fn paint_halfblock_sprites(
                     if alpha <= 0.0 {
                         continue;
                     }
-                    let (top_rgb, top_alpha) = sample_at(cx, cell_top + cell_h_f * 0.25);
-                    let (bottom_rgb, bottom_alpha) = sample_at(cx, cell_top + cell_h_f * 0.75);
+                    let col_left = col as f32 * cell_w_f;
+                    let col_right = col_left + cell_w_f;
+                    let half_h = cell_h_f * 0.5;
+                    let (top_rgb, top_alpha) = sample_sprite_rect(
+                        &pixels,
+                        w,
+                        h,
+                        &bounds,
+                        col_left,
+                        cell_top,
+                        col_right,
+                        cell_top + half_h,
+                        sprite.grayscale,
+                        sprite.tint,
+                    );
+                    let (bottom_rgb, bottom_alpha) = sample_sprite_rect(
+                        &pixels,
+                        w,
+                        h,
+                        &bounds,
+                        col_left,
+                        cell_top + half_h,
+                        col_right,
+                        cell_top + cell_h_f,
+                        sprite.grayscale,
+                        sprite.tint,
+                    );
                     let top_alpha = top_alpha * alpha;
                     let bottom_alpha = bottom_alpha * alpha;
                     if top_alpha <= 0.0 && bottom_alpha <= 0.0 {
@@ -1467,6 +1538,30 @@ mod tests {
             },
         );
         assert!(hybrid.cells.iter().all(|cell| cell.text() == " "));
+    }
+
+    #[test]
+    fn halfblock_sampling_averages_subpixel_fringing() {
+        // 4×2 RGBA：上半左半白、右半红（模拟白字 ClearType 抗锯齿边缘），下半全红。
+        // 区域平均应得到均匀浅红，而不是单点采样时的纯白/彩色噪点。
+        let pixels = vec![
+            255, 255, 255, 255, 255, 255, 255, 255, 217, 83, 79, 255, 217, 83, 79, 255, 217, 83,
+            79, 255, 217, 83, 79, 255, 217, 83, 79, 255, 217, 83, 79, 255,
+        ];
+        let bounds = rgpui::Bounds {
+            origin: rgpui::Point::default(),
+            size: rgpui::size(rgpui::ScaledPixels(10.0), rgpui::ScaledPixels(20.0)),
+        };
+        let (rgb, alpha) = sample_sprite_rect(
+            &pixels, 4, 2, &bounds, 0.0, 0.0, 10.0, 10.0, false, [1.0; 4],
+        );
+        assert_eq!(rgb, [236, 169, 167]);
+        assert_eq!(alpha, 1.0);
+
+        let (bottom, _) = sample_sprite_rect(
+            &pixels, 4, 2, &bounds, 0.0, 10.0, 10.0, 20.0, false, [1.0; 4],
+        );
+        assert_eq!(bottom, [217, 83, 79]);
     }
 }
 
