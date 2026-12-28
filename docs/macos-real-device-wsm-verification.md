@@ -265,10 +265,12 @@ cd ~/rgpui-test/tools/macos-probe
 CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 ```
 
-### 10.1 探针抓到并修复的两个真实 macOS 缺陷
+### 10.1 探针抓到并修复的四个真实缺陷
 
 1. **M20 `tray_icon_bounds()` SIGSEGV（退出码 139）**：`crates/rgpui-macos/src/tray.rs` 的 `icon_bounds()` 把 `convertRectToScreen:`（NSWindow 方法）直接发给 `NSButton`，x86_64 上结构体返回 ABI 崩溃。修复为先用 `convertRect:toView: nil` 转到窗口坐标，再由 `[button window]` 的 `convertRectToScreen:` 转屏幕坐标。修复后返回 `Some(Bounds { origin: (1618, 1054), size: 32×29 })`，进程正常退出（0）。
 2. **M9 `set_position()` y 坐标翻转**：`crates/rgpui-macos/src/window.rs` 的 `set_position()` 把左上原点 y 直接传给 Cocoa 左下原点的 `setFrameTopLeftPoint:`，而建窗路径（890 行）做了翻转。实测请求移动到 `(770, 420)`，实际落到 `(770, 660)`（`1080 - 420`）。修复为按所在屏幕高度翻转 y 并加屏幕 origin；复验后精确落到 `(770, 420)`。
+3. **M14 通知投递崩溃（退出码 134）**：`crates/rgpui-macos/src/notifications.rs` 原用已废弃的 `NSUserNotificationCenter`，macOS 26 上 `defaultUserNotificationCenter` 返回 nil，直接 `msg_send![center, deliverNotification:]` 触发 `null reference produced` panic。迁移到 `UNUserNotificationCenter`（显式 `#[link(name = "UserNotifications", kind = "framework")]`、校验中心/内容/请求对象非空、异步回调记录授权与投递错误）。**环境限制**：WSM guest 的 UserNotifications 子系统本身不完整，原生 Objective-C `[UNUserNotificationCenter currentNotificationCenter]` 同样 SIGSEGV（已用 `/tmp/unc_test.m` 复现），故探针默认跳过 M14 实调；真实 Mac 上可设 `RGPUI_PROBE_NOTIFICATION=1` 验证。
+4. **M7 关闭回调重入崩溃（退出码 134）**：`crates/rgpui-macos/src/window.rs` 的 `close_window` 在 AppKit 回调里同步调用 `close_callback`，当 App 正处于借用中（重入路径）会触发 `RefCell already borrowed` panic，且 `extern "C"` 不可 unwind 导致进程 abort。改为把回调推迟到前台执行器；核心 `crates/rgpui/src/window.rs` 的 `on_window_should_close` 由 `unwrap_or(true)` 改为 `unwrap_or(false)`（无法取得 App 借用时按「不允许关闭」处理）。复验：嵌套 `windowShouldClose:` 返回 `0`（NO），`performClose:` 后 `window_stack` 仍含该窗口，进程退出码 0。
 
 ### 10.2 其余可观测项实测值（macOS 26.7.5 / 1920×1080 / WSM）
 
@@ -276,17 +278,23 @@ CARGO_TARGET_DIR=$HOME/rgpui/target cargo run
 |---|---|---|
 | M1 文字渲染 | `font-kit` 特性已启用，`hello_world` / `rgpui_story` 中文正常显示 | ✅ |
 | M2 `set_tray` | 调用成功，菜单栏出现状态项 | ✅ |
+| M3 `applicationShouldHandleReopen` | 委托方法签名 `return=c arg3=Some(B) args=4`（BOOL 返回值 + BOOL 参数） | ✅ |
 | M4 `focused_window_info` | 返回 app_name / bundle_id / pid；`window_title` 为空（Accessibility=Denied） | ⚠️ 需辅助功能授权才能读标题 |
 | M5 权限查询 | Accessibility / ScreenCapture / InputMonitoring 均为 `Denied` | ✅ 三类独立返回，未互相借用状态 |
+| M7 关闭询问嵌套 | `m7_nested_should_close=0`、`m7_nested_calls=1`、`m7_window_still_open=true` | ✅（已修重入） |
+| M8 `mouse_passthrough` | 建窗 `ignoresMouseEvents=true`；运行时 `set_mouse_passthrough(false)` → `false` | ✅ |
 | M9 `hide` / `set_position` | 异步生效；修复 y 翻转后坐标精确 | ✅（已修） |
 | M10 `request_attention` | 调用无崩溃 | ✅ |
 | M11 `is_maximized` | 初始 `false` | ✅ |
 | M12 `button_layout` | `Some(left: [Close, Minimize, Maximize])` | ✅ |
 | M13 `window_stack` / `active_window` | 建窗回调内 `stack=1`、`active=false`；延迟 1.2 s 后 `active=true` | ✅ 时序差异，非缺陷 |
+| M14 原生通知 | guest 原生 UserNotifications API 崩溃；已迁移现代 API 待真 Mac 验收 | ⚠️ 环境限制 |
 | M15 `is_auto_launch_enabled` | `false` | ✅ |
+| M16 屏幕捕获源 | 探针未启用 `screen-capture` feature（guest 无 `scap` 离线缓存） | ⚠️ 待授权 + feature 验收 |
+| M17 `set_text_content_type` | 渲染 `InputContentType::Name` 输入框并移除窗口，`dealloc_view` 清理无崩溃 | ✅ 调用链通过 |
 | M18 `gpu_specs` | `Some(AMD - GeForce RTX 4060, Metal)` | ✅ |
 | M20 `tray_icon_bounds` | `Some((1618, 1054) 32×29)` | ✅（已修 SIGSEGV） |
 | M21 `displays` | 1 块，`DisplayId(836014528)`，1920×1080 | ✅ |
 | M22 `network_status` | `Connected` | ✅ |
 
-未覆盖项：M3 Dock 重开、M6 标题栏拖动、M7 关闭询问嵌套、M14 通知、M16 屏幕捕获窗口源、M17 `set_text_content_type`、M19 原生 tab 切换 —— 需要真实键鼠交互或系统授权，留待后续人工验收。
+未覆盖项：M6 标题栏拖动、M19 原生 tab 切换需要真实键鼠交互；M4 窗口标题需辅助功能授权；M14/M16 需真实 Mac 或非受限 guest 环境；M16 窗口源枚举（SCWindow + ContentFilter）仍待实现。

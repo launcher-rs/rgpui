@@ -3,13 +3,27 @@
 //! 逐项调用 docs/linux-api-parity-audit.md 中 M1–M22 可在无人工交互下验证的运行时 API，
 //! 以 `PROBE key=value` 形式同时输出到 stdout 与 /tmp/rgpui-macos-probe.txt。
 
-use std::{io::Write, time::Duration};
+use std::{
+    ffi::CStr,
+    io::Write,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
+use cocoa::base::{BOOL, NO, YES, id, nil};
+use objc::{
+    msg_send,
+    runtime::{Class, object_getClass},
+    sel, sel_impl,
+};
 use rgpui::{
-    App, Bounds, Context, PermissionType, Render, SharedString, Tray, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Context, Entity, PermissionType, Render, SharedString, TitlebarOptions, Tray,
+    Window, WindowBounds, WindowOptions, div, input_ui::{Input, InputContentType, InputState},
+    prelude::*, px, size,
 };
 use rgpui_platform::application;
+
+static M7_NESTED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn probe(msg: &str) {
     println!("PROBE {msg}");
@@ -21,6 +35,31 @@ fn probe(msg: &str) {
         let _ = writeln!(f, "PROBE {msg}");
         let _ = f.flush();
     }
+}
+
+/// 按标题查找 NSWindow（仅用于触发 AppKit 原生关闭询问）。
+unsafe fn ns_window_with_title(title: &str) -> Option<id> {
+    let app: id = msg_send![Class::get("NSApplication")?, sharedApplication];
+    let windows: id = msg_send![app, orderedWindows];
+    if windows == nil {
+        return None;
+    }
+    let count: usize = msg_send![windows, count];
+    for i in 0..count {
+        let window: id = msg_send![windows, objectAtIndex: i];
+        let ns_title: id = msg_send![window, title];
+        if ns_title == nil {
+            continue;
+        }
+        let cstr: *const std::os::raw::c_char = msg_send![ns_title, UTF8String];
+        if cstr.is_null() {
+            continue;
+        }
+        if unsafe { CStr::from_ptr(cstr) }.to_string_lossy() == title {
+            return Some(window);
+        }
+    }
+    None
 }
 
 struct ProbeView {
@@ -37,6 +76,24 @@ impl Render for ProbeView {
             .justify_center()
             .text_xl()
             .child(self.title.clone())
+    }
+}
+
+/// M17：带语义内容类型的输入框，渲染时会调用 set_text_content_type。
+struct ProbeInputView {
+    input: Entity<InputState>,
+}
+
+impl Render for ProbeInputView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .child(Input::new(&self.input).content_type(InputContentType::Name))
     }
 }
 
@@ -74,6 +131,46 @@ fn main() {
         }
         probe(&format!("m4_focused_before={:?}", cx.focused_window_info()));
 
+        // M3：applicationShouldHandleReopen:hasVisibleWindows: 的 Objective-C 类型编码
+        // 必须返回 BOOL（B）且带 BOOL 参数，否则 Dock 重开读到栈上垃圾值。
+        unsafe {
+            let app: id = msg_send![Class::get("NSApplication").unwrap(), sharedApplication];
+            let delegate: id = msg_send![app, delegate];
+            if delegate != nil {
+                let cls = object_getClass(delegate);
+                if let Some(method) = (*cls).instance_method(sel!(
+                    applicationShouldHandleReopen:hasVisibleWindows:
+                )) {
+                    probe(&format!(
+                        "m3_reopen_signature=return={:?} arg3={:?} args={}",
+                        method.return_type(),
+                        method.argument_type(3),
+                        method.arguments_count()
+                    ));
+                } else {
+                    probe("m3_reopen_signature=missing");
+                }
+            }
+        }
+
+        // M14：原生通知投递。
+        // WSM guest 的 UserNotifications 子系统不完整（原生 ObjC 调用
+        // [UNUserNotificationCenter currentNotificationCenter] 亦 SIGSEGV），
+        // 默认跳过；真实 Mac 上可用 RGPUI_PROBE_NOTIFICATION=1 开启。
+        if std::env::var("RGPUI_PROBE_NOTIFICATION").is_ok() {
+            probe(&format!(
+                "m14_show_notification={:?}",
+                cx.show_notification("rgpui 真机探针", "M14 原生通知投递测试")
+            ));
+        } else {
+            probe("m14_show_notification=skipped_wsm_guest_unavailable");
+        }
+
+        // M16：屏幕捕获源枚举（显示器 + 窗口）
+        probe("m16_before_get_sources");
+        let sources_rx = cx.screen_capture_sources();
+        probe("m16_after_get_sources");
+
         let tray = Tray::new().tooltip("rgpui macOS probe");
         cx.set_tray(tray, None);
         probe("m2_set_tray=called");
@@ -83,28 +180,42 @@ fn main() {
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("rgpui M7 probe".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 |window, cx| {
                     probe(&format!("m18_gpu_specs={:?}", window.gpu_specs()));
                     probe(&format!("m9_bounds_initial={:?}", window.window_bounds()));
-                    probe(&format!(
-                        "m11_is_maximized_initial={}",
-                        window.is_maximized()
-                    ));
+                    probe(&format!("m11_is_maximized_initial={}", window.is_maximized()));
                     probe(&format!("m12_button_layout={:?}", cx.button_layout()));
                     probe(&format!(
                         "m13_window_stack_len={:?}",
                         cx.window_stack().map(|s| s.len())
                     ));
-                    probe(&format!(
-                        "m13_active_window={}",
-                        cx.active_window().is_some()
-                    ));
+                    probe(&format!("m13_active_window={}", cx.active_window().is_some()));
                     probe(&format!(
                         "m13_tabbed_windows={:?}",
                         window.tabbed_windows().map(|t| t.len())
                     ));
+
+                    // M7：在 should_close 询问期间触发一次嵌套的 windowShouldClose:，
+                    // 平台层必须返回 NO（禁止关闭），且不能吞掉/重入回调。
+                    window.on_window_should_close(&*cx, |_, _| {
+                        if M7_NESTED_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                            unsafe {
+                                if let Some(native) = ns_window_with_title("rgpui M7 probe") {
+                                    let nested: BOOL = msg_send![native, windowShouldClose: nil];
+                                    probe(&format!("m7_nested_should_close={nested}"));
+                                } else {
+                                    probe("m7_nested_should_close=no_native_window");
+                                }
+                            }
+                        }
+                        false
+                    });
 
                     let mut moved = bounds;
                     moved.origin.x += px(20.);
@@ -125,9 +236,89 @@ fn main() {
             )
             .ok();
 
+        // M8 / M17：mouse_passthrough 建窗字段 + set_mouse_passthrough 运行时切换，
+        // 以及带 InputContentType 的输入框渲染（触发 set_text_content_type）。
+        let passthrough_bounds = Bounds::centered(None, size(px(300.), px(180.)), cx);
+        let passthrough_handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(passthrough_bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("rgpui M8 probe".into()),
+                        ..Default::default()
+                    }),
+                    mouse_passthrough: true,
+                    app_owns_titlebar_drag: true,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    probe(&format!(
+                        "m8_ignores_mouse_events_initial={}",
+                        unsafe {
+                            let native = ns_window_with_title("rgpui M8 probe");
+                            match native {
+                                Some(w) => {
+                                    let v: BOOL = msg_send![w, ignoresMouseEvents];
+                                    v == YES
+                                }
+                                None => false,
+                            }
+                        }
+                    ));
+                    window.set_mouse_passthrough(false);
+                    probe(&format!(
+                        "m8_ignores_mouse_events_after_false={}",
+                        unsafe {
+                            let native = ns_window_with_title("rgpui M8 probe");
+                            match native {
+                                Some(w) => {
+                                    let v: BOOL = msg_send![w, ignoresMouseEvents];
+                                    v == YES
+                                }
+                                None => true,
+                            }
+                        }
+                    ));
+                    let input = cx.new(|cx| InputState::new(window, cx));
+                    cx.new(|_| ProbeInputView { input })
+                },
+            )
+            .ok();
+
         cx.spawn(move |cx: &mut rgpui::AsyncApp| {
             let cx = cx.clone();
             async move {
+                // M16：等待 ScreenCapture 授权回调（最多 2 秒）
+                let m16 = smol::future::or(
+                    async {
+                        match sources_rx.await {
+                            Ok(Ok(sources)) => {
+                                let mut metas = Vec::new();
+                                for source in sources {
+                                    match source.metadata() {
+                                        Ok(meta) => metas.push(format!(
+                                            "{}:{}x{}",
+                                            meta.label.unwrap_or_default(),
+                                            meta.resolution.width.0,
+                                            meta.resolution.height.0
+                                        )),
+                                        Err(e) => metas.push(format!("err:{e}")),
+                                    }
+                                }
+                                format!("ok count={} [{}]", metas.len(), metas.join(", "))
+                            }
+                            Ok(Err(e)) => format!("error={e}"),
+                            Err(_) => "channel_closed".to_string(),
+                        }
+                    },
+                    async {
+                        smol::Timer::after(Duration::from_millis(2000)).await;
+                        "timeout".to_string()
+                    },
+                )
+                .await;
+                probe(&format!("m16_screen_capture_sources={m16}"));
+
                 smol::Timer::after(Duration::from_millis(1200)).await;
                 cx.update(|app: &mut App| {
                     if let Some(handle) = window_handle {
@@ -144,11 +335,40 @@ fn main() {
                     }
                     probe(&format!("m4_focused_after={:?}", app.focused_window_info()));
                     probe("m20_before_tray_icon_bounds");
-                    probe(&format!(
-                        "m20_tray_icon_bounds={:?}",
-                        app.tray_icon_bounds()
-                    ));
+                    probe(&format!("m20_tray_icon_bounds={:?}", app.tray_icon_bounds()));
                     probe("m20_after_tray_icon_bounds");
+
+                    // M17：关闭含 Input 的窗口，让 dealloc_view 清理 CONTENT_TYPES
+                    if let Some(handle) = passthrough_handle {
+                        let _ = app.update_window(*handle, |_, window, _| {
+                            window.remove_window();
+                        });
+                        probe("m17_input_window_removed=called");
+                    }
+                });
+
+                // M7：performClose: 是同步 AppKit 调用，会在回调里重入 App，
+                // 必须在 cx.update 释放 App 借用之后从前台执行器触发。
+                smol::Timer::after(Duration::from_millis(100)).await;
+                unsafe {
+                    if let Some(native) = ns_window_with_title("rgpui M7 probe") {
+                        let _: () = msg_send![native, performClose: nil];
+                        probe("m7_perform_close=sent");
+                    } else {
+                        probe("m7_perform_close=no_native_window");
+                    }
+                }
+
+                smol::Timer::after(Duration::from_millis(400)).await;
+                cx.update(|app: &mut App| {
+                    probe(&format!(
+                        "m7_nested_calls={}",
+                        M7_NESTED_CALLS.load(Ordering::SeqCst)
+                    ));
+                    let still_open = window_handle
+                        .map(|h| app.window_stack().map(|s| s.contains(&h)).unwrap_or(false))
+                        .unwrap_or(false);
+                    probe(&format!("m7_window_still_open={still_open}"));
                     probe("before_quit");
                     app.quit();
                     probe("after_quit");

@@ -2819,15 +2819,22 @@ extern "C" fn window_should_close(this: &Object, _: Sel, _: id) -> BOOL {
 
 extern "C" fn close_window(this: &Object, _: Sel) {
     unsafe {
-        let close_callback = {
+        let (close_callback, foreground) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             lock.closed.store(true, Ordering::Release);
-            lock.close_callback.take()
+            (lock.close_callback.take(), lock.foreground_executor.clone())
         };
 
         if let Some(callback) = close_callback {
-            callback();
+            // AppKit 的 close 回调可能发生在 App 已被借用的重入路径上，
+            // 同步调用回调会触发 RefCell 双重借用 panic（extern "C" 不可 unwind）。
+            // 推迟到前台执行器，与其余 NSWindow 回调的处理方式保持一致。
+            foreground
+                .spawn(async move {
+                    callback();
+                })
+                .detach();
         }
 
         let _: () = msg_send![super(this, class!(NSWindow)), close];

@@ -1,11 +1,38 @@
 //! macOS 原生通知实现
 //!
-//! 使用 `NSUserNotificationCenter` API 发送原生通知
+//! 使用 `UNUserNotificationCenter`（macOS 10.14+）投递通知。
+//! 旧的 `NSUserNotificationCenter` 已废弃，在 macOS 26 上其
+//! `defaultUserNotificationCenter` 可返回 nil，直接发消息会触发
+//! 「null reference produced」崩溃。
 
-use cocoa::base::{id, nil};
+use block::ConcreteBlock;
+use cocoa::base::{BOOL, id, nil};
 use cocoa::foundation::NSString;
 use objc::{msg_send, rc::autoreleasepool, runtime::Class, sel, sel_impl};
 use rgpui::Result;
+
+// 显式链接 UserNotifications.framework：仅靠 objc_getClass 可能拿到
+// 尚未加载的 dyld 共享缓存类指针，直接调用其类方法会 SIGSEGV。
+#[link(name = "UserNotifications", kind = "framework")]
+unsafe extern "C" {}
+
+/// 读取 NSError.localizedDescription 的可读文本。
+unsafe fn error_description(error: id) -> String {
+    if error.is_null() {
+        return "未知错误".to_string();
+    }
+    let desc: id = msg_send![error, localizedDescription];
+    if desc.is_null() {
+        return "未知错误".to_string();
+    }
+    let cstr: *const std::os::raw::c_char = msg_send![desc, UTF8String];
+    if cstr.is_null() {
+        return "未知错误".to_string();
+    }
+    unsafe { std::ffi::CStr::from_ptr(cstr) }
+        .to_string_lossy()
+        .into_owned()
+}
 
 /// macOS 原生通知管理器
 pub struct MacNotifications;
@@ -21,46 +48,76 @@ impl MacNotifications {
     /// # 参数
     /// * `title` - 通知标题
     /// * `body` - 通知内容
-    /// * `icon` - 可选的图标数据（PNG 格式）
+    /// * `icon` - 可选的图标数据（PNG 格式；当前仅记录提示，不阻断投递）
     ///
     /// # 返回
-    /// 成功时返回 `Ok(())`，失败时返回错误
+    /// 成功排入通知队列时返回 `Ok(())`；系统类/中心/请求对象缺失时返回错误。
+    /// 授权与最终投递结果由系统异步回调记录日志。
     pub fn show_notification(&self, title: &str, body: &str, icon: Option<&[u8]>) -> Result<()> {
+        if icon.is_some() {
+            log::warn!("macOS 原生通知暂不支持自定义图标，已忽略");
+        }
         unsafe {
             autoreleasepool(|| -> Result<()> {
-                // 新版 macOS 可能移除已废弃的 NSUserNotification；缺失时返回错误，
-                // 不再 panic，也不假装投递成功
-                let Some(class) = Class::get("NSUserNotification") else {
-                    anyhow::bail!("NSUserNotification 类不可用");
+                let Some(center_class) = Class::get("UNUserNotificationCenter") else {
+                    anyhow::bail!("UNUserNotificationCenter 类不可用");
                 };
-                let Some(center_class) = Class::get("NSUserNotificationCenter") else {
-                    anyhow::bail!("NSUserNotificationCenter 类不可用");
+                let center: id = msg_send![center_class, currentNotificationCenter];
+                if center.is_null() {
+                    anyhow::bail!("UNUserNotificationCenter.currentNotificationCenter 为 nil");
+                }
+                let Some(content_class) = Class::get("UNMutableNotificationContent") else {
+                    anyhow::bail!("UNMutableNotificationContent 类不可用");
                 };
-                let notification: id = msg_send![class, new];
+                let Some(request_class) = Class::get("UNNotificationRequest") else {
+                    anyhow::bail!("UNNotificationRequest 类不可用");
+                };
 
+                let content: id = msg_send![content_class, new];
+                if content.is_null() {
+                    anyhow::bail!("创建 UNMutableNotificationContent 失败");
+                }
                 let title_str = NSString::alloc(nil).init_str(title);
-                let _: () = msg_send![notification, setTitle: title_str];
-
+                let _: () = msg_send![content, setTitle: title_str];
                 let body_str = NSString::alloc(nil).init_str(body);
-                let _: () = msg_send![notification, setInformativeText: body_str];
+                let _: () = msg_send![content, setBody: body_str];
 
-                if let Some(icon_data) = icon {
-                    // 从字节数据创建 NSImage；缺失的类只跳过图标，不阻断通知
-                    if let (Some(image_class), Some(data_class)) =
-                        (Class::get("NSImage"), Class::get("NSData"))
-                    {
-                        let ns_data: id = msg_send![data_class, dataWithBytes:icon_data.as_ptr() length:icon_data.len()];
-                        let image: id = msg_send![image_class, alloc];
-                        let image: id = msg_send![image, initWithData: ns_data];
-                        let _: () = msg_send![notification, setContentImage: image];
-                    } else {
-                        log::warn!("NSImage/NSData 类不可用，通知图标已跳过");
-                    }
+                let Some(uuid_class) = Class::get("NSUUID") else {
+                    let _: () = msg_send![content, release];
+                    anyhow::bail!("NSUUID 类不可用");
+                };
+                let uuid: id = msg_send![uuid_class, UUID];
+                let identifier: id = msg_send![uuid, UUIDString];
+                if identifier.is_null() {
+                    let _: () = msg_send![content, release];
+                    anyhow::bail!("生成通知标识符失败");
                 }
 
-                let center: id = msg_send![center_class, defaultUserNotificationCenter];
-                let _: () = msg_send![center, deliverNotification: notification];
-                let _: () = msg_send![notification, release];
+                // trigger 为 nil 表示立即投递。
+                let request: id = msg_send![request_class, requestWithIdentifier:identifier content:content trigger:nil];
+                let _: () = msg_send![content, release];
+                if request.is_null() {
+                    anyhow::bail!("创建 UNNotificationRequest 失败");
+                }
+
+                // UNAuthorizationOptionAlert | Sound | Badge = 1 | 2 | 4
+                let auth_handler = ConcreteBlock::new(|granted: BOOL, error: id| {
+                    if granted == 0 {
+                        log::warn!("macOS 通知授权未通过: {}", error_description(error));
+                    }
+                });
+                let auth_handler = auth_handler.copy();
+                let options: u64 = 7;
+                let _: () = msg_send![center, requestAuthorizationWithOptions:options completionHandler:auth_handler];
+
+                let add_handler = ConcreteBlock::new(|error: id| {
+                    if !error.is_null() {
+                        log::warn!("macOS 通知投递失败: {}", error_description(error));
+                    }
+                });
+                let add_handler = add_handler.copy();
+                let _: () = msg_send![center, addNotificationRequest:request withCompletionHandler:add_handler];
+                let _: () = msg_send![request, release];
                 Ok(())
             })
         }

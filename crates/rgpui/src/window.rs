@@ -7808,7 +7808,9 @@ impl Window {
     ) {
         let mut cx = self.to_async(cx);
         self.platform_window.on_should_close(Box::new(move || {
-            cx.update(|window, cx| f(window, cx)).unwrap_or(true)
+            // 无法取得 App 借用时（退出中或重入）按「不允许关闭」处理，
+            // 避免跳过用户的关闭询问回调而误关窗口。
+            cx.update(|window, cx| f(window, cx)).unwrap_or(false)
         }))
     }
 
