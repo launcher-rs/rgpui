@@ -381,8 +381,10 @@ fn average_rgb(samples: &[[u8; 3]]) -> [u8; 3] {
     ]
 }
 
-/// Text 模式下的位图/SVG 字符近似：默认 Braille 2×4 子像素（前景亮点 + 背景底色，
-/// 适合看清图片里的文字），`RGPUI_TUI_IMAGE_MODE=halfblock` 可切回 `▀` 双色半块。
+/// Text 模式下的位图/SVG 字符近似：默认 `▀` 双色半块（上下各一个真彩色采样点，
+/// 与 ratatui-image Halfblocks 一致，照片渐变与色彩最自然）；
+/// `RGPUI_TUI_IMAGE_MODE=braille` 可切到 Braille 2×4 点阵（前景亮点 + 背景底色，
+/// 适合纯色底的高反差文字或线稿）。
 /// 字形在之后绘制，上层文字仍可覆盖图片。
 ///
 /// 仅处理轴对齐精灵（带变换的精灵仍由像素模式表现），并按 `content_mask`、
@@ -1599,7 +1601,7 @@ mod tests {
             assert_eq!(cell.fg, [255, 0, 0]);
             assert_eq!(cell.bg, [0, 0, 255]);
         }
-        // 默认 Braille 模式：同一精灵按 2×4 子像素量化，上两行亮点为红、下两行底色为蓝。
+        // 可选 Braille 模式：同一精灵按 2×4 子像素量化，上两行亮点为红、下两行底色为蓝。
         let grid = rasterize_text_with_image_mode(&scene, &atlas, &text_system, config, true);
         for cell in &grid.cells {
             assert_eq!(cell.text(), "⠛");
@@ -2229,8 +2231,8 @@ pub(crate) fn rasterize_text(
     text_system: &TuiTextSystem,
     config: TextGridConfig,
 ) -> CharGrid {
-    let braille = !std::env::var("RGPUI_TUI_IMAGE_MODE")
-        .map(|mode| mode.eq_ignore_ascii_case("halfblock"))
+    let braille = std::env::var("RGPUI_TUI_IMAGE_MODE")
+        .map(|mode| mode.eq_ignore_ascii_case("braille"))
         .unwrap_or(false);
     rasterize_text_with_image_mode(scene, atlas, text_system, config, braille)
 }
