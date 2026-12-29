@@ -60,7 +60,7 @@ rgpui-android = { path = "crates/rgpui-android", default-features = false, versi
 rgpui-character = {path = "crates/rgpui-character",version = "1.9.2"}
 rgpui-3d = {path = "crates/rgpui-3d",version = "1.9.3"}
 rgpui-term = {path = "crates/rgpui-term", version = "1.9.2"}
-rgpui-tui = { path = "crates/rgpui-tui", version = "1.9.3" }
+rgpui-tui = { path = "crates/rgpui-tui", version = "1.9.4" }
 rgpui-markdown = {path = "crates/rgpui-markdown", version = "1.9.2"}
 rgpui-render = { path = "crates/rgpui-render", default-features = false, version = "1.9.2" }
 

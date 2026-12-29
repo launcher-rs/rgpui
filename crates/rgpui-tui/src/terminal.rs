@@ -991,16 +991,31 @@ fn sixel_hybrid_loop(rx: mpsc::Receiver<FrameMsg>) {
 
         // 取最近的非图片格背景色，图片格刷空格以清掉旧 Sixel、露出底色。
         let bg = background_near_images(&cells, &image_rects, cols, rows);
+        let blank = CellChar::with_background(bg);
         for rect in &image_rects {
             for y in rect.y0 as usize..(rect.y1 as usize).min(rows) {
                 for x in rect.x0 as usize..(rect.x1 as usize).min(cols) {
-                    cells[y * cols + x] = CellChar::with_background(bg);
+                    cells[y * cols + x] = blank.clone();
                 }
             }
         }
 
         let _guard = stdout_guard();
-        let _ = render_char_frame(&mut stdout, &mut char_state, &cells, cols, rows, false);
+        // 尺寸变化时的全屏清屏必须在 Sixel 之前，否则会把刚画出的位图清掉。
+        if char_state.size != Some((cols, rows)) {
+            let _ = queue!(stdout, MoveTo(0, 0), Clear(ClearType::FromCursorDown));
+            char_state.cells = vec![CellChar::default(); cols * rows];
+            char_state.size = Some((cols, rows));
+        }
+        // 先把图片格在字符层基线中置为空格：紧随其后的 render_char_frame
+        // 只会重绘真正有文字/浮层的格，从而让菜单、弹窗覆盖在 Sixel 位图之上。
+        for rect in &image_rects {
+            for y in rect.y0 as usize..(rect.y1 as usize).min(rows) {
+                for x in rect.x0 as usize..(rect.x1 as usize).min(cols) {
+                    char_state.cells[y * cols + x] = blank.clone();
+                }
+            }
+        }
 
         let mut next_images = Vec::with_capacity(image_rects.len());
         for rect in image_rects {
@@ -1039,6 +1054,9 @@ fn sixel_hybrid_loop(rx: mpsc::Receiver<FrameMsg>) {
             }
             next_images.push((rect, pixels));
         }
+        // 最后输出字符层：菜单、路径浮层与提示弹窗的文字在 Sixel 位图之上，
+        // 不再被图片白色背景盖住；图片区域基线已置为空格，静止帧几乎零字符输出。
+        let _ = render_char_frame(&mut stdout, &mut char_state, &cells, cols, rows, false);
         let _ = stdout.flush();
         prev_images = next_images;
     }
