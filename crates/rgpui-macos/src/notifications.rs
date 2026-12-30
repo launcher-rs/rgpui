@@ -78,10 +78,14 @@ impl MacNotifications {
             if content.is_null() {
                 anyhow::bail!("创建 UNMutableNotificationContent 失败");
             }
+            // `alloc` + `init` 得到的 NSString 是本函数持有的 +1 引用；
+            // setTitle:/setBody: 会复制字符串，用完即 release，避免每次通知泄漏。
             let title_str = NSString::alloc(nil).init_str(title);
             let _: () = msg_send![content, setTitle: title_str];
+            let _: () = msg_send![title_str, release];
             let body_str = NSString::alloc(nil).init_str(body);
             let _: () = msg_send![content, setBody: body_str];
+            let _: () = msg_send![body_str, release];
 
             let Some(uuid_class) = Class::get("NSUUID") else {
                 anyhow::bail!("NSUUID 类不可用");
@@ -94,6 +98,8 @@ impl MacNotifications {
 
             // trigger 为 nil 表示立即投递。
             let request: id = msg_send![request_class, requestWithIdentifier:identifier content:content trigger:nil];
+            // requestWithIdentifier: 已经持有 content，释放本函数 new 出来的 +1 引用。
+            let _: () = msg_send![content, release];
             if request.is_null() {
                 anyhow::bail!("创建 UNNotificationRequest 失败");
             }
@@ -103,25 +109,22 @@ impl MacNotifications {
                 if granted == NO {
                     log::warn!("macOS 通知授权未通过: {}", error_description(error));
                 }
-            });
-            let auth_handler = auth_handler.copy();
+            })
+            .copy();
             let options: u64 = 7;
             let _: () = msg_send![center, requestAuthorizationWithOptions:options completionHandler:auth_handler.clone()];
-            // 系统异步持有并稍后调用该 block；若 RcBlock 在返回时释放会触发 use-after-free SIGSEGV。
-            std::mem::forget(auth_handler);
+            // 系统异步调用 completion handler 时会 Block_copy 保留它；本函数返回时
+            // 释放本地 RcBlock 即可。不能 `mem::forget`：那会让每次通知泄漏一份堆上 block。
 
             let add_handler = ConcreteBlock::new(|error: id| {
                 if !error.is_null() {
                     log::warn!("macOS 通知投递失败: {}", error_description(error));
                 }
-            });
-            let add_handler = add_handler.copy();
+            })
+            .copy();
             let _: () = msg_send![center, addNotificationRequest:request withCompletionHandler:add_handler.clone()];
-            std::mem::forget(add_handler);
-            // requestWithIdentifier:content:trigger: 返回 autoreleased 对象（+0）；
-            // 本函数退出时 autoreleasepool 会 drain，必须 retain 交给系统异步持有，
-            // 否则 UNUserNotificationCenter 回调时访问已释放对象会 SIGSEGV。
-            let _: id = msg_send![request, retain];
+            // addNotificationRequest: 会持有 request，requestWithIdentifier:content:trigger:
+            // 返回的 autoreleased 对象无需额外 retain（多了就每通知泄漏一个请求对象）。
             Ok(())
         }
     }

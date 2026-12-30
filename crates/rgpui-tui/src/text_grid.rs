@@ -626,7 +626,14 @@ fn snapped_cell_range(origin: f32, size: f32, cell: usize, limit: usize) -> (usi
     let cell_f = cell.max(1) as f32;
     let start = (origin / cell_f).round() * cell_f;
     let end = ((origin + size.max(0.0)) / cell_f).round() * cell_f;
-    cell_range(start, (end - start).max(0.0), cell, limit)
+    let (start_cell, end_cell) = cell_range(start, (end - start).max(0.0), cell, limit);
+    // 小于半格的控件（12px 进度条、18px 按钮、8px 滚动条）两端会吸附到同一格边界，
+    // 整块消失；退回到「碰到哪格染哪格」的保守口径，保证控件至少落在它覆盖的格上。
+    if start_cell == end_cell && size > 0.0 {
+        cell_range(origin, size, cell, limit)
+    } else {
+        (start_cell, end_cell)
+    }
 }
 
 /// Sixel Hybrid 模式：收集场景中所有位图精灵（非字形、轴对齐、可见）的字符格矩形，
@@ -739,6 +746,43 @@ mod tests {
         assert_eq!(cell_range(0.0, 1200.0, 10, 120), (0, 120));
         assert_eq!(cell_range(1190.0, 50.0, 10, 120), (119, 120));
         assert_eq!(cell_range(f32::NAN, 10.0, 10, 120), (0, 1));
+    }
+
+    #[test]
+    fn snapped_cell_range_keeps_sub_cell_elements_visible_at_any_phase() {
+        // 小于一格的控件在任意相位下都不能被吸附成空区间（原来的 round 两端会落在
+        // 同一格边界上，例如 12px 进度条在 y=115、8px 滚动条在 x=5、18px 按钮在 y=11）。
+        for size in [4.0_f32, 8.0, 12.0, 18.0, 20.0] {
+            for phase in 0..20 {
+                for base in [0.0_f32, 100.0, 115.0] {
+                    let origin = base + phase as f32;
+                    let (start, end) = snapped_cell_range(origin, size, 20, 200);
+                    assert!(
+                        end > start,
+                        "size={size} origin={origin} 被吸附成了空区间 ({start}, {end})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snapped_cell_range_snaps_cell_sized_quads_to_one_cell() {
+        // 整格高的控件按最近边界吸附：不管相位如何都只占一格，高亮不会跨两格。
+        for phase in 0..20 {
+            let (start, end) = snapped_cell_range(phase as f32, 20.0, 20, 200);
+            assert_eq!(
+                end - start,
+                1,
+                "phase={phase} 应只占一格，实际 ({start}, {end})"
+            );
+        }
+        // 典型的 4px padding + 21px 按钮：吸附后只占一格。
+        assert_eq!(snapped_cell_range(25.0, 21.0, 20, 30), (1, 2));
+        // 12px 进度条被吸附到同一边界时退回保守口径，覆盖它碰到的两格。
+        assert_eq!(snapped_cell_range(115.0, 12.0, 20, 30), (5, 7));
+        // 零尺寸 Quad 不额外染色。
+        assert_eq!(snapped_cell_range(7.0, 0.0, 20, 30), (0, 0));
     }
 
     #[test]

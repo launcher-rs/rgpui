@@ -1,18 +1,39 @@
 //! 应用核心 —— 提供 App 上下文、实体生命周期管理及事件调度。
 
-/// TUI 终端字符格尺寸（逻辑像素），由 `rgpui-tui` 启动时注入。
+/// TUI 终端字符格尺寸（逻辑像素），由 `rgpui-tui` 注入。
 /// 桌面端恒为 `None`，控件保持原有像素布局；TUI 下控件可按整格对齐，
 /// 避免 26px 菜单项等非整格高度在字符格上跨两格、覆盖相邻项并带偏文字基线。
-static TUI_CELL_SIZE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+///
+/// 终端换字体/字号后 resize 会重新探测到新的字符格尺寸，所以这里用可覆盖的原子值
+/// 而不是 `OnceLock`：核心布局量化与 `rgpui-tui` 字符层必须始终使用同一套格尺寸。
+static TUI_CELL_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 由 TUI 后端注入字符格宽高（像素）。进程内只生效一次。
+/// 把字符格宽高打包进 64 位原子值（高 32 位宽、低 32 位高），0 表示尚未注入。
+fn pack_cell_size(cell_w: usize, cell_h: usize) -> u64 {
+    let width = cell_w.clamp(1, u32::MAX as usize) as u64;
+    let height = cell_h.clamp(1, u32::MAX as usize) as u64;
+    width << 32 | height
+}
+
+/// 解包字符格宽高；原子值为 0 时返回 `None`（非 TUI 后端）。
+fn unpack_cell_size(packed: u64) -> Option<(usize, usize)> {
+    (packed != 0).then(|| ((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize))
+}
+
+/// 由 TUI 后端注入字符格宽高（像素）；终端 resize 重新探测到新尺寸时再次调用覆盖。
 pub fn set_tui_cell_size(cell_w: usize, cell_h: usize) {
-    let _ = TUI_CELL_SIZE.set((cell_w.max(1), cell_h.max(1)));
+    TUI_CELL_SIZE.store(pack_cell_size(cell_w, cell_h), SeqCst);
 }
 
 /// 当前是否运行在 TUI 字符格后端；是则返回 `(cell_w, cell_h)`。
 pub fn tui_cell_size() -> Option<(usize, usize)> {
-    TUI_CELL_SIZE.get().copied()
+    unpack_cell_size(TUI_CELL_SIZE.load(SeqCst))
+}
+
+/// 清除已注入的字符格尺寸（仅测试用），避免进程级全局状态在用例间泄漏。
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_tui_cell_size() {
+    TUI_CELL_SIZE.store(0, SeqCst);
 }
 
 /// 内部不变量：值为 `None` 说明前提被破坏（类型不符、状态缺失等），必须立刻暴露。
@@ -3722,5 +3743,21 @@ mod test {
         });
 
         assert_eq!(*observation_count.borrow(), 2);
+    }
+
+    #[test]
+    fn tui_cell_size_round_trips_through_atomic_packing() {
+        // 未注入时原子值为 0，查询返回 None（桌面端路径）。
+        assert_eq!(super::unpack_cell_size(0), None);
+        for (width, height) in [(10, 20), (1, 2), (64, 128)] {
+            let packed = super::pack_cell_size(width, height);
+            assert_ne!(packed, 0);
+            assert_eq!(super::unpack_cell_size(packed), Some((width, height)));
+        }
+        // 入参至少为 1，避免 0 被当成「未注入」。
+        assert_eq!(
+            super::unpack_cell_size(super::pack_cell_size(0, 0)),
+            Some((1, 1))
+        );
     }
 }

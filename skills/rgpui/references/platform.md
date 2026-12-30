@@ -227,7 +227,7 @@ application().run(move |cx| {
 
 | 函数 | 位置 | 用途 |
 |------|------|------|
-| `set_tui_cell_size(cell_w, cell_h)` | `app.rs:9` | TUI 后端注入字符格宽高（像素），进程内只生效一次，入参至少为 1 |
-| `tui_cell_size() -> Option<(usize, usize)>` | `app.rs:14` | 查询是否运行在 TUI 字符格后端及其宽高 |
+| `set_tui_cell_size(cell_w, cell_h)` | `app.rs:24` | TUI 后端注入字符格宽高（像素），入参至少为 1；终端 resize 重新探测到新尺寸时再次调用覆盖 |
+| `tui_cell_size() -> Option<(usize, usize)>` | `app.rs:29` | 查询是否运行在 TUI 字符格后端及其宽高 |
 
 核心 Taffy 转换层与 `Button` / `PopupMenu` 会据此把亚格 margin / padding / gap / border 及控件高度量化到整格，避免悬停高亮跨格覆盖相邻控件；桌面端未注入时行为不变。TUI 控件布局验证见 `examples/tui_widgets_lab`。

@@ -291,6 +291,9 @@ impl TuiPlatform {
                 // 像素尺寸与新探测的 cell 尺寸必须同步写入窗口；裸 resize 会
                 // 沿用启动时的 cell_size，使 draw 反推的 cols/rows 与真实网格错位。
                 window.apply_terminal_resize(new_size, metrics.cell_w, metrics.cell_h);
+                // 换字体/字号会改变字符格尺寸：核心布局量化要跟着换，否则按钮、
+                // 菜单项与字符层用的不是同一套格尺寸。
+                rgpui::set_tui_cell_size(metrics.cell_w, metrics.cell_h);
                 window.dispatch_resize(new_size, 1.0);
                 window.schedule_frame();
                 None

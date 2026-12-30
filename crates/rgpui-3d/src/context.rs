@@ -54,6 +54,14 @@ impl RenderResult {
     }
 }
 
+/// 把渲染尺寸钳到至少 1 像素。
+///
+/// wgpu 拒绝 0 尺寸纹理（校验错误默认 panic）；窗口最小化或布局尺寸为 0 时
+/// 按 1×1 继续渲染，等下一帧拿到真实尺寸再重建，不能让应用跟着崩。
+fn clamp_render_size(width: u32, height: u32) -> (u32, u32) {
+    (width.max(1), height.max(1))
+}
+
 /// 一帧已提交但尚未映射完成的回读缓冲（内部中间态）。
 struct ReadbackFrame {
     /// 映射目标缓冲，行已按 256 字节对齐。
@@ -251,6 +259,7 @@ impl Scenix3D {
         height: u32,
         sample_count: u32,
     ) -> Result<Self, ScenixError> {
+        let (width, height) = clamp_render_size(width, height);
         let color_format = wgpu::TextureFormat::Bgra8UnormSrgb;
         let msaa = sample_count > 1;
 
@@ -791,7 +800,10 @@ impl Scenix3D {
     }
 
     /// 调整渲染尺寸
+    ///
+    /// 0 尺寸（窗口最小化等）按 1×1 处理：wgpu 拒绝零尺寸纹理，校验错误会 panic。
     pub fn resize(&mut self, width: u32, height: u32) {
+        let (width, height) = clamp_render_size(width, height);
         self.width = width;
         self.height = height;
         self.recreate_render_targets();
@@ -3313,6 +3325,15 @@ mod tests {
         }
         .into_render_image();
         assert_eq!(image.as_bytes(0), Some([0u8; 4].as_slice()));
+    }
+
+    /// 0 尺寸（窗口最小化等）必须钳到 1×1，否则 wgpu 建纹理校验失败会 panic。
+    #[test]
+    fn zero_render_size_is_clamped_to_one_pixel() {
+        assert_eq!(super::clamp_render_size(0, 0), (1, 1));
+        assert_eq!(super::clamp_render_size(0, 600), (1, 600));
+        assert_eq!(super::clamp_render_size(800, 0), (800, 1));
+        assert_eq!(super::clamp_render_size(800, 600), (800, 600));
     }
 }
 
