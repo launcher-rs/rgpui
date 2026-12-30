@@ -112,7 +112,7 @@ impl MacNotifications {
             })
             .copy();
             let options: u64 = 7;
-            let _: () = msg_send![center, requestAuthorizationWithOptions:options completionHandler:auth_handler.clone()];
+            let _: () = msg_send![center, requestAuthorizationWithOptions:options completionHandler:auth_handler];
             // 系统异步调用 completion handler 时会 Block_copy 保留它；本函数返回时
             // 释放本地 RcBlock 即可。不能 `mem::forget`：那会让每次通知泄漏一份堆上 block。
 
@@ -122,7 +122,8 @@ impl MacNotifications {
                 }
             })
             .copy();
-            let _: () = msg_send![center, addNotificationRequest:request withCompletionHandler:add_handler.clone()];
+            let _: () =
+                msg_send![center, addNotificationRequest:request withCompletionHandler:add_handler];
             // addNotificationRequest: 会持有 request，requestWithIdentifier:content:trigger:
             // 返回的 autoreleased 对象无需额外 retain（多了就每通知泄漏一个请求对象）。
             Ok(())
