@@ -1,0 +1,12 @@
+[package]
+name = "tui_widgets_lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rgpui.workspace = true
+rgpui-platform = { workspace = true, default-features = false, features = ["tui"] }
+
+[lints]
+workspace = true

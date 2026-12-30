@@ -108,6 +108,8 @@ impl TuiPlatform {
             pixel_size.width.as_f32() as usize,
             pixel_size.height.as_f32() as usize
         );
+        // 让 UI 控件（菜单项、按钮等）按整字符格布局，避免高亮背景跨格覆盖相邻项。
+        rgpui::set_tui_cell_size(metrics.cell_w, metrics.cell_h);
 
         Rc::new(Self {
             _input,

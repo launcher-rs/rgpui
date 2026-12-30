@@ -1,5 +1,20 @@
 //! 应用核心 —— 提供 App 上下文、实体生命周期管理及事件调度。
 
+/// TUI 终端字符格尺寸（逻辑像素），由 `rgpui-tui` 启动时注入。
+/// 桌面端恒为 `None`，控件保持原有像素布局；TUI 下控件可按整格对齐，
+/// 避免 26px 菜单项等非整格高度在字符格上跨两格、覆盖相邻项并带偏文字基线。
+static TUI_CELL_SIZE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
+/// 由 TUI 后端注入字符格宽高（像素）。进程内只生效一次。
+pub fn set_tui_cell_size(cell_w: usize, cell_h: usize) {
+    let _ = TUI_CELL_SIZE.set((cell_w.max(1), cell_h.max(1)));
+}
+
+/// 当前是否运行在 TUI 字符格后端；是则返回 `(cell_w, cell_h)`。
+pub fn tui_cell_size() -> Option<(usize, usize)> {
+    TUI_CELL_SIZE.get().copied()
+}
+
 /// 内部不变量：值为 `None` 说明前提被破坏（类型不符、状态缺失等），必须立刻暴露。
 ///
 /// 统一走这里而不是散落的 `unwrap`：语义与原先一致（同样 panic），但把「这是不变量

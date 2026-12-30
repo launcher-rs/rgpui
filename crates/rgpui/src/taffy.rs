@@ -816,7 +816,7 @@ impl ToTaffy<taffy::style::Style> for Style {
             .unwrap_or_default()
         }
 
-        taffy::style::Style {
+        let mut taffy_style = taffy::style::Style {
             display: self.display.into(),
             overflow: self.overflow.into(),
             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
@@ -861,7 +861,48 @@ impl ToTaffy<taffy::style::Style> for Style {
                 .map(|location| to_grid_line(&location.column))
                 .unwrap_or_default(),
             ..Default::default()
+        };
+        // TUI 终端按整字符格落格：亚格 margin/padding/gap 既无法表达间距，
+        // 又会把元素推离格边界，令本应占一格的悬停高亮跨两格盖住相邻控件。
+        // 统一量化到最近整格，桌面端（未注入 cell 尺寸）完全不受影响。
+        if let Some((cell_w, cell_h)) = crate::tui_cell_size() {
+            use taffy::style::{
+                ExpandedLengthPercentage as ELP, ExpandedLengthPercentageAuto as ELPA,
+            };
+            let cw = cell_w as f32;
+            let ch = cell_h as f32;
+            let snap_lp = |v: taffy::style::LengthPercentage, cell: f32| {
+                if let ELP::Length(px) = v.expand() {
+                    taffy::style::LengthPercentage::length((px / cell).round() * cell)
+                } else {
+                    v
+                }
+            };
+            let snap_lpa = |v: taffy::style::LengthPercentageAuto, cell: f32| {
+                if let ELPA::Length(px) = v.expand() {
+                    taffy::style::LengthPercentageAuto::length((px / cell).round() * cell)
+                } else {
+                    v
+                }
+            };
+            taffy_style.margin.top = snap_lpa(taffy_style.margin.top, ch);
+            taffy_style.margin.bottom = snap_lpa(taffy_style.margin.bottom, ch);
+            taffy_style.margin.left = snap_lpa(taffy_style.margin.left, cw);
+            taffy_style.margin.right = snap_lpa(taffy_style.margin.right, cw);
+            taffy_style.padding.top = snap_lp(taffy_style.padding.top, ch);
+            taffy_style.padding.bottom = snap_lp(taffy_style.padding.bottom, ch);
+            taffy_style.padding.left = snap_lp(taffy_style.padding.left, cw);
+            taffy_style.padding.right = snap_lp(taffy_style.padding.right, cw);
+            taffy_style.gap.width = snap_lp(taffy_style.gap.width, cw);
+            taffy_style.gap.height = snap_lp(taffy_style.gap.height, ch);
+            // 亚格边框（典型 1px/2px）会被字符层吸附成一整格，压住同一格里的文字
+            // （菜单顶框与首行文字重叠、分隔线与「保存」重叠）；TUI 下只保留整格边框。
+            taffy_style.border.top = snap_lp(taffy_style.border.top, ch);
+            taffy_style.border.bottom = snap_lp(taffy_style.border.bottom, ch);
+            taffy_style.border.left = snap_lp(taffy_style.border.left, cw);
+            taffy_style.border.right = snap_lp(taffy_style.border.right, cw);
         }
+        taffy_style
     }
 }
 

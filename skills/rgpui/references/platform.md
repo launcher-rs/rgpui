@@ -220,3 +220,14 @@ application().run(move |cx| {
   恢复用 `activate_window()`。
 - **`App::platform` 私有**：应用层只用包装方法。
 - **`reduce_motion()` 会自动被动画遵循**（见 `animation.md`）。
+
+## TUI 字符格对齐
+
+`rgpui-tui` 在探测到终端字符格像素尺寸后调用 `rgpui::set_tui_cell_size(cell_w, cell_h)` 注入全局尺寸，桌面平台恒为 `None`：
+
+| 函数 | 位置 | 用途 |
+|------|------|------|
+| `set_tui_cell_size(cell_w, cell_h)` | `app.rs:9` | TUI 后端注入字符格宽高（像素），进程内只生效一次，入参至少为 1 |
+| `tui_cell_size() -> Option<(usize, usize)>` | `app.rs:14` | 查询是否运行在 TUI 字符格后端及其宽高 |
+
+核心 Taffy 转换层与 `Button` / `PopupMenu` 会据此把亚格 margin / padding / gap / border 及控件高度量化到整格，避免悬停高亮跨格覆盖相邻控件；桌面端未注入时行为不变。TUI 控件布局验证见 `examples/tui_widgets_lab`。

@@ -7,7 +7,8 @@ use crate::{
     Action, Anchor, AnyElement, App, AppContext, Bounds, Context, DismissEvent, Edges, Entity,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
     ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, WeakEntity, Window, anchored, deferred, div, prelude::FluentBuilder, px, rems,
+    Styled, WeakEntity, Window, anchored, deferred, div, prelude::FluentBuilder, px, relative,
+    rems,
 };
 use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_flex};
 use crate::{ClickEvent, Half, MouseDownEvent, OwnedMenuItem, Point, Subscription};
@@ -1208,6 +1209,10 @@ impl PopupMenu {
             ElementSize::Small => (px(20.), options.radius.half()),
             _ => (px(26.), options.radius),
         };
+        // TUI 终端按整字符格落格：菜单项高度对齐一格 cell_h，悬停/选中的高亮背景
+        // 才不会跨两格盖住相邻项；相对 1.0 行高把文字基线稳定收在同一格内。
+        let tui_cell = crate::tui_cell_size();
+        let item_height = tui_cell.map(|(_, h)| px(h as f32)).unwrap_or(item_height);
 
         let this = MenuItemElement::new(ix, &group_name)
             .relative()
@@ -1216,6 +1221,9 @@ impl PopupMenu {
             .px(INNER_PADDING)
             .rounded(radius)
             .items_center()
+            .when(tui_cell.is_some(), |this| {
+                this.line_height(relative(1.0)).items_start()
+            })
             .selected(selected)
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 if *hovered {
@@ -1237,6 +1245,16 @@ impl PopupMenu {
                 .mx_neg_1()
                 .border_b(px(2.))
                 .border_color(cx.theme().border)
+                // TUI 下字符格不可再分：1~2px 分隔线改为占一整字符格，
+                // 用整格底边框让字符层画出横贯菜单的 `─` 水平线。
+                .when_some(tui_cell, |this, (_, h)| {
+                    this.h(px(h as f32))
+                        .my_0()
+                        .mx_0()
+                        .border_0()
+                        .border_b(px(h as f32))
+                        .border_color(cx.theme().border)
+                })
                 .disabled(true),
             PopupMenuItem::Label(label) => this.disabled(true).cursor_default().child(
                 h_flex()
@@ -1459,6 +1477,9 @@ impl Render for PopupMenu {
             .on_action(cx.listener(Self::dismiss))
             .on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
             .popover_style(cx)
+            // TUI 下 1px popover 边框会被字符层吸附成一整格，压住首行/末行菜单文字；
+            // 边框内容无法在字符格表达，直接归零，仅保留背景与高亮。
+            .when(crate::tui_cell_size().is_some(), |this| this.border_0())
             .text_color(cx.theme().popover_foreground)
             .relative()
             .occlude()
@@ -1467,6 +1488,11 @@ impl Render for PopupMenu {
                     .id("items")
                     .p_1()
                     .gap_y_0p5()
+                    // TUI 下 4px/2px 的亚格 padding/gap 既无法表达间距，又会把
+                    // 菜单项推离整字符格起点，导致高亮背景跨格错位；归零后按整格落位。
+                    .when(crate::tui_cell_size().is_some(), |this| {
+                        this.p(px(0.)).gap_y(px(0.))
+                    })
                     .min_w(rems(8.))
                     .when_some(self.min_width, |this, min_width| this.min_w(min_width))
                     .max_w(max_width)

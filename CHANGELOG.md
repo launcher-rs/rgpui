@@ -2,6 +2,21 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [1.9.5] - 2026-12-30
+
+分批独立补丁发布：`rgpui` 升 `1.9.4`、`rgpui-tui` 升 `1.9.5`，其余 crate 维持原版本不重发；发布顺序为先 `rgpui` 再消费方 `rgpui-tui`。本批集中修复 TUI 终端下按钮、菜单栏、子菜单与提示弹窗的显示布局错位。
+
+### 新增
+
+- **`rgpui` TUI 字符格尺寸注入**：新增 `set_tui_cell_size(cell_w, cell_h)` 与 `tui_cell_size()`（`app.rs:9`/`app.rs:14`），由 `rgpui-tui` 启动探测到终端字符格像素尺寸后注入，供核心布局与控件按整字符格对齐；桌面端恒为 `None`，原有像素布局完全不受影响。
+- **TUI 控件对齐验证示例**：新增 `examples/tui_widgets_lab`，集中验证按钮、菜单栏、子菜单、分隔线与提示弹窗的悬停高亮及文本落格，支持 `RGPUI_TUI_MODE=text` 与 `sixel-hybrid` 两种模式。
+
+### 修复
+
+- **TUI 亚格布局跨格错位**：Taffy 转换层在字符格模式下把亚格 margin / padding / gap / border 量化到最近整格，`Button` 高度对齐一格 `cell_h`（带上下边框时扣 2px 让「内容 + 边框」正好一格），`PopupMenu` 的菜单项高度、分隔线、弹窗边框与亚格 padding/gap 同步按整格落位；解决菜单项与按钮的悬停高亮跨两格盖住相邻控件、文字基线漂移、1px 边框吸附成整格压住文字的问题。
+- **`rgpui-tui` 字符层落格与遮挡吸附**：`collect_occluders` / `rasterize_text_with_image_mode` 将矩形两端先吸附到最近字符格边界再换算格范围；字形按 `y / cell_h` 分组而非「基线差 < 半格」聚类，避免主菜单与子菜单基线相差数像素时相邻两行字形被并到同一行、上一行文字写到下一行覆盖内容。新增 `glyphs_on_adjacent_rows_do_not_collapse_into_one_line` 回归测试。
+- **`rgpui-tui` SixelHybrid 浮层遮挡**：`image_sprite_rects` 先按 `occluders` 排除被更晚绘制的不透明浮层（菜单、弹窗等）盖住的字符格，再逐行合并连续可见格，避免用包围盒把被遮挡的格子重新圈入；解决含图片时「导出」子菜单下半截被 Sixel 位图刷掉的问题。新增 `image_sprite_rects_excludes_cells_occluded_by_overlay` 回归测试。
+
 ## [1.9.4] - 2026-12-29
 
 单独补丁发布 `rgpui-tui`，其余 crate 维持原版本不重发。

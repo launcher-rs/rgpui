@@ -6751,7 +6751,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -7221,7 +7221,7 @@ dependencies = [
 
 [[package]]
 name = "rgpui-tui"
-version = "1.9.4"
+version = "1.9.5"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -9598,6 +9598,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
+]
+
+[[package]]
+name = "tui_widgets_lab"
+version = "0.1.0"
+dependencies = [
+ "rgpui",
+ "rgpui-platform",
 ]
 
 [[package]]

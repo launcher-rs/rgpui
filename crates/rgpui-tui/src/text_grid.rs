@@ -617,8 +617,25 @@ fn cell_range(origin: f32, size: f32, cell: usize, limit: usize) -> (usize, usiz
     (start, end.max(start))
 }
 
+/// 把矩形两端吸附到最近字符格边界后再换算格范围。
+///
+/// TUI 下亚格 margin/padding/gap 无法表达，却会把控件推离格边界：
+/// 例如 4px 内边距 + 21px 高按钮占 y=25..46，按包围盒会跨两格（row 1 与 2），
+/// 悬停高亮就盖住下一行控件。吸附后高亮稳定落在应占的整格上。
+fn snapped_cell_range(origin: f32, size: f32, cell: usize, limit: usize) -> (usize, usize) {
+    let cell_f = cell.max(1) as f32;
+    let start = (origin / cell_f).round() * cell_f;
+    let end = ((origin + size.max(0.0)) / cell_f).round() * cell_f;
+    cell_range(start, (end - start).max(0.0), cell, limit)
+}
+
 /// Sixel Hybrid 模式：收集场景中所有位图精灵（非字形、轴对齐、可见）的字符格矩形，
-/// 合并重叠/相邻区域，供 Sixel 输出只重绘图片区域。
+/// 排除被更晚绘制的不透明 Quad（弹出菜单、浮层、提示弹窗等）遮住的格子后，
+/// 合并重叠/相邻区域，供 Sixel 输出只重绘真正可见的图片区域。
+///
+/// 字符层的 `rasterize_text` 已按 `occluders` 处理了浮层遮挡；这里必须同步排除，
+/// 否则 `sixel_hybrid_loop` 会把浮层所在的图片格刷成空格，并在字符层之前吐出
+/// 覆盖菜单的 Sixel 位图（含 Mermaid 图片时「导出」子菜单的下半截会消失）。
 pub(crate) fn image_sprite_rects(
     scene: &rgpui::Scene,
     atlas: &TuiAtlas,
@@ -629,7 +646,8 @@ pub(crate) fn image_sprite_rects(
 ) -> Vec<crate::terminal::ImageRect> {
     use crate::terminal::ImageRect;
 
-    let mut rects = Vec::new();
+    let occluders = collect_occluders(scene, cell_w, cell_h, cols, rows, true);
+    let mut visible = vec![vec![false; cols]; rows];
     for batch in scene.batches() {
         let rgpui::PrimitiveBatch::PolychromeSprites { range, .. } = batch else {
             continue;
@@ -663,41 +681,44 @@ pub(crate) fn image_sprite_rects(
             }
             let (x0, x1) = cell_range(vl, vr - vl, cell_w, cols);
             let (y0, y1) = cell_range(vt, vb - vt, cell_h, rows);
-            if x1 > x0 && y1 > y0 {
-                rects.push(ImageRect {
-                    x0: x0 as u16,
-                    y0: y0 as u16,
-                    x1: x1 as u16,
-                    y1: y1 as u16,
-                });
-            }
-        }
-    }
-
-    // 合并重叠或紧邻的矩形，避免多次 Sixel 覆盖产生接缝。
-    let mut changed = true;
-    while changed {
-        changed = false;
-        'outer: for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                let a = rects[i];
-                let b = rects[j];
-                if a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1 {
-                    let merged = ImageRect {
-                        x0: a.x0.min(b.x0),
-                        y0: a.y0.min(b.y0),
-                        x1: a.x1.max(b.x1),
-                        y1: a.y1.max(b.y1),
-                    };
-                    rects.remove(j);
-                    rects[i] = merged;
-                    changed = true;
-                    break 'outer;
+            for row in y0..y1 {
+                for col in x0..x1 {
+                    if !is_occluded(&occluders, cols, row, col, sprite.order) {
+                        visible[row][col] = true;
+                    }
                 }
             }
         }
     }
-    rects.sort_by_key(|r| (r.y0, r.x0));
+
+    // 逐行合并连续可见格，再对 x 区间完全相同的相邻行做纵向合并。
+    // 不用包围盒合并：浮层可能把图片切成两块，包围盒会把被遮住的格子重新圈进来。
+    let mut rects: Vec<ImageRect> = Vec::new();
+    for (row, flags) in visible.iter().enumerate() {
+        let mut col = 0;
+        while col < cols {
+            if !flags[col] {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < cols && flags[col] {
+                col += 1;
+            }
+            if let Some(last) = rects.last_mut() {
+                if last.y1 == row as u16 && last.x0 == start as u16 && last.x1 == col as u16 {
+                    last.y1 = (row + 1) as u16;
+                    continue;
+                }
+            }
+            rects.push(ImageRect {
+                x0: start as u16,
+                y0: row as u16,
+                x1: col as u16,
+                y1: (row + 1) as u16,
+            });
+        }
+    }
     rects
 }
 
@@ -973,6 +994,89 @@ mod tests {
         assert_eq!(grid.cells[6 + 2].text(), "A");
         assert_eq!(grid.cells[6 + 3].text(), "B");
         assert_eq!(grid.cells[0].text(), " ");
+    }
+
+    #[test]
+    fn glyphs_on_adjacent_rows_do_not_collapse_into_one_line() {
+        use rgpui::{AtlasKey, DevicePixels, FontId, PlatformAtlas, PlatformTextSystem as _};
+        use std::borrow::Cow;
+
+        let atlas = TuiAtlas::new();
+        let text_system = TuiTextSystem::new(1.0, Some(10));
+        let mut scene = rgpui::Scene::default();
+
+        // 主菜单与子菜单的基线可能相差几个像素（B y=55、C y=60），
+        // 但 C 属于下一字符格行（row 3），不能被并到 B 的 row 2。
+        for (ch, pen_x, pen_y) in [
+            ('A', 34.0_f32, 35.0_f32), // row 1, col 3
+            ('B', 34.0, 55.0),         // row 2, col 3
+            ('C', 14.0, 60.0),         // row 3, col 1
+            ('D', 34.0, 75.0),         // row 3, col 3
+        ] {
+            let glyph = text_system.glyph_for_char(FontId(1), ch).unwrap();
+            let params = rgpui::RenderGlyphParams {
+                font_id: FontId(1),
+                glyph_id: glyph,
+                font_size: rgpui::px(16.0),
+                subpixel_variant: rgpui::Point::new(0, 0),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            text_system
+                .rasterize_glyph(
+                    &params,
+                    rgpui::Bounds {
+                        origin: rgpui::Point::new(DevicePixels(0), DevicePixels(0)),
+                        size: rgpui::size(DevicePixels(4), DevicePixels(4)),
+                    },
+                )
+                .unwrap();
+            let tile = atlas
+                .get_or_insert_with(&AtlasKey::Glyph(params), &mut || {
+                    Ok(Some((
+                        rgpui::size(DevicePixels(4), DevicePixels(4)),
+                        Cow::Owned(vec![255u8; 16]),
+                    )))
+                })
+                .unwrap()
+                .unwrap();
+            scene.insert_primitive(rgpui::MonochromeSprite {
+                order: 0,
+                animation: rgpui::SpriteAnimationId::NONE,
+                bounds: rgpui::Bounds {
+                    origin: rgpui::Point::new(
+                        rgpui::ScaledPixels(pen_x),
+                        rgpui::ScaledPixels(pen_y),
+                    ),
+                    size: rgpui::size(rgpui::ScaledPixels(4.0), rgpui::ScaledPixels(4.0)),
+                },
+                content_mask: text_grid_mask(100.0, 100.0),
+                color: rgpui::hsla(0.0, 0.0, 1.0, 1.0),
+                tile,
+                transformation: rgpui::TransformationMatrix::unit(),
+            });
+        }
+
+        let grid = rasterize_text(
+            &scene,
+            &atlas,
+            &text_system,
+            TextGridConfig {
+                cols: 10,
+                rows: 5,
+                cell_w: 10,
+                cell_h: 20,
+                include_underlines: true,
+                include_borders: true,
+                include_shadows: true,
+            },
+        );
+        assert_eq!(grid.cells[10 + 3].text(), "A");
+        assert_eq!(grid.cells[2 * 10 + 3].text(), "B");
+        assert_eq!(grid.cells[3 * 10 + 1].text(), "C");
+        assert_eq!(grid.cells[3 * 10 + 3].text(), "D");
     }
 
     #[test]
@@ -1873,6 +1977,77 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn image_sprite_rects_excludes_cells_occluded_by_overlay() {
+        use rgpui::PlatformAtlas as _;
+        use std::borrow::Cow;
+
+        let atlas = TuiAtlas::new();
+        let mut build = || {
+            Ok(Some((
+                rgpui::size(rgpui::DevicePixels(1), rgpui::DevicePixels(1)),
+                Cow::Owned(vec![255u8; 4]),
+            )))
+        };
+        let tile = atlas
+            .get_or_insert_with(
+                &rgpui::AtlasKey::Image(rgpui::RenderImageParams {
+                    image_id: rgpui::ImageId(9),
+                    frame_index: 0,
+                }),
+                &mut build,
+            )
+            .unwrap()
+            .unwrap();
+        let mask = text_grid_mask(60.0, 60.0);
+        let mut scene = rgpui::Scene::default();
+        scene.insert_primitive(rgpui::PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: false,
+            opacity: 1.0,
+            bounds: rgpui::Bounds {
+                origin: rgpui::Point::new(rgpui::ScaledPixels(0.0), rgpui::ScaledPixels(0.0)),
+                size: rgpui::size(rgpui::ScaledPixels(60.0), rgpui::ScaledPixels(60.0)),
+            },
+            content_mask: mask,
+            corner_radii: Default::default(),
+            tile,
+            transformation: rgpui::TransformationMatrix::unit(),
+            tint_padding: [0; 2],
+            tint: [1.0; 4],
+        });
+        // 更晚绘制的不透明浮层（如弹出菜单）盖住 col 2..4、row 1..2。
+        let mut overlay = text_grid_quad(
+            rgpui::Bounds {
+                origin: rgpui::Point::new(rgpui::ScaledPixels(20.0), rgpui::ScaledPixels(20.0)),
+                size: rgpui::size(rgpui::ScaledPixels(20.0), rgpui::ScaledPixels(20.0)),
+            },
+            rgpui::hsla(0.0, 0.0, 1.0, 1.0),
+            mask,
+        );
+        overlay.order = 1;
+        scene.insert_primitive(overlay);
+
+        let rects = image_sprite_rects(&scene, &atlas, 6, 3, 10, 20);
+        let covered = |rect: &crate::terminal::ImageRect, col: usize, row: usize| {
+            col >= rect.x0 as usize
+                && col < rect.x1 as usize
+                && row >= rect.y0 as usize
+                && row < rect.y1 as usize
+        };
+        for row in 0..3 {
+            for col in 0..6 {
+                let expected = !(row == 1 && (2..4).contains(&col));
+                assert_eq!(
+                    rects.iter().any(|r| covered(r, col, row)),
+                    expected,
+                    "格 ({col},{row}) 的 Sixel 可见性应遵守浮层遮挡"
+                );
+            }
+        }
+    }
 }
 
 /// 待放置的字形（已反查出字符）。
@@ -2418,8 +2593,8 @@ fn collect_occluders(
             if right - left < cell_w_f * 0.75 || bottom - top < cell_h_f * 0.75 {
                 continue;
             }
-            let (x0, x1) = cell_range(left, right - left, cell_w, cols);
-            let (y0, y1) = cell_range(top, bottom - top, cell_h, rows);
+            let (x0, x1) = snapped_cell_range(left, right - left, cell_w, cols);
+            let (y0, y1) = snapped_cell_range(top, bottom - top, cell_h, rows);
             for row in y0..y1 {
                 for col in x0..x1 {
                     let slot = &mut occluders[row * cols + col];
@@ -2540,8 +2715,8 @@ fn rasterize_text_with_image_mode(
                         continue;
                     }
                 }
-                let (x0, x1) = cell_range(left, right - left, cell_w, cols);
-                let (y0, y1) = cell_range(top, bottom - top, cell_h, rows);
+                let (x0, x1) = snapped_cell_range(left, right - left, cell_w, cols);
+                let (y0, y1) = snapped_cell_range(top, bottom - top, cell_h, rows);
                 if let Some(color) = background.solid_color() {
                     let alpha = color[3].clamp(0.0, 1.0);
                     if alpha <= 0.0 {
@@ -2951,33 +3126,34 @@ fn rasterize_text_with_image_mode(
         glyphs = kept;
     }
 
-    // 3. 按基线 y 聚类（y 差 < cell_h/2 视为同一行）。精灵 bounds 的 y 含各字形
-    //    不同的 raster origin，前面已减掉还原为基线，避免字形高低差把同一行拆开。
-    //    x 坐标已网格对齐，直接量化就是精确列号。
+    // 3. 按字符格行号分组：不同控件（例如主菜单与子菜单）的文字基线可能相差几个
+    //    像素，用「y 差 < cell_h/2」把整行聚在一起会把相邻两行的字形混成一组，
+    //    再取组内首个字形的行号落格，导致上一行的字被写到下一行并覆盖下一行文字。
+    //    字符格终端中同一视觉行的字形基线必然落在同一字符格内，直接按 y/cell_h
+    //    分组即可保证每组的落格行号与字形自身一致。
     glyphs.sort_by(|a, b| {
         a.y.partial_cmp(&b.y)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
-    let mut lines: Vec<Vec<Glyph>> = Vec::new();
+    let mut lines: Vec<(usize, Vec<Glyph>)> = Vec::new();
     for glyph in glyphs {
-        let threshold = (cell_h as f32 / 2.0).max(1.0);
-        if let Some(line) = lines
-            .last_mut()
-            .filter(|line| (glyph.y - line[0].y).abs() < threshold)
+        let row = (glyph.y.max(0.0) / cell_h.max(1) as f32) as usize;
+        if let Some((line_row, line)) = lines.last_mut()
+            && *line_row == row
         {
             line.push(glyph);
         } else {
-            lines.push(vec![glyph]);
+            lines.push((row, vec![glyph]));
         }
     }
+    lines.sort_by_key(|(row, _)| *row);
 
     // 4. 同一 x 上的字形属于一个字素簇（组合符、旗标、ZWJ emoji）。
     // advance 已按字素簇宽度锁格，因此 x/cell_w 就是起始列号。
-    for line in &lines {
+    for (row, line) in &lines {
         let mut sorted = line.clone();
         sorted.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
-        let row = sorted[0].y.max(0.0) as usize / cell_h.max(1);
         let mut clusters: Vec<(
             f32,
             String,
@@ -3012,7 +3188,7 @@ fn rasterize_text_with_image_mode(
             // 字符格完全落在 content_mask 外时跳过：滚动区域外的文字不能在
             // 字符层泄漏到状态栏/其它面板上（字符层没有像素裁剪）。
             let cell_left = col as f32 * cell_w.max(1) as f32;
-            let cell_top = row as f32 * cell_h.max(1) as f32;
+            let cell_top = *row as f32 * cell_h.max(1) as f32;
             let cell_width = cell_w.max(1) as f32 * TuiTextSystem::text_cells(&text) as f32;
             let cell_height = cell_h.max(1) as f32;
             if let Some((ml, mt, mr, mb)) = mask
@@ -3023,7 +3199,7 @@ fn rasterize_text_with_image_mode(
             {
                 continue;
             }
-            grid.put_text(col, row, &text, fg, style);
+            grid.put_text(col, *row, &text, fg, style);
         }
     }
 

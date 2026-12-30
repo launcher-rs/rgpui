@@ -1,7 +1,8 @@
 [package]
 name = "rgpui"
-# 1.9.2 后核心有命令引用/Ribbon/滚动等改动，独立升 1.9.3；未改动的 crate 仍继承 workspace 1.9.2。
-version = "1.9.3"
+# 1.9.2 后核心有命令引用/Ribbon/滚动等改动，独立升 1.9.3；
+# 1.9.4 注入 TUI 字符格尺寸并将布局量化到整格，修复终端控件显示错位；未改动的 crate 仍继承 workspace 1.9.2。
+version = "1.9.4"
 edition.workspace = true
 description = "GUI UI framework"
 publish = true

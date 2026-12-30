@@ -548,6 +548,19 @@ impl RenderOnce for Button {
                 this.shadow_xs()
             })
             .when(!style.no_padding(), |this| {
+                // TUI 终端按整字符格落格：按钮高度对齐一格 cell_h，悬停/激活高亮
+                // 才不会跨两格盖住相邻按钮，文字基线也稳定落在同一格内。
+                if let Some((_, cell_h)) = crate::tui_cell_size() {
+                    // 默认/描边按钮带上下 1px 边框，扣掉 2px 让「内容 + 边框」
+                    // 总高正好一格，否则 21px + 2px 会溢出到下一字符格。
+                    let bordered = (self.variant.is_default() || self.outline)
+                        && (self.border_edges.top || self.border_edges.bottom);
+                    let h = px((cell_h as f32 - if bordered { 2.0 } else { 0.0 }).max(1.0));
+                    if self.label.is_none() && self.children.is_empty() {
+                        return this.size(h);
+                    }
+                    return this.h(h).px_2().when(self.compact, |this| this.px_1());
+                }
                 if self.label.is_none() && self.children.is_empty() {
                     // 图标按钮
                     match self.size {
