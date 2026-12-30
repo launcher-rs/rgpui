@@ -1775,6 +1775,30 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
     }
 }
 
+/// 从 compositor 移交的 keymap fd 构建 xkb keymap；解析或编译失败时返回 `None`。
+///
+/// 返回 `None` 时调用方保留旧的 keymap —— compositor 送来的 keymap 未必可编译，
+/// 这里不能 panic，否则整个应用会随事件循环一起退出。
+fn keymap_from_fd(
+    xkb_context: &xkb::Context,
+    fd: std::os::fd::OwnedFd,
+    size: u32,
+) -> Option<xkb::Keymap> {
+    // SAFETY: `fd` 是 wl_keyboard.keymap 事件移交的独占 fd（OwnedFd 保证所有权唯一），
+    // `size` 是该 keymap 文本长度且 `format` 已校验为 XkbV1；xkbcommon 只读映射该 fd。
+    unsafe {
+        xkb::Keymap::new_from_fd(
+            xkb_context,
+            fd,
+            size as usize,
+            XKB_KEYMAP_FORMAT_TEXT_V1,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+    }
+    .log_err()
+    .flatten()
+}
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -1804,17 +1828,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let xkb_context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
                 // SAFETY: `fd` 是 wl_keyboard keymap 事件移交的独占 fd，`size` 是该 keymap
                 // 文本长度，`format` 已校验为 XkbV1；xkbcommon 读取并接管该 fd 的所有权。
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &xkb_context,
-                        fd,
-                        size as usize,
-                        XKB_KEYMAP_FORMAT_TEXT_V1,
-                        KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                    .log_err()
-                    .flatten()
-                    .expect("Failed to create keymap")
+                let Some(keymap) = keymap_from_fd(&xkb_context, fd, size) else {
+                    log::error!(
+                        "Failed to create keymap from compositor keymap (size={size}), keeping previous keymap"
+                    );
+                    return;
                 };
                 state.keymap_state = Some(xkb::State::new(&keymap));
                 state.compose_state = get_xkb_compose_state(&xkb_context);
@@ -2957,5 +2975,41 @@ mod shortcut_inhibit_tests {
             no_inhibitor: false,
             manager_available: false,
         }));
+    }
+}
+
+#[cfg(test)]
+mod keymap_tests {
+    use super::keymap_from_fd;
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+
+    /// 写入临时文件并返回只读 fd。
+    fn temp_fd(tag: &str, bytes: &[u8]) -> OwnedFd {
+        let path =
+            std::env::temp_dir().join(format!("rgpui-keymap-{}-{tag}.txt", std::process::id()));
+        let mut file = std::fs::File::create(&path).expect("创建临时 keymap 文件");
+        file.write_all(bytes).expect("写入 keymap 文本");
+        drop(file);
+        let file = std::fs::File::open(&path).expect("打开临时 keymap 文件");
+        let _ = std::fs::remove_file(&path);
+        OwnedFd::from(file)
+    }
+
+    /// compositor 送来坏的 keymap 时返回 None 交给调用方保留旧 keymap，不能 panic。
+    #[test]
+    fn malformed_keymap_returns_none_without_panicking() {
+        let text = b"this is not an xkb keymap";
+        let fd = temp_fd("malformed", text);
+        let context = xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_FLAGS);
+        assert!(keymap_from_fd(&context, fd, text.len() as u32).is_none());
+    }
+
+    /// 空 keymap（size = 0）同样返回 None。
+    #[test]
+    fn empty_keymap_returns_none() {
+        let fd = temp_fd("empty", b"");
+        let context = xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_FLAGS);
+        assert!(keymap_from_fd(&context, fd, 0).is_none());
     }
 }

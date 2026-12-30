@@ -179,6 +179,14 @@ pub(crate) fn get_keystroke_key(
     }
 }
 
+/// 把 `MapVirtualKeyW` 返回的字符规范成小写键名。
+///
+/// 该 API 对字母返回大写；非 ASCII 布局（西里尔、希腊等）的字母也要完整
+/// Unicode 小写化，`to_ascii_lowercase` 只处理 ASCII。
+fn lowercase_key_char(key: char) -> String {
+    key.to_lowercase().collect()
+}
+
 fn get_key_from_vkey(vkey: VIRTUAL_KEY) -> Option<String> {
     let key_data = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_CHAR) };
     if key_data == 0 {
@@ -188,7 +196,7 @@ fn get_key_from_vkey(vkey: VIRTUAL_KEY) -> Option<String> {
     // 高字包含死键标志，低字包含字符
     let key = char::from_u32(key_data & 0xFFFF)?;
 
-    Some(key.to_ascii_lowercase().to_string())
+    Some(lowercase_key_char(key))
 }
 
 #[inline]
@@ -400,5 +408,15 @@ mod tests {
         assert_eq!(mapped.inner().key, "$");
         assert_eq!(mapped.key(), "4");
         assert_eq!(*mapped.modifiers(), Modifiers::control_shift());
+    }
+
+    /// 非 ASCII 布局（西里尔、希腊）的字母也要小写成键名。
+    #[test]
+    fn key_char_lowercasing_handles_non_ascii_layouts() {
+        assert_eq!(super::lowercase_key_char('A'), "a");
+        assert_eq!(super::lowercase_key_char('А'), "а");
+        assert_eq!(super::lowercase_key_char('Ф'), "ф");
+        assert_eq!(super::lowercase_key_char('Ω'), "ω");
+        assert_eq!(super::lowercase_key_char('.'), ".");
     }
 }
