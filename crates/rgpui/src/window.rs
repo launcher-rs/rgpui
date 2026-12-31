@@ -2056,10 +2056,15 @@ impl Window {
         platform_window.on_moved(Box::new({
             let mut cx = cx.to_async();
             move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .with_context(|| format!("handling move for window {:?}", handle.window_id()))
-                    .log_err();
+                // set_position 可能在 handle.update 的闭包内被调用（候选窗轮询等），
+                // 触发的 WM_MOVE 会同步重入本回调：App 已借用时跳过，避免每次移动都刷 ERROR。
+                skip_if_app_borrowed(
+                    handle
+                        .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                        .with_context(|| {
+                            format!("handling move for window {:?}", handle.window_id())
+                        }),
+                );
             }
         }));
         platform_window.on_appearance_changed(Box::new({
