@@ -2,6 +2,21 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [1.9.6] - 2026-12-31
+
+分批独立补丁发布：`rgpui` 升 `1.9.5`、`rgpui-tui` 升 `1.9.6`、`rgpui-linux` 升 `1.9.3`、`rgpui-3d` 升 `1.9.4`、`rgpui-cli` 升 `1.9.4`、`rgpui-macos` 升 `1.9.4`、`rgpui-windows` 升 `1.9.3`，其余 crate 维持原版本不重发；发布顺序为先 `rgpui` 再消费方。
+
+### 修复
+
+- **`rgpui-linux` Wayland 坏 keymap 不再 panic**：`wl_keyboard` 的 keymap 事件原先在 `xkb::Keymap::new_from_fd` 失败时 `.expect()`，compositor 送来的 keymap 无法编译会让事件循环随应用一起退出；现拆出 `keymap_from_fd` 返回 `Option`，解析失败记录错误并提前返回、保留原 `keymap_state`，新增坏 keymap 与空 keymap 两项回归单测。
+- **`rgpui-windows` 非 ASCII 布局键名未小写**：`MapVirtualKeyW` 返回的字符改用完整 Unicode 小写化，西里尔、希腊等布局的字母键名不再是大写；新增 `key_char_lowercasing_handles_non_ascii_layouts` 单测。
+- **`rgpui-windows` 托盘右键菜单 RefCell 重入 panic**：`WM_RBUTTONUP` 原先在持有 `state.tray.borrow_mut()` 期间调用模态 `TrackPopupMenu`，菜单弹出期间任何托盘图标 / tooltip 更新或菜单命令派发都会二次借用而崩溃（`RefCell already borrowed`）。现将 `show_context_menu` 拆为 `build_popup_menu()` 与 `run_popup_menu()`，由 `show_tray_context_menu()` 在短借用内构建 `HMENU` 并刷新命令 ID 映射，释放借用后再弹出菜单；新增 `test_tray_context_menu_allows_reentrant_updates` 回归测试，通过真实 `WM_RBUTTONUP` 事件序列覆盖菜单弹出期间重入 `set_tray_tooltip`、`set_tray_icon` 与 `handle_tray_menu_command`。
+- **`rgpui-3d` 零尺寸渲染目标导致 wgpu 校验 panic**：窗口最小化或布局尺寸为 0 时，`new_inner` / `resize` 现把宽高钳到至少 1×1 再重建纹理，等下一帧拿到真实尺寸后恢复；新增 `zero_render_size_is_clamped_to_one_pixel` 单测。
+- **`rgpui-tui` 亚格控件被吸附成空区间而消失**：`snapped_cell_range` 对小于半格（或两端吸附到同一边界）的控件回退到 `cell_range` 保守口径，避免 12px 进度条、8px 滚动条、18px 按钮在特定相位被吸附成空区间；新增相位覆盖与整格吸附两项单测。
+- **`rgpui` TUI 字符格尺寸跟随终端 resize**：`TUI_CELL_SIZE` 从 `OnceLock` 改为可覆盖的原子值，`set_tui_cell_size` 可在终端换字体 / 字号后重新注入新尺寸，补 `reset_tui_cell_size` 测试钩子与打包单测；`Button` 在 TUI 下统一用 `cell_h`（1px 边框已量化成 0 格，不再重复扣 2px）。`rgpui-tui` 在终端 resize 重新探测到字符格尺寸后同步再次注入核心布局。
+- **`rgpui-macos` 通知引用计数泄漏**：`show_notification` 释放 `title_str` / `body_str` / `content` 的 +1 引用，去掉 completion handler 的 `mem::forget` 与 `request` 的多余 `retain`，每次通知不再泄漏请求与回调 block。
+- **`rgpui-cli` 控制台终端特性**：工作区 `rgpui-tui` 依赖补 `default-features = false`（与其它平台 crate 一致），`rgpui-cli` 显式开启 `kgp` / `iterm2` / `sixel` 保持 CLI 控制台行为。
+
 ## [1.9.5] - 2026-12-30
 
 分批独立补丁发布：`rgpui` 升 `1.9.4`、`rgpui-tui` 升 `1.9.5`，其余 crate 维持原版本不重发；发布顺序为先 `rgpui` 再消费方 `rgpui-tui`。本批集中修复 TUI 终端下按钮、菜单栏、子菜单与提示弹窗的显示布局错位。

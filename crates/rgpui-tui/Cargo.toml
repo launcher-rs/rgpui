@@ -2,8 +2,9 @@
 name = "rgpui-tui"
 # 1.9.2 后有 Text 模式图片显示与终端能力探测/SixelHybrid 等改动；独立升 1.9.3，
 # 1.9.4 修复 SixelHybrid 下浮层文字被位图覆盖的层级问题，
-# 1.9.5 修复字符格吸附、相邻行字形合并与 Sixel 图片遮挡浮层问题。
-version = "1.9.5"
+# 1.9.5 修复字符格吸附、相邻行字形合并与 Sixel 图片遮挡浮层问题，
+# 1.9.6 补齐亚格控件被吸附成空区间与终端 resize 字符格尺寸同步。
+version = "1.9.6"
 edition.workspace = true
 publish = true
 description = "rgpui 终端平台后端：把终端当帧缓冲，通过 KGP / iTerm2 / Sixel / 真字符输出运行 rgpui 应用"

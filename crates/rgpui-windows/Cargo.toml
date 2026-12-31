@@ -1,6 +1,8 @@
 [package]
 name = "rgpui-windows"
-version.workspace = true
+# 1.9.3 修复非 ASCII 布局键名未小写与托盘右键菜单模态循环期间 RefCell 重入 panic；
+# 独立升 patch 版本，其余 crate 维持 workspace 1.9.2。
+version = "1.9.3"
 edition.workspace = true
 publish = true
 description = "Windows 平台实现"

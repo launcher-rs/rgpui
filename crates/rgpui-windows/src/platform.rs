@@ -1390,12 +1390,9 @@ impl WindowsPlatformInner {
             _ => None,
         };
         if let Some(event) = event {
-            // 右键点击时显示上下文菜单
+            // 右键点击时显示上下文菜单：模态循环期间不能持有 tray 的 RefCell 借用
             if event == TrayIconEvent::RightClick {
-                let mut tray = self.state.tray.borrow_mut();
-                if let Some(ref mut t) = *tray {
-                    t.show_context_menu(handle);
-                }
+                self.show_tray_context_menu(handle);
             }
             // 触发托盘事件回调
             if let Some(callback) = self.state.tray_icon_event_callback.borrow_mut().as_mut() {
@@ -1403,6 +1400,22 @@ impl WindowsPlatformInner {
             }
         }
         Some(0)
+    }
+
+    /// 弹出托盘右键菜单。
+    ///
+    /// 只在构建原生 HMENU 与刷新命令映射时短暂借用 `state.tray`；
+    /// 进入 `TrackPopupMenu` 模态循环前必须释放借用，否则菜单命令回调或
+    /// 录制中的定时器刷新 tooltip / 图标会触发 `RefCell already borrowed` panic。
+    fn show_tray_context_menu(&self, hwnd: HWND) {
+        let hmenu = {
+            let mut tray = self.state.tray.borrow_mut();
+            let tray = tray.get_or_insert_with(|| WindowsTray::new(hwnd));
+            tray.build_popup_menu()
+        };
+        if let Some(hmenu) = hmenu {
+            crate::tray::run_popup_menu(hmenu, hwnd);
+        }
     }
 
     /// 处理托盘菜单命令
@@ -1911,8 +1924,21 @@ fn convert_menu_items_to_tray(items: &[MenuItem]) -> Vec<TrayMenuItem> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{read_from_clipboard, write_to_clipboard};
-    use rgpui::ClipboardItem;
+    use crate::{WindowsPlatform, read_from_clipboard, tray::TEST_POPUP_HOOK, write_to_clipboard};
+    use rgpui::{ClipboardItem, Platform, TrayMenuItem};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP;
+
+    /// 1x1 透明 PNG，用于测试 set_tray_icon 重入时不依赖外部图片文件。
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
 
     /// 共享桌面下剪贴板可能被其他进程异步清空，有限次重试写入+读取往返。
     fn roundtrip(item: &ClipboardItem) -> Option<ClipboardItem> {
@@ -1962,5 +1988,54 @@ mod tests {
         if let Some(backup) = backup {
             write_to_clipboard(backup);
         }
+    }
+
+    /// 回归测试：右键弹出托盘菜单的模态循环期间，刷新 tooltip / 切换图标 / 分发菜单命令
+    /// 都不应触发 `state.tray` 的 RefCell 重入 panic（旧实现在 platform.rs:869 崩溃）。
+    #[test]
+    fn test_tray_context_menu_allows_reentrant_updates() {
+        let platform = Rc::new(WindowsPlatform::new(true).expect("headless 平台初始化失败"));
+        platform.set_tray_menu(vec![
+            TrayMenuItem::Action {
+                label: "开始录音".into(),
+                id: "toggle".into(),
+            },
+            TrayMenuItem::Separator,
+            TrayMenuItem::Action {
+                label: "退出".into(),
+                id: "quit".into(),
+            },
+        ]);
+        platform.set_tray_tooltip("空闲");
+
+        let popup_called = Rc::new(Cell::new(0));
+        let action_received = Rc::new(RefCell::new(None));
+        {
+            let platform = platform.clone();
+            let popup_called = popup_called.clone();
+            let action_received = action_received.clone();
+            platform.on_tray_menu_action(Box::new(move |id| {
+                *action_received.borrow_mut() = Some(id.to_string());
+            }));
+            TEST_POPUP_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_hmenu, _hwnd| {
+                    popup_called.set(popup_called.get() + 1);
+                    // 模拟录制中的定时器刷新 tooltip 与菜单回调切换图标，
+                    // 以及 TrackPopupMenu 内部派发的 WM_COMMAND。
+                    platform.set_tray_tooltip("录制中 00:01");
+                    platform.set_tray_icon(Some(PNG_1X1));
+                    platform.inner.handle_tray_menu_command(WPARAM(1));
+                }));
+            });
+        }
+
+        // 通过真实 WM_RBUTTONUP 事件序列进入托盘菜单显示路径。
+        platform
+            .inner
+            .handle_tray_icon_event(HWND::default(), LPARAM(WM_RBUTTONUP as isize));
+
+        assert_eq!(popup_called.get(), 1);
+        assert_eq!(action_received.borrow().as_deref(), Some("toggle"));
+        TEST_POPUP_HOOK.with(|slot| *slot.borrow_mut() = None);
     }
 }

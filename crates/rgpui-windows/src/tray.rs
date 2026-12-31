@@ -21,6 +21,43 @@ use windows::{
 /// 托盘图标唯一标识符
 const TRAY_ICON_ID: u32 = 1;
 
+// 测试专用：替换 TrackPopupMenu 模态循环的回调，用于驱动「菜单弹出期间重入托盘 API」的事件序列。
+// 仅在单元测试中编译；生产构建的弹出菜单始终走真实 Win32 模态循环。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_POPUP_HOOK: std::cell::RefCell<Option<Box<dyn Fn(HMENU, HWND)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 在鼠标位置显示已构建的原生弹出菜单，并在退出时销毁菜单句柄。
+///
+/// 注意：调用方必须先释放 `state.tray` 的 RefCell 借用，再进入此函数；
+/// `TrackPopupMenu` 是模态消息循环，期间菜单命令与定时器回调可能重入托盘 API。
+pub(crate) fn run_popup_menu(hmenu: HMENU, hwnd: HWND) {
+    unsafe {
+        #[cfg(test)]
+        if let Some(hook) = TEST_POPUP_HOOK.with(|slot| slot.take()) {
+            hook(hmenu, hwnd);
+            TEST_POPUP_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+            let _ = DestroyMenu(hmenu);
+            return;
+        }
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+    }
+}
+
 /// Windows 平台托盘结构体
 /// 负责管理系统托盘图标的显示、菜单和交互事件
 pub(crate) struct WindowsTray {
@@ -153,46 +190,25 @@ impl WindowsTray {
         }
     }
 
-    /// 显示气球提示通知
-    /// 参数:
-    ///   title - 提示标题
-    ///   body - 提示内容
-    ///   hwnd - 托盘所属窗口的句柄
-    /// 返回: 操作结果
+    /// 构建原生弹出菜单并刷新命令 ID 映射，返回菜单句柄供调用方在释放借用后显示。
     ///
-    /// 显示上下文菜单
-    /// 在鼠标当前位置弹出托盘菜单
-    /// 参数:
-    ///   hwnd - 托盘所属窗口的句柄
-    pub fn show_context_menu(&mut self, hwnd: HWND) {
+    /// 平台事件处理应先调用本方法，再在 `state.tray` 借用释放后调用 `run_popup_menu`；
+    /// 否则模态菜单循环期间重入托盘 API 会触发 `RefCell already borrowed`。
+    pub(crate) fn build_popup_menu(&mut self) -> Option<HMENU> {
         if self.menu_items.is_empty() {
-            return;
+            return None;
         }
         self.command_id_map.clear();
         unsafe {
-            let hmenu = CreatePopupMenu();
-            if let Ok(hmenu) = hmenu {
-                let mut counter: u32 = 1;
-                Self::build_menu(
-                    hmenu,
-                    &self.menu_items,
-                    &mut counter,
-                    &mut self.command_id_map,
-                );
-                let mut point = POINT::default();
-                let _ = GetCursorPos(&mut point);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = TrackPopupMenu(
-                    hmenu,
-                    TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                    point.x,
-                    point.y,
-                    None,
-                    hwnd,
-                    None,
-                );
-                let _ = DestroyMenu(hmenu);
-            }
+            let hmenu = CreatePopupMenu().ok()?;
+            let mut counter: u32 = 1;
+            Self::build_menu(
+                hmenu,
+                &self.menu_items,
+                &mut counter,
+                &mut self.command_id_map,
+            );
+            Some(hmenu)
         }
     }
 

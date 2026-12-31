@@ -1,6 +1,8 @@
 [package]
 name = "rgpui-linux"
-version.workspace = true
+# 1.9.3 修复 Wayland 坏 keymap 解析失败时 panic 退出事件循环；
+# 独立升 patch 版本，其余 crate 维持 workspace 1.9.2。
+version = "1.9.3"
 edition.workspace = true
 publish = true
 description = "Linux 平台实现"
