@@ -2641,6 +2641,13 @@ pub struct WindowOptions {
     /// 用于桌面宠物、覆盖层等需要让鼠标点击穿透到下层窗口的场景。
     pub mouse_passthrough: bool,
 
+    /// 窗口是否不因点击/系统激活而获得键盘焦点，但仍接收鼠标事件。
+    ///
+    /// Windows 上对应 `WS_EX_NOACTIVATE`：适合输入法候选窗、屏幕键盘等
+    /// 「鼠标操作但不能抢走正在打字窗口焦点」的场景。
+    /// Linux/macOS 目前忽略此选项。
+    pub no_activate: bool,
+
     /// 窗口失焦时的最小帧间隔，默认约 30fps（`33_333µs`）。
     ///
     /// - `None`：失焦时不限帧（动画窗口、需要后台持续刷新的窗口可这么设）。
@@ -2710,6 +2717,13 @@ pub struct WindowParams {
     /// 覆盖层窗口需要此选项让鼠标事件穿透到底层窗口。
     pub mouse_passthrough: bool,
 
+    /// 窗口是否不因点击/系统激活而获得键盘焦点，但仍接收鼠标事件。
+    ///
+    /// Windows 上对应 `WS_EX_NOACTIVATE`：适合输入法候选窗、屏幕键盘等
+    /// 「用户用鼠标操作、但不能抢走正在打字窗口焦点」的场景。
+    /// Linux/macOS 目前忽略此选项。
+    pub no_activate: bool,
+
     /// 窗口背景外观。X11 需要在创建窗口时据此选择 24 位不透明 visual 还是
     /// 32 位 ARGB visual，窗口创建之后无法再更换 visual。
     pub window_background: WindowBackgroundAppearance,
@@ -2774,6 +2788,7 @@ impl Default for WindowOptions {
             tabbing_identifier: None,
             app_owns_titlebar_drag: false,
             mouse_passthrough: false,
+            no_activate: false,
             inactive_frame_interval: Some(crate::frame_throttle::DEFAULT_INACTIVE_FRAME_INTERVAL),
             thermal_frame_interval: Some(crate::frame_throttle::DEFAULT_THERMAL_FRAME_INTERVAL),
         }

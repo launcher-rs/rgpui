@@ -112,6 +112,8 @@ pub struct WindowsWindowState {
     pub invalidate_devices: Arc<AtomicBool>,
     /// 是否允许鼠标事件穿透到后面的窗口
     pub mouse_passthrough: Cell<bool>,
+    /// 是否不因点击/系统激活而获得键盘焦点（WS_EX_NOACTIVATE），仍接收鼠标事件
+    pub no_activate: Cell<bool>,
     /// 当前是否显示系统标题栏和边框
     pub titlebar_visible: Cell<bool>,
     fullscreen: Cell<Option<StyleAndBounds>>,
@@ -152,6 +154,7 @@ impl WindowsWindowState {
         disable_direct_composition: bool,
         invalidate_devices: Arc<AtomicBool>,
         mouse_passthrough: bool,
+        no_activate: bool,
         titlebar_visible: bool,
     ) -> Result<Self> {
         let scale_factor = {
@@ -220,6 +223,7 @@ impl WindowsWindowState {
             invalidate_devices,
             direct_manipulation,
             mouse_passthrough: Cell::new(mouse_passthrough),
+            no_activate: Cell::new(no_activate),
             titlebar_visible: Cell::new(titlebar_visible),
             a11y: RefCell::new(None),
         })
@@ -298,6 +302,7 @@ impl WindowsWindowInner {
             context.disable_direct_composition,
             context.invalidate_devices.clone(),
             context.mouse_passthrough,
+            context.no_activate,
             !context.hide_title_bar,
         )?;
 
@@ -446,6 +451,7 @@ struct WindowCreateContext {
     invalidate_devices: Arc<AtomicBool>,
     parent_hwnd: Option<HWND>,
     mouse_passthrough: bool,
+    no_activate: bool,
 }
 
 impl WindowsWindow {
@@ -555,6 +561,11 @@ impl WindowsWindow {
             // 鼠标穿透需要 layered + transparent 扩展样式同时存在，
             // 才能可靠跨进程跳过该窗口。
         }
+        if params.no_activate {
+            // 不激活窗口：点击本窗口不会让宿主应用失去焦点（输入法候选窗场景），
+            // 配合 WM_MOUSEACTIVATE 返回 MA_NOACTIVATE。
+            dwexstyle |= WS_EX_NOACTIVATE;
+        }
 
         let hinstance = get_module_handle();
         let display = if let Some(display_id) = params.display_id {
@@ -587,6 +598,7 @@ impl WindowsWindow {
             invalidate_devices,
             parent_hwnd,
             mouse_passthrough: params.mouse_passthrough,
+            no_activate: params.no_activate,
         };
         let creation_result = unsafe {
             CreateWindowExW(

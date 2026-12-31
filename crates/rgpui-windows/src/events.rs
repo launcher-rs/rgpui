@@ -69,11 +69,12 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
-            // 当 mouse_passthrough=true（穿透模式）时，不激活窗口，
-            // 返回 MA_NOACTIVATE 让 Windows 继续发送鼠标消息到底层窗口。
-            // 穿透模式下激活窗口会抢走焦点，导致底层窗口无法响应点击。
+            // 当 mouse_passthrough=true（穿透模式）或 no_activate=true（不激活窗口，
+            // 如输入法候选窗）时，不激活窗口，返回 MA_NOACTIVATE 让 Windows 继续
+            // 发送鼠标消息。穿透模式下激活会抢走焦点导致底层窗口无法响应点击；
+            // no_activate 模式下激活会抢走正在打字窗口的键盘焦点。
             WM_MOUSEACTIVATE => {
-                if self.state.mouse_passthrough.get() {
+                if self.state.mouse_passthrough.get() || self.state.no_activate.get() {
                     Some(MA_NOACTIVATE as isize)
                 } else {
                     unsafe { SetActiveWindow(handle).ok() };
