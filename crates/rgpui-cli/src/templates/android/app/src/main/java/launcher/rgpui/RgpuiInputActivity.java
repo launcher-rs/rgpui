@@ -62,8 +62,15 @@ public class RgpuiInputActivity extends NativeActivity {
             decor.getViewTreeObserver().removeOnGlobalLayoutListener(keyboardLayoutListener);
             keyboardLayoutListener = null;
         }
-        RgpuiSplash.hide();
+        RgpuiSplash.hideFor(this);
         super.onDestroy();
+    }
+
+    @Override
+    protected void onStop() {
+        // 启动期间切走（如按 Home）时撤掉启动页，避免浮层停在别的界面之上。
+        RgpuiSplash.hideFor(this);
+        super.onStop();
     }
 
     /** 电池广播接收器：电量/充电状态一变就推 Rust（界面实时刷新）。 */

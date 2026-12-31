@@ -1309,6 +1309,33 @@ fn post_system_chrome(
     }));
 }
 
+/// 设置启动页背景色并写入应用侧 SharedPreferences，供下次冷启动使用。
+///
+/// 调应用胶水类 `launcher.rgpui.RgpuiSplash.setBackgroundColor(Activity, int)`；
+/// 启动页会按底色明暗自动选前景/加载动画颜色。非 Android 或缺少胶水类时只记日志。
+pub fn set_splash_background(color: u32) {
+    let argb = ((color & 0x00FF_FFFF) | 0xFF00_0000) as i32;
+    let result = with_env(|env| {
+        let activity_obj = activity(env)?;
+        let class = find_app_class(env, "launcher.rgpui.RgpuiSplash")?;
+        env.call_static_method(
+            &class,
+            jni::jni_str!("setBackgroundColor"),
+            jni::jni_sig!("(Landroid/app/Activity;I)V"),
+            &[JValue::Object(&activity_obj), JValue::Int(argb)],
+        )
+        .map_err(|error| {
+            env.exception_clear();
+            error.to_string()
+        })?;
+        env.exception_clear();
+        Ok(())
+    });
+    if let Err(error) = result {
+        log::warn!("set_splash_background 失败：{error}");
+    }
+}
+
 /// resume 时重新投递「重试耗尽/Activity 未就绪」的样式。
 fn rearm_deferred_system_chrome() {
     let Some(key) = take_deferred_chrome_style(&mut lock_chrome_style()) else {

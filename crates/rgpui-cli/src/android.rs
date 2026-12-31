@@ -9,8 +9,8 @@ use crate::new::{
     ANDROID_GITIGNORE, COLORS_XML, FILE_PATHS_XML, GLUE_JAVA_FILES, GRADLE_PROPERTIES,
     GRADLE_WRAPPER_PROPERTIES, IC_LAUNCHER_BACKGROUND_XML, IC_LAUNCHER_FOREGROUND_XML,
     IC_LAUNCHER_ROUND_XML, IC_LAUNCHER_XML, KEYSTORE_PROPERTIES_EXAMPLE, SPLASH_WINDOW_XML,
-    STYLES_XML, android_manifest, app_build_gradle, copy_file, root_build_gradle, settings_gradle,
-    template_android_dir, write_file,
+    STYLES_XML, STYLES_XML_V31, android_manifest, app_build_gradle, copy_file, root_build_gradle,
+    settings_gradle, template_android_dir, write_file,
 };
 use crate::output::{LogLevel, Output};
 
@@ -104,6 +104,12 @@ pub fn init(
     write_file(
         &project_dir.join("android/app/src/main/res/values/styles.xml"),
         STYLES_XML,
+    )?;
+    // v31 系统启动画面样式只在缺失时补齐：已有工程可能自定义过深色启动底色。
+    write_file_if_missing(
+        &project_dir.join("android/app/src/main/res/values-v31/styles.xml"),
+        STYLES_XML_V31,
+        out,
     )?;
     write_file(
         &project_dir.join("android/app/src/main/res/drawable/rgpui_splash_window.xml"),
@@ -208,6 +214,37 @@ pub fn sync(
         out,
     )?;
     sync_framework_resources(&project_dir, dry_run, out)?;
+    // Android 12+ 系统启动画面样式：只在缺失时补，不覆盖应用自定义的 v31 主题。
+    if !project_dir
+        .join("android/app/src/main/res/values-v31/styles.xml")
+        .exists()
+    {
+        if dry_run {
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!(
+                    "  {} {}",
+                    style("~").yellow(),
+                    "android/app/src/main/res/values-v31/styles.xml"
+                ),
+            );
+        } else {
+            write_file(
+                &project_dir.join("android/app/src/main/res/values-v31/styles.xml"),
+                STYLES_XML_V31,
+            )?;
+            out.log(
+                "",
+                LogLevel::Info,
+                &format!(
+                    "  {} {}",
+                    style("+").green(),
+                    "android/app/src/main/res/values-v31/styles.xml"
+                ),
+            );
+        }
+    }
     check_manifest(&project_dir, &lib_name, dry_run, fix_manifest, out);
     check_manifest_theme(&project_dir, dry_run, fix_manifest, out);
     check_gradle(&project_dir, out);
@@ -1211,7 +1248,7 @@ mod tests {
     use crate::config::Config;
 
     /// 启动页开关必须真正落到 framework 管理的 RgpuiSplash.java 里：
-    /// 关闭时 ENABLED=false，show() 直接跳过，去掉 800ms 强制停留。
+    /// 关闭时 ENABLED=false，show() 直接跳过。
     #[test]
     fn splash_token_replaced_in_glue_java() {
         let dir = std::env::temp_dir().join(format!("rgpui-splash-test-{}", std::process::id()));
@@ -1235,8 +1272,32 @@ mod tests {
             splash_on.contains("ENABLED = true"),
             "应为true: {splash_on}"
         );
+        assert!(
+            splash_on.contains("setBackgroundColor"),
+            "启动页支持主题背景色"
+        );
+        assert!(splash_on.contains("ProgressBar"), "启动页带加载动画");
+        assert!(
+            !splash_on.contains("MIN_SHOW_MS"),
+            "首帧就绪即淡出，不再强制停留 800ms"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 启动页窗口底色、Android 12+ 系统启动画面都跟随 splash_background 资源。
+    #[test]
+    fn splash_resources_follow_splash_background() {
+        use crate::new::{SPLASH_WINDOW_XML, STYLES_XML_V31};
+        assert!(
+            SPLASH_WINDOW_XML.contains("@color/splash_background"),
+            "启动窗口底色应引用 splash_background"
+        );
+        assert!(
+            STYLES_XML_V31.contains("windowSplashScreenBackground"),
+            "Android 12+ 应显式设置系统启动画面底色"
+        );
+        assert!(STYLES_XML_V31.contains("@color/splash_background"));
     }
 
     #[test]

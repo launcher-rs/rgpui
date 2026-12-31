@@ -148,6 +148,10 @@ pub fn run_with_template(
             STYLES_XML,
         )?;
         write_file(
+            &project_dir.join("android/app/src/main/res/values-v31/styles.xml"),
+            STYLES_XML_V31,
+        )?;
+        write_file(
             &project_dir.join("android/app/src/main/res/drawable/rgpui_splash_window.xml"),
             SPLASH_WINDOW_XML,
         )?;
@@ -1266,11 +1270,14 @@ pub(crate) fn android_manifest(lib_name: &str) -> String {
 pub(crate) const COLORS_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#101418</color>
+    <!-- 冷启动底色：windowBackground、Android 12+ 系统启动画面与 RgpuiSplash 共用。
+         应用可在 values-night/colors.xml 覆写深色值，或在 Rust 侧调用
+         rgpui_android::set_splash_background() 随主题动态更新。 -->
     <color name="splash_background">#FFFFFF</color>
 </resources>
 "##;
 
-/// 冷启动主题：系统窗口阶段就铺白底，不等 NativeActivity 的 surface。
+/// 冷启动主题：系统窗口阶段就铺 `splash_background`，不等 NativeActivity 的 surface。
 pub(crate) const STYLES_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="RgpuiTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
@@ -1279,11 +1286,22 @@ pub(crate) const STYLES_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
 </resources>
 "##;
 
-/// 启动窗口背景：只铺纯白底，覆盖系统建窗到 PopupWindow 出现之间的空隙。
+/// Android 12+ 系统启动画面：底色与 `splash_background` 一致，避免系统按主题默认色铺白。
+/// 已有工程可能自定义过该文件，init/sync 只在缺失时补齐，不覆盖。
+pub(crate) const STYLES_XML_V31: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="RgpuiTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@drawable/rgpui_splash_window</item>
+        <item name="android:windowSplashScreenBackground">@color/splash_background</item>
+    </style>
+</resources>
+"##;
+
+/// 启动窗口背景：铺当前 `splash_background`，覆盖系统建窗到首帧之间的空隙。
 /// 图标/文字统一由 RgpuiSplash 显示；这里若再画图标会出现「两个启动页」。
 pub(crate) const SPLASH_WINDOW_XML: &str = r##"<?xml version="1.0" encoding="utf-8"?>
 <shape xmlns:android="http://schemas.android.com/apk/res/android">
-    <solid android:color="#FFFFFF" />
+    <solid android:color="@color/splash_background" />
 </shape>
 "##;
 

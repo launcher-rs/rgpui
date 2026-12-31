@@ -54,10 +54,11 @@ pub struct AndroidConfig {
     pub platform_api: Option<u32>,
     /// 是否在打包前 strip .so（减小 APK 体积）。
     pub strip: Option<bool>,
-    /// 是否显示冷启动页（图标/文字 PopupWindow，最短展示 800ms）。
+    /// 是否显示冷启动页（图标/名称/加载动画 PopupWindow）。
     ///
-    /// 关闭后首帧直接呈现、启动更快（对齐 Flutter 原版无启动页的体验）。
-    /// 注意：白色 windowBackground 始终保留，它只是冷启动期间的窗口底色，
+    /// 启动页只在首帧真正呈现前显示，首帧就绪即淡出，没有强制最短停留；
+    /// 关闭后首帧直接呈现（对齐 Flutter 原版无启动页的体验）。
+    /// 注意：`windowBackground` 始终保留，它只是冷启动期间的窗口底色，
     /// 用于避免黑屏，与「启动页面」不是一回事，不受此项控制。
     pub splash: Option<bool>,
     /// cargo 构建档位名（自定义 profile，如 `size`）。
@@ -350,8 +351,8 @@ target_sdk = 34
 platform_api = 31
 # 打包前 strip .so（显著减小 APK 体积）
 strip = true
-# 冷启动页（图标/文字 + 最短 800ms）；设为 false 则首帧直接呈现、启动更快。
-# 白色 windowBackground 始终保留以避免冷启动黑屏，与本项无关。
+# 冷启动页（图标/名称/加载动画；首帧呈现即淡出，无强制停留）；设为 false 则首帧直接呈现。
+# windowBackground 始终保留以避免冷启动黑屏，与本项无关。
 splash = true
 # cargo 构建档位名（任意自定义 profile，如 "size"；CLI --profile 优先）
 # profile = "size"

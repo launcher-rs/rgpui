@@ -352,6 +352,21 @@ pub fn set_system_chrome(style: &SystemChromeStyle) {
     }
 }
 
+/// 设置 Android 冷启动页背景色（0xRRGGBB），随主题切换时调用。
+///
+/// 颜色会持久化并在下次冷启动时沿用；启动页的文字与加载动画按底色明暗自动取色。
+/// 未调用时使用应用资源 `@color/splash_background`。主机平台空操作。
+pub fn set_splash_background(color: u32) {
+    #[cfg(target_os = "android")]
+    {
+        bridge::set_splash_background(color);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = color;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

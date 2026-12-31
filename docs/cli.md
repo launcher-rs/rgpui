@@ -306,12 +306,14 @@ rgpui android run                   # build + install + force-stop + am start + 
 rgpui android dev                   # 真机热更新下发（见 §5）
 ```
 
-**冷启动页可选（默认开启）**：`RgpuiTheme` 的 `windowBackground` 白底始终保留（覆盖系统建窗
-到首帧之间的空隙、避免黑屏，无额外等待）；图标/文字的 `RgpuiSplash` PopupWindow 最短展示
-800ms，若首帧已就绪仍会等满，release 下会感觉「开屏变慢」。关闭它：
+**冷启动页可选（默认开启）**：`RgpuiTheme` 的 `windowBackground` 铺 `@color/splash_background`
+（覆盖系统建窗到首帧之间的空隙、避免黑屏，无额外等待），Android 12+ 的 `values-v31/styles.xml`
+同步系统启动画面底色；图标/名称/加载动画的 `RgpuiSplash` PopupWindow 只在首帧 present 前显示，
+首帧就绪即淡出，没有强制最短停留。底色可经 `rgpui_android::set_splash_background(0xRRGGBB)`
+随应用主题持久化更新（未调用时用 `@color/splash_background`）。关闭它（例如改用应用自绘启动页）：
 
 ```bash
-# 方式一：写进项目配置，之后所有 init/sync 都生效（推荐）
+# 方式一：写进项目配置，之后所有 init/sync 都生效
 #   rgpui.toml  →  [android]  →  splash = false
 # 方式二：单次命令行覆盖（init/sync 均支持）
 rgpui android sync --no-splash

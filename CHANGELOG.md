@@ -2,6 +2,16 @@
 
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 新增
+
+- **`rgpui-android` 启动页主题底色 API**：新增 `rgpui_android::set_splash_background(0xRRGGBB)`，随应用主题把背景色写入并持久化到应用侧，下次冷启动沿用；启动页文字与加载动画按底色明暗自动取色，未设置时回退资源 `@color/splash_background`。主机平台为空操作。
+
+### 修复
+
+- **`rgpui-cli` Android 冷启动白闪 / 黑屏**：模板 `RgpuiSplash` 改为主题化启动页（应用图标、名称、状态文字与加载动画，深色底自动切浅色前景），只在首帧真正 present 前显示、首帧就绪后 180ms 淡出，去掉 800ms 强制最短停留；首帧已呈现时跳过弹出。窗口底色与 Android 12+ 系统启动画面改为引用 `@color/splash_background`（可用 `values-night` 覆写），新工程与 `android init/sync` 补齐 `values-v31/styles.xml`（已有自定义时不覆盖）；模板 `RgpuiInputActivity` 在 `onStop` / `onDestroy` 按 Activity 撤下启动页，避免切走时浮层残留。
+
 ## [1.9.6] - 2026-12-31
 
 分批独立补丁发布：`rgpui` 升 `1.9.5`、`rgpui-tui` 升 `1.9.6`、`rgpui-linux` 升 `1.9.3`、`rgpui-3d` 升 `1.9.4`、`rgpui-cli` 升 `1.9.4`、`rgpui-macos` 升 `1.9.4`、`rgpui-windows` 升 `1.9.3`，其余 crate 维持原版本不重发；发布顺序为先 `rgpui` 再消费方。

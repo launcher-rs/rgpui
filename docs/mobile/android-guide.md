@@ -404,26 +404,38 @@ Java UI 线程只做“收事件 → 进队列”，渲染线程 draining（双�
 ### 10.0 冷启动页（避免黑屏）
 
 `NativeActivity` 把 surface 直接交给原生渲染，窗口创建到首帧 present 之间不会自动显示
-任何内容。CLI 模板与新工程默认内置两级启动页：
+任何内容（surface 在首帧前是黑的）。CLI 模板与新工程默认内置两级启动页：
 
-1. `RgpuiTheme` 用 `android:windowBackground` 只铺纯白底，覆盖系统建窗阶段；
+1. `RgpuiTheme` 用 `android:windowBackground` 铺 `@color/splash_background`，覆盖系统建窗阶段；
+   Android 12+ 的 `values-v31/styles.xml` 同时把系统启动画面底色设为同一颜色；
 2. `RgpuiSplash`（`launcher/rgpui/RgpuiSplash.java`）用独立 `PopupWindow` 盖住 surface，
-   覆盖 `.so` 加载与字体预热期，图标和文字**只在这里画一次**。普通 View 挂 decorView
-   看不见，必须用 PopupWindow。
+   覆盖 `.so` 加载、字体预热与 GPU 渲染器初始化期，显示应用图标、名称、状态文字与加载动画。
+   普通 View 挂 decorView 看不见，必须用 PopupWindow。
 
 注意：`windowBackground` 里不要重复画应用图形，否则会先闪一个「只有图标」的页面，
-再出现完整启动页，看起来像两个启动页。白底和 PopupWindow 底色一致，过渡才连贯。
+再出现完整启动页，看起来像两个启动页。窗口底色与 PopupWindow 底色必须一致，过渡才连贯。
+
+**主题配色**：启动页底色优先取 `rgpui_android::set_splash_background(0xRRGGBB)` 写入并持久化
+的颜色，其次取资源 `@color/splash_background`（可在 `values-night/colors.xml` 覆写），
+文字与加载动画按底色明暗自动切换。应用切换主题时同步调用：
+
+```rust
+rgpui_android::set_splash_background(0x0A0A0A); // 与当前主题背景同色
+```
+
+深色主题若要让 Android 12+ 系统启动画面也不闪白，还需按应用明暗模式同步系统夜间模式
+（`UiModeManager.setApplicationNightMode`）或提供对应的 `values-night` 资源。
 
 撤页时机是 **`renderer.draw(scene)` 真正 present 之后**：`window.rs` 调
-`bridge::mark_first_frame_presented()` 置 `FIRST_FRAME_PRESENTED`，Java 轮询到并满足
-800ms 最短展示时间才 dismiss。空场景跳过绘制时不会撤，避免露出黑 surface。
-Activity 重建时 Java 调 native `nativeSplashShown()` 重置标记，保证每轮冷启动都重新展示。
+`bridge::mark_first_frame_presented()` 置 `FIRST_FRAME_PRESENTED`，Java 轮询到即淡出（约
+180ms），没有强制最短停留；如果首帧在 PopupWindow 弹出前就已呈现则直接跳过。空场景跳过
+绘制时不会撤，避免露出黑 surface。Activity 重建时 Java 调 native `nativeSplashShown()`
+重置标记，保证每轮冷启动都重新展示。
 
-**关闭启动页（可选）**：PopupWindow 的 800ms 最短展示在首帧已就绪时仍会等满，release 下
-会感觉开屏变慢（Flutter 原版就没有这一层）。第 1 级的白底 `windowBackground` 不产生等待、
-始终保留以防黑屏，不受开关影响。关闭第 2 级 PopupWindow 有三种方式（效果相同）：
+**关闭启动页（可选）**：第 1 级 `windowBackground` 不产生等待、始终保留以防黑屏，不受开关
+影响。关闭第 2 级 PopupWindow 有三种方式（效果相同）：
 
-- 项目 `rgpui.toml`：`[android]` 段写 `splash = false`（推荐，随工程固化）；
+- 项目 `rgpui.toml`：`[android]` 段写 `splash = false`（随工程固化）；
 - `rgpui android init --no-splash` / `rgpui android sync --no-splash`：单次覆盖，命令行优先级最高；
 - 关闭胶水已注入 `RgpuiSplash.ENABLED = false`，`show()` 变成空操作，首帧 present 直接呈现。
 
